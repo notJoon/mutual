@@ -1,0 +1,12 @@
+-- returns 23
+-- mutual 언어 설계 v0.1 · 뷰와 출처
+ref_to(input: &u32) -> &u32 {
+    local: u32 = 1
+    input
+}
+
+main() -> u32 {
+    x: u32 = 23
+    result = ref_to(&x)
+    *result
+}

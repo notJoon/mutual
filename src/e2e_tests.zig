@@ -353,3 +353,83 @@ test "keywordless functions, named arguments and mutable parameters run through 
     try std.testing.expect(!cu.diags.hasErrors());
     try std.testing.expectEqual(@as(u64, 42), (try cu.runMainInterp(gpa, 10000)).int);
 }
+
+fn expectDesignExample(comptime file: []const u8) !void {
+    const source = @embedFile("testdata/design/" ++ file);
+    const header = source[0..std.mem.indexOfScalar(u8, source, '\n').?];
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, file, source, null);
+
+    if (std.mem.startsWith(u8, header, "-- rejects ")) {
+        const code = std.meta.stringToEnum(base.DiagCode, header["-- rejects ".len..]) orelse
+            return error.UnknownExpectedDiagnostic;
+        for (cu.diags.items.items) |diag| {
+            if (diag.severity == .@"error") {
+                try std.testing.expectEqual(code, diag.code);
+                return;
+            }
+        }
+        return error.ExpectedRejection;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, header, "-- returns "));
+    const expected = try std.fmt.parseInt(u64, header["-- returns ".len..], 10);
+    if (cu.diags.hasErrors()) {
+        const message = try cu.diags.formatAll(gpa, &cu.source_map);
+        defer gpa.free(message);
+        std.debug.print("{s}", .{message});
+        return error.ExpectedSuccessfulCompilation;
+    }
+    const actual = try cu.runMainInterp(gpa, 10000);
+    try std.testing.expect(actual == .int);
+    try std.testing.expectEqual(expected, actual.int);
+}
+
+test "design: dangling ok" {
+    try expectDesignExample("dangling_ok.mt");
+}
+
+test "design: dangling reject" {
+    try expectDesignExample("dangling_reject.mt");
+}
+
+test "design: global loan ok" {
+    try expectDesignExample("global_loan_ok.mt");
+}
+
+test "design: global loan reject" {
+    try expectDesignExample("global_loan_reject.mt");
+}
+
+test "design: linear token ok" {
+    try expectDesignExample("linear_token_ok.mt");
+}
+
+test "design: linear token reject" {
+    try expectDesignExample("linear_token_reject.mt");
+}
+
+test "design: out init ok" {
+    try expectDesignExample("out_init_ok.mt");
+}
+
+test "design: out init reject" {
+    try expectDesignExample("out_init_reject.mt");
+}
+
+test "design: return origin ok" {
+    try expectDesignExample("return_origin_ok.mt");
+}
+
+test "design: return origin reject" {
+    try expectDesignExample("return_origin_reject.mt");
+}
+
+test "design: view write ok" {
+    try expectDesignExample("view_write_ok.mt");
+}
+
+test "design: view write reject" {
+    try expectDesignExample("view_write_reject.mt");
+}
