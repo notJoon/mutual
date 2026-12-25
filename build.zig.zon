@@ -1,0 +1,25 @@
+.{
+    .name = .mutual,
+    .version = "0.1.0",
+    .fingerprint = 0xba1f387dfcf9394e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .mutual_base = .{ .path = "packages/mutual_base" },
+        .mutual_types = .{ .path = "packages/mutual_types" },
+        .mutual_syntax = .{ .path = "packages/mutual_syntax" },
+        .mutual_resolve = .{ .path = "packages/mutual_resolve" },
+        .mutual_sema = .{ .path = "packages/mutual_sema" },
+        .mutual_nir = .{ .path = "packages/mutual_nir" },
+        .mutual_check = .{ .path = "packages/mutual_check" },
+        .mutual_interp = .{ .path = "packages/mutual_interp" },
+        .mutual_mono = .{ .path = "packages/mutual_mono" },
+        .mutual_codegen = .{ .path = "packages/mutual_codegen" },
+        .mutual_link = .{ .path = "packages/mutual_link" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "packages",
+    },
+}

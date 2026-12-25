@@ -1,0 +1,38 @@
+[tools]
+zig = "0.17.1"
+
+[tasks.build]
+description = "Build the mutualc compiler"
+run = "zig build"
+
+[tasks.test]
+description = "Run all package unit tests and end-to-end tests"
+run = "zig build test"
+
+[tasks.fmt]
+description = "Format all Zig source files across root and packages"
+run = "zig fmt build.zig src packages"
+
+[tasks."fmt:check"]
+description = "Verify Zig source formatting"
+run = "zig fmt --check build.zig src packages"
+
+[tasks.check]
+description = "Run 9-stage verification on a .mt source file (default: examples/hello.mt)"
+run = 'zig build run -- check "${1:-examples/hello.mt}"'
+
+[tasks.run]
+description = "Check and run a .mt program via the NIR dynamic-aliasing interpreter"
+run = 'zig build run -- run "${1:-examples/hello.mt}"'
+
+[tasks.emit-nir]
+description = "Emit RPO CSR NIR for a .mt source file"
+run = 'zig build run -- emit-nir "${1:-examples/hello.mt}"'
+
+[tasks.emit-mti]
+description = "Emit .mti module interface summaries for a .mt source file"
+run = 'zig build run -- emit-mti "${1:-examples/hello.mt}"'
+
+[tasks.emit-llvm]
+description = "Emit LLVM IR (.ll) for a .mt source file"
+run = 'zig build run -- emit-llvm "${1:-examples/hello.mt}"'

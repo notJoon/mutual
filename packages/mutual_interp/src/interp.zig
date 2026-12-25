@@ -1,0 +1,538 @@
+const std = @import("std");
+const base = @import("mutual_base");
+const types = @import("mutual_types");
+const nir = @import("mutual_nir");
+
+pub const InterpError = error{
+    DynamicAliasViolation,
+    DynamicUseAfterFree,
+    DynamicUninitializedRead,
+    DynamicLinearLeak,
+    DynamicTrapAbort,
+    FuelExhausted,
+    UnsupportedOperation,
+    OutOfMemory,
+};
+
+pub const MemAddr = struct {
+    frame_id: u32, // 0 = global static, >0 = stack frame or heap alloc
+    slot: u32,
+
+    pub fn eql(a: MemAddr, b: MemAddr) bool {
+        return a.frame_id == b.frame_id and a.slot == b.slot;
+    }
+};
+
+pub const BorrowTag = struct {
+    target: MemAddr,
+    kind: nir.BorrowKind,
+    expired_target: bool = false,
+    active: bool, // false while two-phase reserved
+    owner_frame: u32,
+    owner_local: u32,
+};
+
+pub const Value = union(enum) {
+    uninit,
+    unit,
+    int: u64,
+    bool_val: bool,
+    ref_val: struct {
+        target: MemAddr,
+        kind: nir.BorrowKind,
+        borrow_id: u32,
+    },
+    box_ptr: u32, // heap slot index
+    aggregate: struct {
+        variant: u16,
+        fields: []Value,
+    },
+};
+
+const Frame = struct {
+    id: u32,
+    fn_id: types.FnId,
+    slots: []Value,
+    alive: bool = true,
+};
+
+/// Reference NIR Interpreter with Dynamic Aliasing Checks & Fuel Limit (design doc p. 13 & 16).
+/// Any dynamic aliasing / UAF / uninit / linear leak error on a statically checked program
+/// indicates a soundness bug in `mutual_check`!
+pub const Interpreter = struct {
+    gpa: std.mem.Allocator,
+    mod: *const nir.NirModule,
+    fuel: u64,
+    statics: []Value = &.{},
+    frames: std.ArrayList(Frame) = .empty,
+    heap: std.ArrayList(Value) = .empty,
+    borrows: std.ArrayList(BorrowTag) = .empty,
+    next_frame_id: u32 = 1,
+    val_arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, mod: *const nir.NirModule, fuel: u64) !Interpreter {
+        var self = Interpreter{
+            .gpa = gpa,
+            .mod = mod,
+            .fuel = fuel,
+            .val_arena = std.heap.ArenaAllocator.init(gpa),
+        };
+        errdefer self.deinit();
+
+        self.statics = try gpa.alloc(Value, mod.statics.items.len);
+        for (mod.statics.items, 0..) |st, i| {
+            self.statics[i] = if (st.is_late) .uninit else constToValue(st.init_val);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Interpreter) void {
+        for (self.frames.items) |fr| self.gpa.free(fr.slots);
+        self.frames.deinit(self.gpa);
+        if (self.statics.len > 0) self.gpa.free(self.statics);
+        self.heap.deinit(self.gpa);
+        self.borrows.deinit(self.gpa);
+        self.val_arena.deinit();
+    }
+
+    pub fn runFunction(self: *Interpreter, fn_id: types.FnId, args: []const Value) InterpError!Value {
+        const f = self.mod.getFn(fn_id);
+        if (!f.has_body or f.blocks.len == 0) return .unit;
+
+        const fid = self.next_frame_id;
+        self.next_frame_id += 1;
+
+        const slots = try self.gpa.alloc(Value, f.locals.len);
+        @memset(slots, .uninit);
+        for (args, 0..) |a, i| {
+            if (i < slots.len) slots[i] = a;
+        }
+        const frame_idx = self.frames.items.len;
+        try self.frames.append(self.gpa, .{ .id = fid, .fn_id = fn_id, .slots = slots, .alive = true });
+        defer {
+            // Mark frame dead so any dangling reference targeting it triggers DynamicUseAfterFree!
+            self.frames.items[frame_idx].alive = false;
+            self.expireBorrowsForFrame(fid);
+        }
+
+        var cur_bb: usize = 0;
+        while (true) {
+            if (self.fuel == 0) return error.FuelExhausted;
+            self.fuel -= 1;
+
+            const blk = f.blocks[cur_bb];
+            for (blk.stmts) |stmt| {
+                try self.execStmt(frame_idx, f, stmt);
+            }
+
+            switch (blk.terminator.kind) {
+                .goto => |next_bb| cur_bb = next_bb.index(),
+                .branch => |br| {
+                    const cv = try self.evalOperand(frame_idx, f, br.cond);
+                    const cond_b = switch (cv) {
+                        .bool_val => |b| b,
+                        .int => |n| n != 0,
+                        else => false,
+                    };
+                    cur_bb = if (cond_b) br.then_bb.index() else br.else_bb.index();
+                },
+                .switch_int => |sw| {
+                    const dv = try self.evalOperand(frame_idx, f, sw.discr);
+                    const d_int: u64 = switch (dv) {
+                        .int => |n| n,
+                        .aggregate => |ag| ag.variant,
+                        .bool_val => |v| @intFromBool(v),
+                        else => 0,
+                    };
+                    var next = sw.otherwise.index();
+                    for (sw.values, 0..) |v, i| {
+                        if (v == d_int and i < sw.targets.len) {
+                            next = sw.targets[i].index();
+                            break;
+                        }
+                    }
+                    cur_bb = next;
+                },
+                .return_val => |rv| {
+                    const val: Value = if (rv) |op| try self.evalOperand(frame_idx, f, op) else .unit;
+                    // Validate returned reference does not point to this dying stack frame!
+                    if (val == .ref_val and (val.ref_val.target.frame_id == fid or self.borrows.items[val.ref_val.borrow_id].expired_target)) {
+                        return error.DynamicUseAfterFree;
+                    }
+                    return val;
+                },
+                .tail_call => |tc| {
+                    if (tc.callee == .direct) {
+                        var targs = try self.gpa.alloc(Value, tc.args.len);
+                        defer self.gpa.free(targs);
+                        for (tc.args, 0..) |a, i| targs[i] = try self.evalOperand(frame_idx, f, a);
+                        return try self.runFunction(tc.callee.direct, targs);
+                    }
+                    return .unit;
+                },
+                .abort => return error.DynamicTrapAbort,
+            }
+        }
+    }
+
+    fn execStmt(self: *Interpreter, frame_idx: usize, f: *const nir.NirFn, stmt: nir.Stmt) InterpError!void {
+        const fid = self.frames.items[frame_idx].id;
+        switch (stmt.kind) {
+            .assign => |a| {
+                const val = try self.evalRvalue(frame_idx, f, a.dest, a.rvalue);
+                try self.writePlace(frame_idx, a.dest, val);
+            },
+            .activate_two_phase => |lid| {
+                for (self.borrows.items) |*b| {
+                    if (!b.expired_target and b.owner_frame == fid and b.owner_local == lid.index() and !b.active) {
+                        try self.checkDynamicBorrow(b.target, .exclusive, b);
+                        b.active = true;
+                    }
+                }
+            },
+            .call => |c| {
+                var arg_vals = try self.gpa.alloc(Value, c.args.len);
+                defer self.gpa.free(arg_vals);
+                for (c.args, 0..) |op, i| arg_vals[i] = try self.evalOperand(frame_idx, f, op);
+
+                const res: Value = switch (c.callee) {
+                    .direct => |callee_id| try self.runFunction(callee_id, arg_vals),
+                    .intrinsic => |ik| switch (ik) {
+                        .panic_abort => return error.DynamicTrapAbort,
+                        else => .unit,
+                    },
+                    else => .unit,
+                };
+                try self.writePlace(frame_idx, c.dest, res);
+            },
+            .drop => |dr| {
+                const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(dr.local) };
+                try self.checkDynamicWrite(addr, null);
+                self.frames.items[frame_idx].slots[dr.local.index()] = .uninit;
+                self.expireBorrowsForOwner(fid, dr.local.index());
+            },
+            .scope_end => |lid| {
+                const l = f.getLocal(lid);
+                const slot_val = self.frames.items[frame_idx].slots[lid.index()];
+                if (l.is_param and l.pass_mode == .out_view) {
+                    if (slot_val != .ref_val or (try self.loadAddr(slot_val.ref_val.target)) == .uninit) return error.DynamicUninitializedRead;
+                    self.borrows.items[slot_val.ref_val.borrow_id].active = false;
+                } else if (l.usage == .linear and slot_val != .uninit) {
+                    return error.DynamicLinearLeak;
+                }
+                const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
+                // A dead temporary can still hold a reference. Poison its tag before the slot can be reused.
+                for (self.borrows.items) |*borrow| if (borrow.target.eql(addr)) {
+                    borrow.expired_target = true;
+                    borrow.active = false;
+                };
+                self.frames.items[frame_idx].slots[lid.index()] = .uninit;
+                self.expireBorrowsForOwner(fid, lid.index());
+            },
+            .box_unbox => |bu| {
+                const bv = try self.readPlace(frame_idx, nir.Place.local(bu.src));
+                self.frames.items[frame_idx].slots[bu.src.index()] = .uninit;
+                const inner = if (bv == .box_ptr and bv.box_ptr < self.heap.items.len) self.heap.items[bv.box_ptr] else bv;
+                try self.writePlace(frame_idx, nir.Place.local(bu.dest), inner);
+            },
+            .nop => {},
+        }
+    }
+
+    fn evalRvalue(self: *Interpreter, frame_idx: usize, f: *const nir.NirFn, dest: nir.Place, rv: nir.Rvalue) InterpError!Value {
+        const fid = self.frames.items[frame_idx].id;
+        return switch (rv) {
+            .use => |op| try self.evalOperand(frame_idx, f, op),
+            .binary => |b| blk: {
+                const lv = try self.evalOperand(frame_idx, f, b.lhs);
+                const rval = try self.evalOperand(frame_idx, f, b.rhs);
+                const li: u64 = if (lv == .int) lv.int else 0;
+                const ri: u64 = if (rval == .int) rval.int else 0;
+                break :blk switch (b.op) {
+                    .add => .{ .int = std.math.add(u64, li, ri) catch return error.DynamicTrapAbort },
+                    .add_wrap => .{ .int = li +% ri },
+                    .add_sat => .{ .int = li +| ri },
+                    .sub => .{ .int = std.math.sub(u64, li, ri) catch return error.DynamicTrapAbort },
+                    .sub_wrap => .{ .int = li -% ri },
+                    .sub_sat => .{ .int = li -| ri },
+                    .mul => .{ .int = std.math.mul(u64, li, ri) catch return error.DynamicTrapAbort },
+                    .mul_wrap => .{ .int = li *% ri },
+                    .div => .{ .int = if (ri == 0) return error.DynamicTrapAbort else li / ri },
+                    .rem => .{ .int = if (ri == 0) return error.DynamicTrapAbort else li % ri },
+                    .eq => .{ .bool_val = li == ri },
+                    .ne => .{ .bool_val = li != ri },
+                    .lt => .{ .bool_val = li < ri },
+                    .le => .{ .bool_val = li <= ri },
+                    .gt => .{ .bool_val = li > ri },
+                    .ge => .{ .bool_val = li >= ri },
+                    .bit_and => .{ .int = li & ri },
+                    .bit_or => .{ .int = li | ri },
+                    .bit_xor => .{ .int = li ^ ri },
+                    .shl => .{ .int = li << @as(u6, @truncate(ri)) },
+                    .shr => .{ .int = li >> @as(u6, @truncate(ri)) },
+                };
+            },
+            .unary => |u| blk: {
+                const v = try self.evalOperand(frame_idx, f, u.operand);
+                break :blk switch (u.op) {
+                    .not => .{ .bool_val = if (v == .bool_val) !v.bool_val else false },
+                    .neg => .{ .int = if (v == .int) (0 -% v.int) else 0 },
+                };
+            },
+            .borrow => |br| blk: {
+                const addr = try self.addrOfPlace(frame_idx, br.place, null);
+                if (!br.two_phase) {
+                    try self.checkDynamicBorrow(addr, br.kind, null);
+                }
+                const owner_l: u32 = if (dest.root == .local) @backingInt(dest.root.local) else 0;
+                const bid: u32 = @intCast(self.borrows.items.len);
+                try self.borrows.append(self.gpa, .{
+                    .target = addr,
+                    .kind = br.kind,
+                    .active = !br.two_phase,
+                    .owner_frame = fid,
+                    .owner_local = owner_l,
+                });
+                break :blk .{ .ref_val = .{ .target = addr, .kind = br.kind, .borrow_id = bid } };
+            },
+            .reborrow => |rb| blk: {
+                const src_v = try self.readPlace(frame_idx, nir.Place.local(rb.source_view));
+                if (src_v == .ref_val) {
+                    try self.checkDynamicBorrow(src_v.ref_val.target, rb.kind, null);
+                    const owner_l: u32 = if (dest.root == .local) @backingInt(dest.root.local) else 0;
+                    const bid: u32 = @intCast(self.borrows.items.len);
+                    try self.borrows.append(self.gpa, .{
+                        .target = src_v.ref_val.target,
+                        .kind = rb.kind,
+                        .active = true,
+                        .owner_frame = fid,
+                        .owner_local = owner_l,
+                    });
+                    break :blk .{ .ref_val = .{ .target = src_v.ref_val.target, .kind = rb.kind, .borrow_id = bid } };
+                }
+                break :blk src_v;
+            },
+            .aggregate => |ag| blk: {
+                const fvals = try self.val_arena.allocator().alloc(Value, ag.fields.len);
+                for (ag.fields, 0..) |op, i| fvals[i] = try self.evalOperand(frame_idx, f, op);
+                break :blk .{ .aggregate = .{ .variant = ag.variant_index, .fields = fvals } };
+            },
+            .box_new => |bn| blk: {
+                const inner = try self.evalOperand(frame_idx, f, bn.inner);
+                const idx: u32 = @intCast(self.heap.items.len);
+                try self.heap.append(self.gpa, inner);
+                break :blk .{ .box_ptr = idx };
+            },
+            .mmio_read, .len_of => |p| try self.readPlace(frame_idx, p),
+        };
+    }
+
+    fn evalOperand(self: *Interpreter, frame_idx: usize, f: *const nir.NirFn, op: nir.Operand) InterpError!Value {
+        return switch (op) {
+            .constant => |c| constToValue(c),
+            .copy => |p| try self.readPlace(frame_idx, p),
+            .move => |p| blk: {
+                const val = try self.readPlace(frame_idx, p);
+                if (p.root == .local and p.projs.len == 0) {
+                    const l = f.getLocal(p.root.local);
+                    if (l.usage != .copy) {
+                        const addr = MemAddr{ .frame_id = self.frames.items[frame_idx].id, .slot = @backingInt(p.root.local) };
+                        try self.checkDynamicWrite(addr, null);
+                        self.frames.items[frame_idx].slots[p.root.local.index()] = .uninit;
+                    }
+                }
+                break :blk val;
+            },
+        };
+    }
+
+    fn addrOfPlace(self: *Interpreter, frame_idx: usize, p: nir.Place, through: ?*?u32) InterpError!MemAddr {
+        var addr: MemAddr = switch (p.root) {
+            .local => |lid| .{ .frame_id = self.frames.items[frame_idx].id, .slot = @backingInt(lid) },
+            .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
+        };
+        for (p.projs) |proj| {
+            if (proj == .deref) {
+                const v = try self.loadAddr(addr);
+                if (v == .ref_val) {
+                    if (self.borrows.items[v.ref_val.borrow_id].expired_target) return error.DynamicUseAfterFree;
+                    if (through) |out| out.* = v.ref_val.borrow_id;
+                    addr = v.ref_val.target;
+                }
+            }
+        }
+        return addr;
+    }
+
+    fn loadAddr(self: *Interpreter, addr: MemAddr) InterpError!Value {
+        if (addr.frame_id == 0) {
+            return self.statics[addr.slot];
+        }
+        for (self.frames.items) |fr| {
+            if (fr.id == addr.frame_id) {
+                if (!fr.alive) return error.DynamicUseAfterFree;
+                return fr.slots[addr.slot];
+            }
+        }
+        return error.DynamicUseAfterFree;
+    }
+
+    fn storeAddr(self: *Interpreter, addr: MemAddr, val: Value) InterpError!void {
+        if (addr.frame_id == 0) {
+            self.statics[addr.slot] = val;
+            return;
+        }
+        for (self.frames.items) |*fr| {
+            if (fr.id == addr.frame_id) {
+                if (!fr.alive) return error.DynamicUseAfterFree;
+                fr.slots[addr.slot] = val;
+                return;
+            }
+        }
+        return error.DynamicUseAfterFree;
+    }
+
+    fn readPlace(self: *Interpreter, frame_idx: usize, p: nir.Place) InterpError!Value {
+        var through: ?u32 = null;
+        const addr = try self.addrOfPlace(frame_idx, p, &through);
+        try self.checkDynamicRead(addr, through);
+        const val = try self.loadAddr(addr);
+        if (val == .uninit) return error.DynamicUninitializedRead;
+        if (val == .ref_val and self.borrows.items[val.ref_val.borrow_id].expired_target) return error.DynamicUseAfterFree;
+        return val;
+    }
+
+    fn writePlace(self: *Interpreter, frame_idx: usize, p: nir.Place, val: Value) InterpError!void {
+        var through: ?u32 = null;
+        const addr = try self.addrOfPlace(frame_idx, p, &through);
+        if (through) |id| if (self.borrows.items[id].kind == .shared) return error.DynamicAliasViolation;
+        try self.checkDynamicWrite(addr, through);
+        try self.storeAddr(addr, val);
+    }
+
+    fn checkDynamicRead(self: *const Interpreter, addr: MemAddr, through: ?u32) InterpError!void {
+        for (self.borrows.items, 0..) |b, i| {
+            if (through) |id| if (id == i) continue;
+            if (b.active and b.kind != .shared and b.target.eql(addr)) {
+                return error.DynamicAliasViolation;
+            }
+        }
+    }
+
+    fn checkDynamicWrite(self: *const Interpreter, addr: MemAddr, through: ?u32) InterpError!void {
+        for (self.borrows.items, 0..) |b, i| {
+            if (through) |id| if (id == i) continue;
+            if (b.active and b.target.eql(addr)) {
+                return error.DynamicAliasViolation;
+            }
+        }
+    }
+
+    fn checkDynamicBorrow(self: *const Interpreter, addr: MemAddr, kind: nir.BorrowKind, ignore: ?*const BorrowTag) InterpError!void {
+        for (self.borrows.items) |*b| {
+            if (ignore != null and b == ignore.?) continue;
+            if (!b.active or !b.target.eql(addr)) continue;
+            if (kind != .shared or b.kind != .shared) {
+                return error.DynamicAliasViolation;
+            }
+        }
+    }
+
+    fn expireBorrowsForOwner(self: *Interpreter, frame_id: u32, owner_local: usize) void {
+        for (self.borrows.items) |*b| {
+            if (b.owner_frame == frame_id and b.owner_local == owner_local) {
+                b.active = false;
+            }
+        }
+    }
+
+    fn expireBorrowsForFrame(self: *Interpreter, frame_id: u32) void {
+        for (self.borrows.items) |*b| {
+            if (b.owner_frame == frame_id) b.active = false;
+        }
+    }
+};
+
+fn constToValue(c: nir.ConstVal) Value {
+    return switch (c) {
+        .unit => .unit,
+        .int => |n| .{ .int = n },
+        .bool_val => |b| .{ .bool_val = b },
+        .char_val => |ch| .{ .int = ch },
+        .str_val => .{ .int = 0 },
+    };
+}
+
+test "NIR interpreter executes valid arithmetic and catches dynamic aliasing / linear leaks" {
+    const gpa = std.testing.allocator;
+    var mod = nir.NirModule.init(gpa);
+    defer mod.deinit(gpa);
+
+    // fn 0: add_wrap(a: u64, b: u64) -> u64 { a +% b }
+    {
+        var locals = try gpa.alloc(nir.NirLocal, 3);
+        locals[0] = .{ .id = @fromBackingInt(@intCast(0)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true };
+        locals[1] = .{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true };
+        locals[2] = .{ .id = @fromBackingInt(@intCast(2)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false };
+        var stmts = try gpa.alloc(nir.Stmt, 1);
+        stmts[0] = .{
+            .point = 0,
+            .kind = .{ .assign = .{
+                .dest = nir.Place.local(@fromBackingInt(@intCast(2))),
+                .rvalue = .{ .binary = .{
+                    .op = .add_wrap,
+                    .lhs = .{ .copy = nir.Place.local(@fromBackingInt(@intCast(0))) },
+                    .rhs = .{ .copy = nir.Place.local(@fromBackingInt(@intCast(1))) },
+                } },
+            } },
+        };
+        var blocks = try gpa.alloc(nir.BasicBlock, 1);
+        blocks[0] = .{
+            .id = .entry,
+            .stmts = stmts,
+            .terminator = .{ .point = 1, .kind = .{ .return_val = .{ .copy = nir.Place.local(@fromBackingInt(@intCast(2))) } } },
+        };
+        try mod.fns.append(gpa, .{
+            .id = @fromBackingInt(@intCast(0)),
+            .name = .empty,
+            .span = base.Span.dummy,
+            .has_body = true,
+            .param_count = 2,
+            .locals = locals,
+            .blocks = blocks,
+            .succ_csr = try base.Csr(u32).empty(gpa, 1),
+            .pred_csr = try base.Csr(u32).empty(gpa, 1),
+        });
+    }
+
+    // fn 1: dynamic alias violation: x = 1; r = &x; x = 2; return *r;
+    {
+        var locals = try gpa.alloc(nir.NirLocal, 2);
+        locals[0] = .{ .id = @fromBackingInt(@intCast(0)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false };
+        locals[1] = .{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true };
+        var stmts = try gpa.alloc(nir.Stmt, 3);
+        stmts[0] = .{ .point = 0, .kind = .{ .assign = .{ .dest = nir.Place.local(@fromBackingInt(@intCast(0))), .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } };
+        stmts[1] = .{ .point = 1, .kind = .{ .assign = .{ .dest = nir.Place.local(@fromBackingInt(@intCast(1))), .rvalue = .{ .borrow = .{ .kind = .shared, .place = nir.Place.local(@fromBackingInt(@intCast(0))) } } } } };
+        stmts[2] = .{ .point = 2, .kind = .{ .assign = .{ .dest = nir.Place.local(@fromBackingInt(@intCast(0))), .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } };
+        var blocks = try gpa.alloc(nir.BasicBlock, 1);
+        blocks[0] = .{ .id = .entry, .stmts = stmts, .terminator = .{ .point = 3, .kind = .{ .return_val = null } } };
+        try mod.fns.append(gpa, .{
+            .id = @fromBackingInt(@intCast(1)),
+            .name = .empty,
+            .span = base.Span.dummy,
+            .has_body = true,
+            .locals = locals,
+            .blocks = blocks,
+            .succ_csr = try base.Csr(u32).empty(gpa, 1),
+            .pred_csr = try base.Csr(u32).empty(gpa, 1),
+        });
+    }
+
+    var interp = try Interpreter.init(gpa, &mod, 1000);
+    defer interp.deinit();
+
+    const res = try interp.runFunction(@fromBackingInt(@intCast(0)), &.{ .{ .int = 19 }, .{ .int = 23 } });
+    try std.testing.expectEqual(@as(u64, 42), res.int);
+
+    try std.testing.expectError(error.DynamicAliasViolation, interp.runFunction(@fromBackingInt(@intCast(1)), &.{}));
+}

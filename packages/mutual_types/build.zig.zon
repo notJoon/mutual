@@ -1,0 +1,14 @@
+.{
+    .name = .mutual_types,
+    .version = "0.1.0",
+    .fingerprint = 0x3556b4fbd95f1c29,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .mutual_base = .{ .path = "../mutual_base" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

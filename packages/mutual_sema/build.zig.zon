@@ -1,0 +1,17 @@
+.{
+    .name = .mutual_sema,
+    .version = "0.1.0",
+    .fingerprint = 0x9c9cbbd51094b7df,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .mutual_base = .{ .path = "../mutual_base" },
+        .mutual_syntax = .{ .path = "../mutual_syntax" },
+        .mutual_types = .{ .path = "../mutual_types" },
+        .mutual_resolve = .{ .path = "../mutual_resolve" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
