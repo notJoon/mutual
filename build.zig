@@ -64,6 +64,35 @@ pub fn build(b: *std.Build) void {
     // Master test step: runs unit tests for ALL 11 layer packages + root E2E suite!
     const test_step = b.step("test", "Run all unit and end-to-end tests across all packages");
 
+    // Run the compiler output through an independent optimizing LLVM toolchain.
+    const parity = b.step("test-native", "Compare interpreter and optimized native stdout (requires clang)");
+    test_step.dependOn(parity);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "examples/scalar.mt", "42\n" },
+        .{ "tests/scalar/short_circuit.mt", "true\n" },
+        .{ "tests/scalar/wide.mt", "4294967338\n" },
+        .{ "tests/scalar/signed.mt", "-128\n" },
+        .{ "tests/scalar/borrow_call.mt", "42\n" },
+    }) |case| {
+        const interpreted = b.addRunArtifact(exe);
+        interpreted.addArg("run");
+        interpreted.addFileArg(b.path(case[0]));
+        interpreted.expectStdOutEqual(case[1]);
+        parity.dependOn(&interpreted.step);
+
+        const emit = b.addRunArtifact(exe);
+        emit.addArg("emit-llvm");
+        emit.addFileArg(b.path(case[0]));
+        emit.addArg("--standalone");
+        const cc = b.addSystemCommand(&.{ "clang", "-O2", "-Wno-override-module", "-x", "ir" });
+        cc.addFileArg(emit.captureStdOut(.{}));
+        cc.addArg("-o");
+        const native = std.Build.Step.Run.create(b, b.fmt("execute {s} natively", .{case[0]}));
+        native.addFileArg(cc.addOutputFileArg("program"));
+        native.expectStdOutEqual(case[1]);
+        parity.dependOn(&native.step);
+    }
+
     const pkg_modules = [_]*std.Build.Module{
         m_base,
         m_types,

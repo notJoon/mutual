@@ -448,6 +448,24 @@ const Checker = struct {
             const expected_rho = try self.out.type_arena.addRho(self.gpa, .{ .mono = fn_info.ret_type });
             try self.checkRho(body, expected_rho);
         }
+        var negative = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.ast.exprs.items.len);
+        defer negative.deinit(self.gpa);
+        for (self.ast.exprs.items) |expr| {
+            if (expr.kind == .unary and expr.kind.unary.op == .neg) negative.set(expr.kind.unary.operand.index());
+        }
+        for (self.ast.exprs.items, self.out.expr_types, 0..) |expr, ty, i| {
+            if (expr.kind != .int_lit) continue;
+            const mt = self.out.type_arena.getMono(ty);
+            if (mt == .int_ty and !literalFits(expr.kind.int_lit, mt.int_ty, negative.isSet(i)))
+                try self.diags.addError(self.gpa, .type_mismatch, expr.span, "integer literal exceeds its type", .{});
+        }
+    }
+
+    fn literalFits(n: u64, ty: types.IntType, negated: bool) bool {
+        const bits = ty.bits - @as(u16, @intFromBool(ty.signed));
+        if (bits >= 64) return true;
+        const limit = @as(u64, 1) << @intCast(bits);
+        return n < limit or (negated and ty.signed and n == limit);
     }
 
     fn lowerGenericParams(self: *Checker, params: []const ast_mod.GenericParam) ![]const types.GenericParamDef {
@@ -667,6 +685,9 @@ const Checker = struct {
         const expr = self.ast.exprs.items[eid.index()];
         const rho = self.out.type_arena.getRho(expected_rho);
 
+        if (rho == .mono and self.out.type_arena.getMono(self.unifier.resolveMono(rho.mono)) == .int_ty)
+            self.contextualizeLiterals(eid, self.unifier.resolveMono(rho.mono));
+
         // Checking-mode rule for closures (lambda gets expected parameter types directly!)
         if (expr.kind == .closure and rho == .fn_rho) {
             const cl = expr.kind.closure;
@@ -723,6 +744,32 @@ const Checker = struct {
                 };
                 try self.diags.addError(self.gpa, code, expr.span, "type mismatch in expression", .{});
             };
+        }
+    }
+
+    fn negativeLiteral(self: *Checker, expr: ast_mod.ExprId) bool {
+        const kind = self.ast.exprs.items[expr.index()].kind;
+        return kind == .unary and kind.unary.op == .neg and self.ast.exprs.items[kind.unary.operand.index()].kind == .int_lit;
+    }
+
+    fn contextualizeLiterals(self: *Checker, eid: ast_mod.ExprId, ty: MonoTypeId) void {
+        switch (self.ast.exprs.items[eid.index()].kind) {
+            .int_lit => self.out.expr_types[eid.index()] = ty,
+            .unary => |u| if (u.op == .neg) self.contextualizeLiterals(u.operand, ty),
+            .binary => |b| switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
+                    self.contextualizeLiterals(b.lhs, ty);
+                    self.contextualizeLiterals(b.rhs, ty);
+                },
+                else => {},
+            },
+            .if_expr => |e| {
+                self.contextualizeLiterals(e.then_branch, ty);
+                if (e.else_branch) |other| self.contextualizeLiterals(other, ty);
+            },
+            .match_expr => |m| for (m.arms) |arm| self.contextualizeLiterals(arm.body, ty),
+            .block => |b| if (b.tail) |tail| self.contextualizeLiterals(tail, ty),
+            else => {},
         }
     }
 
@@ -787,7 +834,7 @@ const Checker = struct {
                 try self.diags.addError(self.gpa, .unsupported_feature, expr.span, "type checking for {s} is not implemented", .{@tagName(expr.kind)});
                 break :blk .err_ty;
             },
-            .int_lit => .u32_ty,
+            .int_lit => if (self.out.expr_types[eid.index()] == .unit) .u32_ty else self.out.expr_types[eid.index()],
             .bool_lit => .bool_ty,
             .char_lit => .char_ty,
             .string_lit => try self.out.type_arena.addMono(self.gpa, .{ .ref_ty = .{ .kind = .shared, .inner = .str_ty } }),
@@ -838,10 +885,16 @@ const Checker = struct {
                 };
             },
             .unary => |u| blk: {
+                if (self.negativeLiteral(eid) and self.out.expr_types[u.operand.index()] == .unit)
+                    self.out.expr_types[u.operand.index()] = .i32_ty;
                 const inner = try self.inferMono(u.operand);
                 const res_inner = self.unifier.resolveMono(inner);
                 if ((u.op == .ref_mut or u.op == .ref_out) and !self.writablePlace(u.operand))
                     try self.diags.addError(self.gpa, .borrow_conflict, expr.span, "exclusive borrow requires a writable place", .{});
+                if (u.op == .neg and self.out.type_arena.getMono(res_inner) == .int_ty and self.out.type_arena.getMono(res_inner).int_ty.bits > 64) try self.diags.addError(self.gpa, .unsupported_feature, expr.span, "arithmetic wider than 64 bits is not implemented", .{});
+                if ((u.op == .not and self.out.type_arena.getMono(res_inner) != .bool_ty) or
+                    (u.op == .neg and self.out.type_arena.getMono(res_inner) != .int_ty))
+                    try self.diags.addError(self.gpa, .type_mismatch, expr.span, "invalid operand for {s}", .{@tagName(u.op)});
                 break :blk switch (u.op) {
                     .neg => res_inner,
                     .not => .bool_ty,
@@ -867,30 +920,43 @@ const Checker = struct {
             },
             .binary => |b| blk: {
                 const lt = try self.inferMono(b.lhs);
+                if (self.out.type_arena.getMono(self.unifier.resolveMono(lt)) == .int_ty and self.ast.exprs.items[b.lhs.index()].kind != .int_lit)
+                    self.contextualizeLiterals(b.rhs, self.unifier.resolveMono(lt));
                 const rt = try self.inferMono(b.rhs);
-                const rlt = self.unifier.resolveMono(lt);
-                const rrt = self.unifier.resolveMono(rt);
+                var rlt = self.unifier.resolveMono(lt);
+                var rrt = self.unifier.resolveMono(rt);
+                if (self.negativeLiteral(b.lhs) and self.ast.exprs.items[b.rhs.index()].kind != .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
+                    self.contextualizeLiterals(b.lhs, rrt);
+                    rlt = try self.inferMono(b.lhs);
+                } else if (self.ast.exprs.items[b.lhs.index()].kind == .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
+                    rlt = rrt;
+                    self.out.expr_types[b.lhs.index()] = rlt;
+                } else if (self.ast.exprs.items[b.rhs.index()].kind == .int_lit and self.out.type_arena.getMono(rlt) == .int_ty) {
+                    rrt = rlt;
+                    self.out.expr_types[b.rhs.index()] = rrt;
+                }
+                const left = self.out.type_arena.getMono(rlt);
+                const right = self.out.type_arena.getMono(rrt);
+                const valid = switch (b.op) {
+                    .log_and, .log_or => left == .bool_ty and right == .bool_ty,
+                    .assign => true,
+                    .eq, .ne, .lt, .le, .gt, .ge => if (left == .int_ty or right == .int_ty or left == .bool_ty or right == .bool_ty) std.meta.activeTag(left) == std.meta.activeTag(right) and (left != .int_ty or left.int_ty.eql(right.int_ty)) else true,
+                    else => left == .int_ty and right == .int_ty and left.int_ty.eql(right.int_ty),
+                };
+                if (left == .int_ty and left.int_ty.bits > 64) try self.diags.addError(self.gpa, .unsupported_feature, expr.span, "arithmetic wider than 64 bits is not implemented", .{});
+                if (!valid) try self.diags.addError(self.gpa, .type_mismatch, expr.span, "invalid operand types for {s}", .{@tagName(b.op)});
                 break :blk switch (b.op) {
                     .eq, .ne, .lt, .le, .gt, .ge, .log_and, .log_or => .bool_ty,
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => blk2: {
                         if (!self.writablePlace(b.lhs)) try self.diags.addError(self.gpa, .borrow_conflict, expr.span, "assignment requires a writable place", .{});
-                        // Adopt LHS int type if RHS is literal int
-                        if (self.out.type_arena.getMono(rlt) == .int_ty and self.ast.exprs.items[b.rhs.index()].kind == .int_lit) {
-                            self.out.expr_types[b.rhs.index()] = rlt;
-                        } else if (rlt != .err_ty and rrt != .err_ty) {
+                        if (rlt != .err_ty and rrt != .err_ty) {
                             self.unifier.unifyMono(rlt, rrt) catch {
                                 try self.diags.addError(self.gpa, .type_mismatch, expr.span, "assignment type mismatch", .{});
                             };
                         }
                         break :blk2 .unit;
                     },
-                    else => blk2: {
-                        if (self.out.type_arena.getMono(rlt) == .int_ty and self.ast.exprs.items[b.rhs.index()].kind == .int_lit) {
-                            self.out.expr_types[b.rhs.index()] = rlt;
-                            break :blk2 rlt;
-                        }
-                        break :blk2 rlt;
-                    },
+                    else => rlt,
                 };
             },
             .try_op => |inner| blk: {
@@ -1035,6 +1101,8 @@ const Checker = struct {
                 const then_ty = try self.inferMono(ife.then_branch);
                 if (ife.else_branch) |eb| {
                     const else_ty = try self.inferMono(eb);
+                    if (then_ty == .never) break :blk else_ty;
+                    if (else_ty == .never) break :blk then_ty;
                     self.unifier.unifyMono(then_ty, else_ty) catch {
                         try self.diags.addError(self.gpa, .type_mismatch, expr.span, "`if` and `else` branch types do not match", .{});
                     };
@@ -1048,8 +1116,15 @@ const Checker = struct {
                 var result_ty: MonoTypeId = try self.unifier.freshVar();
                 for (me.arms) |arm| {
                     try self.bindPatternType(arm.pattern, scr_ty);
-                    if (arm.guard) |g| _ = try self.inferMono(g);
+                    const pk = self.ast.patterns.items[arm.pattern.index()].kind;
+                    const sk = self.out.type_arena.getMono(scr_ty);
+                    if (pk == .int_lit and sk == .int_ty and !literalFits(pk.int_lit, sk.int_ty, false))
+                        try self.diags.addError(self.gpa, .type_mismatch, arm.span, "integer pattern exceeds the scrutinee type", .{});
+                    if ((pk == .bool_lit and sk != .bool_ty) or (pk == .int_lit and sk != .int_ty))
+                        try self.diags.addError(self.gpa, .type_mismatch, arm.span, "pattern type differs from match scrutinee", .{});
+                    if (arm.guard) |g| try self.checkRho(g, try self.out.type_arena.addRho(self.gpa, .{ .mono = .bool_ty }));
                     const bty = try self.inferMono(arm.body);
+                    if (bty == .never) continue;
                     self.unifier.unifyMono(result_ty, bty) catch {
                         try self.diags.addError(self.gpa, .type_mismatch, arm.span, "`match` arm type mismatch", .{});
                     };
@@ -1098,7 +1173,7 @@ const Checker = struct {
                 if (rv) |e| {
                     const exp_rho = try self.out.type_arena.addRho(self.gpa, .{ .mono = self.cur_fn_ret });
                     try self.checkRho(e, exp_rho);
-                }
+                } else if (self.cur_fn_ret != .unit) try self.diags.addError(self.gpa, .type_mismatch, expr.span, "return requires a value", .{});
                 break :blk .never;
             },
             .break_expr => |bv| blk: {

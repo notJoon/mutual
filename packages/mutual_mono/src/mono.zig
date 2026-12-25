@@ -224,6 +224,13 @@ pub fn monomorphize(
                 },
                 else => return err,
             };
+            for (bb.stmts) |*stmt| {
+                if (stmt.kind != .assign) continue;
+                switch (stmt.kind.assign.rvalue) {
+                    inline .binary, .unary => |*op| op.operand_ty = try type_arena.substitute(gpa, op.operand_ty, subst, &.{}),
+                    else => {},
+                }
+            }
             if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try type_arena.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
         }
         const sum = checked.summaryOf(f.id);

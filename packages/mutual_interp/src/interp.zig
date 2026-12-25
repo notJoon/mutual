@@ -239,6 +239,46 @@ pub const Interpreter = struct {
         }
     }
 
+    fn integerBinary(self: *const Interpreter, op: nir.BinOp, ty: types.MonoTypeId, lhs: u64, rhs: u64) InterpError!Value {
+        const it: types.IntType = if (self.mod.type_arena) |arena| switch (arena.getMono(ty)) {
+            .int_ty => |it| it,
+            else => return error.UnsupportedOperation,
+        } else .{ .bits = 64, .signed = false };
+        if (it.bits > 64) return error.UnsupportedOperation;
+        const modulus = @as(i256, 1) << @intCast(it.bits);
+        const min = if (it.signed) -@divTrunc(modulus, 2) else 0;
+        const max = if (it.signed) @divTrunc(modulus, 2) - 1 else modulus - 1;
+        const x = @as(i256, lhs) & (modulus - 1);
+        const y = @as(i256, rhs) & (modulus - 1);
+        const a = if (x > max) x - modulus else x;
+        const b = if (y > max) y - modulus else y;
+        const n = switch (op) {
+            .eq => return .{ .bool_val = a == b },
+            .ne => return .{ .bool_val = a != b },
+            .lt => return .{ .bool_val = a < b },
+            .le => return .{ .bool_val = a <= b },
+            .gt => return .{ .bool_val = a > b },
+            .ge => return .{ .bool_val = a >= b },
+            .add, .add_wrap, .add_sat => a + b,
+            .sub, .sub_wrap, .sub_sat => a - b,
+            .mul, .mul_wrap => a * b,
+            .div, .rem => blk: {
+                if (b == 0 or (it.signed and a == min and b == -1)) return error.DynamicTrapAbort;
+                break :blk if (op == .div) @divTrunc(a, b) else @rem(a, b);
+            },
+            .bit_and => a & b,
+            .bit_or => a | b,
+            .bit_xor => a ^ b,
+            .shl, .shr => if (b < 0 or b >= it.bits) return error.DynamicTrapAbort else if (op == .shl) a << @intCast(b) else a >> @intCast(b),
+        };
+        const result = switch (op) {
+            .add, .sub, .mul => if (n < min or n > max) return error.DynamicTrapAbort else n,
+            .add_sat, .sub_sat => std.math.clamp(n, min, max),
+            else => n,
+        };
+        return .{ .int = @intCast(result & (modulus - 1)) };
+    }
+
     fn evalRvalue(self: *Interpreter, frame_idx: usize, f: *const nir.NirFn, dest: nir.Place, rv: nir.Rvalue) InterpError!Value {
         const fid = self.frames.items[frame_idx].id;
         return switch (rv) {
@@ -246,37 +286,27 @@ pub const Interpreter = struct {
             .binary => |b| blk: {
                 const lv = try self.evalOperand(frame_idx, f, b.lhs);
                 const rval = try self.evalOperand(frame_idx, f, b.rhs);
-                const li: u64 = if (lv == .int) lv.int else 0;
-                const ri: u64 = if (rval == .int) rval.int else 0;
-                break :blk switch (b.op) {
-                    .add => .{ .int = std.math.add(u64, li, ri) catch return error.DynamicTrapAbort },
-                    .add_wrap => .{ .int = li +% ri },
-                    .add_sat => .{ .int = li +| ri },
-                    .sub => .{ .int = std.math.sub(u64, li, ri) catch return error.DynamicTrapAbort },
-                    .sub_wrap => .{ .int = li -% ri },
-                    .sub_sat => .{ .int = li -| ri },
-                    .mul => .{ .int = std.math.mul(u64, li, ri) catch return error.DynamicTrapAbort },
-                    .mul_wrap => .{ .int = li *% ri },
-                    .div => .{ .int = if (ri == 0) return error.DynamicTrapAbort else li / ri },
-                    .rem => .{ .int = if (ri == 0) return error.DynamicTrapAbort else li % ri },
-                    .eq => .{ .bool_val = li == ri },
-                    .ne => .{ .bool_val = li != ri },
-                    .lt => .{ .bool_val = li < ri },
-                    .le => .{ .bool_val = li <= ri },
-                    .gt => .{ .bool_val = li > ri },
-                    .ge => .{ .bool_val = li >= ri },
-                    .bit_and => .{ .int = li & ri },
-                    .bit_or => .{ .int = li | ri },
-                    .bit_xor => .{ .int = li ^ ri },
-                    .shl => .{ .int = li << @as(u6, @truncate(ri)) },
-                    .shr => .{ .int = li >> @as(u6, @truncate(ri)) },
-                };
+                if (lv == .bool_val and rval == .bool_val) {
+                    const left = @intFromBool(lv.bool_val);
+                    const right = @intFromBool(rval.bool_val);
+                    break :blk .{ .bool_val = switch (b.op) {
+                        .eq => left == right,
+                        .ne => left != right,
+                        .lt => left < right,
+                        .le => left <= right,
+                        .gt => left > right,
+                        .ge => left >= right,
+                        else => return error.UnsupportedOperation,
+                    } };
+                }
+                if (lv != .int or rval != .int) return error.UnsupportedOperation;
+                break :blk try self.integerBinary(b.op, b.operand_ty, lv.int, rval.int);
             },
             .unary => |u| blk: {
                 const v = try self.evalOperand(frame_idx, f, u.operand);
                 break :blk switch (u.op) {
-                    .not => .{ .bool_val = if (v == .bool_val) !v.bool_val else false },
-                    .neg => .{ .int = if (v == .int) (0 -% v.int) else 0 },
+                    .not => if (v == .bool_val) .{ .bool_val = !v.bool_val } else error.UnsupportedOperation,
+                    .neg => if (v == .int) self.integerBinary(.sub, u.operand_ty, 0, v.int) else error.UnsupportedOperation,
                 };
             },
             .borrow => |br| blk: {

@@ -822,7 +822,7 @@ const Parser = struct {
         defer args.deinit(self.gpa);
         while (true) {
             const token = self.peek();
-            const ty = if (self.eat(.int_lit)) try self.ast.addType(self.gpa, .{ .span = token.span, .kind = .{ .int_arg = parseIntLiteral(self.tokenText(token)) } }) else try self.parseTypeExpr();
+            const ty = if (self.eat(.int_lit)) try self.ast.addType(self.gpa, .{ .span = token.span, .kind = .{ .int_arg = try self.integer(token) } }) else try self.parseTypeExpr();
             try args.append(self.gpa, ty);
             if (!self.eat(.comma)) break;
         }
@@ -1135,6 +1135,15 @@ const Parser = struct {
         return expr;
     }
 
+    fn integer(self: *Parser, token: Token) ParseError!u64 {
+        const raw = self.tokenText(token);
+        const radix: u8 = if (std.ascii.startsWithIgnoreCase(raw, "0x")) 16 else if (std.ascii.startsWithIgnoreCase(raw, "0b")) 2 else 10;
+        return std.fmt.parseInt(u64, if (radix == 10) raw else raw[2..], radix) catch {
+            try self.diags.addError(self.gpa, .syntax_error, token.span, "invalid or oversized integer literal", .{});
+            return 0;
+        };
+    }
+
     fn parseArg(self: *Parser) ParseError!ast_mod.ExprId {
         const label = if (self.isAt(.ident) and self.peekAt(1).kind == .colon) blk: {
             const name = try self.parseIdent();
@@ -1184,7 +1193,7 @@ const Parser = struct {
             },
             .int_lit => {
                 self.advance();
-                const val = parseIntLiteral(self.tokenText(t));
+                const val = try self.integer(t);
                 return try self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .int_lit = val } });
             },
             .kw_true => {
@@ -1451,7 +1460,7 @@ const Parser = struct {
             });
         }
         if (self.isAt(.int_lit)) {
-            const val = parseIntLiteral(self.tokenText(self.peek()));
+            const val = try self.integer(self.peek());
             self.advance();
             return try self.ast.addPattern(self.gpa, .{ .span = start, .kind = .{ .int_lit = val } });
         }
@@ -1539,26 +1548,6 @@ const Parser = struct {
         return try self.ast.addPattern(self.gpa, .{ .span = start, .kind = .{ .path = path } });
     }
 };
-
-fn parseIntLiteral(text: []const u8) u64 {
-    var clean_buf: [64]u8 = undefined;
-    var n: usize = 0;
-    for (text) |c| {
-        if (c == '_') continue;
-        if (n < clean_buf.len) {
-            clean_buf[n] = c;
-            n += 1;
-        }
-    }
-    const clean = clean_buf[0..n];
-    if (clean.len > 2 and clean[0] == '0' and (clean[1] == 'x' or clean[1] == 'X')) {
-        return std.fmt.parseInt(u64, clean[2..], 16) catch 0;
-    }
-    if (clean.len > 2 and clean[0] == '0' and (clean[1] == 'b' or clean[1] == 'B')) {
-        return std.fmt.parseInt(u64, clean[2..], 2) catch 0;
-    }
-    return std.fmt.parseInt(u64, clean, 10) catch 0;
-}
 
 test "Parser parses all key examples from mutual design doc v0.1" {
     const gpa = std.testing.allocator;

@@ -182,11 +182,13 @@ pub const BorrowKind = enum {
 pub const Rvalue = union(enum) {
     use: Operand,
     binary: struct {
+        operand_ty: types.MonoTypeId = .u64_ty,
         op: BinOp,
         lhs: Operand,
         rhs: Operand,
     },
     unary: struct {
+        operand_ty: types.MonoTypeId = .u64_ty,
         op: UnOp,
         operand: Operand,
     },
@@ -389,6 +391,7 @@ pub const NirFn = struct {
 /// Must pass through Layer 5 (`mutual_check`) to become a `CheckedNirModule`
 /// before monomorphization or codegen!
 pub const NirModule = struct {
+    type_arena: ?*const types.TypeArena = null,
     trait_names: std.AutoHashMapUnmanaged(types.TraitDefId, base.SymbolId) = .empty,
     fns: std.ArrayList(NirFn) = .empty,
     statics: std.ArrayList(NirStatic) = .empty,

@@ -11,6 +11,8 @@ pub const mono = @import("mutual_mono");
 pub const codegen = @import("mutual_codegen");
 pub const link = @import("mutual_link");
 
+pub const Output = enum { analysis, interpreter, llvm, standalone };
+
 /// End-to-end compilation state holding each strictly-typed layer artifact in sequence:
 ///   Source -> Ast -> ResolvedModule -> TypedModule -> NirModule -> CheckedNirModule -> MonoModule -> LlvmArtifact + LinkedProgram
 pub const CompileUnit = struct {
@@ -54,6 +56,10 @@ pub const CompileUnit = struct {
         source: []const u8,
         locked_api: ?[]const check.LockedFnApi,
     ) !void {
+        return self.compile(gpa, path, source, locked_api, .analysis);
+    }
+
+    pub fn compile(self: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, source: []const u8, locked_api: ?[]const check.LockedFnApi, output: Output) !void {
         const fid = try self.source_map.addFile(gpa, path, source);
 
         // Stage 1a: Lex & Parse -> Ast
@@ -67,6 +73,11 @@ pub const CompileUnit = struct {
         // Stage 2 & 3: Bidirectional Arbitrary-Rank Typecheck, Traits, Captures, Exhaustiveness -> TypedModule
         self.typed = try sema.typecheckModule(gpa, &self.ast.?, &self.resolved.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
+
+        if (output != .analysis) {
+            try self.checkExecutable(gpa, fid, output);
+            if (self.diags.hasErrors()) return;
+        }
 
         // Stage 4: Lower TIR -> RPO CSR NirModule
         self.nir_mod = try nir.lowerToNir(gpa, &self.ast.?, &self.resolved.?, &self.typed.?, &self.interner);
@@ -84,7 +95,90 @@ pub const CompileUnit = struct {
         if (self.diags.hasErrors()) return;
 
         // Stage 8: LLVM IR Codegen -> LlvmArtifact
+        if (output == .interpreter) return;
+        if (output == .standalone) {
+            for (self.nir_mod.?.statics.items) |*st| {
+                if (std.mem.eql(u8, self.interner.resolve(st.name), "printf"))
+                    st.name = try self.interner.intern(gpa, ".mutual.printf");
+            }
+            for (self.mono_mod.?.fns.items) |*f| {
+                if (std.mem.eql(u8, f.mangled_name, "main")) f.mangled_name = ".mutual.main";
+                if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
+            }
+        }
         self.llvm_art = try codegen.emitLlvmIr(gpa, &self.mono_mod.?, &self.interner);
+    }
+
+    fn checkExecutable(self: *CompileUnit, gpa: std.mem.Allocator, file: base.FileId, output: Output) !void {
+        const ast = &self.ast.?;
+        const resolved = &self.resolved.?;
+        const typed = &self.typed.?;
+        const native = output != .interpreter;
+        const Entry = enum { absent, valid, invalid };
+        var entry: Entry = .absent;
+        for (typed.fns.items) |f| {
+            if (!std.mem.eql(u8, self.interner.resolve(f.name), "main")) continue;
+            const ret = typed.type_arena.getMono(f.ret_type);
+            entry = if (f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and
+                (ret == .int_ty or ret == .bool_ty or ret == .unit)) .valid else .invalid;
+        }
+        if ((output == .interpreter or output == .standalone) and entry != .valid)
+            try self.diags.addError(gpa, .unsupported_feature, .{ .file = file, .start = 0, .end = 0 }, "execution requires a defined main() returning an integer, bool or unit", .{});
+
+        for (resolved.type_res, ast.types.items) |res, ty| {
+            if (res == .primitive_int) {
+                const it = types.IntType.parseName(self.interner.resolve(res.primitive_int)).?;
+                if (it.bits > 64) try self.diags.addError(gpa, .unsupported_feature, ty.span, "execution supports integers up to 64 bits", .{});
+            }
+        }
+        for (ast.items.items) |item| switch (item.kind) {
+            .static_decl => |st| if (st.init) |value| switch (ast.exprs.items[value.index()].kind) {
+                .int_lit, .bool_lit => {},
+                else => try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
+            },
+            else => {},
+        };
+        var callees = try std.DynamicBitSetUnmanaged.initEmpty(gpa, ast.exprs.items.len);
+        defer callees.deinit(gpa);
+        for (ast.exprs.items) |expr| {
+            if (expr.kind == .call) callees.set(expr.kind.call.callee.index());
+        }
+        for (ast.exprs.items, 0..) |expr, i| {
+            const supported = switch (expr.kind) {
+                .try_op, .for_expr, .closure, .index, .method_call, .string_lit, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => false,
+                .tuple_lit, .array_lit, .struct_lit, .field => !native,
+                .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
+                .binary => |b| switch (b.op) {
+                    .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
+                    else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
+                        .int_ty, .bool_ty => true,
+                        else => false,
+                    },
+                },
+                .call => |c| blk: {
+                    const callee = resolved.expr_res[c.callee.index()];
+                    if (callee == .builtin) break :blk callee.builtin == .panic_fn or (!native and callee.builtin == .box_new_fn);
+                    if (callee != .def) break :blk false;
+                    const fid = typed.def_to_fn.get(callee.def) orelse break :blk !native;
+                    break :blk typed.getFn(fid).body != null;
+                },
+                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) {
+                    .int_ty, .bool_ty => true,
+                    else => !native,
+                },
+                else => true,
+            };
+            if (!supported) try self.diags.addError(gpa, .unsupported_feature, expr.span, "{s} is not implemented for this execution target", .{@tagName(expr.kind)});
+        }
+        for (ast.stmts.items) |stmt| {
+            if (stmt.kind == .item_stmt) try self.diags.addError(gpa, .unsupported_feature, stmt.span, "executing nested function declarations is not implemented", .{});
+        }
+    }
+
+    pub fn mainType(self: *const CompileUnit) types.MonoType {
+        for (self.typed.?.fns.items) |f|
+            if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) return self.typed.?.type_arena.getMono(f.ret_type);
+        unreachable;
     }
 
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {

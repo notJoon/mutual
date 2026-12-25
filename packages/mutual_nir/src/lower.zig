@@ -30,6 +30,7 @@ pub fn lowerToNir(
 ) !ir.NirModule {
     var mod = ir.NirModule.init(gpa);
     errdefer mod.deinit(gpa);
+    mod.type_arena = &typed.type_arena;
 
     var traits = typed.def_to_trait.iterator();
     while (traits.next()) |entry| try mod.trait_names.put(gpa, entry.value_ptr.*, resolved.getDef(entry.key_ptr.*).name);
@@ -192,7 +193,17 @@ const FnLowerer = struct {
         return try self.addLocal(.empty, ty, false, 0, true, span);
     }
 
-    fn emit(self: *FnLowerer, stmt: ir.Stmt) !void {
+    fn emit(self: *FnLowerer, input: ir.Stmt) !void {
+        var stmt = input;
+        if (@import("builtin").mode != .debug and stmt.kind == .assign and stmt.kind.assign.rvalue == .binary) {
+            const op = &stmt.kind.assign.rvalue.binary.op;
+            op.* = switch (op.*) {
+                .add => .add_wrap,
+                .sub => .sub_wrap,
+                .mul => .mul_wrap,
+                else => op.*,
+            };
+        }
         if (self.blocks.items[self.cur_block].terminator != null) return;
         try self.blocks.items[self.cur_block].stmts.append(self.gpa, stmt);
     }
@@ -307,7 +318,13 @@ const FnLowerer = struct {
             },
             .unary => |u| {
                 if (u.op == .deref) {
-                    const base_p = (try self.lowerPlace(u.operand)) orelse return null;
+                    const base_p = (try self.lowerPlace(u.operand)) orelse blk: {
+                        const value = try self.lowerExpr(u.operand);
+                        break :blk switch (value) {
+                            .copy, .move => |p| p,
+                            else => return null,
+                        };
+                    };
                     var list: std.ArrayList(ir.Projection) = .empty;
                     defer list.deinit(self.gpa);
                     try list.appendSlice(self.gpa, base_p.projs);
@@ -345,6 +362,19 @@ const FnLowerer = struct {
     fn operandForPlace(self: *const FnLowerer, p: ir.Place, ty: MonoTypeId) ir.Operand {
         if (self.typed.type_arena.isCopy(ty)) return .{ .copy = p };
         return .{ .move = p };
+    }
+
+    fn snapshotScalar(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
+        const op = try self.lowerExpr(eid);
+        if (op != .copy) return op;
+        const ty = self.typed.expr_types[eid.index()];
+        switch (self.typed.type_arena.getMono(ty)) {
+            .int_ty, .bool_ty => {},
+            else => return op,
+        }
+        const tmp = try self.allocTemp(ty, self.ast.exprs.items[eid.index()].span);
+        try self.emit(.{ .span = self.ast.exprs.items[eid.index()].span, .kind = .{ .assign = .{ .dest = ir.Place.local(tmp), .rvalue = .{ .use = op } } } });
+        return .{ .copy = ir.Place.local(tmp) };
     }
 
     fn lowerExpr(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
@@ -444,13 +474,19 @@ const FnLowerer = struct {
                         return .{ .constant = .unit };
                     },
                     .neg, .not => {
+                        const operand = self.ast.exprs.items[u.operand.index()].kind;
+                        const mt = self.typed.type_arena.getMono(ty);
+                        if (u.op == .neg and operand == .int_lit and mt == .int_ty and mt.int_ty.signed) {
+                            const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - mt.int_ty.bits));
+                            return .{ .constant = .{ .int = (0 -% operand.int_lit) & mask } };
+                        }
                         const val = try self.lowerExpr(u.operand);
                         const dest = try self.allocTemp(ty, expr.span);
                         try self.emit(.{
                             .span = expr.span,
                             .kind = .{ .assign = .{
                                 .dest = ir.Place.local(dest),
-                                .rvalue = .{ .unary = .{ .op = if (u.op == .neg) .neg else .not, .operand = val } },
+                                .rvalue = if (u.op == .neg) .{ .binary = .{ .operand_ty = ty, .op = .sub, .lhs = .{ .constant = .{ .int = 0 } }, .rhs = val } } else .{ .unary = .{ .operand_ty = ty, .op = .not, .operand = val } },
                             } },
                         });
                         return .{ .copy = ir.Place.local(dest) };
@@ -487,14 +523,29 @@ const FnLowerer = struct {
                             .span = expr.span,
                             .kind = .{ .assign = .{
                                 .dest = lhs_place,
-                                .rvalue = .{ .binary = .{ .op = bin_op, .lhs = .{ .copy = lhs_place }, .rhs = rhs } },
+                                .rvalue = .{ .binary = .{ .operand_ty = self.typed.expr_types[b.lhs.index()], .op = bin_op, .lhs = .{ .copy = lhs_place }, .rhs = rhs } },
                             } },
                         });
                     }
                     return .{ .constant = .unit };
                 }
 
-                var lhs = try self.lowerExpr(b.lhs);
+                if (b.op == .log_and or b.op == .log_or) {
+                    const lhs = try self.lowerExpr(b.lhs);
+                    const dest = try self.allocTemp(.bool_ty, expr.span);
+                    const rhs_bb = try self.newBlock();
+                    const join_bb = try self.newBlock();
+                    const is_or = b.op == .log_or;
+                    try self.emit(.{ .span = expr.span, .kind = .{ .assign = .{ .dest = ir.Place.local(dest), .rvalue = .{ .use = .{ .constant = .{ .bool_val = is_or } } } } } });
+                    self.terminate(.{ .span = expr.span, .kind = .{ .branch = .{ .cond = lhs, .then_bb = @fromBackingInt(@intCast(if (is_or) join_bb else rhs_bb)), .else_bb = @fromBackingInt(@intCast(if (is_or) rhs_bb else join_bb)) } } });
+                    self.cur_block = rhs_bb;
+                    const rhs = try self.lowerExpr(b.rhs);
+                    try self.emit(.{ .span = expr.span, .kind = .{ .assign = .{ .dest = ir.Place.local(dest), .rvalue = .{ .use = rhs } } } });
+                    self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(join_bb)) } });
+                    self.cur_block = join_bb;
+                    return .{ .copy = ir.Place.local(dest) };
+                }
+                var lhs = try self.snapshotScalar(b.lhs);
                 var rhs = try self.lowerExpr(b.rhs);
                 // Comparison operators (`Ord`/`Eq`) borrow/read operands rather than moving non-Copy values!
                 switch (b.op) {
@@ -539,7 +590,7 @@ const FnLowerer = struct {
                     .span = expr.span,
                     .kind = .{ .assign = .{
                         .dest = ir.Place.local(dest),
-                        .rvalue = .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } },
+                        .rvalue = .{ .binary = .{ .operand_ty = self.typed.expr_types[b.lhs.index()], .op = op, .lhs = lhs, .rhs = rhs } },
                     } },
                 });
                 return .{ .copy = ir.Place.local(dest) };
@@ -632,7 +683,7 @@ const FnLowerer = struct {
                 }
                 var arg_ops = try self.gpa.alloc(ir.Operand, c.args.len);
                 defer self.gpa.free(arg_ops);
-                for (c.args, 0..) |a, i| arg_ops[i] = try self.lowerExpr(a);
+                for (c.args, 0..) |a, i| arg_ops[i] = try self.snapshotScalar(a);
                 const dest = try self.allocTemp(ty, expr.span);
                 const dest_o = self.locals.items[dest.index()].origin_var;
                 try self.emit(.{
@@ -645,6 +696,27 @@ const FnLowerer = struct {
                         .dest_origin = dest_o,
                     } },
                 });
+                // A non-escaping result and Escape pointees cannot carry the argument loan past the call.
+                if (callee == .direct and self.typed.type_arena.propsOf(ty).escape) {
+                    const params = self.typed.getFn(callee.direct).param_types;
+                    for (params) |param| {
+                        const pt = self.typed.type_arena.getMono(param);
+                        if (pt == .ref_ty and !self.typed.type_arena.propsOf(pt.ref_ty.inner).escape) break;
+                    } else for (c.args, arg_ops) |arg, op| {
+                        const arg_kind = self.ast.exprs.items[arg.index()].kind;
+                        if (arg_kind != .unary) continue;
+                        switch (arg_kind.unary.op) {
+                            .ref_shared, .ref_mut, .ref_out => {},
+                            else => continue,
+                        }
+                        const place = switch (op) {
+                            .copy, .move => |place| place,
+                            else => continue,
+                        };
+                        if (place.root == .local and place.projs.len == 0)
+                            try self.emit(.{ .span = expr.span, .kind = .{ .scope_end = place.root.local } });
+                    }
+                }
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
             .method_call => |mc| {
@@ -859,7 +931,7 @@ const FnLowerer = struct {
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
             .match_expr => |me| {
-                const scr = try self.lowerExpr(me.scrutinee);
+                const scr = try self.snapshotScalar(me.scrutinee);
                 const join_bb = try self.newBlock();
                 const dest = try self.allocTemp(ty, expr.span);
                 const arena = self.mod.arena.allocator();

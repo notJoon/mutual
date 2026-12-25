@@ -433,3 +433,34 @@ test "design: view write ok" {
 test "design: view write reject" {
     try expectDesignExample("view_write_reject.mt");
 }
+
+test "scalar programs reject invalid operand types, guards, patterns and literals" {
+    for ([_][]const u8{
+        "main() -> bool = true == 0",
+        "main() -> bool = not 7",
+        "main() -> bool = 1 and 2",
+        "main() -> bool = true + false",
+        "main() -> u32 = match 1 { true -> 1; _ -> 0 }",
+        "main() -> u32 = match 1 { 1 if 7 -> 1; _ -> 0 }",
+        "small(x: u8) -> bool = match x { 256 -> true; _ -> false }",
+        "main() -> u8 = 256",
+        "main() -> i8 = -129",
+    }) |source| try expectDiagnostic(source, .type_mismatch);
+    try expectDiagnostic("main() -> u64 = 18446744073709551616", .syntax_error);
+}
+
+test "execution targets diagnose unsupported syntax before lowering" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "main() -> u32 { unused = [1, 2]; 0 }",
+        "main(n: u32) -> u32 = n",
+        "main() -> u128 = 1",
+        "extern get() -> u32; main() -> u32 = unsafe { get() }",
+    }) |source| {
+        var cu = try pipeline.CompileUnit.init(gpa);
+        defer cu.deinit(gpa);
+        try cu.compile(gpa, "execution.mt", source, null, .standalone);
+        try std.testing.expect(cu.diags.hasCode(.unsupported_feature));
+        try std.testing.expect(cu.nir_mod == null);
+    }
+}
