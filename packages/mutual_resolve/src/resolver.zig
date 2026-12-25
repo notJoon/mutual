@@ -346,6 +346,7 @@ const Resolver = struct {
             .{ "None", .none_ctor },
             .{ "Ok", .ok_ctor },
             .{ "Err", .err_ctor },
+            .{ "box", .box_new_fn },
             .{ "panic", .panic_fn },
             .{ "alloc", .alloc_fn },
             .{ "dealloc", .dealloc_fn },
@@ -362,6 +363,7 @@ const Resolver = struct {
     fn collectTopItem(self: *Resolver, item_id: ast_mod.ItemId) !void {
         const item = self.ast.items.items[item_id.index()];
         switch (item.kind) {
+            .use_decl => try self.diags.addError(self.gpa, .unsupported_feature, item.span, "module imports are not implemented", .{}),
             .fn_decl => |f| {
                 const def_id = try self.addDef(.{
                     .id = .none,
@@ -468,6 +470,7 @@ const Resolver = struct {
         const item = self.ast.items.items[item_id.index()];
         const def_id = self.out.item_def[item_id.index()];
         switch (item.kind) {
+            .use_decl => {},
             .fn_decl => |f| try self.resolveFnDecl(def_id, f),
             .struct_decl => |s| {
                 try self.pushScope();
@@ -570,7 +573,7 @@ const Resolver = struct {
 
         for (f.params, 0..) |param, pi| {
             try self.resolveTypeExpr(param.ty);
-            const lid = try self.addLocal(param.name, false, true, @intCast(pi), param.span);
+            const lid = try self.addLocal(param.name, param.is_mut, true, @intCast(pi), param.span);
             try self.defineValue(param.name, .{ .local = lid }, param.span, true);
         }
 
@@ -636,7 +639,16 @@ const Resolver = struct {
 
     fn resolveTypeExpr(self: *Resolver, tid: ast_mod.TypeExprId) anyerror!void {
         const te = self.ast.types.items[tid.index()];
+        if (te.is_suspend) try self.diags.addError(self.gpa, .unsupported_feature, te.span, "suspend calling convention is not implemented", .{});
         switch (te.kind) {
+            .quantified => |q| {
+                try self.pushScope();
+                defer self.popScope();
+                try self.bindGenerics(q.params, 100);
+                try self.resolveTypeExpr(q.body);
+            },
+            .erased_fn => |bounds| for (bounds) |bound| try self.resolveTypeBound(bound),
+            .int_arg => try self.diags.addError(self.gpa, .unsupported_feature, te.span, "integer type arguments are not implemented", .{}),
             .unit, .never => {},
             .ref_ty => |r| try self.resolveTypeExpr(r.inner),
             .raw_ptr => |p| try self.resolveTypeExpr(p.inner),
@@ -686,7 +698,7 @@ const Resolver = struct {
     fn resolveExpr(self: *Resolver, eid: ast_mod.ExprId) anyerror!void {
         const expr = self.ast.exprs.items[eid.index()];
         switch (expr.kind) {
-            .int_lit, .bool_lit, .string_lit, .char_lit, .unit_lit, .continue_expr => {},
+            .float_lit, .int_lit, .bool_lit, .string_lit, .char_lit, .unit_lit, .continue_expr => {},
             .path => |segs| {
                 if (segs.len == 0) return;
                 if (segs.len == 1) {
@@ -755,7 +767,7 @@ const Resolver = struct {
                             if (ls.ty) |ty| try self.resolveTypeExpr(ty);
                             try self.resolvePattern(ls.pattern);
                         },
-                        .defer_stmt => |e| try self.resolveExpr(e),
+                        .on_cancel, .defer_stmt => |e| try self.resolveExpr(e),
                         .errdefer_stmt => |e| try self.resolveExpr(e),
                         .expr_stmt => |es| try self.resolveExpr(es.expr),
                         .item_stmt => |iid| {
@@ -782,6 +794,22 @@ const Resolver = struct {
                     try self.resolveExpr(arm.body);
                 }
             },
+            .multi_index => |ix| {
+                try self.resolveExpr(ix.base);
+                for (ix.args) |a| try self.resolveExpr(a);
+            },
+            .range_expr => |r| {
+                try self.resolveExpr(r.start);
+                try self.resolveExpr(r.end);
+            },
+            .wait_expr, .join_expr => |e| try self.resolveExpr(e),
+            .all_expr, .race_expr => |arms| for (arms) |arm| try self.resolveExpr(arm),
+            .scope_expr => |scope| try self.resolveExpr(scope.body),
+            .spawn_expr => |spawn| {
+                if (spawn.allocator) |a| try self.resolveExpr(a);
+                for (spawn.types) |ty| try self.resolveTypeExpr(ty);
+                for (spawn.args) |arg| try self.resolveExpr(arg);
+            },
             .while_expr => |we| {
                 try self.resolveExpr(we.cond);
                 try self.resolveExpr(we.body);
@@ -799,6 +827,13 @@ const Resolver = struct {
                 defer self.popScope();
                 for (cl.params, 0..) |cp, pi| {
                     if (cp.ty) |ct| try self.resolveTypeExpr(ct);
+                    if (cp.pattern) |pat| {
+                        const kind = self.ast.patterns.items[pat.index()].kind;
+                        if (kind != .ident and kind != .wildcard) {
+                            try self.diags.addError(self.gpa, .unsupported_feature, cp.span, "destructuring closure parameters is not implemented", .{});
+                            continue;
+                        }
+                    }
                     const lid = try self.addLocal(cp.name, false, true, @intCast(pi), cp.span);
                     try self.defineValue(cp.name, .{ .local = lid }, cp.span, true);
                 }
@@ -818,6 +853,7 @@ const Resolver = struct {
     fn resolvePattern(self: *Resolver, pid: ast_mod.PatternId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
+            .literal, .borrow, .alternatives => try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
             .wildcard, .int_lit, .bool_lit => {},
             .ident => |id| {
                 const lid = try self.addLocal(id.name, id.is_mut, false, 0, pat.span);
@@ -877,10 +913,10 @@ fn isIntTypeName(name: []const u8) bool {
 test "resolveModule resolves params, from clauses, structs, and reports unresolved names" {
     const gpa = std.testing.allocator;
     const src =
-        \\fn head<T>(v: &Vec<T>, log: &mut Vec<u32>) -> &T from(v) {
+        \\head[t](v: &Vec[t], log: &mut Vec[u32]) -> &t from v {
         \\    &v[0]
         \\}
-        \\fn bad() -> u32 { missing_var }
+        \\bad() -> u32 { missing_var }
     ;
     var interner = try Interner.init(gpa);
     defer interner.deinit(gpa);

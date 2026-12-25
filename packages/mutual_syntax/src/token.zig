@@ -9,6 +9,7 @@ pub const TokenKind = enum {
     // Literals & identifiers
     ident,
     int_lit,
+    float_lit,
     string_lit,
     char_lit,
 
@@ -89,6 +90,22 @@ pub const TokenKind = enum {
     slash, // /
     percent, // %
 
+    store,
+    percent_eq,
+    kw_copy,
+    kw_instance,
+    kw_suspend,
+    kw_race,
+    kw_parallel,
+    kw_spawn,
+    kw_wait,
+    kw_join,
+    kw_scope,
+    kw_once,
+    kw_alias,
+    kw_not,
+    kw_or,
+    kw_and,
     eq, // =
     eq_eq, // ==
     bang, // !
@@ -119,14 +136,24 @@ pub const Token = struct {
 
 pub fn keywordLookup(text: []const u8) ?TokenKind {
     const map = std.StaticStringMap(TokenKind).initComptime(.{
+        .{ "copy", .kw_copy },
+        .{ "instance", .kw_instance },
+        .{ "suspend", .kw_suspend },
+        .{ "race", .kw_race },
+        .{ "parallel", .kw_parallel },
+        .{ "spawn", .kw_spawn },
+        .{ "wait", .kw_wait },
+        .{ "join", .kw_join },
+        .{ "scope", .kw_scope },
+        .{ "once", .kw_once },
+        .{ "alias", .kw_alias },
+        .{ "not", .kw_not },
+        .{ "or", .kw_or },
+        .{ "and", .kw_and },
         .{ "fn", .kw_fn },
-        .{ "let", .kw_let },
         .{ "mut", .kw_mut },
         .{ "out", .kw_out },
-        .{ "struct", .kw_struct },
-        .{ "enum", .kw_enum },
         .{ "trait", .kw_trait },
-        .{ "impl", .kw_impl },
         .{ "type", .kw_type },
         .{ "view", .kw_view },
         .{ "linear", .kw_linear },
@@ -155,11 +182,8 @@ pub fn keywordLookup(text: []const u8) ?TokenKind {
         .{ "uses", .kw_uses },
         .{ "dyn", .kw_dyn },
         .{ "where", .kw_where },
-        .{ "as", .kw_as },
         .{ "true", .kw_true },
         .{ "false", .kw_false },
-        .{ "const", .kw_const },
-        .{ "mod", .kw_mod },
         .{ "use", .kw_use },
     });
     return map.get(text);

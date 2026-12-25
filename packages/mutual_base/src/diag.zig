@@ -12,6 +12,7 @@ pub const Severity = enum {
 pub const DiagCode = enum {
     // Stage 1: Syntax & Resolve
     syntax_error,
+    unsupported_feature,
     unresolved_name,
     duplicate_definition,
     missing_signature,

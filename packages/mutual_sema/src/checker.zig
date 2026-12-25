@@ -147,7 +147,7 @@ const Checker = struct {
             const item = self.ast.items.items[d.ast_item.index()];
             switch (item.kind) {
                 .struct_decl => |s| {
-                    var derive_copy = false;
+                    var derive_copy = s.is_copy;
                     for (s.attrs) |attr| {
                         if (std.mem.eql(u8, self.interner.resolve(attr.name), "derive")) {
                             if (attr.arg) |a| {
@@ -305,6 +305,7 @@ const Checker = struct {
     }
 
     fn registerFn(self: *Checker, def_id: DefId, f: ast_mod.FnDecl, is_method: bool, owner_td: TypeDefId) !void {
+        if (f.is_suspend) try self.diags.addError(self.gpa, .unsupported_feature, f.span, "suspend calling convention is not implemented", .{});
         const gparams = try self.lowerGenericParams(f.generic_params);
 
         var param_monos = try self.gpa.alloc(MonoTypeId, f.params.len);
@@ -479,6 +480,14 @@ const Checker = struct {
     fn lowerPolyTypeExpr(self: *Checker, tid: ast_mod.TypeExprId) anyerror!PolyTypeId {
         const te = self.ast.types.items[tid.index()];
         switch (te.kind) {
+            .quantified => |q| {
+                const body = try self.lowerPolyTypeExpr(q.body);
+                return try self.out.type_arena.addPoly(self.gpa, .{ .quantifiers = try self.lowerGenericParams(q.params), .body = self.out.type_arena.getPoly(body).body });
+            },
+            .erased_fn => |bounds| {
+                const rho = try self.lowerCallableBounds(bounds, .fn_ptr);
+                return try self.out.type_arena.addPoly(self.gpa, .{ .body = rho });
+            },
             .impl_trait => |it| {
                 const q = try self.lowerGenericParams(it.for_params);
                 const rho = try self.lowerCallableBounds(it.bounds, .impl_fn);
@@ -549,6 +558,9 @@ const Checker = struct {
         const te = self.ast.types.items[tid.index()];
         return switch (te.kind) {
             .unit => .unit,
+            .quantified => |q| try self.lowerTypeExpr(q.body),
+            .erased_fn => try self.unifier.freshVar(),
+            .int_arg => .err_ty,
             .never => .never,
             .ref_ty => |r| blk: {
                 const rk: types.RefKind = switch (r.kind) {
@@ -771,6 +783,10 @@ const Checker = struct {
     fn inferMonoInner(self: *Checker, eid: ast_mod.ExprId) anyerror!MonoTypeId {
         const expr = self.ast.exprs.items[eid.index()];
         return switch (expr.kind) {
+            .multi_index, .range_expr, .float_lit => blk: {
+                try self.diags.addError(self.gpa, .unsupported_feature, expr.span, "type checking for {s} is not implemented", .{@tagName(expr.kind)});
+                break :blk .err_ty;
+            },
             .int_lit => .u32_ty,
             .bool_lit => .bool_ty,
             .char_lit => .char_ty,
@@ -856,7 +872,7 @@ const Checker = struct {
                 const rrt = self.unifier.resolveMono(rt);
                 break :blk switch (b.op) {
                     .eq, .ne, .lt, .le, .gt, .ge, .log_and, .log_or => .bool_ty,
-                    .assign, .add_assign, .sub_assign, .mul_assign, .div_assign => blk2: {
+                    .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => blk2: {
                         if (!self.writablePlace(b.lhs)) try self.diags.addError(self.gpa, .borrow_conflict, expr.span, "assignment requires a writable place", .{});
                         // Adopt LHS int type if RHS is literal int
                         if (self.out.type_arena.getMono(rlt) == .int_ty and self.ast.exprs.items[b.rhs.index()].kind == .int_lit) {
@@ -995,6 +1011,7 @@ const Checker = struct {
                             }
                             try self.bindPatternType(ls.pattern, self.unifier.resolveMono(bound_ty));
                         },
+                        .on_cancel => try self.diags.addError(self.gpa, .unsupported_feature, st.span, "task cancellation is not implemented", .{}),
                         .defer_stmt => |e| _ = try self.inferMono(e),
                         .errdefer_stmt => |e| _ = try self.inferMono(e),
                         .expr_stmt => |es| _ = try self.inferMono(es.expr),
@@ -1039,6 +1056,10 @@ const Checker = struct {
                     result_ty = self.unifier.resolveMono(result_ty);
                 }
                 break :blk result_ty;
+            },
+            .wait_expr, .join_expr, .spawn_expr, .scope_expr, .race_expr, .all_expr => blk: {
+                try self.diags.addError(self.gpa, .unsupported_feature, expr.span, "task execution is not implemented", .{});
+                break :blk .err_ty;
             },
             .while_expr => |we| blk: {
                 _ = try self.inferMono(we.cond);
@@ -1168,6 +1189,13 @@ const Checker = struct {
                         try self.diags.addError(self.gpa, .type_mismatch, self.ast.exprs.items[eid.index()].span, "wrong function argument count", .{});
                     for (c.args, 0..) |arg, i| {
                         if (i < f.param_polys.len) {
+                            if (self.ast.exprs.items[arg.index()].argument_label) |label| {
+                                const def = self.resolved.getDef(did);
+                                if (def.ast_item != .none and self.ast.items.items[def.ast_item.index()].kind == .fn_decl) {
+                                    const param = self.ast.items.items[def.ast_item.index()].kind.fn_decl.params[i];
+                                    if (label != param.name) try self.diags.addError(self.gpa, .type_mismatch, self.ast.exprs.items[arg.index()].span, "expected argument labelled {s}", .{self.interner.resolve(param.name)});
+                                }
+                            }
                             const exp_poly = try self.unifier.substPoly(f.param_polys[i], subst);
                             // Check argument against parameter σ (enables rank-2 skolemization + escape check!)
                             try self.checkSigma(arg, exp_poly, &.{ ret_inst, self.cur_fn_ret });
@@ -1249,6 +1277,7 @@ const Checker = struct {
     fn bindPatternType(self: *Checker, pid: ast_mod.PatternId, ty: MonoTypeId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
+            .literal, .borrow, .alternatives => return error.UnsupportedPattern,
             .wildcard, .int_lit, .bool_lit => {},
             .ident => {
                 if (self.resolved.pat_res[pid.index()] == .local) {
@@ -1434,7 +1463,7 @@ const Checker = struct {
                     switch (self.ast.stmts.items[sid.index()].kind) {
                         .let_stmt => |ls| if (ls.init) |ie| try self.collectFreeCaptures(ie, cl_params, out),
                         .expr_stmt => |es| try self.collectFreeCaptures(es.expr, cl_params, out),
-                        .defer_stmt => |e| try self.collectFreeCaptures(e, cl_params, out),
+                        .on_cancel, .defer_stmt => |e| try self.collectFreeCaptures(e, cl_params, out),
                         .errdefer_stmt => |e| try self.collectFreeCaptures(e, cl_params, out),
                         .item_stmt => {},
                     }
@@ -1518,20 +1547,20 @@ const Checker = struct {
 test "Sema enforces Escape rules, unsafe blocks, match exhaustiveness, and coherence" {
     const gpa = std.testing.allocator;
     const src =
-        \\enum Color { Red, Green, Blue }
-        \\struct BadHolder { r: &u32 }
-        \\view struct GoodView { r: &u32 }
-        \\fn bad_match(c: Color) -> u32 {
+        \\type Color = Red | Green | Blue
+        \\type BadHolder(r: &u32)
+        \\view type GoodView(r: &u32)
+        \\bad_match(c: Color) -> u32 {
         \\    match c {
-        \\        Red => 1,
-        \\        Green => 2,
+        \\        Red -> 1
+        \\        Green -> 2
         \\    }
         \\}
-        \\fn bad_ptr(p: *u32) -> u32 { *p }
+        \\bad_ptr(p: *u32) -> u32 { *p }
         \\trait Foo {}
-        \\struct Bar {}
-        \\impl Foo for Bar {}
-        \\impl Foo for Bar {}
+        \\type Bar = Bar
+        \\instance Foo[Bar] {}
+        \\instance Foo[Bar] {}
     ;
     var interner = try Interner.init(gpa);
     defer interner.deinit(gpa);

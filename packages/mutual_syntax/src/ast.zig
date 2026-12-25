@@ -8,7 +8,7 @@ pub const ItemId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: ItemId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -16,7 +16,7 @@ pub const ExprId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: ExprId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -24,7 +24,7 @@ pub const StmtId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: StmtId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -32,7 +32,7 @@ pub const TypeExprId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: TypeExprId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -40,17 +40,19 @@ pub const PatternId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: PatternId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
 pub const Attribute = struct {
     name: SymbolId,
     arg: ?SymbolId = null,
+    args: []const ExprId = &.{},
     span: Span,
 };
 
 pub const TypeBound = struct {
+    uses: ?[]const SymbolId = null,
     relaxed: bool = false, // `?Discard`, `?Escape`
     path: []const SymbolId,
     args: []const TypeExprId = &.{},
@@ -75,12 +77,14 @@ pub const OriginExpr = struct {
 };
 
 pub const FnParam = struct {
+    is_mut: bool = false,
     name: SymbolId,
     ty: TypeExprId,
     span: Span,
 };
 
 pub const FnDecl = struct {
+    is_suspend: bool = false,
     is_pub: bool = false,
     is_unsafe: bool = false,
     is_extern: bool = false,
@@ -106,6 +110,7 @@ pub const StructField = struct {
 pub const StructDecl = struct {
     is_pub: bool = false,
     attrs: []const Attribute = &.{},
+    is_copy: bool = false,
     is_view: bool = false,
     is_linear: bool = false,
     is_pinned: bool = false,
@@ -185,6 +190,7 @@ pub const TypeAliasDecl = struct {
 pub const Item = struct {
     span: Span,
     kind: union(enum) {
+        use_decl: []const SymbolId,
         fn_decl: FnDecl,
         struct_decl: StructDecl,
         enum_decl: EnumDecl,
@@ -198,10 +204,14 @@ pub const Item = struct {
 pub const RefKind = enum { shared, exclusive, out };
 
 pub const TypeExpr = struct {
+    is_suspend: bool = false,
     span: Span,
     kind: union(enum) {
+        quantified: struct { params: []const GenericParam, body: TypeExprId },
+        erased_fn: []const TypeBound,
         unit,
         never,
+        int_arg: u64,
         named: struct {
             path: []const SymbolId,
             args: []const TypeExprId,
@@ -276,6 +286,7 @@ pub const BinaryOp = enum {
     sub_assign,
     mul_assign,
     div_assign,
+    rem_assign,
 };
 
 pub const MatchArm = struct {
@@ -292,14 +303,19 @@ pub const StructFieldInit = struct {
 };
 
 pub const ClosureParam = struct {
+    pattern: ?PatternId = null,
     name: SymbolId,
     ty: ?TypeExprId = null,
     span: Span,
 };
 
 pub const Expr = struct {
+    argument_label: ?SymbolId = null,
     span: Span,
     kind: union(enum) {
+        float_lit: f64,
+        multi_index: struct { base: ExprId, args: []const ExprId },
+        range_expr: struct { start: ExprId, end: ExprId },
         int_lit: u64,
         bool_lit: bool,
         string_lit: SymbolId,
@@ -353,6 +369,12 @@ pub const Expr = struct {
             scrutinee: ExprId,
             arms: []const MatchArm,
         },
+        wait_expr: ExprId,
+        join_expr: ExprId,
+        scope_expr: struct { parallel: bool, body: ExprId },
+        race_expr: []const ExprId,
+        all_expr: []const ExprId,
+        spawn_expr: struct { allocator: ?ExprId, path: []const SymbolId, types: []const TypeExprId, args: []const ExprId },
         while_expr: struct {
             cond: ExprId,
             body: ExprId,
@@ -388,6 +410,7 @@ pub const Stmt = struct {
             ty: ?TypeExprId,
             init: ?ExprId,
         },
+        on_cancel: ExprId,
         defer_stmt: ExprId,
         errdefer_stmt: ExprId,
         expr_stmt: struct {
@@ -408,6 +431,9 @@ pub const Pattern = struct {
     span: Span,
     kind: union(enum) {
         wildcard,
+        alternatives: []const PatternId,
+        literal: ExprId,
+        borrow: struct { name: SymbolId, exclusive: bool },
         ident: struct {
             is_mut: bool,
             name: SymbolId,
@@ -460,31 +486,31 @@ pub const Ast = struct {
     }
 
     pub fn addItem(self: *Ast, gpa: std.mem.Allocator, item: Item) !ItemId {
-        const id: ItemId = @enumFromInt(@as(u32, @intCast(self.items.items.len)));
+        const id: ItemId = @fromBackingInt(@intCast(@as(u32, @intCast(self.items.items.len))));
         try self.items.append(gpa, item);
         return id;
     }
 
     pub fn addExpr(self: *Ast, gpa: std.mem.Allocator, expr: Expr) !ExprId {
-        const id: ExprId = @enumFromInt(@as(u32, @intCast(self.exprs.items.len)));
+        const id: ExprId = @fromBackingInt(@intCast(@as(u32, @intCast(self.exprs.items.len))));
         try self.exprs.append(gpa, expr);
         return id;
     }
 
     pub fn addStmt(self: *Ast, gpa: std.mem.Allocator, stmt: Stmt) !StmtId {
-        const id: StmtId = @enumFromInt(@as(u32, @intCast(self.stmts.items.len)));
+        const id: StmtId = @fromBackingInt(@intCast(@as(u32, @intCast(self.stmts.items.len))));
         try self.stmts.append(gpa, stmt);
         return id;
     }
 
     pub fn addType(self: *Ast, gpa: std.mem.Allocator, ty: TypeExpr) !TypeExprId {
-        const id: TypeExprId = @enumFromInt(@as(u32, @intCast(self.types.items.len)));
+        const id: TypeExprId = @fromBackingInt(@intCast(@as(u32, @intCast(self.types.items.len))));
         try self.types.append(gpa, ty);
         return id;
     }
 
     pub fn addPattern(self: *Ast, gpa: std.mem.Allocator, pat: Pattern) !PatternId {
-        const id: PatternId = @enumFromInt(@as(u32, @intCast(self.patterns.items.len)));
+        const id: PatternId = @fromBackingInt(@intCast(@as(u32, @intCast(self.patterns.items.len))));
         try self.patterns.append(gpa, pat);
         return id;
     }

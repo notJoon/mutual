@@ -351,6 +351,7 @@ const FnLowerer = struct {
         const expr = self.ast.exprs.items[eid.index()];
         const ty = self.typed.expr_types[eid.index()];
         switch (expr.kind) {
+            .multi_index, .range_expr, .float_lit => return error.UnsupportedOperand,
             .int_lit => |v| return .{ .constant = .{ .int = v } },
             .bool_lit => |b| return .{ .constant = .{ .bool_val = b } },
             .char_lit => |c| return .{ .constant = .{ .char_val = c } },
@@ -457,7 +458,7 @@ const FnLowerer = struct {
                 }
             },
             .binary => |b| {
-                if (b.op == .assign or b.op == .add_assign or b.op == .sub_assign or b.op == .mul_assign or b.op == .div_assign) {
+                if (b.op == .assign or b.op == .add_assign or b.op == .sub_assign or b.op == .mul_assign or b.op == .div_assign or b.op == .rem_assign) {
                     const rhs = try self.lowerExpr(b.rhs);
                     const lhs_place = (try self.lowerPlace(b.lhs)) orelse return .{ .constant = .unit };
                     if (b.op == .assign) {
@@ -479,6 +480,7 @@ const FnLowerer = struct {
                             .sub_assign => .sub,
                             .mul_assign => .mul,
                             .div_assign => .div,
+                            .rem_assign => .rem,
                             else => unreachable,
                         };
                         try self.emit(.{
@@ -803,6 +805,7 @@ const FnLowerer = struct {
                             const init_op: ?ir.Operand = if (ls.init) |ie| try self.lowerExpr(ie) else null;
                             try self.lowerPatternBind(ls.pattern, init_op, st.span);
                         },
+                        .on_cancel => return error.UnsupportedTask,
                         .defer_stmt => |e| try self.scopes.items[self.scopes.items.len - 1].defers.append(self.gpa, e),
                         .errdefer_stmt => |e| try self.scopes.items[self.scopes.items.len - 1].errdefers.append(self.gpa, e),
                         .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
@@ -906,6 +909,7 @@ const FnLowerer = struct {
                 self.cur_block = join_bb;
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
+            .wait_expr, .join_expr, .spawn_expr, .scope_expr, .race_expr, .all_expr => return error.UnsupportedTask,
             .while_expr => |we| {
                 const head_bb = try self.newBlock();
                 const body_bb = try self.newBlock();
@@ -1053,6 +1057,7 @@ const FnLowerer = struct {
     fn lowerPatternBind(self: *FnLowerer, pid: ast_mod.PatternId, init_op: ?ir.Operand, span: Span) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
+            .literal, .borrow, .alternatives => return error.UnsupportedPattern,
             .wildcard, .int_lit, .bool_lit => {},
             .ident => |id| {
                 if (self.resolved.pat_res[pid.index()] == .local) {
@@ -1150,7 +1155,7 @@ fn lowerFn(
     for (fn_info.param_locals, 0..) |rlid, pi| {
         const li = resolved.getLocal(rlid);
         const pty = if (pi < fn_info.param_types.len) fn_info.param_types[pi] else MonoTypeId.unit;
-        const nlid = try lowerer.addLocal(li.name, pty, true, @intCast(pi), false, li.span);
+        const nlid = try lowerer.addLocal(li.name, pty, true, @intCast(pi), li.is_mut, li.span);
         try lowerer.resolve_to_nir.put(gpa, rlid, nlid);
     }
 
@@ -1294,7 +1299,7 @@ fn lowerFn(
 test "lowerToNir produces RPO CFG CSR and sequential statement points" {
     const gpa = std.testing.allocator;
     const src =
-        \\fn longest(a: &str, b: &str) -> &str {
+        \\longest(a: &str, b: &str) -> &str {
         \\    if a.len() >= b.len() { a } else { b }
         \\}
     ;
