@@ -115,10 +115,6 @@ fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.
             var it = origin_res.origin_mat.row(src.index()).iterator();
             while (it.next()) |id| {
                 const loan = origin_res.loans[id];
-                if (loan.kind != .concrete) {
-                    if (!f.getLocal(place.root.local).is_param) base.trace.log("check.pseudo_loan_via_local_view", "access through a local view that holds a parameter pseudo-loan is not re-rooted", .{});
-                    continue;
-                }
                 const target = try origin_mod.projectPlace(gpa, loan, place.projs[1..]);
                 defer if (place.projs.len > 1) gpa.free(target.projs);
                 try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &anc);
