@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rb_bad2_nested_holder extra/rb_bad3_moved_twice extra/rb_bad4_holder_write
             \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
             \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash extra/ty_q2_guard_drop
-            \\extra/ty_q8_move_shared extra/ty_x_once_twice
+            \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
         },
         .{
             "escape_violation",
@@ -210,7 +210,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
-        \\extra/become_indirect_ok extra/ow_q4_option_none extra/rb_ok1_read_after
+        \\extra/become_indirect_ok extra/fc_pub_out_flow_ok extra/ow_q4_option_none extra/rb_ok1_read_after
         \\extra/rb_ok3_param_reborrow extra/rb_ok4_static extra/ri_ok1_param_refill extra/ri_ok2_sibling
         \\extra/ri_ok3_nested_tuple extra/ri_ok4_linear_all extra/ri_ok5_box_twice extra/ri_ok6_guard
         \\extra/rs_ok1_generic extra/rs_ok2_enum extra/rs_ok3_nested_match extra/rs_ok4_opt
