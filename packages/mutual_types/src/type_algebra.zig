@@ -324,7 +324,8 @@ pub const TypeArena = struct {
                 for (es) |e| p = p.combineField(self.propsOfDepth(e, depth + 1));
                 break :blk p;
             },
-            .fn_mono => |f| .{ .copy = f.callable == .fn_ptr },
+            // Only a function pointer is known to capture nothing; any other callable may hold views of its environment.
+            .fn_mono => |f| .{ .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr },
             .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape, .send = tp.send, .share = tp.share },
             .type_var => .{},
             .closure => |cid| blk: {
