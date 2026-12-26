@@ -215,16 +215,6 @@ fn mix(h: u64, v: u64) -> u64 {
     h *% 1000003 +% v
 }
 
-fn widen(x: u32) -> u64 {
-    mut r: u64 = 0
-    mut i: u32 = 0
-    while i < x {
-        r += 1
-        i += 1
-    }
-    r
-}
-
 fn hash_script(s: &Script, seed: u64) -> u64 {
     mut h = seed
     mut k: usize = 0

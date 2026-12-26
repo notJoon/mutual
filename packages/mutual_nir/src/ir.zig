@@ -149,7 +149,8 @@ pub const Rvalue = union(enum) {
     }
 };
 
-pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write };
+/// `int_*`: integer conversions; the source and target widths are the argument's and the destination's types.
+pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write, int_widen, int_narrow, int_wrap };
 pub const CallCallee = union(enum) {
     direct: FnId,
     indirect_param: u16,

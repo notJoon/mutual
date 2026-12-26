@@ -161,7 +161,11 @@ pub const Interpreter = struct {
                 defer self.gpa.free(avals);
                 const res: Value = switch (c.callee) {
                     .direct => |cid| try self.runFunction(cid, avals),
-                    .intrinsic => |ik| if (ik == .panic_abort) return error.DynamicTrapAbort else .unit,
+                    .intrinsic => |ik| switch (ik) {
+                        .panic_abort => return error.DynamicTrapAbort,
+                        .int_widen, .int_narrow, .int_wrap => try self.convertInt(f, ik, c.args[0], c.dest, avals[0]),
+                        else => .unit,
+                    },
                     else => .unit,
                 };
                 try self.writePlace(fi, c.dest, res);
@@ -206,6 +210,37 @@ pub const Interpreter = struct {
             return false;
         }
         return v.anyLive();
+    }
+
+    /// `widen`/`narrow`/`wrap`: reinterpret the source bits by the source type, then fit them to the target.
+    fn convertInt(self: *Interpreter, f: *const nir.NirFn, ik: nir.IntrinsicKind, arg: nir.Operand, dest: nir.Place, v: Value) InterpError!Value {
+        const arena = self.mod.type_arena orelse return error.UnsupportedOperation;
+        const src_ty = if (arg.place()) |p| arena.getMono(self.mod.placeType(arena, f, p)) else return error.UnsupportedOperation;
+        var dst_ty = arena.getMono(self.mod.placeType(arena, f, dest));
+        if (ik == .int_narrow) dst_ty = if (dst_ty == .named and dst_ty.named.args.len == 1) arena.getMono(dst_ty.named.args[0]) else return error.UnsupportedOperation;
+        if (src_ty != .int_ty or dst_ty != .int_ty or v != .int) return error.UnsupportedOperation;
+        const s = src_ty.int_ty;
+        const d = dst_ty.int_ty;
+        // ponytail: `usize`/`isize` are 64 bits wide in the interpreter.
+        const s_bits: u16 = if (s.is_ptr_sized) 64 else s.bits;
+        const d_bits: u16 = if (d.is_ptr_sized) 64 else d.bits;
+        const s_mod = @as(i256, 1) << @intCast(s_bits);
+        const d_mod = @as(i256, 1) << @intCast(d_bits);
+        var n = @as(i256, v.int) & (s_mod - 1);
+        if (s.signed and n >= @divTrunc(s_mod, 2)) n -= s_mod;
+        const d_min = if (d.signed) -@divTrunc(d_mod, 2) else 0;
+        const d_max = if (d.signed) @divTrunc(d_mod, 2) - 1 else d_mod - 1;
+        const bits: u64 = @intCast(@mod(n, d_mod));
+        return switch (ik) {
+            .int_narrow => if (n < d_min or n > d_max)
+                .{ .aggregate = .{ .variant = 0, .fields = &.{} } }
+            else blk: {
+                const fields = try self.val_arena.allocator().alloc(Value, 1);
+                fields[0] = .{ .int = bits };
+                break :blk .{ .aggregate = .{ .variant = 1, .fields = fields } };
+            },
+            else => .{ .int = bits },
+        };
     }
 
     fn intBin(self: *const Interpreter, op: nir.BinOp, ty: types.MonoTypeId, lhs: u64, rhs: u64) InterpError!Value {

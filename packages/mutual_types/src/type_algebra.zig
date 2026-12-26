@@ -352,8 +352,12 @@ pub const TypeArena = struct {
                     },
                     else => {},
                 }
-                for (def.fields) |f| p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
-                for (def.variants) |v| for (v.fields) |f| {
+                // A field that is just a type parameter contributes through the matching argument below.
+                // ponytail: only a bare parameter; one nested in a field type (`Box<t>`) still counts by its bounds.
+                for (def.fields) |f| if (self.getMono(f.ty) != .type_param) {
+                    p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
+                };
+                for (def.variants) |v| for (v.fields) |f| if (self.getMono(f.ty) != .type_param) {
                     p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
                 };
                 for (n.args) |a| {

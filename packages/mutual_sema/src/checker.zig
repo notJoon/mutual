@@ -99,6 +99,8 @@ const Checker = struct {
     /// Types of unannotated bindings initialised only from integer literals (`v = 0`): later uses
     /// decide them (grammar rule 26); whatever is still open when the function ends becomes `u32`.
     lit_vars: std.ArrayList(struct { ty: MonoTypeId, init: ast_mod.ExprId }) = .empty,
+    /// `widen`/`narrow`/`wrap` calls, checked once the function's types are settled.
+    conversions: std.ArrayList(struct { eid: ast_mod.ExprId, src: MonoTypeId, dst: MonoTypeId, kind: resolve.BuiltinKind }) = .empty,
     /// Set by a caller whose declared parameter or field type is not `&T`: the next `checkMono` must not insert an implicit borrow.
     no_implicit_borrow: bool = false,
     /// Enclosing loops of the expression being checked. `break_ty` is null for `while`/`for`, which carry no value.
@@ -814,6 +816,18 @@ const Checker = struct {
                 else => try self.err(.type_mismatch, self.ast.exprs.items[v.init.index()].span, "an integer literal cannot initialise a value of non-integer type", .{}),
             };
             self.lit_vars.clearRetainingCapacity();
+            for (self.conversions.items) |cv| {
+                const s = self.out.type_arena.getMono(self.unifier.resolveMono(cv.src));
+                const d = self.out.type_arena.getMono(self.unifier.resolveMono(cv.dst));
+                const span = self.ast.exprs.items[cv.eid.index()].span;
+                if (s == .err_ty or d == .err_ty) continue;
+                if (s != .int_ty or d != .int_ty) {
+                    try self.err(.type_mismatch, span, "`{s}` converts between integer types; annotate the source and the target", .{@tagName(cv.kind)[0 .. @tagName(cv.kind).len - 3]});
+                    continue;
+                }
+                if (cv.kind == .widen_fn and !widens(s.int_ty, d.int_ty)) try self.err(.type_mismatch, span, "`widen` cannot convert this source to this target without losing values on every target; use `narrow` or `wrap`", .{});
+            }
+            self.conversions.clearRetainingCapacity();
         };
         var neg = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.ast.exprs.items.len);
         defer neg.deinit(self.gpa);
@@ -822,6 +836,14 @@ const Checker = struct {
             const mt = self.out.type_arena.getMono(self.unifier.resolveMono(ty));
             if (mt == .int_ty and !literalFits(e.kind.int_lit, mt.int_ty, neg.isSet(i))) try self.err(.type_mismatch, e.span, "integer literal exceeds its type", .{});
         };
+    }
+
+    /// Every value of `a` is a value of `b` on every target (`usize` is 32 to 64 bits wide).
+    fn widens(a: types.IntType, b: types.IntType) bool {
+        const a_max: u16 = if (a.is_ptr_sized) 64 else a.bits;
+        const b_min: u16 = if (b.is_ptr_sized) 32 else b.bits;
+        if (a.signed and !b.signed) return false;
+        return if (a.signed == b.signed) b_min >= a_max else b_min > a_max;
     }
 
     fn literalFits(n: u64, ty: types.IntType, negated: bool) bool {
@@ -1710,6 +1732,18 @@ const Checker = struct {
                     const inner = try self.inferMono(c.args[0]);
                     if (!self.out.type_arena.propsOf(inner).escape) try self.err(.escape_violation, span, "Box element must satisfy Escape", .{});
                     return self.addNamed(self.bdef(.box_ty), &.{inner});
+                },
+                .widen_fn, .narrow_fn, .wrap_fn => {
+                    try self.rejectNamedArgs(c.args);
+                    if (c.args.len != 1) {
+                        for (c.args) |a| _ = try self.inferMono(a);
+                        try self.err(.type_mismatch, span, "an integer conversion expects exactly one argument", .{});
+                        return .err_ty;
+                    }
+                    const src = try self.inferMono(c.args[0]);
+                    const dst = try self.unifier.freshVar();
+                    try self.conversions.append(self.out.arena.allocator(), .{ .eid = eid, .src = src, .dst = dst, .kind = bk });
+                    return if (bk == .narrow_fn) try self.addNamed(self.bdef(.option_ty), &.{dst}) else dst;
                 },
                 .unbox_fn => {
                     try self.rejectNamedArgs(c.args);

@@ -180,6 +180,8 @@ pub fn build(b: *std.Build) void {
         .{ "mut_mut_field_arg", "9\n" },
         .{ "array_repeat", "332\n" },
         .{ "array_repeat_once", "21\n" },
+        .{ "int_conversions", "705033252\n" },
+        .{ "option_match", "37\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -261,7 +263,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
             \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
-            \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct extra/fc_rule3_bare_view_arg extra/fc_array_repeat_not_copy extra/fc_array_repeat_len
+            \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct extra/fc_rule3_bare_view_arg extra/fc_array_repeat_not_copy extra/fc_array_repeat_len extra/fc_widen_lossy extra/fc_conversion_unannotated
         },
         .{
             "use_of_moved_value",

@@ -51,6 +51,9 @@ pub const BuiltinKind = enum {
     panic_fn,
     box_new_fn,
     unbox_fn,
+    widen_fn,
+    narrow_fn,
+    wrap_fn,
 };
 
 pub const DefKind = enum { fn_def, method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
@@ -178,7 +181,9 @@ const Resolver = struct {
 
     fn define(self: *Resolver, comptime ns: []const u8, name: SymbolId, res: Res, span: Span, shadow: bool) !void {
         const map = &@field(self.curScope(), ns);
-        if (!shadow and map.contains(name)) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
+        // A program's own item replaces a builtin function of the same name (`fn wrap`, `fn widen`).
+        const replaces_builtin = if (map.get(name)) |old| old == .builtin else false;
+        if (!shadow and !replaces_builtin and map.contains(name)) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
         try map.put(self.gpa, name, res);
     }
 
@@ -203,7 +208,7 @@ const Resolver = struct {
         }) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
         for ([_]struct { []const u8, BuiltinKind }{
             .{ "Some", .some_ctor }, .{ "None", .none_ctor }, .{ "Ok", .ok_ctor },     .{ "Err", .err_ctor },
-            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "panic", .panic_fn },
+            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "widen", .widen_fn }, .{ "narrow", .narrow_fn }, .{ "wrap", .wrap_fn }, .{ "panic", .panic_fn },
         }) |e| try self.curScope().values.put(self.gpa, try self.interner.intern(self.gpa, e[0]), .{ .builtin = e[1] });
     }
 

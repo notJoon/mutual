@@ -115,7 +115,7 @@ pub const CompileUnit = struct {
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
-                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and (cr.builtin == .box_new_fn or cr.builtin == .unbox_fn));
+                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and (cr.builtin == .box_new_fn or cr.builtin == .unbox_fn or cr.builtin == .some_ctor or cr.builtin == .ok_ctor or cr.builtin == .err_ctor or cr.builtin == .widen_fn or cr.builtin == .narrow_fn or cr.builtin == .wrap_fn));
                     if (cr != .def) break :blk false;
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
                     break :blk typed.getFn(fid).body != null;

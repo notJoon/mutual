@@ -388,10 +388,7 @@ const FnLowerer = struct {
             .path, .field, .index => {
                 if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
                 // A payload-free variant is a value of its enum, not unit.
-                if (expr.kind == .path) switch (self.resolved.expr_res[eid.index()]) {
-                    .def => |did| if (self.resolved.getDef(did).kind == .variant_def) return self.emitAggregate(ty, .none, @intCast(self.resolved.getDef(did).sub_index), &.{}, false, false, expr.span),
-                    else => {},
-                };
+                if (expr.kind == .path) if (self.variantOf(self.resolved.expr_res[eid.index()])) |vi| return self.emitAggregate(ty, .none, vi, &.{}, false, false, expr.span);
                 return .{ .constant = .unit };
             },
             .unsafe_block => |blk| return self.lowerExpr(blk),
@@ -615,7 +612,7 @@ const FnLowerer = struct {
                                 .char_lit => |ch| ch,
                                 else => null,
                             },
-                            else => if (r == .def and self.resolved.getDef(r.def).kind == .variant_def) self.resolved.getDef(r.def).sub_index else null,
+                            else => if (self.variantOf(r)) |x| x else null,
                         };
                         if (v) |x| try vals.append(arena, x) else catch_all = true;
                     }
@@ -763,6 +760,23 @@ const FnLowerer = struct {
                 const dest = try self.allocTemp(ty, span);
                 try self.emit(.{ .span = span, .kind = .{ .box_unbox = .{ .src = src, .dest = dest } } });
                 return self.operandForPlace(ir.Place.local(dest), ty);
+            },
+            .widen_fn, .narrow_fn, .wrap_fn => if (c.args.len == 1) {
+                const arg = try self.lowerExpr(c.args[0]);
+                const aty = self.typed.expr_types[c.args[0].index()];
+                const src: ir.Operand = .{ .copy = ir.Place.local(try self.stageVal(arg, aty, false, span)) };
+                const ik: ir.IntrinsicKind = switch (res.builtin) {
+                    .widen_fn => .int_widen,
+                    .narrow_fn => .int_narrow,
+                    else => .int_wrap,
+                };
+                return .{ .move = ir.Place.local(try self.emitCallStmt(eid, .{ .intrinsic = ik }, &.{src}, ty, span)) };
+            },
+            .some_ctor, .ok_ctor, .err_ctor => {
+                const fields = try self.gpa.alloc(ir.Operand, c.args.len);
+                defer self.gpa.free(fields);
+                for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
+                return self.emitAggregate(ty, .none, self.variantOf(res).?, fields, self.typed.type_arena.isViewKind(ty), false, span);
             },
             .panic_fn => {
                 for (c.args) |a| _ = try self.lowerExpr(a);
@@ -938,6 +952,19 @@ const FnLowerer = struct {
     }
 
     /// The discriminant values a pattern head accepts, or null when it matches anything there.
+    /// The variant a constructor path or pattern names: a user variant, or a builtin `None`/`Some`/`Ok`/`Err`.
+    fn variantOf(self: *const FnLowerer, r: resolve.Res) ?u16 {
+        return switch (r) {
+            .def => |d| if (self.resolved.getDef(d).kind == .variant_def) @intCast(self.resolved.getDef(d).sub_index) else null,
+            .builtin => |bk| switch (bk) {
+                .none_ctor, .ok_ctor => 0,
+                .some_ctor, .err_ctor => 1,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
     fn headValues(self: *FnLowerer, pid: ast_mod.PatternId) !?[]const u64 {
         const arena = self.mod.arena.allocator();
         const alts: []const ast_mod.PatternId = switch (self.ast.patterns.items[pid.index()].kind) {
@@ -955,7 +982,7 @@ const FnLowerer = struct {
                     else => null,
                 },
                 .wildcard, .borrow, .tuple => null,
-                else => if (r == .def and self.resolved.getDef(r.def).kind == .variant_def) self.resolved.getDef(r.def).sub_index else null,
+                else => if (self.variantOf(r)) |x| x else null,
             };
             try vals.append(arena, v orelse return null);
         }
@@ -966,7 +993,7 @@ const FnLowerer = struct {
     /// failing test jumps to `fail`.
     fn emitSubTests(self: *FnLowerer, pid: ast_mod.PatternId, place: ir.Place, ty: MonoTypeId, fail: u32, span: Span) anyerror!void {
         const res = self.resolved.pat_res[pid.index()];
-        const variant: ?u16 = if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) @intCast(self.resolved.getDef(res.def).sub_index) else null;
+        const variant: ?u16 = self.variantOf(res);
         switch (self.ast.patterns.items[pid.index()].kind) {
             .tuple => |es| for (es, 0..) |e, i| try self.testComponent(e, place, ty, null, i, fail, span),
             .variant_tuple => |vt| for (vt.elems, 0..) |e, i| try self.testComponent(e, place, ty, variant, i, fail, span),
@@ -1062,7 +1089,7 @@ const FnLowerer = struct {
                 }
             },
             .variant_tuple => |vt| {
-                const variant: ?u16 = if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) @intCast(self.resolved.getDef(res.def).sub_index) else null;
+                const variant: ?u16 = self.variantOf(res);
                 const pb = try self.patternBase(pid, init_op, ty, peek, span);
                 var owes = false;
                 for (vt.elems, 0..) |e, i| {
