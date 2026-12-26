@@ -282,7 +282,7 @@ pub const Interpreter = struct {
                 if (br.kind == .out) {
                     const slot = try self.resolveAddr(addr);
                     self.release(slot.*);
-                    slot.* = .uninit;
+                    uninitLeaves(slot);
                 }
                 const bid: u32 = @intCast(self.borrows.items.len);
                 self.pruneLive();
@@ -309,7 +309,7 @@ pub const Interpreter = struct {
             .constant => |c| constToValue(c),
             .copy => |p| blk: {
                 const val = try self.readPlace(fi, p);
-                break :blk if (val.hasHole()) error.DynamicUninitializedRead else val;
+                break :blk if (val.hasHole()) error.DynamicUninitializedRead else try self.dupe(val);
             },
             // A move empties the place it reads, wherever that place resolves to.
             .move => |p| blk: {
@@ -322,8 +322,9 @@ pub const Interpreter = struct {
                     if (through != null and self.borrows.items[through.?].kind == .shared) return error.DynamicAliasViolation;
                     try self.checkDynamic(addr, through, true);
                     (try self.resolveAddr(addr)).* = .uninit;
+                    break :blk val;
                 }
-                break :blk val;
+                break :blk try self.dupe(val);
             },
         };
     }
@@ -383,6 +384,21 @@ pub const Interpreter = struct {
         // Overwriting an owned value drops it first (`:=` on a Box releases the old cell).
         self.release(slot.*);
         slot.* = val;
+    }
+
+    /// A copy must not share field storage with its source: `mut q = p; q.a := 5` leaves `p` alone.
+    fn dupe(self: *Interpreter, v: Value) InterpError!Value {
+        if (v != .aggregate) return v;
+        const fvals = try self.val_arena.allocator().alloc(Value, v.aggregate.fields.len);
+        for (v.aggregate.fields, fvals) |fv, *d| d.* = try self.dupe(fv);
+        return .{ .aggregate = .{ .variant = v.aggregate.variant, .fields = fvals } };
+    }
+
+    /// `&out` keeps an aggregate's shape so the callee can fill it field by field.
+    fn uninitLeaves(v: *Value) void {
+        if (v.* == .aggregate and v.aggregate.fields.len > 0) {
+            for (v.aggregate.fields) |*fv| uninitLeaves(fv);
+        } else v.* = .uninit;
     }
 
     /// Release every Box cell an owned value holds, recursively.
