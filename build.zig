@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\extra/bo_a_write_through_field_view extra/bo_q5a_loop_same_point extra/bo_q1b_id_content extra/bo_q1c_tuple_content
+            \\extra/bo_a_write_through_field_view extra/bo_q5a_loop_same_point extra/bo_q5g_move_holder_into_call extra/bo_q1b_id_content extra/bo_q1c_tuple_content
             \\extra/bo_q1d_struct_content extra/bo_q1f_struct_rr extra/bo_q1h_struct3
             \\extra/bo_q2a_owned_holder_flow extra/bo_q2f_with_leak extra/bo_q5b_arg_order
             \\extra/bo_q5h_move_holder_local extra/ow_q1_index_move extra/ow_q2_out_twice
@@ -244,7 +244,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\extra/bo_q2e_capture_to_capture extra/bo_q5g_move_holder_into_call
+            \\extra/bo_q2e_capture_to_capture
         },
         .{
             "escape_violation",

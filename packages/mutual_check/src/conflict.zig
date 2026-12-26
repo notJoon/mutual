@@ -83,8 +83,10 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         diags: *DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
             const p = op.place() orelse return;
+            const moved_view = op == .move and p.root == .local and p.projs.len == 0 and c.f.getLocal(p.root.local).is_view;
             const ak: AccessKind = if (op == .move and !(p.root == .local and c.f.getLocal(p.root.local).is_view)) .move_or_drop else .read;
             try checkAccess(c.gpa, c.mod, c.f, p, ak, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
+            if (moved_view) try checkMovedViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
         }
     };
 
@@ -198,6 +200,38 @@ fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.
             .static_var => |s| interner.resolve(mod.statics.items[s.index()].name),
         };
         try diags.addError(gpa, .borrow_conflict, span, "cannot perform `{s}` on `{s}` while a live {s} borrow overlaps it", .{ @tagName(access), name, if (kind == .shared) "shared" else "exclusive" });
+    }
+}
+
+/// Handing over a view that holds exclusive loans in its contents (a `view type` value with a `&mut`
+/// field) lets the receiver write through them, so it is an exclusive use of each of those loans:
+/// borrows derived from them must be dead. A plain `&mut` argument is already an explicit reborrow.
+fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
+    const vl = f.getLocal(local);
+    // An argument temporary was filled by moving a named view, which this already checked.
+    if (vl.name == .empty) return;
+    var held = try BitSet.initEmpty(gpa, origin_res.loans.len);
+    defer held.deinit(gpa);
+    for ([_]nir.OriginVarId{ vl.origin_var, origin_res.content_vars[local.index()] }) |ov| if (ov != .none) {
+        _ = held.unionWith(origin_res.origin_mat.row(ov.index()));
+    };
+    for (vl.component_origins) |co| if (co != .none) {
+        _ = held.unionWith(origin_res.origin_mat.row(co.index()));
+    };
+    var anc: origin_mod.Ancestors = .empty;
+    defer anc.deinit(gpa);
+    var it = held.iterator();
+    while (it.next()) |id| {
+        const loan = origin_res.loans[id];
+        if (loan.kind != .concrete or loan.kind.concrete.borrow_kind == .shared) continue;
+        try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &anc);
+        if (try conflictingLoan(gpa, loan.kind.concrete.place, .write, live_loans, origin_res, reserved, null, &anc, loan.id, loan.disjoint_tag)) |kind| {
+            const name = switch (loan.kind.concrete.place.root) {
+                .local => |l| interner.resolve(f.getLocal(l).name),
+                .static_var => |sv| interner.resolve(mod.statics.items[sv.index()].name),
+            };
+            return diags.addError(gpa, .borrow_conflict, span, "cannot hand over `{s}` while a live {s} borrow derived from its contents overlaps `{s}`", .{ interner.resolve(f.getLocal(local).name), if (kind == .shared) "shared" else "exclusive", name });
+        }
     }
 }
 
