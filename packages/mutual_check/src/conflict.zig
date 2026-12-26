@@ -156,7 +156,14 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 .drop => |dr| try checkAccess(gpa, mod, f, nir.Place.local(dr.local), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
                 .scope_end => |lid| if (!(f.getLocal(lid).is_param and f.getLocal(lid).is_view))
                     try checkAccess(gpa, mod, f, nir.Place.local(lid), .scope_end, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
-                .box_unbox => |bu| try checkAccess(gpa, mod, f, nir.Place.local(bu.src), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
+                .box_unbox => |bu| {
+                    // Rule 29: `*b` reads, writes and borrows in place; moving the contents out is `unbox(b)`.
+                    if (bu.implicit) {
+                        const bl = f.getLocal(bu.src);
+                        try diags.addError(gpa, .use_of_moved_value, stmt.span, "cannot move the contents out of `*{s}`; use `unbox({s})`", .{ interner.resolve(bl.name), interner.resolve(bl.name) });
+                    }
+                    try checkAccess(gpa, mod, f, nir.Place.local(bu.src), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags);
+                },
                 .nop => {},
             }
             if (vc > 0) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);

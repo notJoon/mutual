@@ -263,7 +263,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "use_of_moved_value",
-            \\extra/fc_uninit_read_one_path extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
+            \\extra/fc_uninit_read_one_path extra/fc_box_deref_move extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
             \\extra/ow_q6_box_refill extra/ri_bad5_double_move_field extra/ri_bad6_arg_move_then_use
             \\extra/ty_x_once_arrow
         },

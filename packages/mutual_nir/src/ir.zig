@@ -172,7 +172,7 @@ pub const StmtKind = union(enum) {
     call: struct { callee: CallCallee, type_args: []const MonoTypeId = &.{}, args: []const Operand, dest: Place, dest_origin: OriginVarId = .none },
     drop: struct { local: NirLocalId },
     scope_end: NirLocalId,
-    box_unbox: struct { src: NirLocalId, dest: NirLocalId, type_def: TypeDefId = .none },
+    box_unbox: struct { src: NirLocalId, dest: NirLocalId, type_def: TypeDefId = .none, implicit: bool = false },
     nop,
 };
 

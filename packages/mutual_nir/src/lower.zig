@@ -416,7 +416,7 @@ const FnLowerer = struct {
                     const p = (try self.lowerPlace(eid)) orelse return .{ .constant = .unit };
                     if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty and p.root == .local and p.projs.len == 1 and !self.typed.type_arena.isCopy(ty)) {
                         const dest = try self.allocTemp(ty, expr.span);
-                        try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest, .type_def = op_m.named.def } } });
+                        try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest, .type_def = op_m.named.def, .implicit = true } } });
                         return self.operandForPlace(ir.Place.local(dest), ty);
                     }
                     return self.operandForPlace(p, ty);
@@ -573,8 +573,14 @@ const FnLowerer = struct {
             .match_expr => |me| {
                 // Arms with `&x`/`&mut x` binders view the scrutinee where it lives (`match *b` on a
                 // Box must not move the contents out first).
-                const in_place = for (me.arms) |arm| (if (self.patBorrows(arm.pattern)) break true) else false;
-                const scr_place = if (in_place) try self.lowerPlace(me.scrutinee) else null;
+                // So do arms whose binders only copy: `match *b { Num(v) -> v }` must not unbox (rule 29).
+                const in_place = for (me.arms) |arm| (if (self.patBorrows(arm.pattern)) break true) else false or
+                    for (me.arms) |arm| (if (self.patMovesOwned(arm.pattern)) break false) else true;
+                const scalar = switch (self.typed.type_arena.getMono(self.typed.expr_types[me.scrutinee.index()])) {
+                    .int_ty, .bool_ty, .char_ty => true,
+                    else => false,
+                };
+                const scr_place = if (in_place and !scalar) try self.lowerPlace(me.scrutinee) else null;
                 const scr = if (scr_place) |p| ir.Operand{ .move = p } else try self.snapshotScalar(me.scrutinee);
                 const join_bb = try self.newBlock();
                 const dest = try self.allocTemp(ty, expr.span);
@@ -904,6 +910,22 @@ const FnLowerer = struct {
     /// Where a destructuring pattern reads its components from. Through a view the scrutinee stays
     /// put; an owned non-Copy scrutinee is moved into a temp, so destructuring consumes it and
     /// whatever the pattern leaves unbound is still owed there.
+    /// Some binder in the pattern moves a non-Copy component out.
+    fn patMovesOwned(self: *const FnLowerer, pid: ast_mod.PatternId) bool {
+        const res = self.resolved.pat_res[pid.index()];
+        return switch (self.ast.patterns.items[pid.index()].kind) {
+            .ident => res == .local and !self.typed.type_arena.isCopy(self.typed.local_types[res.local.index()]),
+            .tuple => |es| for (es) |e| (if (self.patMovesOwned(e)) break true) else false,
+            .variant_tuple => |vt| for (vt.elems) |e| (if (self.patMovesOwned(e)) break true) else false,
+            // A shorthand field binder is counted as a move (its type is not looked up here).
+            .struct_pat => |sp| for (sp.fields) |f| {
+                const sub = f.pattern orelse break true;
+                if (self.patMovesOwned(sub)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     /// The discriminant values a pattern head accepts, or null when it matches anything there.
     fn headValues(self: *FnLowerer, pid: ast_mod.PatternId) !?[]const u64 {
         const arena = self.mod.arena.allocator();

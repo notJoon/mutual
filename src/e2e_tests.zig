@@ -113,7 +113,7 @@ test "E2E: Tree insert static cell reuse, extern UART, NIR interp, and LLVM IR o
     const prog_src =
         \\type Tree<t> = Leaf | Node(Box<Tree<t>>, t, Box<Tree<t>>)
         \\fn insert<t: Ord>(t: Box<Tree<t>>, x: t) -> Box<Tree<t>> {
-        \\    match *t {
+        \\    match unbox(t) {
         \\        Leaf -> box(Node(box(Leaf), x, box(Leaf)))
         \\        Node(l, v, r) ->
         \\            if x < v { box(Node(insert(l, x), v, r)) }

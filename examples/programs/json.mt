@@ -307,8 +307,8 @@ fn walk(j: Json, src: &[u8], in_obj: bool, depth: u64, st: &mut Stats) {
                     object := true
                 }
             }
-            walk(*child, src, object, depth + 1, &mut st)
-            walk(*next, src, in_obj, depth, &mut st)
+            walk(unbox(child), src, object, depth + 1, &mut st)
+            walk(unbox(next), src, in_obj, depth, &mut st)
         }
     }
 }
@@ -330,7 +330,7 @@ fn member(m: Json, src: &[u8], name: &[u8]) -> Found {
     match m {
         Nil -> Miss(0)
         Node(v, key, child, next) -> {
-            if key_is(src, key, name) { Hit(Node(v, key, child, box(Nil))) } else { member(*next, src, name) }
+            if key_is(src, key, name) { Hit(Node(v, key, child, box(Nil))) } else { member(unbox(next), src, name) }
         }
     }
 }
@@ -339,7 +339,7 @@ fn nth(l: Json, n: usize) -> Found {
     match l {
         Nil -> Miss(0)
         Node(v, key, child, next) -> {
-            if n == 0 { Hit(Node(v, key, child, box(Nil))) } else { nth(*next, n - 1) }
+            if n == 0 { Hit(Node(v, key, child, box(Nil))) } else { nth(unbox(next), n - 1) }
         }
     }
 }
@@ -349,11 +349,11 @@ fn step(j: Json, src: &[u8], s: &Step) -> Found {
         Nil -> Miss(0)
         Node(v, _, child, _) -> match *s {
             Field(name) -> match v {
-                Obj -> member(*child, src, name)
+                Obj -> member(unbox(child), src, name)
                 _ -> Miss(0)
             }
             Index(n) -> match v {
-                Arr -> nth(*child, n)
+                Arr -> nth(unbox(child), n)
                 _ -> Miss(0)
             }
         }
