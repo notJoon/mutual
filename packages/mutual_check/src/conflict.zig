@@ -100,7 +100,8 @@ fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginRes
         for (l.component_origins) |co| if (co != .none) {
             _ = out.unionWith(origin_res.origin_mat.row(co.index()));
         };
-        if (l.content_origin_var != .none and origin_res.origin_mat.row(l.content_origin_var.index()).count() > 0) base.trace.log("check.content_origin_not_live", "live view has {d} content loan(s) excluded from the live set", .{origin_res.origin_mat.row(l.content_origin_var.index()).count()});
+        // A live view keeps everything reachable through it live, not only its direct pointee.
+        if (l.content_origin_var != .none) _ = out.unionWith(origin_res.origin_mat.row(l.content_origin_var.index()));
     }
 }
 
