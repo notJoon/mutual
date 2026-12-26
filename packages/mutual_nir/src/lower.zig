@@ -55,7 +55,7 @@ const FnLowerer = struct {
     cur_block: u32 = 0,
     scopes: std.ArrayList(ScopeFrame) = .empty,
     next_origin: u32 = 0,
-    loop_stack: std.ArrayList(struct { break_bb: u32, cont_bb: u32, scope_depth: usize }) = .empty,
+    loop_stack: std.ArrayList(struct { break_bb: u32, cont_bb: u32, scope_depth: usize, result: ?ir.NirLocalId = null }) = .empty,
 
     fn deinit(self: *FnLowerer) void {
         self.locals.deinit(self.gpa);
@@ -331,7 +331,10 @@ const FnLowerer = struct {
         return btmp;
     }
 
-    fn lowerLoop(self: *FnLowerer, cond_e: ?ast_mod.ExprId, for_in: ?struct { pat: ast_mod.PatternId, iter: ast_mod.ExprId }, body_e: ast_mod.ExprId, span: Span) anyerror!ir.Operand {
+    fn lowerLoop(self: *FnLowerer, cond_e: ?ast_mod.ExprId, for_in: ?struct { pat: ast_mod.PatternId, iter: ast_mod.ExprId }, body_e: ast_mod.ExprId, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
+        // `loop { ... break v ... }` has the value of its `break`s; they store into `result`.
+        const m = self.typed.type_arena.getMono(ty);
+        const result: ?ir.NirLocalId = if (cond_e == null and for_in == null and m != .unit and m != .never and m != .err_ty) try self.allocTemp(ty, span) else null;
         const iter_op: ?ir.Operand = if (for_in) |fi| try self.lowerExpr(fi.iter) else null;
         const head = try self.newBlock();
         const body = if (cond_e != null or for_in != null) try self.newBlock() else head;
@@ -341,7 +344,7 @@ const FnLowerer = struct {
             self.cur_block = head;
             self.branchBb(if (cond_e) |c| try self.lowerExpr(c) else iter_op.?, body, exit, span);
         }
-        try self.loop_stack.append(self.gpa, .{ .break_bb = exit, .cont_bb = head, .scope_depth = self.scopes.items.len });
+        try self.loop_stack.append(self.gpa, .{ .break_bb = exit, .cont_bb = head, .scope_depth = self.scopes.items.len, .result = result });
         self.cur_block = body;
         if (for_in) |fi| {
             try self.pushScope();
@@ -354,7 +357,7 @@ const FnLowerer = struct {
         self.gotoBb(head, span);
         _ = self.loop_stack.pop();
         self.cur_block = exit;
-        return .{ .constant = .unit };
+        return if (result) |r| self.operandForPlace(ir.Place.local(r), ty) else .{ .constant = .unit };
     }
 
     fn lowerExpr(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
@@ -568,7 +571,11 @@ const FnLowerer = struct {
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
             .match_expr => |me| {
-                const scr = try self.snapshotScalar(me.scrutinee);
+                // Arms with `&x`/`&mut x` binders view the scrutinee where it lives (`match *b` on a
+                // Box must not move the contents out first).
+                const in_place = for (me.arms) |arm| (if (self.patBorrows(arm.pattern)) break true) else false;
+                const scr_place = if (in_place) try self.lowerPlace(me.scrutinee) else null;
+                const scr = if (scr_place) |p| ir.Operand{ .move = p } else try self.snapshotScalar(me.scrutinee);
                 const join_bb = try self.newBlock();
                 const dest = try self.allocTemp(ty, expr.span);
                 const arena = self.mod.arena.allocator();
@@ -576,18 +583,31 @@ const FnLowerer = struct {
                 for (me.arms, 0..) |arm, ai| {
                     const next = try self.newBlock();
                     const res = self.resolved.pat_res[arm.pattern.index()];
-                    const val: ?u64 = switch (self.ast.patterns.items[arm.pattern.index()].kind) {
-                        .int_lit => |n| n,
-                        .bool_lit => |v| @intFromBool(v),
-                        else => if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) self.resolved.getDef(res.def).sub_index else null,
+                    const alts: []const ast_mod.PatternId = switch (self.ast.patterns.items[arm.pattern.index()].kind) {
+                        .alternatives => |a| a,
+                        else => &.{arm.pattern},
                     };
-                    if (ai + 1 < me.arms.len or arm.guard != null) if (val) |v| {
+                    var vals: std.ArrayList(u64) = .empty;
+                    var catch_all = false;
+                    for (alts) |ap| {
+                        const r = self.resolved.pat_res[ap.index()];
+                        const v: ?u64 = switch (self.ast.patterns.items[ap.index()].kind) {
+                            .int_lit => |n| n,
+                            .bool_lit => |b| @intFromBool(b),
+                            else => if (r == .def and self.resolved.getDef(r.def).kind == .variant_def) self.resolved.getDef(r.def).sub_index else null,
+                        };
+                        if (v) |x| try vals.append(arena, x) else catch_all = true;
+                    }
+                    _ = res;
+                    if (ai + 1 < me.arms.len or arm.guard != null) if (!catch_all and vals.items.len > 0) {
                         const matched = try self.newBlock();
+                        const targets = try arena.alloc(ir.BlockId, vals.items.len);
+                        @memset(targets, @fromBackingInt(@intCast(matched)));
                         self.terminate(.{ .span = arm.span, .kind = .{ .switch_int = .{
                             .discr = discr,
                             .discr_ty = self.typed.expr_types[me.scrutinee.index()],
-                            .values = try arena.dupe(u64, &.{v}),
-                            .targets = try arena.dupe(ir.BlockId, &.{@fromBackingInt(@intCast(matched))}),
+                            .values = vals.items,
+                            .targets = targets,
                             .otherwise = @fromBackingInt(@intCast(next)),
                         } } });
                         self.cur_block = matched;
@@ -615,9 +635,9 @@ const FnLowerer = struct {
                 self.cur_block = join_bb;
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
-            .while_expr => |we| return self.lowerLoop(we.cond, null, we.body, expr.span),
-            .loop_expr => |body_e| return self.lowerLoop(null, null, body_e, expr.span),
-            .for_expr => |fe| return self.lowerLoop(null, .{ .pat = fe.pattern, .iter = fe.iter }, fe.body, expr.span),
+            .while_expr => |we| return self.lowerLoop(we.cond, null, we.body, ty, expr.span),
+            .loop_expr => |body_e| return self.lowerLoop(null, null, body_e, ty, expr.span),
+            .for_expr => |fe| return self.lowerLoop(null, .{ .pat = fe.pattern, .iter = fe.iter }, fe.body, ty, expr.span),
             .closure => |cl| {
                 var caps: std.ArrayList(ir.Operand) = .empty;
                 defer caps.deinit(self.gpa);
@@ -637,7 +657,8 @@ const FnLowerer = struct {
             },
             .break_expr, .continue_expr => {
                 if (expr.kind == .break_expr) if (expr.kind.break_expr) |e| {
-                    _ = try self.lowerExpr(e);
+                    const v = try self.lowerExpr(e);
+                    if (self.loop_stack.items.len > 0) if (self.loop_stack.items[self.loop_stack.items.len - 1].result) |r| try self.emitAssignLocal(r, .{ .use = v }, expr.span);
                 };
                 if (self.loop_stack.items.len > 0) {
                     const top = self.loop_stack.items[self.loop_stack.items.len - 1];
@@ -873,12 +894,24 @@ const FnLowerer = struct {
     /// Where a destructuring pattern reads its components from. Through a view the scrutinee stays
     /// put; an owned non-Copy scrutinee is moved into a temp, so destructuring consumes it and
     /// whatever the pattern leaves unbound is still owed there.
-    fn patternBase(self: *FnLowerer, init_op: ?ir.Operand, ty: ?MonoTypeId, peek: bool, span: Span) !PatBase {
+    /// A pattern with a `&x`/`&mut x` binder views its scrutinee in place (rule 11 forbids
+    /// mixing those with move binders), so the scrutinee is not moved into a temporary.
+    fn patBorrows(self: *const FnLowerer, pid: ast_mod.PatternId) bool {
+        return switch (self.ast.patterns.items[pid.index()].kind) {
+            .borrow => true,
+            .tuple => |es| for (es) |e| (if (self.patBorrows(e)) break true) else false,
+            .variant_tuple => |vt| for (vt.elems) |e| (if (self.patBorrows(e)) break true) else false,
+            .struct_pat => |sp| for (sp.fields) |f| (if (f.pattern) |sub| if (self.patBorrows(sub)) break true) else false,
+            else => false,
+        };
+    }
+
+    fn patternBase(self: *FnLowerer, pid: ast_mod.PatternId, init_op: ?ir.Operand, ty: ?MonoTypeId, peek: bool, span: Span) !PatBase {
         const op = init_op orelse return .{};
         const p = op.place() orelse return .{};
         const t = ty orelse return .{ .place = p };
         if (self.typed.type_arena.getMono(t) == .ref_ty) return .{ .place = try self.appendProj(p, .deref) };
-        if (peek or op == .copy or self.behindView(p)) return .{ .place = p };
+        if (peek or op == .copy or self.behindView(p) or self.patBorrows(pid)) return .{ .place = p };
         const tmp = try self.stageVal(op, t, false, span);
         return .{ .place = ir.Place.local(tmp), .staged = tmp };
     }
@@ -901,11 +934,19 @@ const FnLowerer = struct {
         const pat = self.ast.patterns.items[pid.index()];
         const res = self.resolved.pat_res[pid.index()];
         switch (pat.kind) {
-            .literal, .borrow, .alternatives => return error.UnsupportedPattern,
+            .literal => return error.UnsupportedPattern,
+            .alternatives => {},
+            .borrow => |b| if (res == .local) {
+                const lty = self.typed.local_types[res.local.index()];
+                const bp = (init_op orelse return).place() orelse return;
+                const op = try self.lowerBorrow(bp, lty, if (b.exclusive) .exclusive else .shared, span);
+                try self.bindLocal(res.local, b.name, false, op, peek, pat.span, span);
+            },
             .wildcard, .int_lit, .bool_lit => {},
-            // Matching a payload-free constructor consumes the scrutinee: nothing in it can still be owed.
+            // Matching a payload-free constructor of a linear type discharges it: nothing in it can
+            // still be owed. Other scrutinees are only inspected (rule 11: no move binder, no move).
             .path => if (!peek and res == .def and init_op != null and init_op.? == .move and !self.behindView(init_op.?.move)) if (ty) |t| {
-                if (self.typed.type_arena.getMono(t) != .ref_ty) _ = try self.stageVal(init_op.?, t, false, span);
+                if (self.typed.type_arena.getMono(t) != .ref_ty and self.typed.type_arena.isLinear(t)) _ = try self.stageVal(init_op.?, t, false, span);
             },
             .ident => |id| if (res == .local) try self.bindLocal(res.local, id.name, id.is_mut, init_op, peek, pat.span, span),
             .tuple => |elems| {
@@ -918,7 +959,7 @@ const FnLowerer = struct {
             },
             .variant_tuple => |vt| {
                 const variant: ?u16 = if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) @intCast(self.resolved.getDef(res.def).sub_index) else null;
-                const pb = try self.patternBase(init_op, ty, peek, span);
+                const pb = try self.patternBase(pid, init_op, ty, peek, span);
                 var owes = false;
                 for (vt.elems, 0..) |e, i| {
                     const cty = self.compTy(ty, variant, i);
@@ -931,7 +972,7 @@ const FnLowerer = struct {
                 if (owes) if (pb.staged) |tmp| try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
             },
             .struct_pat => |sp| {
-                const pb = try self.patternBase(init_op, ty, peek, span);
+                const pb = try self.patternBase(pid, init_op, ty, peek, span);
                 var owes = false;
                 if (ty) |t| {
                     const arena = &self.typed.type_arena;

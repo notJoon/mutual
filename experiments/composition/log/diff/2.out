@@ -1,0 +1,2 @@
+examples/programs/diff.mt:199:21: error[type_mismatch]: `if` and `else` branch types do not match
+examples/programs/diff.mt:200:29: error[type_mismatch]: type mismatch in expression

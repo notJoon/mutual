@@ -144,7 +144,7 @@ pub fn build(b: *std.Build) void {
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
-        \\sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
+        \\sema/a30_pat_alternatives sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn
     , null);
     for ([_]struct { []const u8, []const u8 }{
@@ -156,11 +156,31 @@ pub fn build(b: *std.Build) void {
         .{ "array_loop", "10\n" },
         .{ "array_mut_param", "25\n" },
         .{ "slice_len", "6\n" },
+        .{ "borrow_binders_tree", "93\n" },
+        .{ "borrow_binders_box", "210\n" },
+        .{ "loop_break_value", "299\n" },
+        .{ "match_all_diverge", "1\n" },
+        .{ "match_alternatives", "3060\n" },
+        .{ "literal_array_elem", "0\n" },
+        .{ "literal_if_branch", "0\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
         run_case.addArg("run");
         run_case.addFileArg(b.path(b.fmt(sound_dir ++ "must_output/{s}.mt", .{case[0]})));
+        run_case.expectStdOutEqual(case[1]);
+        test_step.dependOn(&run_case.step);
+    }
+    // Realistic programs (examples/programs); each one's `-- expect:` line is its checksum.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "diff", "6065842034433838019\n" },
+        .{ "collections", "1384144352\n" },
+        .{ "vm", "798659706\n" },
+    }) |case| {
+        const run_case = b.addRunArtifact(exe);
+        run_case.setName(b.fmt("program {s}", .{case[0]}));
+        run_case.addArg("run");
+        run_case.addFileArg(b.path(b.fmt("examples/programs/{s}.mt", .{case[0]})));
         run_case.expectStdOutEqual(case[1]);
         test_step.dependOn(&run_case.step);
     }
@@ -179,6 +199,7 @@ pub fn build(b: *std.Build) void {
             \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
             \\extra/fc_field_mut_handover extra/fc_field_mut_handover_param extra/fc_nested_view_handover
+            \\extra/fc_borrow_binder_conflict extra/fc_borrow_binder_return extra/fc_borrow_binder_box_write
         },
         .{
             "dangling_return_view",
@@ -202,7 +223,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "non_exhaustive_match",
-            \\extra/rs_bad4_nested_nonexh extra/rs_bad5_tuple_nonexh
+            \\extra/fc_alternatives_nonexhaustive extra/rs_bad4_nested_nonexh extra/rs_bad5_tuple_nonexh
         },
         .{
             "syntax_error",
@@ -245,7 +266,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\sema/literal_backprop sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.

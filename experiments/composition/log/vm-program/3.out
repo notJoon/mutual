@@ -1,0 +1,1 @@
+examples/programs/vm.mt:198:9: error[type_mismatch]: cannot infer the type of this expression; add a type annotation

@@ -1,0 +1,32 @@
+examples/programs/collections.mt:22:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:22:34: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:23:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:24:23: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:25:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:35:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:35:30: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:36:23: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:37:23: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:38:23: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:55:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:55:32: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:55:40: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:74:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:74:34: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:75:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:76:23: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:77:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:78:27: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:79:35: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:82:27: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:83:34: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:87:29: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:88:13: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:89:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:97:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:98:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:99:25: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:108:16: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/collections.mt:109:19: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:110:31: error[unresolved_name]: unresolved name `n`
+examples/programs/collections.mt:112:19: error[unresolved_name]: unresolved name `n`

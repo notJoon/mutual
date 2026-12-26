@@ -1,0 +1,4 @@
+examples/programs/vm.mt:49:44: error[type_mismatch]: type mismatch in expression
+examples/programs/vm.mt:52:12: error[type_mismatch]: type mismatch in expression
+examples/programs/vm.mt:156:54: error[type_mismatch]: type mismatch in expression
+examples/programs/vm.mt:190:9: error[type_mismatch]: cannot infer the type of this expression; add a type annotation

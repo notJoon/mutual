@@ -1,0 +1,4 @@
+examples/programs/vm.mt:117:9: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/vm.mt:208:13: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/vm.mt:209:20: error[unresolved_name]: unresolved name `t`
+examples/programs/vm.mt:238:9: error[unsupported_feature]: binding or matching this pattern is not implemented

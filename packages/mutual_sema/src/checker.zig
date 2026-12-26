@@ -965,6 +965,13 @@ const Checker = struct {
         const expected = self.unifier.resolveMono(expected_in);
         const exp_ty = self.out.type_arena.getMono(expected);
         if (exp_ty == .int_ty) self.contextualizeLiterals(eid, expected);
+        // Element literals take the expected element type: `v: [usize; 2] = [0, 0]`.
+        if (expr.kind == .array_lit and exp_ty == .array) for (expr.kind.array_lit) |e| {
+            if (self.out.type_arena.getMono(exp_ty.array.elem) == .int_ty) self.contextualizeLiterals(e, exp_ty.array.elem);
+        };
+        if (expr.kind == .tuple_lit and exp_ty == .tuple and exp_ty.tuple.len == expr.kind.tuple_lit.len) for (expr.kind.tuple_lit, exp_ty.tuple) |e, t| {
+            if (self.out.type_arena.getMono(t) == .int_ty) self.contextualizeLiterals(e, t);
+        };
         if (expr.kind == .closure and exp_ty == .fn_mono) return self.unifyOrErr(try self.checkClosure(eid, expr.kind.closure, exp_ty.fn_mono), expected, .closure_capture_error, expr.span, "closure capture mode does not satisfy expected function type");
         if (expr.kind == .int_lit and exp_ty == .int_ty) {
             self.out.expr_types[eid.index()] = expected;
@@ -1323,7 +1330,14 @@ const Checker = struct {
                 try self.unifyOrErr(try self.inferMono(ife.cond), .bool_ty, .type_mismatch, expr.span, "`if` condition must be `bool`");
                 const tt = try self.inferMono(ife.then_branch);
                 if (ife.else_branch) |eb| {
-                    const et = try self.inferMono(eb);
+                    if (self.out.type_arena.getMono(tt) == .int_ty) self.contextualizeLiterals(eb, tt);
+                    var et = try self.inferMono(eb);
+                    if (self.out.type_arena.getMono(et) == .int_ty and tt != et) {
+                        self.contextualizeLiterals(ife.then_branch, et);
+                        const tt2 = try self.inferMono(ife.then_branch);
+                        if (tt2 == et) break :blk et;
+                        et = try self.inferMono(eb);
+                    }
                     if (tt == .never) break :blk et;
                     if (et == .never) break :blk tt;
                     try self.unifyOrErr(tt, et, .type_mismatch, expr.span, "`if` and `else` branch types do not match");
@@ -1334,17 +1348,20 @@ const Checker = struct {
             .match_expr => |me| blk: {
                 const scr = self.unifier.resolveMono(try self.inferMono(me.scrutinee));
                 var res = try self.unifier.freshVar();
+                var all_diverge = me.arms.len > 0;
                 for (me.arms) |arm| {
                     try self.bindPatternType(arm.pattern, scr);
                     if (arm.guard) |g| try self.checkMono(g, .bool_ty);
                     const bt = try self.inferMono(arm.body);
                     if (bt != .never) {
+                        all_diverge = false;
                         try self.unifyOrErr(res, bt, .type_mismatch, arm.span, "`match` arm type mismatch");
                         res = self.unifier.resolveMono(res);
                     }
                 }
                 try self.checkMatchExhaustiveness(expr.span, scr, me.arms);
-                break :blk res;
+                // Every arm leaves (`continue`, `break`, `return`): the match itself never yields.
+                break :blk if (all_diverge) .never else res;
             },
             .while_expr => |we| blk: {
                 try self.checkMono(we.cond, .bool_ty);
@@ -1718,7 +1735,12 @@ const Checker = struct {
     fn bindPatternType(self: *Checker, pid: ast_mod.PatternId, ty: MonoTypeId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
-            .literal, .borrow, .alternatives => return error.UnsupportedPattern,
+            .literal => return error.UnsupportedPattern,
+            .alternatives => |alts| for (alts) |a| try self.bindPatternType(a, ty),
+            // `&x` / `&mut x` bind a view of the component (grammar rule 10).
+            .borrow => |b| if (self.resolved.pat_res[pid.index()] == .local) {
+                self.out.local_types[self.resolved.pat_res[pid.index()].local.index()] = try self.addMono(.{ .ref_ty = .{ .kind = if (b.exclusive) .exclusive else .shared, .inner = self.unifier.resolveMono(ty) } });
+            },
             .wildcard => {},
             .bool_lit => try self.unifyOrErr(ty, .bool_ty, .type_mismatch, pat.span, scrutinee_msg),
             .int_lit => |n| switch (self.out.type_arena.getMono(self.unifier.resolveMono(ty))) {
@@ -1825,7 +1847,10 @@ const Checker = struct {
         defer arena.deinit();
         var rows: std.ArrayList(PatRow) = .empty;
         // A guarded arm may fall through, so it covers nothing.
-        for (arms) |arm| if (arm.guard == null) try rows.append(arena.allocator(), try arena.allocator().dupe(?ast_mod.PatternId, &.{arm.pattern}));
+        for (arms) |arm| if (arm.guard == null) switch (self.ast.patterns.items[arm.pattern.index()].kind) {
+            .alternatives => |alts| for (alts) |a| try rows.append(arena.allocator(), try arena.allocator().dupe(?ast_mod.PatternId, &.{a})),
+            else => try rows.append(arena.allocator(), try arena.allocator().dupe(?ast_mod.PatternId, &.{arm.pattern})),
+        };
         if (!try self.patternsExhaustive(arena.allocator(), rows.items, &.{scr_ty})) try self.err(.non_exhaustive_match, span, "non-exhaustive `match`: some value of the scrutinee is not covered", .{});
     }
 

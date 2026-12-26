@@ -10,7 +10,8 @@ pub fn main(init: std.process.Init) !void {
         args = args[0 .. args.len - 1];
     }
     var buf: [4096]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    // Streaming, not positional: with `>>` or `(a; mutualc ...) > f` output must append.
+    var fw: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     const stdout = &fw.interface;
 
     if (args.len < 3) {
