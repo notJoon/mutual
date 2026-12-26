@@ -1078,9 +1078,11 @@ const Checker = struct {
                 self.tracePatternSubst(ty);
                 for (sp.fields) |f| {
                     var fty = try self.unifier.freshVar();
-                    for (flds) |df| if (df.name == f.name) {
-                        fty = df.ty;
-                        break;
+                    for (flds) |df| {
+                        if (df.name == f.name) {
+                            fty = df.ty;
+                            break;
+                        }
                     } else base.trace.log("sema.fallback", "struct pattern field `{s}` not in scrutinee type -> fresh var", .{self.interner.resolve(f.name)});
                     if (f.pattern) |sub| try self.bindPatternType(sub, fty) else self.bindLocalAt(f.name, f.span.start, fty);
                 }
