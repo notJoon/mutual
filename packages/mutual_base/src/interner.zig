@@ -27,11 +27,12 @@ pub const Interner = struct {
 
     pub fn intern(self: *Interner, gpa: std.mem.Allocator, text: []const u8) !SymbolId {
         if (self.map.get(text)) |existing| return existing;
+        try self.strings.ensureUnusedCapacity(gpa, 1);
+        try self.map.ensureUnusedCapacity(gpa, 1);
         const dup = try gpa.dupe(u8, text);
-        errdefer gpa.free(dup);
         const id: SymbolId = @enumFromInt(@as(u32, @intCast(self.strings.items.len)));
-        try self.strings.append(gpa, dup);
-        try self.map.put(gpa, dup, id);
+        self.strings.appendAssumeCapacity(dup);
+        self.map.putAssumeCapacityNoClobber(dup, id);
         return id;
     }
 

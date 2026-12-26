@@ -128,7 +128,7 @@ pub const Stmt = struct { point: StmtPoint = 0, span: Span = Span.dummy, kind: S
 pub const TerminatorKind = union(enum) {
     goto: BlockId,
     branch: struct { cond: Operand, then_bb: BlockId, else_bb: BlockId },
-    switch_int: struct { discr: Operand, discr_ty: MonoTypeId = .u64_ty, values: []const u64, targets: []const BlockId, otherwise: BlockId },
+    switch_int: struct { discr: Operand, discr_ty: MonoTypeId = .u64_ty, values: []const u64, targets: []BlockId, otherwise: BlockId },
     return_val: ?Operand,
     tail_call: struct { callee: CallCallee, type_args: []const MonoTypeId = &.{}, args: []const Operand },
     abort,
@@ -188,7 +188,11 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
     var ty = cur.ty;
     var args = cur.type_args;
     return switch (proj) {
-        .deref => .{ .ty = derefType(arena, ty) orelse return null },
+        .deref => switch (arena.getMono(ty)) {
+            .ref_ty => |r| .{ .ty = r.inner, .type_args = args },
+            .raw_ptr => |p| .{ .ty = p.inner, .type_args = args },
+            else => .{ .ty = derefType(arena, ty) orelse return null },
+        },
         .field => |fi| blk: {
             while (true) switch (arena.getMono(ty)) {
                 .ref_ty => |r| ty = r.inner,

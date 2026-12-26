@@ -73,11 +73,12 @@ pub const Interpreter = struct {
         if (!f.has_body or f.blocks.len == 0) return .unit;
         const fid = self.next_frame_id;
         self.next_frame_id += 1;
+        try self.frames.ensureUnusedCapacity(self.gpa, 1);
         const slots = try self.gpa.alloc(Value, f.locals.len);
         @memset(slots, .uninit);
         for (args, 0..) |a, i| if (i < slots.len) { slots[i] = a; };
         const fi = self.frames.items.len;
-        try self.frames.append(self.gpa, .{ .id = fid, .fn_id = fn_id, .slots = slots });
+        self.frames.appendAssumeCapacity(.{ .id = fid, .fn_id = fn_id, .slots = slots });
         defer { self.frames.items[fi].alive = false; self.expireBorrows(fid, null); }
 
         var cur_bb: usize = 0;

@@ -181,7 +181,11 @@ const Resolver = struct {
                         try self.resolveTypeExpr(decl.target_type);
                         for (decl.assoc_types) |at| try self.resolveTypeExpr(at.ty);
                         var mi: usize = 0;
-                        for (self.out.defs.items) |d| if (d.kind == .method_def and d.parent_def == def_id) { try self.resolveFnDecl(d.id, decl.methods[mi]); mi += 1; };
+                        const def_count = self.out.defs.items.len;
+                        for (0..def_count) |di| {
+                            const d = self.out.defs.items[di];
+                            if (d.kind == .method_def and d.parent_def == def_id) { try self.resolveFnDecl(d.id, decl.methods[mi]); mi += 1; }
+                        }
                     },
                     .type_alias => try self.resolveTypeExpr(decl.target),
                     else => unreachable,

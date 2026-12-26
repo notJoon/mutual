@@ -295,7 +295,7 @@ const Checker = struct {
         defer neg.deinit(self.gpa);
         for (self.ast.exprs.items) |e| if (e.kind == .unary and e.kind.unary.op == .neg) neg.set(e.kind.unary.operand.index());
         for (self.ast.exprs.items, self.out.expr_types, 0..) |e, ty, i| if (e.kind == .int_lit) {
-            const mt = self.out.type_arena.getMono(ty);
+            const mt = self.out.type_arena.getMono(self.unifier.resolveMono(ty));
             if (mt == .int_ty and !literalFits(e.kind.int_lit, mt.int_ty, neg.isSet(i))) try self.err(.type_mismatch, e.span, "integer literal exceeds its type", .{});
         };
     }
@@ -527,7 +527,13 @@ const Checker = struct {
             .try_op => |inner| switch (self.out.type_arena.getMono(self.unifier.resolveMono(try self.inferMono(inner)))) { .named => |n| if (n.args.len >= 1) n.args[0] else try self.unifier.freshVar(), else => try self.unifier.freshVar() },
             .field => |f| blk: {
                 const s = self.out.type_arena.getMono(self.stripRefAndMmio(try self.inferMono(f.base)));
-                if (s == .named) for (self.out.type_arena.getTypeDef(s.named.def).fields) |fd| if (fd.name == f.name) break :blk fd.ty;
+                if (s == .named) for (self.out.type_arena.getTypeDef(s.named.def).fields) |fd| if (fd.name == f.name) {
+                    if (s.named.args.len == 0) break :blk fd.ty;
+                    const sub = try self.gpa.alloc(unify_mod.SubstEntry, s.named.args.len);
+                    defer self.gpa.free(sub);
+                    for (s.named.args, 0..) |a, i| sub[i] = .{ .idx = @intCast(i), .repl = a };
+                    break :blk try self.unifier.substMono(fd.ty, sub);
+                };
                 break :blk try self.unifier.freshVar();
             },
             .index => |ix| blk: {
@@ -625,6 +631,7 @@ const Checker = struct {
             try self.out.call_type_args.put(self.gpa, eid, ta);
         }
         const offset: usize = @intFromBool(recv_opt != null);
+        if (args.len + offset != f.param_types.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
         if (recv_opt) |rv| {
             if (f.param_types.len > 0) {
                 const exp_recv = try self.unifier.substMono(f.param_types[0], subst);
@@ -636,7 +643,7 @@ const Checker = struct {
                     try self.unifyOrErr(rv.stripped, exp_ty.ref_ty.inner, .type_mismatch, span, "method receiver type mismatch");
                 } else try self.unifyOrErr(rv.ty, exp_recv, .type_mismatch, span, "method receiver type mismatch");
             }
-        } else if (args.len != f.param_types.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
+        }
         for (args, 0..) |a, i| if (i + offset < f.param_types.len) try self.checkMono(a, try self.unifier.substMono(f.param_types[i + offset], subst)) else { _ = try self.inferMono(a); };
         return self.unifier.resolveMono(try self.unifier.substMono(f.ret_type, subst));
     }

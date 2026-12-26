@@ -1249,3 +1249,36 @@ test "invariants: wrapping/saturating ops, loops, early return, drop strategies,
     try std.testing.expect(std.mem.indexOf(u8, ir, "trunc i17") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "musttail call") != null);
 }
+
+test "Regression: static uppercase check, generic ref deref overwrite, and method arity" {
+    const gpa = std.testing.allocator;
+    // 1. Lowercase `static` name must be rejected by parser
+    {
+        var cu = try pipeline.CompileUnit.init(gpa);
+        defer cu.deinit(gpa);
+        try cu.compileAll(gpa, "bad_static.mt", "static bad: u32 = 1\n");
+        try std.testing.expect(cu.diags.hasCode(.syntax_error));
+    }
+    // 2. Overwriting through generic `&mut t` instantiated with non-linear `u32` must succeed
+    {
+        var cu = try pipeline.CompileUnit.init(gpa);
+        defer cu.deinit(gpa);
+        try cu.compileAll(gpa, "gen_deref.mt",
+            \\view type MutHolder<t: ?Discard>(r: &mut t)
+            \\fn write_u32(h: MutHolder<u32>) { *h.r := 42 }
+        );
+        try std.testing.expect(!cu.diags.hasErrors());
+    }
+    // 3. Method call with wrong argument count must be rejected
+    {
+        var cu = try pipeline.CompileUnit.init(gpa);
+        defer cu.deinit(gpa);
+        try cu.compileAll(gpa, "bad_method_arity.mt",
+            \\type Boxed(x: u32)
+            \\trait Ops<t> { fn add(self: &t, n: u32) -> u32 }
+            \\instance Ops<Boxed> { fn add(self: &Boxed, n: u32) -> u32 = self.x + n }
+            \\fn bad(b: &Boxed) -> u32 = b.add(1, 2)
+        );
+        try std.testing.expect(cu.diags.hasCode(.type_mismatch));
+    }
+}

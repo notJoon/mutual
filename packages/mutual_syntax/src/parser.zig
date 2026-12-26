@@ -185,8 +185,8 @@ const Parser = struct {
         const attrs = try self.parseAttributes();
         const is_pub = self.eat(.kw_pub);
         if (self.eat(.kw_use)) return try self.ast.addItem(self.gpa, .{ .span = Span.merge(start, self.peek().span), .kind = .{ .use_decl = try self.parseTypePath() } });
-        if ((self.isAt(.ident) and self.peekAt(1).kind == .colon) or self.eat(.kw_static)) {
-            const is_static = self.tokens[self.pos -| 1].kind == .kw_static and !(self.isAt(.ident) and self.peekAt(1).kind == .colon);
+        const is_static = self.eat(.kw_static);
+        if (is_static or (self.isAt(.ident) and self.peekAt(1).kind == .colon)) {
             if (is_static and self.eat(.kw_mut)) try self.err(start, "`static mut` is not supported in v0.1.0; use immutable `static` with `IrqLock<T>` or `Mutex<T>`", .{});
             const name = (if (is_static) try self.parseName(true) else try self.parseIdent()) orelse .empty;
             _ = try self.expect(.colon);
@@ -407,6 +407,7 @@ const Parser = struct {
     }
 
     fn afterGroup(self: *const Parser, off: usize, open: TokenKind, close: TokenKind) ?usize {
+        if (self.peekAt(off).kind != open) return null;
         var d: usize = 0; var i = off;
         while (true) : (i += 1) {
             const k = self.peekAt(i).kind;

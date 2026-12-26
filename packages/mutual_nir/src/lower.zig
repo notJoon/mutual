@@ -247,7 +247,7 @@ const FnLowerer = struct {
 
     fn lowerLoop(self: *FnLowerer, cond_e: ?ast_mod.ExprId, for_in: ?struct { pat: ast_mod.PatternId, iter: ast_mod.ExprId }, body_e: ast_mod.ExprId, span: Span) anyerror!ir.Operand {
         const iter_op: ?ir.Operand = if (for_in) |fi| try self.lowerExpr(fi.iter) else null;
-        const head = if (cond_e != null or for_in != null) try self.newBlock() else try self.newBlock();
+        const head = try self.newBlock();
         const body = if (cond_e != null or for_in != null) try self.newBlock() else head;
         const exit = try self.newBlock();
         self.gotoBb(head, span);
@@ -572,7 +572,7 @@ const FnLowerer = struct {
         for (c.args, 0..) |a, i| {
             const arg = self.ast.exprs.items[a.index()];
             const arg_ty = self.typed.expr_types[a.index()];
-            if (callee == .direct and arg.kind == .path and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
+            if (callee == .direct and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
                 if (try self.lowerPlace(a)) |p| { arg_ops[i] = try self.lowerBorrow(.{ .root = p.root, .projs = &.{.deref} }, arg_ty, .exclusive, arg.span); continue; }
             }
             arg_ops[i] = try self.snapshotScalar(a);
@@ -688,7 +688,7 @@ fn forTermTargets(term: *ir.Terminator, ctx: anytype, comptime cb: anytype) !voi
         .goto => |*t| try cb(ctx, t),
         .branch => |*br| { try cb(ctx, &br.then_bb); try cb(ctx, &br.else_bb); },
         .switch_int => |*sw| {
-            for (@constCast(sw.targets)) |*t| try cb(ctx, t);
+            for (sw.targets) |*t| try cb(ctx, t);
             try cb(ctx, &sw.otherwise);
         },
         else => {},
@@ -731,7 +731,11 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     defer rpo.deinit(gpa);
 
     const final_blocks = try gpa.alloc(ir.BasicBlock, rpo.rpo_order.len);
-    errdefer gpa.free(final_blocks);
+    var built_blocks: usize = 0;
+    errdefer {
+        for (final_blocks[0..built_blocks]) |b| if (b.stmts.len > 0) gpa.free(b.stmts);
+        gpa.free(final_blocks);
+    }
     var succ_e: std.ArrayList(Csr(u32).Edge) = .empty;
     defer succ_e.deinit(gpa);
     var pred_e: std.ArrayList(Csr(u32).Edge) = .empty;
@@ -740,6 +744,7 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
 
     for (rpo.rpo_order, 0..) |old_bb, ni| {
         const stmts = try gpa.dupe(ir.Stmt, l.blocks.items[old_bb].stmts.items);
+        errdefer if (stmts.len > 0) gpa.free(stmts);
         for (stmts) |*s| { s.point = next_pt; next_pt += 1; }
         var term = l.blocks.items[old_bb].terminator orelse ir.Terminator{ .kind = .abort };
         term.point = next_pt;
@@ -756,6 +761,7 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         };
         try forTermTargets(&term, RCtx{ .g = gpa, .map = rpo.old_to_rpo, .se = &succ_e, .pe = &pred_e, .from = @intCast(ni) }, RCtx.go);
         final_blocks[ni] = .{ .id = @fromBackingInt(@intCast(@as(u32, @intCast(ni)))), .stmts = stmts, .terminator = term };
+        built_blocks = ni + 1;
     }
     out.locals = try l.locals.toOwnedSlice(gpa);
     out.field_paths = try mod.arena.allocator().dupe(ir.Place, l.field_paths.items);

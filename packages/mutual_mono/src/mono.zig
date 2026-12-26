@@ -56,6 +56,7 @@ pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) str
             if (td.builtin == .box_ty or td.builtin == .mmio_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             if (td.builtin == .vec_ty) break :blk .{ .size = 24, .align_b = 8, .bits = 192 };
             if (td.builtin == .reg_ty and n.args.len >= 1) break :blk computeSizeAlign(arena, n.args[0]);
+            if (td.kind == .enum_def) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             if (td.fields.len == 0 and td.variants.len == 0) break :blk .{ .size = 0, .align_b = 1, .bits = 0 };
             var total: u32 = 0; var max_a: u32 = 1;
             for (td.fields) |f| { const sa = computeSizeAlign(arena, f.ty); max_a = @max(max_a, sa.align_b); total = alignUp(total, sa.align_b) + sa.size; }

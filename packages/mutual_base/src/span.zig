@@ -64,7 +64,9 @@ pub const SourceMap = struct {
         errdefer line_starts.deinit(gpa);
         try line_starts.append(gpa, 0);
         for (src_copy, 0..) |ch, i| if (ch == '\n') try line_starts.append(gpa, @intCast(i + 1));
-        try self.files.append(gpa, .{ .id = id, .path = path_copy, .source = src_copy, .line_starts = try line_starts.toOwnedSlice(gpa) });
+        const ls = try line_starts.toOwnedSlice(gpa);
+        errdefer gpa.free(ls);
+        try self.files.append(gpa, .{ .id = id, .path = path_copy, .source = src_copy, .line_starts = ls });
         return id;
     }
 
