@@ -174,29 +174,21 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                             if (to != dest_o) try addEdge(gpa, &edges, to, dest_o);
                         }
                     };
-                    for (csum.flow.items) |pair| if (originOfArgSlot(f, active, c.args, pair.from)) |fo| if (contentOriginOfArgSlot(f, c.args, pair.to)) |to| try addEdge(gpa, &edges, fo, to);
-                } else if (c.callee == .indirect_param or c.callee == .indirect_local) {
-                    if (dest_o != .none) for (c.args) |arg| if (originOfOperand(f, active, arg)) |ao| {
-                        try addEdge(gpa, &edges, ao, dest_o);
-                        for (comps) |co| try addEdge(gpa, &edges, ao, co);
-                    };
-                    for (c.args, 0..) |da, di| if (da.place()) |dp| if (dp.root == .local) {
-                        const dc = f.getLocal(dp.root.local).content_origin_var;
-                        if (dc != .none) for (c.args, 0..) |sa, si| if (si != di) if (originOfOperand(f, active, sa)) |ao| try addEdge(gpa, &edges, ao, dc);
-                    };
-                    base.trace.log("check.indirect_call_captures_untracked", "indirect call: callee captures and arg-to-capture flow not modeled", .{});
-                } else base.trace.log("check.call_no_origin_flow", "{s} call: no origin flow applied", .{@tagName(c.callee)});
+                    try applyFlow(gpa, &edges, f, active, c.args, csum);
+                } else try opaqueCallFlow(gpa, &edges, f, active, c.callee, c.args, dest_o, comps);
             },
             else => {},
         };
+        // A tail call is a call: the callee's `ret` feeds this function's return origin and its `flow` still applies.
         if (blk.terminator.kind == .tail_call) {
             const tc = blk.terminator.kind.tail_call;
-            if (tc.callee != .direct) base.trace.log("check.tail_call_flow_dropped", "non-direct tail call: no summary applied", .{}) else if (summaries[tc.callee.direct.index()].flow.items.len > 0) base.trace.log("check.tail_call_flow_dropped", "tail callee has {d} flow pair(s) that are not applied", .{summaries[tc.callee.direct.index()].flow.items.len});
-        }
-        if (blk.terminator.kind == .tail_call and f.ret_is_view and blk.terminator.kind.tail_call.callee == .direct) {
-            const tc = blk.terminator.kind.tail_call;
-            for (summaries[tc.callee.direct.index()].ret.items) |re|
-                try emitRetOriginFlow(gpa, alloc, f, active, tc.args, re.slot, @fromBackingInt(f.origin_var_count), blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
+            const ret_o: nir.OriginVarId = if (f.ret_is_view) @fromBackingInt(f.origin_var_count) else .none;
+            if (tc.callee == .direct) {
+                const csum = &summaries[tc.callee.direct.index()];
+                if (ret_o != .none) for (csum.ret.items) |re|
+                    try emitRetOriginFlow(gpa, alloc, f, active, tc.args, re.slot, ret_o, blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
+                try applyFlow(gpa, &edges, f, active, tc.args, csum);
+            } else try opaqueCallFlow(gpa, &edges, f, active, tc.callee, tc.args, ret_o, &.{});
         }
     }
 
@@ -333,6 +325,33 @@ fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const
     } else if (originOfArgSlot(f, active, args, slot)) |ao| {
         if (dcomp != null) try projects.append(gpa, .{ .src = @backingInt(ao), .dest = @backingInt(dest_o), .path = &.{}, .point = point, .disjoint_comp = dcomp }) else try addEdge(gpa, edges, ao, dest_o);
     }
+}
+
+fn applyFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, active: []const nir.OriginVarId, args: []const nir.Operand, csum: *const FnSummary) !void {
+    for (csum.flow.items) |pair| if (originOfArgSlot(f, active, args, pair.from)) |fo| if (contentOriginOfArgSlot(f, args, pair.to)) |to| try addEdge(gpa, edges, fo, to);
+}
+
+/// A call with no summary (function value or intrinsic): every view argument and the callee value itself
+/// (its captures) may reach the result, and every view argument may be stored into the contents of any other.
+fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, active: []const nir.OriginVarId, callee: nir.CallCallee, args: []const nir.Operand, dest_o: nir.OriginVarId, comps: []const nir.OriginVarId) !void {
+    const callee_o: nir.OriginVarId = switch (callee) {
+        .indirect_local => |l| if (active[l.index()] != .none) active[l.index()] else f.getLocal(l).origin_var,
+        .indirect_param => |pi| f.param(pi).origin_var,
+        .direct, .intrinsic => .none,
+    };
+    if (dest_o != .none) {
+        try addEdge(gpa, edges, callee_o, dest_o);
+        for (comps) |co| try addEdge(gpa, edges, callee_o, co);
+        for (args) |arg| if (originOfOperand(f, active, arg)) |ao| {
+            try addEdge(gpa, edges, ao, dest_o);
+            for (comps) |co| try addEdge(gpa, edges, ao, co);
+        };
+    }
+    for (args, 0..) |da, di| if (da.place()) |dp| if (dp.root == .local) {
+        const dc = f.getLocal(dp.root.local).content_origin_var;
+        if (dc != .none) for (args, 0..) |sa, si| if (si != di) if (originOfOperand(f, active, sa)) |ao| try addEdge(gpa, edges, ao, dc);
+    };
+    if (callee == .indirect_local or callee == .indirect_param) base.trace.log("check.indirect_call_captures_untracked", "indirect call: argument flow into the callee's captures is not modeled", .{});
 }
 
 fn linkContent(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, dest: nir.Place, src: nir.OriginVarId) !void {

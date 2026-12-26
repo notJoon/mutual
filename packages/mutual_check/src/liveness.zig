@@ -76,7 +76,10 @@ pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live
         .branch => |br| markOp(l2v, br.cond, live),
         .switch_int => |sw| markOp(l2v, sw.discr, live),
         .return_val => |rv| if (rv) |op| markOp(l2v, op, live),
-        .tail_call => |tc| for (tc.args) |a| markOp(l2v, a, live),
+        .tail_call => |tc| {
+            markCallee(f, l2v, tc.callee, live);
+            for (tc.args) |a| markOp(l2v, a, live);
+        },
         .goto, .abort => {},
     }
     var i = blk.stmts.len;
@@ -114,7 +117,7 @@ pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, 
         .activate_two_phase => |lid| if (l2v[lid.index()]) |vi| live.set(vi),
         .call => |c| {
             if (c.dest.root == .local and c.dest.projs.len == 0) if (l2v[c.dest.root.local.index()]) |vi| live.unset(vi);
-            if (c.callee == .indirect_local) if (l2v[c.callee.indirect_local.index()]) |vi| live.set(vi);
+            markCallee(f, l2v, c.callee, live);
             for (c.args) |a| markOp(l2v, a, live);
         },
         .drop => |dr| if (f.getLocal(dr.local).is_view and f.getLocal(dr.local).has_drop) if (l2v[dr.local.index()]) |vi| live.set(vi),
@@ -125,6 +128,16 @@ pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, 
         },
         .nop => {},
     }
+}
+
+/// Calling a function value uses it: its captured loans must be live at the call.
+pub fn markCallee(f: *const nir.NirFn, l2v: []const ?u32, callee: nir.CallCallee, live: *BitSet) void {
+    const lid: nir.NirLocalId = switch (callee) {
+        .indirect_local => |l| l,
+        .indirect_param => |pi| f.param(pi).id,
+        .direct, .intrinsic => return,
+    };
+    if (l2v[lid.index()]) |vi| live.set(vi);
 }
 
 fn markPlace(l2v: []const ?u32, place: nir.Place, live: *BitSet) void {

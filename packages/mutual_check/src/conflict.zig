@@ -49,6 +49,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             .tail_call => |tc| {
                 if (origin_mod.returnOrigin(f, blk.terminator)) |ro| try checkOriginVarReturnBounds(gpa, f, ro, origin_res, blk.terminator.span, diags);
                 try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
+                liveness_mod.markCallee(f, live_res.local_to_view, tc.callee, &live_views);
                 for (tc.args) |a| liveness_mod.markOp(live_res.local_to_view, a, &live_views);
             },
             .branch => |br| liveness_mod.markOp(live_res.local_to_view, br.cond, &live_views),
