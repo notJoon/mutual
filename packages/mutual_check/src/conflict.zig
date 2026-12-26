@@ -47,7 +47,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 if (rv) |op| liveness_mod.markOp(live_res.local_to_view, op, &live_views);
             },
             .tail_call => |tc| {
-                if (origin_mod.returnOrigin(f, blk.terminator)) |ro| try checkOriginVarReturnBounds(gpa, f, ro, origin_res, blk.terminator.span, diags);
+                if (origin_mod.returnOrigin(f, origin_res.content_vars, blk.terminator)) |ro| try checkOriginVarReturnBounds(gpa, f, ro, origin_res, blk.terminator.span, diags);
                 try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
                 liveness_mod.markCallee(f, live_res.local_to_view, tc.callee, &live_views);
                 for (tc.args) |a| liveness_mod.markOp(live_res.local_to_view, a, &live_views);
@@ -102,25 +102,32 @@ fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginRes
             _ = out.unionWith(origin_res.origin_mat.row(co.index()));
         };
         // A live view keeps everything reachable through it live, not only its direct pointee.
-        if (l.content_origin_var != .none) _ = out.unionWith(origin_res.origin_mat.row(l.content_origin_var.index()));
+        const c = origin_res.content_vars[live_res.view_to_local[vi].index()];
+        if (c != .none) _ = out.unionWith(origin_res.origin_mat.row(c.index()));
     }
 }
 
 fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place, access: AccessKind, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, ignore_pt: ?nir.StmtPoint, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
     var conflict = try conflictingLoan(gpa, place, access, live_loans, origin_res, reserved, ignore_pt, null, null, null);
-    if (conflict == null and place.root == .local and place.projs.len > 0 and place.projs[0] == .deref) {
-        const src = f.getLocal(place.root.local).origin_var;
-        if (src != .none) {
-            var anc: origin_mod.Ancestors = .empty;
-            defer anc.deinit(gpa);
+    // Past a view deref the place names a referent, not the root local: check it against every loan the
+    // dereferenced view may hold (first level: that view's origin; deeper levels: the root's contents).
+    if (conflict == null) {
+        const vd = origin_mod.viewDerefs(mod, f, place);
+        var anc: origin_mod.Ancestors = .empty;
+        defer anc.deinit(gpa);
+        levels: for (vd.idx[0..vd.n], 0..) |d, level| {
+            const src = if (level > 0) origin_res.content_vars[place.root.local.index()] else origin_mod.viewOriginVar(f, place, d);
+            if (src == .none) continue;
             var it = origin_res.origin_mat.row(src.index()).iterator();
             while (it.next()) |id| {
                 const loan = origin_res.loans[id];
-                const target = try origin_mod.projectPlace(gpa, loan, place.projs[1..]);
-                defer if (place.projs.len > 1) gpa.free(target.projs);
+                const rest = place.projs[d + 1 ..];
+                const target = try origin_mod.projectPlace(gpa, loan, rest);
+                defer if (rest.len > 0) gpa.free(target.projs);
+                anc.clearRetainingCapacity();
                 try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &anc);
                 conflict = try conflictingLoan(gpa, target, access, live_loans, origin_res, reserved, ignore_pt, &anc, loan.id, loan.disjoint_tag);
-                if (conflict != null) break;
+                if (conflict != null) break :levels;
             }
         }
     }
@@ -162,16 +169,23 @@ fn checkReturnOrigin(gpa: std.mem.Allocator, f: *const nir.NirFn, ret_op: nir.Op
     if (!f.ret_is_view) return;
     if (ret_op.place()) |rp| if (rp.root == .local and rp.projs.len == 0) for (f.getLocal(rp.root.local).component_origins) |co| if (co != .none)
         try checkOriginVarReturnBounds(gpa, f, co, origin_res, span, diags);
-    if (origin_mod.originOfOperand(f, null, ret_op)) |ro| try checkOriginVarReturnBounds(gpa, f, ro, origin_res, span, diags);
+    if (origin_mod.originOfOperand(f, origin_res.content_vars, null, ret_op)) |ro| try checkOriginVarReturnBounds(gpa, f, ro, origin_res, span, diags);
+    // What the returned view reaches must outlive the frame too.
+    if (ret_op.place()) |rp| if (rp.root == .local) {
+        const c = origin_res.content_vars[rp.root.local.index()];
+        if (c != .none) try checkContentEscape(gpa, c, origin_res, span, diags, "returned view reaches a local stack place that would dangle");
+    };
 }
 
 fn checkParamContentEscape(gpa: std.mem.Allocator, f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, span: base.Span, diags: *DiagnosticBag) !void {
-    for (f.locals) |l| {
-        if (!l.is_param or l.content_origin_var == .none) continue;
-        var it = origin_res.origin_mat.row(l.content_origin_var.index()).iterator();
-        while (it.next()) |lid| if (origin_res.loans[lid].slot == null and !outlivesFrame(origin_res.loans[lid]))
-            return diags.addError(gpa, .dangling_return_view, span, "view written through `&mut`/`&out` parameter originates from local stack place and would dangle", .{});
-    }
+    for (0..f.param_count) |pi| if (origin_res.content_vars[pi] != .none)
+        try checkContentEscape(gpa, origin_res.content_vars[pi], origin_res, span, diags, "view written through `&mut`/`&out` parameter originates from local stack place and would dangle");
+}
+
+fn checkContentEscape(gpa: std.mem.Allocator, c: nir.OriginVarId, origin_res: *const origin_mod.OriginResult, span: base.Span, diags: *DiagnosticBag, comptime msg: []const u8) !void {
+    var it = origin_res.origin_mat.row(c.index()).iterator();
+    while (it.next()) |lid| if (origin_res.loans[lid].slot == null and !outlivesFrame(origin_res.loans[lid]))
+        return diags.addError(gpa, .dangling_return_view, span, msg, .{});
 }
 
 /// A loan on a `static` never dangles and needs no caller-visible origin: statics live forever and hold only Escape types.

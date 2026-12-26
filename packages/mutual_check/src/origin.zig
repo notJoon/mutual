@@ -34,6 +34,8 @@ pub const OriginResult = struct {
     local_loan_csr: Csr(LoanId),
     param_pseudo: []LoanId,
     param_deref_pseudo: []LoanId,
+    /// Per local: the origin variable holding what is reachable *through* the local's views (depth >= 2), or `.none`.
+    content_vars: []nir.OriginVarId,
     inferred_ret: std.ArrayList(RetOrigin) = .empty,
     inferred_flow: std.ArrayList(FlowPair) = .empty,
 
@@ -45,6 +47,7 @@ pub const OriginResult = struct {
         self.local_loan_csr.deinit(gpa);
         gpa.free(self.param_pseudo);
         gpa.free(self.param_deref_pseudo);
+        gpa.free(self.content_vars);
         for (self.inferred_ret.items) |r| r.deinit(gpa);
         self.inferred_ret.deinit(gpa);
         for (self.inferred_flow.items) |p| {
@@ -63,13 +66,83 @@ fn destComps(f: *const nir.NirFn, p: nir.Place) []const nir.OriginVarId {
     return if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).component_origins else &.{};
 }
 
+/// A by-value view (view struct, closure, tuple, generic value) can hold views that themselves hold views.
+/// Lowering only allocates a content origin for `&`/`&mut` of a view-kind type, so the others get one here.
+pub fn hasContent(mod: *const nir.NirModule, l: *const nir.NirLocal) bool {
+    if (l.content_origin_var != .none) return true;
+    const arena = mod.type_arena orelse return false;
+    return l.is_view and arena.getMono(l.ty) != .ref_ty;
+}
+
+/// Positions in a place where a *view* is dereferenced, i.e. where the memory named stops belonging to the
+/// root local and belongs to a referent. Derefs of owning pointers (Box) stay inside the root's own storage.
+pub const ViewDerefs = struct {
+    idx: [4]u8 = undefined,
+    n: u8 = 0,
+    /// The first entry is known from the types to be a `&`/`&mut` deref (not merely "could not tell").
+    first_certain: bool = false,
+};
+
+pub fn viewDerefs(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place) ViewDerefs {
+    var out: ViewDerefs = .{};
+    if (place.root != .local or !f.getLocal(place.root.local).is_view) return out;
+    const arena = mod.type_arena;
+    var cur: ?nir.ir.ResolvedPlace = if (arena != null) .{ .ty = f.getLocal(place.root.local).ty } else null;
+    for (place.projs, 0..) |pr, i| {
+        if (pr == .deref) {
+            const mono: ?types.MonoType = if (cur) |c| arena.?.getMono(c.ty) else null;
+            const owning = if (mono) |m| m == .named or m == .raw_ptr else false;
+            if (!owning and out.n < out.idx.len and i <= std.math.maxInt(u8)) {
+                if (out.n == 0) out.first_certain = mono != null and mono.? == .ref_ty;
+                out.idx[out.n] = @intCast(i);
+                out.n += 1;
+            }
+        }
+        if (cur) |c| cur = nir.ir.stepProjection(arena.?, c, pr);
+    }
+    return out;
+}
+
+/// Origin of the view stored at `place.projs[0..end]`, where that prefix contains no view deref.
+pub fn viewOriginVar(f: *const nir.NirFn, place: nir.Place, end: usize) nir.OriginVarId {
+    const l = f.getLocal(place.root.local);
+    if (end >= 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
+        return l.component_origins[place.projs[0].field];
+    return l.origin_var;
+}
+
+const Project = struct { src: u32, dest: u32, path: []const nir.Projection, point: nir.StmtPoint, kind: ?nir.BorrowKind = null, widened: bool = false, disjoint_comp: ?u16 = null };
+
+fn contentOfRoot(cv: []const nir.OriginVarId, place: nir.Place) nir.OriginVarId {
+    return if (place.root == .local) cv[place.root.local.index()] else .none;
+}
+
+fn linkBoth(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), a: nir.OriginVarId, b: nir.OriginVarId) !void {
+    if (a == b) return;
+    try addEdge(gpa, edges, a, b);
+    try addEdge(gpa, edges, b, a);
+}
+
+fn slotParam(slot: OriginSlot) u16 {
+    return switch (slot) {
+        .param, .content => |i| i,
+        .param_deref => |d| d.param,
+    };
+}
+
+/// False only when the types prove the operand's value holds no view; such a value carries no origin.
+fn valueMayBeView(mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand) bool {
+    const place = op.place() orelse return false;
+    const arena = mod.type_arena orelse return true;
+    const rp = mod.resolvePlace(arena, f, place) orelse return true;
+    return arena.isViewKind(rp.ty);
+}
+
 pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary) !OriginResult {
-    _ = mod;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    const Project = struct { src: u32, dest: u32, path: []const nir.Projection, point: nir.StmtPoint, kind: ?nir.BorrowKind = null, widened: bool = false, disjoint_comp: ?u16 = null };
     var projects: std.ArrayList(Project) = .empty;
     defer projects.deinit(gpa);
     var loans: std.ArrayList(Loan) = .empty;
@@ -86,6 +159,18 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     const param_deref_pseudo = try gpa.alloc(LoanId, f.param_count);
     errdefer gpa.free(param_deref_pseudo);
 
+    // Origin variables: [0, origin_var_count) from lowering, then the return origin, then synthetic contents.
+    var origin_count: u32 = f.origin_var_count + 1;
+    const cv = try gpa.alloc(nir.OriginVarId, f.locals.len);
+    errdefer gpa.free(cv);
+    for (f.locals, cv) |*l, *c| {
+        c.* = l.content_origin_var;
+        if (c.* == .none and hasContent(mod, l)) {
+            c.* = @fromBackingInt(origin_count);
+            origin_count += 1;
+        }
+    }
+
     for (0..f.param_count) |pi| {
         const lp: LoanId = @intCast(loans.items.len);
         try loans.append(gpa, .{ .id = lp, .kind = .{ .pseudo = .{ .param = @intCast(pi) } } });
@@ -96,7 +181,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
         const l = f.param(pi);
         if (l.origin_var != .none) try seeds.append(gpa, .{ .origin = @backingInt(l.origin_var), .loan = lp });
         for (l.component_origins) |co| if (co != .none) try seeds.append(gpa, .{ .origin = @backingInt(co), .loan = lp });
-        if (l.content_origin_var != .none) try seeds.append(gpa, .{ .origin = @backingInt(l.content_origin_var), .loan = ldp });
+        if (cv[pi] != .none) try seeds.append(gpa, .{ .origin = @backingInt(cv[pi]), .loan = ldp });
     }
 
     const active = try gpa.alloc(nir.OriginVarId, f.locals.len);
@@ -106,28 +191,44 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
         for (blk.stmts) |stmt| switch (stmt.kind) {
             .assign => |a| {
                 const dest_o = resolveDestOrigin(f, a.dest, a.ssa_origin);
+                const dest_c = contentOfRoot(cv, a.dest);
                 if (a.dest.root == .local and a.dest.projs.len == 0 and a.ssa_origin != .none) {
                     const dl = f.getLocal(a.dest.root.local);
                     if (a.ssa_origin != dl.origin_var) try addEdge(gpa, &edges, a.ssa_origin, dl.origin_var);
                     active[a.dest.root.local.index()] = a.ssa_origin;
                 }
                 switch (a.rvalue) {
-                    .borrow => |br| {
-                        const lid: LoanId = @intCast(loans.items.len);
-                        try loans.append(gpa, .{ .id = lid, .kind = .{ .concrete = .{ .place = br.place, .borrow_kind = br.kind, .creation_point = stmt.point, .two_phase_local = if (br.two_phase and a.dest.root == .local) a.dest.root.local else null } } });
-                        if (dest_o != .none) try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = lid });
-                        for (br.place.projs, 0..) |pr, pi| if (pr == .deref and pi > 0) base.trace.log("check.borrow_through_nested_view", "plain borrow of a place that derefs a view at projection {d}: loan is rooted at the holder, not the referent", .{pi});
-                        if (br.place.root == .local and br.place.projs.len == 0) try linkContent(gpa, &edges, f, a.dest, f.getLocal(br.place.root.local).origin_var) else if (br.kind != .shared) base.trace.log("check.content_link_skipped", "exclusive borrow of a projected place: its contents are not linked to the holder's origin", .{});
+                    .borrow, .reborrow => {
+                        const place: nir.Place, const kind: nir.BorrowKind, const two_phase: bool = switch (a.rvalue) {
+                            .borrow => |br| .{ br.place, br.kind, br.two_phase },
+                            .reborrow => |rb| .{ rb.place, rb.kind, false },
+                            else => unreachable,
+                        };
+                        const vd = viewDerefs(mod, f, place);
+                        // No view deref: the loan is on the root's own storage. If the first deref could not be
+                        // classified, keep that loan in addition to the ones derived on the referents.
+                        if (a.rvalue == .borrow and (vd.n == 0 or !vd.first_certain)) {
+                            const lid: LoanId = @intCast(loans.items.len);
+                            try loans.append(gpa, .{ .id = lid, .kind = .{ .concrete = .{ .place = place, .borrow_kind = kind, .creation_point = stmt.point, .two_phase_local = if (two_phase and a.dest.root == .local) a.dest.root.local else null } } });
+                            if (dest_o != .none) try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = lid });
+                        }
+                        // Each view deref moves the borrowed memory to a referent: one level through the origin of
+                        // the view being dereferenced, every deeper level through the root's (folded) contents.
+                        if (dest_o != .none) for (vd.idx[0..vd.n], 0..) |d, level| {
+                            const li = place.root.local.index();
+                            const src: nir.OriginVarId = if (level > 0) cv[li] else if (d == 0 and active[li] != .none) active[li] else viewOriginVar(f, place, d);
+                            if (src != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = place.projs[d + 1 ..], .point = stmt.point, .kind = kind });
+                        };
+                        // What the new view can reach through its pointee.
+                        if (place.root == .local) {
+                            try linkBoth(gpa, &edges, dest_c, cv[place.root.local.index()]);
+                            if (vd.n == 0) try linkBoth(gpa, &edges, dest_c, viewOriginVar(f, place, place.projs.len));
+                        }
                     },
-                    .reborrow => |rb| {
-                        if (rb.place.projs.len == 1) try linkContent(gpa, &edges, f, a.dest, f.getLocal(rb.source_view).content_origin_var) else base.trace.log("check.reborrow_through_projection", "reborrow path has {d} projection(s): loan stays rooted at the holder", .{rb.place.projs.len});
-                        const src = active[rb.source_view.index()];
-                        if (src != .none and dest_o != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = rb.place.projs[1..], .point = stmt.point, .kind = rb.kind });
-                    },
-                    .use => |op| {
-                        const so_opt = originOfOperand(f, active, op);
-                        if (so_opt) |so| try addEdge(gpa, &edges, so, dest_o);
+                    .use => |op| if (valueMayBeView(mod, f, op)) {
+                        const so_opt = originOfOperand(f, cv, active, op);
                         if (a.dest.root == .local and a.dest.projs.len == 0) {
+                            if (so_opt) |so| try addEdge(gpa, &edges, so, dest_o);
                             const dcs = destComps(f, a.dest);
                             var prop = false;
                             if (op.place()) |sp| if (sp.root == .local and sp.projs.len == 0) {
@@ -137,18 +238,29 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                                     prop = true;
                                     for (0..n) |ci| try addEdge(gpa, &edges, sl.component_origins[ci], dcs[ci]);
                                 }
-                                try linkContent(gpa, &edges, f, a.dest, sl.content_origin_var);
                             };
                             if (!prop) if (so_opt) |so| for (dcs) |co| try addEdge(gpa, &edges, so, co);
-                        } else if (a.dest.root == .local and a.dest.projs.len > 0 and a.dest.projs[0] == .deref) {
-                            if (so_opt) |so| try addEdge(gpa, &edges, so, f.getLocal(a.dest.root.local).content_origin_var);
-                        } else if (so_opt != null) base.trace.log("check.projected_dest_no_origin", "view stored into a projected place: no origin constraint recorded", .{});
+                        } else if (a.dest.root == .local) if (so_opt) |so| {
+                            // A view stored into part of a local: weak update of whatever owns that part.
+                            const dl = f.getLocal(a.dest.root.local);
+                            const through_view = viewDerefs(mod, f, a.dest).n > 0;
+                            if (through_view and dest_c != .none) {
+                                try addEdge(gpa, &edges, so, dest_c);
+                            } else {
+                                try addEdge(gpa, &edges, so, dl.origin_var);
+                                try addEdge(gpa, &edges, so, viewOriginVar(f, a.dest, a.dest.projs.len));
+                            }
+                        };
+                        if (op.place()) |sp| try linkBoth(gpa, &edges, dest_c, contentOfRoot(cv, sp));
                     },
                     .aggregate => |ag| {
                         const comps = destComps(f, a.dest);
-                        for (ag.fields, 0..) |fld, fi| if (originOfOperand(f, active, fld)) |fo| {
-                            try addEdge(gpa, &edges, fo, dest_o);
-                            if (fi < comps.len) try addEdge(gpa, &edges, fo, comps[fi]);
+                        for (ag.fields, 0..) |fld, fi| if (valueMayBeView(mod, f, fld)) {
+                            if (originOfOperand(f, cv, active, fld)) |fo| {
+                                try addEdge(gpa, &edges, fo, dest_o);
+                                if (fi < comps.len) try addEdge(gpa, &edges, fo, comps[fi]);
+                            }
+                            if (fld.place()) |fp| try linkBoth(gpa, &edges, dest_c, contentOfRoot(cv, fp));
                         };
                     },
                     else => {},
@@ -156,26 +268,29 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             },
             .call => |c| {
                 const dest_o = resolveDestOrigin(f, c.dest, c.dest_origin);
+                const dest_c = contentOfRoot(cv, c.dest);
                 const comps = destComps(f, c.dest);
                 if (c.callee == .direct) {
                     const csum = &summaries[c.callee.direct.index()];
                     if (dest_o != .none) for (csum.ret.items) |re| {
                         if (re.disjoint and comps.len > 0 and re.component == null) {
                             for (comps, 0..) |co, ci| if (co != .none) {
-                                try emitRetOriginFlow(gpa, alloc, f, active, c.args, re.slot, co, stmt.point, @intCast(ci), &edges, &projects);
+                                try emitRetOriginFlow(gpa, alloc, f, cv, active, c.args, re.slot, co, stmt.point, @intCast(ci), &edges, &projects);
                                 try addEdge(gpa, &edges, co, dest_o);
                             };
                         } else if (re.component == null and comps.len > 0) {
-                            try emitRetOriginFlow(gpa, alloc, f, active, c.args, re.slot, dest_o, stmt.point, null, &edges, &projects);
+                            try emitRetOriginFlow(gpa, alloc, f, cv, active, c.args, re.slot, dest_o, stmt.point, null, &edges, &projects);
                             for (comps) |co| try addEdge(gpa, &edges, dest_o, co);
                         } else {
                             const to = if (re.component) |ci| (if (ci < comps.len and comps[ci] != .none) comps[ci] else dest_o) else dest_o;
-                            try emitRetOriginFlow(gpa, alloc, f, active, c.args, re.slot, to, stmt.point, if (re.disjoint) (re.component orelse 0) else null, &edges, &projects);
+                            try emitRetOriginFlow(gpa, alloc, f, cv, active, c.args, re.slot, to, stmt.point, if (re.disjoint) (re.component orelse 0) else null, &edges, &projects);
                             if (to != dest_o) try addEdge(gpa, &edges, to, dest_o);
                         }
                     };
-                    try applyFlow(gpa, &edges, f, active, c.args, csum);
-                } else try opaqueCallFlow(gpa, &edges, f, active, c.callee, c.args, dest_o, comps);
+                    // Whatever the result is derived from, it can reach what that argument reaches.
+                    for (csum.ret.items) |re| if (slotParam(re.slot) < c.args.len) if (c.args[slotParam(re.slot)].place()) |ap| try linkBoth(gpa, &edges, dest_c, contentOfRoot(cv, ap));
+                    try applyFlow(gpa, &edges, f, cv, active, c.args, csum);
+                } else try opaqueCallFlow(gpa, &edges, f, cv, active, c.callee, c.args, dest_o, dest_c, comps);
             },
             else => {},
         };
@@ -186,13 +301,12 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             if (tc.callee == .direct) {
                 const csum = &summaries[tc.callee.direct.index()];
                 if (ret_o != .none) for (csum.ret.items) |re|
-                    try emitRetOriginFlow(gpa, alloc, f, active, tc.args, re.slot, ret_o, blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
-                try applyFlow(gpa, &edges, f, active, tc.args, csum);
-            } else try opaqueCallFlow(gpa, &edges, f, active, tc.callee, tc.args, ret_o, &.{});
+                    try emitRetOriginFlow(gpa, alloc, f, cv, active, tc.args, re.slot, ret_o, blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
+                try applyFlow(gpa, &edges, f, cv, active, tc.args, csum);
+            } else try opaqueCallFlow(gpa, &edges, f, cv, active, tc.callee, tc.args, ret_o, .none, &.{});
         }
     }
 
-    const origin_count = f.origin_var_count + @as(u32, @intFromBool(f.ret_is_view));
     var constraint_csr = try Csr(u32).buildFromEdges(gpa, origin_count, edges.items);
     errdefer constraint_csr.deinit(gpa);
     var scc = try base.tarjanScc(gpa, constraint_csr);
@@ -224,6 +338,9 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             parents: while (it.next()) |lid| {
                 if (lid < first) continue;
                 const parent = loans.items[lid];
+                // An exclusive view is never derived through a shared loan; a coarse origin (one per struct,
+                // folded contents) may still list one, so it is not a possible parent.
+                if (pr.kind) |k| if (k != .shared and parent.kind == .concrete and parent.kind.concrete.borrow_kind == .shared) continue;
                 const gop = try by_point.getOrPut(alloc, .{ .point = pr.point, .comp = pr.disjoint_comp orelse 0, .is_disjoint = pr.disjoint_comp != null });
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 if (gop.value_ptr.items.len != 0) {
@@ -261,7 +378,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     errdefer origin_mat.deinit(gpa);
 
     for (loans.items) |*loan| {
-        loan.slot = try slotOfLoan(alloc, f, loan.*);
+        loan.slot = try slotOfLoan(alloc, f, cv, loan.*);
         if (loan.kind == .concrete and loan.kind.concrete.place.root == .local)
             try local_loan_edges.append(gpa, .{ .from = @backingInt(loan.kind.concrete.place.root.local), .to = loan.id });
     }
@@ -288,12 +405,11 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             for (destComps(f, rp), 0..) |co, ci| if (co != .none) try addRetFromRow(gpa, &origin_mat, loans.items, co.index(), @intCast(ci), &inferred_ret);
             continue;
         };
-        if (returnOrigin(f, blk.terminator)) |ro| try addRetFromRow(gpa, &origin_mat, loans.items, ro.index(), null, &inferred_ret);
+        if (returnOrigin(f, cv, blk.terminator)) |ro| try addRetFromRow(gpa, &origin_mat, loans.items, ro.index(), null, &inferred_ret);
     }
     for (0..f.param_count) |pi| {
-        const pl = f.param(pi);
-        if (pl.content_origin_var == .none) continue;
-        var it = origin_mat.row(pl.content_origin_var.index()).iterator();
+        if (cv[pi] == .none) continue;
+        var it = origin_mat.row(cv[pi].index()).iterator();
         while (it.next()) |lid| if (lid != param_deref_pseudo[pi]) if (loans.items[lid].slot) |from_slot| {
             const pair = FlowPair{ .from = from_slot, .to = .{ .content = @intCast(pi) } };
             for (inferred_flow.items) |p| if (p.eql(pair)) break else {} else {
@@ -303,7 +419,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             }
         };
     }
-    return .{ .arena = arena, .loans = try loans.toOwnedSlice(gpa), .origin_mat = origin_mat, .constraint_csr = constraint_csr, .local_loan_csr = local_loan_csr, .param_pseudo = param_pseudo, .param_deref_pseudo = param_deref_pseudo, .inferred_ret = inferred_ret, .inferred_flow = inferred_flow };
+    return .{ .arena = arena, .loans = try loans.toOwnedSlice(gpa), .origin_mat = origin_mat, .constraint_csr = constraint_csr, .local_loan_csr = local_loan_csr, .param_pseudo = param_pseudo, .param_deref_pseudo = param_deref_pseudo, .content_vars = cv, .inferred_ret = inferred_ret, .inferred_flow = inferred_flow };
 }
 
 fn addRetFromRow(gpa: std.mem.Allocator, mat: *const DenseBitMatrix, loans: []const Loan, row: usize, comp: ?u16, out: *std.ArrayList(RetOrigin)) !void {
@@ -314,57 +430,54 @@ fn addRetFromRow(gpa: std.mem.Allocator, mat: *const DenseBitMatrix, loans: []co
     };
 }
 
-fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const nir.NirFn, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot, dest_o: nir.OriginVarId, point: nir.StmtPoint, dcomp: ?u16, edges: *std.ArrayList(Csr(u32).Edge), projects: anytype) !void {
+fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot, dest_o: nir.OriginVarId, point: nir.StmtPoint, dcomp: ?u16, edges: *std.ArrayList(Csr(u32).Edge), projects: anytype) !void {
     if (slot == .param_deref) {
         const d = slot.param_deref;
         if (d.param >= args.len) return;
-        const src = originOfOperand(f, active, args[d.param]) orelse return;
+        const src = originOfOperand(f, cv, active, args[d.param]) orelse return;
         const path = try alloc.alloc(nir.Projection, d.fields.len);
         for (path, d.fields) |*proj, fld| proj.* = .{ .field = fld };
         try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = path, .point = point, .widened = d.widened, .disjoint_comp = dcomp });
-    } else if (originOfArgSlot(f, active, args, slot)) |ao| {
+    } else if (originOfArgSlot(f, cv, active, args, slot)) |ao| {
         if (dcomp != null) try projects.append(gpa, .{ .src = @backingInt(ao), .dest = @backingInt(dest_o), .path = &.{}, .point = point, .disjoint_comp = dcomp }) else try addEdge(gpa, edges, ao, dest_o);
     }
 }
 
-fn applyFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, active: []const nir.OriginVarId, args: []const nir.Operand, csum: *const FnSummary) !void {
-    for (csum.flow.items) |pair| if (originOfArgSlot(f, active, args, pair.from)) |fo| if (contentOriginOfArgSlot(f, args, pair.to)) |to| try addEdge(gpa, edges, fo, to);
+fn applyFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, args: []const nir.Operand, csum: *const FnSummary) !void {
+    for (csum.flow.items) |pair| if (originOfArgSlot(f, cv, active, args, pair.from)) |fo| if (contentOriginOfArgSlot(cv, args, pair.to)) |to| try addEdge(gpa, edges, fo, to);
 }
 
-/// A call with no summary (function value or intrinsic): every view argument and the callee value itself
-/// (its captures) may reach the result, and every view argument may be stored into the contents of any other.
-fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, active: []const nir.OriginVarId, callee: nir.CallCallee, args: []const nir.Operand, dest_o: nir.OriginVarId, comps: []const nir.OriginVarId) !void {
-    const callee_o: nir.OriginVarId = switch (callee) {
-        .indirect_local => |l| if (active[l.index()] != .none) active[l.index()] else f.getLocal(l).origin_var,
-        .indirect_param => |pi| f.param(pi).origin_var,
-        .direct, .intrinsic => .none,
+/// A call with no summary (function value or intrinsic). Everything visible at the call — each view argument,
+/// what it reaches, and the callee value with its captures — may reach the result, may be stored into the
+/// contents of any *other* argument, and (arguments only) into the callee's captures.
+fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, callee: nir.CallCallee, args: []const nir.Operand, dest_o: nir.OriginVarId, dest_c: nir.OriginVarId, comps: []const nir.OriginVarId) !void {
+    const callee_l: ?nir.NirLocalId = switch (callee) {
+        .indirect_local => |l| l,
+        .indirect_param => |pi| f.param(pi).id,
+        .direct, .intrinsic => null,
     };
-    if (dest_o != .none) {
-        try addEdge(gpa, edges, callee_o, dest_o);
-        for (comps) |co| try addEdge(gpa, edges, callee_o, co);
-        for (args) |arg| if (originOfOperand(f, active, arg)) |ao| {
-            try addEdge(gpa, edges, ao, dest_o);
-            for (comps) |co| try addEdge(gpa, edges, ao, co);
-        };
+    const callee_o: nir.OriginVarId = if (callee_l) |l| (if (active[l.index()] != .none) active[l.index()] else f.getLocal(l).origin_var) else .none;
+    const callee_c: nir.OriginVarId = if (callee_l) |l| cv[l.index()] else .none;
+    for ([_]nir.OriginVarId{ callee_o, callee_c }) |src| {
+        for ([_]nir.OriginVarId{ dest_o, dest_c }) |to| try addEdge(gpa, edges, src, to);
+        for (comps) |co| try addEdge(gpa, edges, src, co);
     }
-    for (args, 0..) |da, di| if (da.place()) |dp| if (dp.root == .local) {
-        const dc = f.getLocal(dp.root.local).content_origin_var;
-        if (dc != .none) for (args, 0..) |sa, si| if (si != di) if (originOfOperand(f, active, sa)) |ao| try addEdge(gpa, edges, ao, dc);
-    };
-    if (callee == .indirect_local or callee == .indirect_param) base.trace.log("check.indirect_call_captures_untracked", "indirect call: argument flow into the callee's captures is not modeled", .{});
+    for (args, 0..) |sa, si| {
+        const so = originOfOperand(f, cv, active, sa) orelse .none;
+        const sc: nir.OriginVarId = if (sa.place()) |sp| contentOfRoot(cv, sp) else .none;
+        for ([_]nir.OriginVarId{ so, sc }) |src| {
+            for ([_]nir.OriginVarId{ dest_o, dest_c, callee_c }) |to| try addEdge(gpa, edges, src, to);
+            for (comps) |co| try addEdge(gpa, edges, src, co);
+            for (args, 0..) |da, di| if (si != di) if (da.place()) |dp| try addEdge(gpa, edges, src, contentOfRoot(cv, dp));
+        }
+        if (sa.place()) |sp| for ([_]nir.OriginVarId{ callee_o, callee_c }) |src| try addEdge(gpa, edges, src, contentOfRoot(cv, sp));
+    }
 }
 
-fn linkContent(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, dest: nir.Place, src: nir.OriginVarId) !void {
-    if (src == .none or dest.root != .local or dest.projs.len != 0) return;
-    const content = f.getLocal(dest.root.local).content_origin_var;
-    try addEdge(gpa, edges, src, content);
-    try addEdge(gpa, edges, content, src);
-}
-
-pub fn returnOrigin(f: *const nir.NirFn, term: nir.Terminator) ?nir.OriginVarId {
+pub fn returnOrigin(f: *const nir.NirFn, cv: []const nir.OriginVarId, term: nir.Terminator) ?nir.OriginVarId {
     if (!f.ret_is_view) return null;
     return switch (term.kind) {
-        .return_val => |rv| originOfOperand(f, null, rv orelse return null),
+        .return_val => |rv| originOfOperand(f, cv, null, rv orelse return null),
         .tail_call => @fromBackingInt(f.origin_var_count),
         else => null,
     };
@@ -374,33 +487,33 @@ fn resolveDestOrigin(f: *const nir.NirFn, dest: nir.Place, ssa: nir.OriginVarId)
     return if (ssa != .none) ssa else if (dest.root == .local and dest.projs.len == 0) f.getLocal(dest.root.local).origin_var else .none;
 }
 
-pub fn originOfOperand(f: *const nir.NirFn, active: ?[]const nir.OriginVarId, op: nir.Operand) ?nir.OriginVarId {
+/// Origin of the view value an operand reads: through any view deref it is the root's contents, otherwise the
+/// root's own origin (per component for tuples).
+pub fn originOfOperand(f: *const nir.NirFn, cv: []const nir.OriginVarId, active: ?[]const nir.OriginVarId, op: nir.Operand) ?nir.OriginVarId {
     const place = op.place() orelse return null;
     if (place.root != .local) return null;
     const l = f.getLocal(place.root.local);
-    if (place.projs.len == 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
+    const c = cv[place.root.local.index()];
+    if (c != .none) for (place.projs) |pr| if (pr == .deref) return c;
+    if (place.projs.len >= 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
         return l.component_origins[place.projs[0].field];
-    if (place.projs.len > 0 and place.projs[0] == .deref and l.content_origin_var != .none) return l.content_origin_var;
     if (active) |ao| if (ao[place.root.local.index()] != .none) return ao[place.root.local.index()];
     return if (l.origin_var != .none) l.origin_var else null;
 }
 
-fn originOfArgSlot(f: *const nir.NirFn, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
+fn originOfArgSlot(f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
     return switch (slot) {
-        .param => |pi| if (pi < args.len) originOfOperand(f, active, args[pi]) else null,
-        .content => contentOriginOfArgSlot(f, args, slot),
-        .param_deref => |d| if (d.param < args.len) originOfOperand(f, active, args[d.param]) else null,
+        .param => |pi| if (pi < args.len) originOfOperand(f, cv, active, args[pi]) else null,
+        .content => contentOriginOfArgSlot(cv, args, slot),
+        .param_deref => |d| if (d.param < args.len) originOfOperand(f, cv, active, args[d.param]) else null,
     };
 }
 
-fn contentOriginOfArgSlot(f: *const nir.NirFn, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
-    const pi: u16 = switch (slot) {
-        .param, .content => |i| i,
-        .param_deref => |d| d.param,
-    };
+fn contentOriginOfArgSlot(cv: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
+    const pi = slotParam(slot);
     if (pi >= args.len) return null;
-    const p = args[pi].place() orelse return null;
-    return if (p.root == .local and f.getLocal(p.root.local).content_origin_var != .none) f.getLocal(p.root.local).content_origin_var else null;
+    const c = contentOfRoot(cv, args[pi].place() orelse return null);
+    return if (c != .none) c else null;
 }
 
 pub fn projectPlace(alloc: std.mem.Allocator, loan: Loan, path: []const nir.Projection) !nir.Place {
@@ -416,18 +529,16 @@ pub fn projectPlace(alloc: std.mem.Allocator, loan: Loan, path: []const nir.Proj
     return place;
 }
 
-pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, loan: Loan) !?OriginSlot {
+pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir.OriginVarId, loan: Loan) !?OriginSlot {
     return switch (loan.kind) {
         .pseudo => |s| s,
         .concrete => |c| if (c.place.root != .local) null else blk: {
             const l = f.getLocal(c.place.root.local);
             if (!l.is_param or !l.is_view or c.place.projs.len == 0) break :blk null;
-            if (c.place.projs[0] != .deref) {
-                base.trace.log("check.view_param_own_field_slot", "loan on a by-value view parameter's own storage is given a returnable `param` slot", .{});
-                break :blk .{ .param = l.param_index };
-            }
+            // The parameter's own storage dies with the frame; only what its views point to outlives the call.
+            if (c.place.projs[0] != .deref) break :blk null;
             const suf = c.place.projs[1..];
-            if (suf.len > 0 and suf[0] == .deref and l.content_origin_var != .none and c.borrow_kind == .shared) break :blk .{ .content = l.param_index };
+            if (suf.len > 0 and suf[0] == .deref and cv[c.place.root.local.index()] != .none and c.borrow_kind == .shared) break :blk .{ .content = l.param_index };
             var n: usize = 0;
             while (n < suf.len and suf[n] == .field) n += 1;
             const fields = try alloc.alloc(u16, n);
