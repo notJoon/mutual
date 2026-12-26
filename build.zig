@@ -57,6 +57,123 @@ pub fn build(b: *std.Build) void {
         parity.dependOn(&native.step);
     }
 
+    // Known failures from the soundness audit. Every case here fails today, so this step is
+    // deliberately not part of `test`. When a fix lands, move the case into a passing suite.
+    const known = b.step("test-known-failures", "Run audit reproducers that the compiler currently gets wrong");
+    const known_dir = "tests/known_failures/";
+    // Unsound or ill-typed programs that `check` accepts (or crashes on), grouped by the
+    // diagnostic a correct checker should report.
+    inline for (.{
+        .{
+            "borrow_conflict",
+            \\check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
+            \\check/a04b_nested_view_write check/a07_closure_ret_capture check/b14_move_out_shared
+            \\check/b14b_move_out_shared_deref check/b19_holder_field_reborrow check/c01_trait_flow
+            \\check/c16_field_content check/c17_store_field check/d04_tail_flow check/d05_become_indirect
+            \\check/d20_box_deref_field check/e01_closure_shared_noncopy check/e02c check/g02_pub_self_flow
+            \\check/g06_closure_flow check/h01_holder_reborrow_live check/h02_double_deref check/h03_ref_ref
+            \\check/i03_two_phase_move design/p01_viewofview design/p10_temp_borrow
+            \\design/q11_mut_view_of_view design/r01_closure_flow
+        },
+        .{
+            "use_of_moved_value",
+            \\check/a05_move_through_local_mut check/c02_once_twice check/e02_move_and_borrow_args check/e02b
+            \\design/p04_move_through_local_mut
+        },
+        .{
+            "mut_ref_uninit_on_return",
+            \\check/a06_move_via_moved_param design/p13_view_param_move
+        },
+        .{
+            "out_param_uninit",
+            \\check/a10_out_index
+        },
+        .{
+            "dangling_return_view",
+            \\check/b01_copy_view_param check/c06b_vec_ref check/c24_indirect_param_capture
+            \\design/r13_closure_dangle
+        },
+        .{
+            "linear_not_consumed",
+            \\check/b12_linear_struct_pat check/b13_linear_variant_wild check/f21_out_over_linear
+            \\check/i01_tuple_wild_linear design/p05_out_over_linear design/p06_linear_temp_field
+        },
+        .{
+            "type_mismatch",
+            \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
+            \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant
+            \\sema/a17_cmp sema/a18_len_push sema/a19_index sema/a20_deref sema/a23_inst_sig
+            \\sema/a24_rec_type sema/a25_for sema/a26_variant_arity sema/a28_unresolved_var
+            \\sema/b02b_generic_struct_confuse sema/b02c_generic_struct_pat sema/b03_some_fresh
+            \\sema/b06_prim_method sema/b07_trait_generic_call sema/b09_closure_return sema/b19b_ambig
+            \\sema/b19c_len_hijack sema/b26_arity sema/b28_unify_borrow sema/b36_builtin_arity
+            \\sema/c02_ctor_rt sema/c03_deref sema/c05b_alias sema/c10_loop_break_val
+            \\sema/c13_callable_bound2 sema/c16_assign_types sema/c17_tuple_pat sema/c19_ref_cmp
+            \\sema/d02_default_body sema/d10_late_var sema/d30_vec
+        },
+        .{
+            "unresolved_name",
+            \\sema/a06_unknown_method sema/b41_self sema/c05_self sema/c07_method_on_tp
+        },
+        .{
+            "non_exhaustive_match",
+            \\sema/a12_nested_exh sema/a13_refutable_let sema/b44_tuple_exh sema/b47_unit_exh
+            \\sema/e05_option_exh
+        },
+        .{
+            "trait_not_implemented",
+            \\sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/a29_dyn
+            \\sema/d05b_copy_bound_call
+        },
+        .{
+            "overlapping_impl",
+            \\sema/a22_dup_inst_prim
+        },
+        .{
+            "escape_violation",
+            \\sema/b08c_escape_type sema/c04_escape_arrow
+        },
+        .{
+            "syntax_error",
+            \\sema/b35_break
+        },
+    }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
+    // Valid programs that `check` rejects.
+    addKnownCases(b, known, exe, known_dir ++ "must_accept/",
+        \\check/b02_guard check/b25c check/d20b_box_deref_twice check/d25_static_ref
+        \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
+        \\sema/a30_pat_unsupported sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh
+        \\sema/b23_assoc sema/c09_ret_paths sema/c14_fnvalue_generic sema/d03_copy_bound
+        \\sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/d36_ok_generic sema/e02_fn_kinds
+    , null);
+    // Programs that pass `check` but compute the wrong value.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "b06_nested_tuple", "2\n" },
+        .{ "c11_struct_pat_field", "3\n" },
+    }) |case| {
+        const run_case = b.addRunArtifact(exe);
+        run_case.setName(b.fmt("must_output {s}", .{case[0]}));
+        run_case.addArg("run");
+        run_case.addFileArg(b.path(b.fmt(known_dir ++ "must_output/{s}.mt", .{case[0]})));
+        run_case.expectStdOutEqual(case[1]);
+        known.dependOn(&run_case.step);
+    }
+
     for (imports) |imp| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = imp.module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
+}
+
+/// One `mutualc check` run per whitespace-separated name. `reject_code` null means the program must pass;
+/// otherwise it must exit 1 and report that diagnostic code.
+fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Compile, comptime dir: []const u8, names: []const u8, reject_code: ?[]const u8) void {
+    var it = std.mem.tokenizeAny(u8, names, " \n");
+    while (it.next()) |name| {
+        const chk = b.addRunArtifact(exe);
+        chk.setName(b.fmt(dir ++ "{s}.mt", .{name}));
+        chk.addArg("check");
+        chk.addFileArg(b.path(b.fmt(dir ++ "{s}.mt", .{name})));
+        chk.expectExitCode(if (reject_code == null) 0 else 1);
+        if (reject_code) |code| chk.addCheck(.{ .expect_stdout_match = b.fmt("error[{s}]", .{code}) });
+        step.dependOn(&chk.step);
+    }
 }
