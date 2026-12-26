@@ -245,8 +245,33 @@ fn isPointeeLeaf(f: *const nir.NirFn, p: nir.Place) bool {
     return pm == .mut_view or pm == .shared_view;
 }
 
+/// A move may leave a hole behind a view only directly behind a `&mut` parameter, whose
+/// refill is checked on every return. Any other view (`&T`, a local `&mut`, a view held in a
+/// field, a view reached through another view) and any indexed element must stay whole.
+/// Derefs of an owned `Box` are not views.
+fn moveThroughViewOk(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place) bool {
+    const arena = mod.type_arena orelse return true;
+    var through_view = false;
+    for (place.projs, 0..) |pr, i| switch (pr) {
+        .index => if (through_view) return false,
+        .field => {},
+        .deref => {
+            const rp = mod.resolvePlace(arena, f, .{ .root = place.root, .projs = place.projs[0..i] }) orelse return false;
+            const m = arena.getMono(rp.ty);
+            if (m == .named and arena.getTypeDef(m.named.def).builtin == .box_ty) continue;
+            if (i != 0 or place.root != .local or m != .ref_ty or m.ref_ty.kind != .exclusive) return false;
+            const l = f.getLocal(place.root.local);
+            if (!l.is_param or l.pass_mode != .mut_view) return false;
+            through_view = true;
+        },
+    };
+    return true;
+}
+
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
+    if (op == .move) if (diags) |db| if (!moveThroughViewOk(mod, f, place))
+        try db.addError(gpa, .borrow_conflict, span, "cannot move out through a view; only a `&mut` parameter can be moved out of directly, and it must be refilled before returning", .{});
     // A bare `&out` parameter may be forwarded before its target is initialised.
     if (place.root == .local and place.projs.len == 0 and f.getLocal(place.root.local).is_param and f.getLocal(place.root.local).pass_mode == .out_view) return;
     var ok = cm.isSet(rootIdx(place, lc));
@@ -310,7 +335,6 @@ fn updatePlace(paths: []const nir.Place, off: usize, f: *const nir.NirFn, p: nir
 fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (op != .move) return;
     if (op.move.projs.len == 0 and op.move.root == .local and f.getLocal(op.move.root.local).usage == .copy) return;
-    for (op.move.projs) |pr| if (pr == .deref) base.trace.log("check.move_through_deref", "move out through a view: only the view's own path is un-initialised, not the referent", .{});
     updatePlace(paths, off, f, op.move, cm, cy, false);
 }
 
@@ -429,7 +453,14 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 }
                 if (diags) |db| if (a.dest.root == .local) {
                     const dl = f.getLocal(a.dest.root.local);
-                    if (isPointeeLeaf(f, a.dest) and !cm.isSet(dl.id.index()) and dl.name != .empty)
+                    // Storing behind a view or a Box needs the pointer itself; a hole in the pointee is what the store fills.
+                    // ponytail: a Box has no bit of its own, so it counts as present while any part of it is
+                    // definitely initialised; a Box emptied field by field is treated as gone (strict).
+                    const first_deref = for (a.dest.projs, 0..) |pr, i| {
+                        if (pr == .deref) break i;
+                    } else null;
+                    const ptr_ok = if (first_deref) |i| (if (i == 0) (dl.is_param and dl.pass_mode == .out_view) or (if (dl.pass_mode == .mut_view or dl.pass_mode == .shared_view) cm.isSet(dl.id.index()) else placeMayInit(paths, off, lc, nir.Place.local(dl.id), cm.*)) else placeMayInit(paths, off, lc, .{ .root = a.dest.root, .projs = a.dest.projs[0..i] }, cm.*)) else true;
+                    if (!ptr_ok and dl.name != .empty)
                         try db.addError(gpa, .use_of_moved_value, stmt.span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(dl.name)});
                 };
                 try checkLinearOverwrite(gpa, paths, off, mod, f, a.dest, cy.*, stmt.span, intr, diags);
@@ -437,10 +468,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .box_unbox => |bu| {
                 try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
-                cm.unset(bu.src.index());
-                cy.unset(bu.src.index());
-                cm.set(bu.dest.index());
-                cy.set(bu.dest.index());
+                updatePlace(paths, off, f, nir.Place.local(bu.src), cm, cy, false);
+                updatePlace(paths, off, f, nir.Place.local(bu.dest), cm, cy, true);
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);

@@ -230,12 +230,14 @@ const FnLowerer = struct {
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
                 const bty = self.typed.expr_types[f.base.index()];
-                if (self.typed.type_arena.getMono(bty) == .ref_ty) try list.append(self.gpa, .deref);
-                if (self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty) base.trace.log("nir.box_field_no_deref", "field access on a Box lowers without a deref, so `b.f` and `(*b).f` are distinct places", .{});
+                // `b.f` on a view or a Box names the same place as `(*b).f`.
+                const is_box = self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty;
+                if (self.typed.type_arena.getMono(bty) == .ref_ty or is_box) try list.append(self.gpa, .deref);
                 const fidx = self.findFieldIndex(bty, f.name);
                 try list.append(self.gpa, .{ .field = fidx });
                 var cont = self.typed.type_arena.getMono(bty);
                 if (cont == .ref_ty) cont = self.typed.type_arena.getMono(cont.ref_ty.inner);
+                if (is_box and cont.named.args.len >= 1) cont = self.typed.type_arena.getMono(cont.named.args[0]);
                 if (cont == .named) for (0..self.typed.type_arena.getTypeDef(cont.named.def).fields.len) |i| {
                     list.items[list.items.len - 1] = .{ .field = @intCast(i) };
                     const cand = ir.Place{ .root = base_p.root, .projs = list.items };
@@ -380,7 +382,15 @@ const FnLowerer = struct {
             .char_lit => |c| return .{ .constant = .{ .char_val = c } },
             .string_lit => |s| return .{ .constant = .{ .str_val = s } },
             .unit_lit => return .{ .constant = .unit },
-            .path, .field, .index => return if (try self.lowerPlace(eid)) |p| self.operandForPlace(p, ty) else .{ .constant = .unit },
+            .path, .field, .index => {
+                if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
+                // A payload-free variant is a value of its enum, not unit.
+                if (expr.kind == .path) switch (self.resolved.expr_res[eid.index()]) {
+                    .def => |did| if (self.resolved.getDef(did).kind == .variant_def) return self.emitAggregate(ty, .none, @intCast(self.resolved.getDef(did).sub_index), &.{}, false, false, expr.span),
+                    else => {},
+                };
+                return .{ .constant = .unit };
+            },
             .unsafe_block => |blk| return self.lowerExpr(blk),
             .ascribe => |asc| return self.lowerExpr(asc.expr),
             .unary => |u| switch (u.op) {
@@ -826,6 +836,12 @@ const FnLowerer = struct {
         }
     }
 
+    /// A scrutinee read through a view is matched in place: the pattern consumes nothing, and a
+    /// binder that would move a component out is judged as a move through that view.
+    fn behindView(self: *const FnLowerer, p: ir.Place) bool {
+        return p.root == .local and p.projs.len > 0 and p.projs[0] == .deref and self.locals.items[p.root.local.index()].is_view;
+    }
+
     const PatBase = struct { place: ?ir.Place = null, staged: ?ir.NirLocalId = null };
 
     /// Where a destructuring pattern reads its components from. Through a view the scrutinee stays
@@ -836,7 +852,7 @@ const FnLowerer = struct {
         const p = op.place() orelse return .{};
         const t = ty orelse return .{ .place = p };
         if (self.typed.type_arena.getMono(t) == .ref_ty) return .{ .place = try self.appendProj(p, .deref) };
-        if (peek or op == .copy) return .{ .place = p };
+        if (peek or op == .copy or self.behindView(p)) return .{ .place = p };
         const tmp = try self.stageVal(op, t, false, span);
         return .{ .place = ir.Place.local(tmp), .staged = tmp };
     }
@@ -862,7 +878,7 @@ const FnLowerer = struct {
             .literal, .borrow, .alternatives => return error.UnsupportedPattern,
             .wildcard, .int_lit, .bool_lit => {},
             // Matching a payload-free constructor consumes the scrutinee: nothing in it can still be owed.
-            .path => if (!peek and res == .def and init_op != null and init_op.? == .move) if (ty) |t| {
+            .path => if (!peek and res == .def and init_op != null and init_op.? == .move and !self.behindView(init_op.?.move)) if (ty) |t| {
                 if (self.typed.type_arena.getMono(t) != .ref_ty) _ = try self.stageVal(init_op.?, t, false, span);
             },
             .ident => |id| if (res == .local) try self.bindLocal(res.local, id.name, id.is_mut, init_op, peek, pat.span, span),
