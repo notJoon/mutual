@@ -278,6 +278,12 @@ pub const Interpreter = struct {
                 if (parent != null and br.kind != .shared and self.borrows.items[parent.?].kind == .shared) return error.DynamicAliasViolation;
                 if (!reserved) try self.checkDynamic(addr, parent, br.kind != .shared);
                 if ((try self.resolveAddr(addr)).hasHole() and br.kind != .out) return error.DynamicUninitializedRead;
+                // `&out π` destroys what π held; the callee has to fill it before anyone reads it.
+                if (br.kind == .out) {
+                    const slot = try self.resolveAddr(addr);
+                    self.release(slot.*);
+                    slot.* = .uninit;
+                }
                 const bid: u32 = @intCast(self.borrows.items.len);
                 self.pruneLive();
                 try self.live.append(self.gpa, bid);
