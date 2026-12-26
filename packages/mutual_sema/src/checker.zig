@@ -1834,11 +1834,13 @@ const Checker = struct {
     fn patHead(self: *const Checker, p: ?ast_mod.PatternId) PatHead {
         const pid = p orelse return .wild;
         return switch (self.ast.patterns.items[pid.index()].kind) {
-            .wildcard, .ident, .literal, .borrow, .alternatives => .wild,
+            .wildcard, .borrow => .wild,
             .bool_lit => |v| .{ .bool_lit = v },
-            .int_lit => .int_lit,
+            // Literal and alternative patterns are refutable and not analysed further: they cover nothing.
+            .int_lit, .literal, .alternatives => .int_lit,
             .tuple => .tuple,
-            .path, .variant_tuple, .struct_pat => if (self.ctorOfPattern(pid)) |pc| .{ .ctor = pc.variant } else .wild,
+            // A bare name is a binding unless it resolved to a variant or struct.
+            .ident, .path, .variant_tuple, .struct_pat => if (self.ctorOfPattern(pid)) |pc| .{ .ctor = pc.variant } else .wild,
         };
     }
 
