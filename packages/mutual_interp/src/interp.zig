@@ -18,7 +18,10 @@ pub const MemAddr = struct {
 pub const BorrowTag = struct { target: MemAddr, kind: nir.BorrowKind, expired_target: bool = false, parent: ?u32 = null, reserved: bool = false, active: bool, owner_frame: u32, owner_local: u32 };
 
 pub const Value = union(enum) {
-    uninit, unit, int: u64, bool_val: bool,
+    uninit,
+    unit,
+    int: u64,
+    bool_val: bool,
     ref_val: struct { target: MemAddr, kind: nir.BorrowKind, borrow_id: u32 },
     box_ptr: u32,
     aggregate: struct { variant: u16, fields: []Value },
@@ -76,10 +79,15 @@ pub const Interpreter = struct {
         try self.frames.ensureUnusedCapacity(self.gpa, 1);
         const slots = try self.gpa.alloc(Value, f.locals.len);
         @memset(slots, .uninit);
-        for (args, 0..) |a, i| if (i < slots.len) { slots[i] = a; };
+        for (args, 0..) |a, i| if (i < slots.len) {
+            slots[i] = a;
+        };
         const fi = self.frames.items.len;
         self.frames.appendAssumeCapacity(.{ .id = fid, .fn_id = fn_id, .slots = slots });
-        defer { self.frames.items[fi].alive = false; self.expireBorrows(fid, null); }
+        defer {
+            self.frames.items[fi].alive = false;
+            self.expireBorrows(fid, null);
+        }
 
         var cur_bb: usize = 0;
         while (true) {
@@ -87,14 +95,29 @@ pub const Interpreter = struct {
             self.fuel -= 1;
             const blk = f.blocks[cur_bb];
             self.expireDeadViews(fn_id, fid, slots, blk.terminator.point);
-            for (blk.stmts) |stmt| { try self.execStmt(fi, f, stmt); self.expireDeadViews(fn_id, fid, slots, stmt.point); }
+            for (blk.stmts) |stmt| {
+                try self.execStmt(fi, f, stmt);
+                self.expireDeadViews(fn_id, fid, slots, stmt.point);
+            }
             switch (blk.terminator.kind) {
                 .goto => |bb| cur_bb = bb.index(),
-                .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) { .bool_val => |b| b, .int => |n| n != 0, else => false }) br.then_bb.index() else br.else_bb.index(),
+                .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) {
+                    .bool_val => |b| b,
+                    .int => |n| n != 0,
+                    else => false,
+                }) br.then_bb.index() else br.else_bb.index(),
                 .switch_int => |sw| {
-                    const d_int: u64 = switch (try self.evalOp(fi, f, sw.discr)) { .int => |n| n, .aggregate => |ag| ag.variant, .bool_val => |v| @intFromBool(v), else => 0 };
+                    const d_int: u64 = switch (try self.evalOp(fi, f, sw.discr)) {
+                        .int => |n| n,
+                        .aggregate => |ag| ag.variant,
+                        .bool_val => |v| @intFromBool(v),
+                        else => 0,
+                    };
                     cur_bb = sw.otherwise.index();
-                    for (sw.values, 0..) |v, i| if (v == d_int and i < sw.targets.len) { cur_bb = sw.targets[i].index(); break; };
+                    for (sw.values, 0..) |v, i| if (v == d_int and i < sw.targets.len) {
+                        cur_bb = sw.targets[i].index();
+                        break;
+                    };
                 },
                 .return_val => |rv| {
                     const val: Value = if (rv) |op| try self.evalOp(fi, f, op) else .unit;
@@ -140,7 +163,11 @@ pub const Interpreter = struct {
                 };
                 if (res == .ref_val and c.dest.root == .local) {
                     const tag = &self.borrows.items[res.ref_val.borrow_id];
-                    if (!tag.active) { tag.owner_frame = fid; tag.owner_local = @backingInt(c.dest.root.local); tag.active = true; }
+                    if (!tag.active) {
+                        tag.owner_frame = fid;
+                        tag.owner_local = @backingInt(c.dest.root.local);
+                        tag.active = true;
+                    }
                 }
                 try self.writePlace(fi, c.dest, res);
             },
@@ -157,7 +184,10 @@ pub const Interpreter = struct {
                     self.borrows.items[sv.ref_val.borrow_id].active = false;
                 } else if (l.usage == .linear and sv != .uninit) return error.DynamicLinearLeak;
                 const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
-                for (self.borrows.items) |*b| if (b.target.overlaps(addr)) { b.expired_target = true; b.active = false; };
+                for (self.borrows.items) |*b| if (b.target.overlaps(addr)) {
+                    b.expired_target = true;
+                    b.active = false;
+                };
                 self.frames.items[fi].slots[lid.index()] = .uninit;
                 self.expireBorrows(fid, lid.index());
             },
@@ -181,12 +211,19 @@ pub const Interpreter = struct {
         const a = if (x > max) x - mod_v else x;
         const b = if (y > max) y - mod_v else y;
         const n = switch (op) {
-            .eq => return .{ .bool_val = a == b }, .ne => return .{ .bool_val = a != b },
-            .lt => return .{ .bool_val = a < b }, .le => return .{ .bool_val = a <= b },
-            .gt => return .{ .bool_val = a > b }, .ge => return .{ .bool_val = a >= b },
-            .add, .add_wrap, .add_sat => a + b, .sub, .sub_wrap, .sub_sat => a - b, .mul, .mul_wrap => a * b,
+            .eq => return .{ .bool_val = a == b },
+            .ne => return .{ .bool_val = a != b },
+            .lt => return .{ .bool_val = a < b },
+            .le => return .{ .bool_val = a <= b },
+            .gt => return .{ .bool_val = a > b },
+            .ge => return .{ .bool_val = a >= b },
+            .add, .add_wrap, .add_sat => a + b,
+            .sub, .sub_wrap, .sub_sat => a - b,
+            .mul, .mul_wrap => a * b,
             .div, .rem => if (b == 0 or (it.signed and a == min and b == -1)) return error.DynamicTrapAbort else if (op == .div) @divTrunc(a, b) else @rem(a, b),
-            .bit_and => a & b, .bit_or => a | b, .bit_xor => a ^ b,
+            .bit_and => a & b,
+            .bit_or => a | b,
+            .bit_xor => a ^ b,
             .shl, .shr => if (b < 0 or b >= it.bits) return error.DynamicTrapAbort else if (op == .shl) a << @intCast(b) else a >> @intCast(b),
         };
         const res = switch (op) {
@@ -204,8 +241,17 @@ pub const Interpreter = struct {
                 const lv = try self.evalOp(fi, f, b.lhs);
                 const rval = try self.evalOp(fi, f, b.rhs);
                 if (lv == .bool_val and rval == .bool_val) {
-                    const l = @intFromBool(lv.bool_val); const r = @intFromBool(rval.bool_val);
-                    break :blk .{ .bool_val = switch (b.op) { .eq => l == r, .ne => l != r, .lt => l < r, .le => l <= r, .gt => l > r, .ge => l >= r, else => return error.UnsupportedOperation } };
+                    const l = @intFromBool(lv.bool_val);
+                    const r = @intFromBool(rval.bool_val);
+                    break :blk .{ .bool_val = switch (b.op) {
+                        .eq => l == r,
+                        .ne => l != r,
+                        .lt => l < r,
+                        .le => l <= r,
+                        .gt => l > r,
+                        .ge => l >= r,
+                        else => return error.UnsupportedOperation,
+                    } };
                 }
                 if (lv != .int or rval != .int) return error.UnsupportedOperation;
                 break :blk self.intBin(b.op, b.operand_ty, lv.int, rval.int);
@@ -308,39 +354,60 @@ pub const Interpreter = struct {
     fn checkDynamic(self: *const Interpreter, addr: MemAddr, through: ?u32, is_write: bool) InterpError!void {
         for (self.borrows.items, 0..) |b, i| {
             var tag = through;
-            const auth = while (tag) |id| : (tag = self.borrows.items[id].parent) { if (id == i) break true; } else false;
+            const auth = while (tag) |id| : (tag = self.borrows.items[id].parent) {
+                if (id == i) break true;
+            } else false;
             if (!auth and b.active and (is_write or b.kind != .shared) and b.target.overlaps(addr)) return error.DynamicAliasViolation;
         }
     }
 
     fn expireBorrows(self: *Interpreter, fid: u32, owner: ?usize) void {
-        for (self.borrows.items) |*b| if (b.owner_frame == fid and (owner == null or b.owner_local == owner.?)) { b.active = false; };
+        for (self.borrows.items) |*b| if (b.owner_frame == fid and (owner == null or b.owner_local == owner.?)) {
+            b.active = false;
+        };
     }
 };
 
 fn constToValue(c: nir.ConstVal) Value {
-    return switch (c) { .unit => .unit, .int => |n| .{ .int = n }, .bool_val => |b| .{ .bool_val = b }, .char_val => |ch| .{ .int = ch }, .str_val => .{ .int = 0 } };
+    return switch (c) {
+        .unit => .unit,
+        .int => |n| .{ .int = n },
+        .bool_val => |b| .{ .bool_val = b },
+        .char_val => |ch| .{ .int = ch },
+        .str_val => .{ .int = 0 },
+    };
 }
 
 test "NIR interpreter executes valid arithmetic and catches dynamic aliasing / linear leaks" {
     const gpa = std.testing.allocator;
     var mod = nir.NirModule.init(gpa);
     defer mod.deinit(gpa);
-    const l0 = nir.Place.local(@enumFromInt(0)); const l1 = nir.Place.local(@enumFromInt(1)); const l2 = nir.Place.local(@enumFromInt(2));
+    const l0 = nir.Place.local(@fromBackingInt(@intCast(0)));
+    const l1 = nir.Place.local(@fromBackingInt(@intCast(1)));
+    const l2 = nir.Place.local(@fromBackingInt(@intCast(2)));
     try mod.fns.append(gpa, .{
-        .id = @enumFromInt(0), .name = .empty, .span = base.Span.dummy, .has_body = true, .param_count = 2,
-        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @enumFromInt(2), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false } }),
+        .id = @fromBackingInt(@intCast(0)),
+        .name = .empty,
+        .span = base.Span.dummy,
+        .has_body = true,
+        .param_count = 2,
+        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @fromBackingInt(@intCast(0)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @fromBackingInt(@intCast(2)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false } }),
         .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{.{ .point = 0, .kind = .{ .assign = .{ .dest = l2, .rvalue = .{ .binary = .{ .op = .add_wrap, .lhs = .{ .copy = l0 }, .rhs = .{ .copy = l1 } } } } } }}), .terminator = .{ .point = 1, .kind = .{ .return_val = .{ .copy = l2 } } } }}),
-        .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1),
+        .succ_csr = try base.Csr(u32).empty(gpa, 1),
+        .pred_csr = try base.Csr(u32).empty(gpa, 1),
     });
     try mod.fns.append(gpa, .{
-        .id = @enumFromInt(1), .name = .empty, .span = base.Span.dummy, .has_body = true,
-        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false }, .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true } }),
+        .id = @fromBackingInt(@intCast(1)),
+        .name = .empty,
+        .span = base.Span.dummy,
+        .has_body = true,
+        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @fromBackingInt(@intCast(0)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false }, .{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true } }),
         .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{ .{ .point = 0, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } }, .{ .point = 1, .kind = .{ .assign = .{ .dest = l1, .rvalue = .{ .borrow = .{ .kind = .shared, .place = l0 } } } } }, .{ .point = 2, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } } }), .terminator = .{ .point = 3, .kind = .{ .return_val = null } } }}),
-        .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1),
+        .succ_csr = try base.Csr(u32).empty(gpa, 1),
+        .pred_csr = try base.Csr(u32).empty(gpa, 1),
     });
     var interp = try Interpreter.init(gpa, &mod, 1000);
     defer interp.deinit();
-    try std.testing.expectEqual(@as(u64, 42), (try interp.runFunction(@enumFromInt(0), &.{ .{ .int = 19 }, .{ .int = 23 } })).int);
-    try std.testing.expectError(error.DynamicAliasViolation, interp.runFunction(@enumFromInt(1), &.{}));
+    try std.testing.expectEqual(@as(u64, 42), (try interp.runFunction(@fromBackingInt(@intCast(0)), &.{ .{ .int = 19 }, .{ .int = 23 } })).int);
+    try std.testing.expectError(error.DynamicAliasViolation, interp.runFunction(@fromBackingInt(@intCast(1)), &.{}));
 }

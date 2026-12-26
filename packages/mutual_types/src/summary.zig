@@ -5,7 +5,9 @@ pub const OriginSlot = union(enum) {
     content: u16,
     param_deref: struct { param: u16, fields: []const u16 = &.{}, widened: bool = false },
 
-    pub fn pointee(param: u16, fields: []const u16) OriginSlot { return .{ .param_deref = .{ .param = param, .fields = fields } }; }
+    pub fn pointee(param: u16, fields: []const u16) OriginSlot {
+        return .{ .param_deref = .{ .param = param, .fields = fields } };
+    }
     pub fn contains(bound: OriginSlot, slot: OriginSlot) bool {
         return switch (bound) {
             .param => |i| (slot == .param and slot.param == i) or (slot == .param_deref and slot.param_deref.param == i),
@@ -22,24 +24,39 @@ pub const OriginSlot = union(enum) {
         res.param_deref.fields = try gpa.dupe(u16, self.param_deref.fields);
         return res;
     }
-    pub fn deinit(self: OriginSlot, gpa: std.mem.Allocator) void { if (self == .param_deref) gpa.free(self.param_deref.fields); }
+    pub fn deinit(self: OriginSlot, gpa: std.mem.Allocator) void {
+        if (self == .param_deref) gpa.free(self.param_deref.fields);
+    }
 };
 
 pub const RetOrigin = struct {
-    slot: OriginSlot, component: ?u16 = null, disjoint: bool = false,
-    pub fn eql(a: RetOrigin, b: RetOrigin) bool { return a.component == b.component and a.disjoint == b.disjoint and a.slot.eql(b.slot); }
-    pub fn owned(self: RetOrigin, gpa: std.mem.Allocator) !RetOrigin { return .{ .slot = try self.slot.owned(gpa), .component = self.component, .disjoint = self.disjoint }; }
-    pub fn deinit(self: RetOrigin, gpa: std.mem.Allocator) void { self.slot.deinit(gpa); }
+    slot: OriginSlot,
+    component: ?u16 = null,
+    disjoint: bool = false,
+    pub fn eql(a: RetOrigin, b: RetOrigin) bool {
+        return a.component == b.component and a.disjoint == b.disjoint and a.slot.eql(b.slot);
+    }
+    pub fn owned(self: RetOrigin, gpa: std.mem.Allocator) !RetOrigin {
+        return .{ .slot = try self.slot.owned(gpa), .component = self.component, .disjoint = self.disjoint };
+    }
+    pub fn deinit(self: RetOrigin, gpa: std.mem.Allocator) void {
+        self.slot.deinit(gpa);
+    }
 };
 
 pub const FlowPair = struct {
-    from: OriginSlot, to: OriginSlot,
-    pub fn eql(a: FlowPair, b: FlowPair) bool { return a.from.eql(b.from) and a.to.eql(b.to); }
+    from: OriginSlot,
+    to: OriginSlot,
+    pub fn eql(a: FlowPair, b: FlowPair) bool {
+        return a.from.eql(b.from) and a.to.eql(b.to);
+    }
 };
 
 pub const InitTarget = union(enum) {
     out_param: u16,
-    pub fn eql(a: InitTarget, b: InitTarget) bool { return a.out_param == b.out_param; }
+    pub fn eql(a: InitTarget, b: InitTarget) bool {
+        return a.out_param == b.out_param;
+    }
 };
 
 pub const DeclaredBounds = struct { has_from_clause: bool = false, from_slots: []const RetOrigin = &.{} };
@@ -54,8 +71,13 @@ pub const FnSummary = struct {
 
     pub fn deinit(self: *FnSummary, gpa: std.mem.Allocator) void {
         for (self.ret.items) |r| r.deinit(gpa);
-        for (self.flow.items) |p| { p.from.deinit(gpa); p.to.deinit(gpa); }
-        self.ret.deinit(gpa); self.flow.deinit(gpa); self.init.deinit(gpa);
+        for (self.flow.items) |p| {
+            p.from.deinit(gpa);
+            p.to.deinit(gpa);
+        }
+        self.ret.deinit(gpa);
+        self.flow.deinit(gpa);
+        self.init.deinit(gpa);
     }
 
     pub fn clone(self: *const FnSummary, gpa: std.mem.Allocator) !FnSummary {
@@ -67,7 +89,9 @@ pub const FnSummary = struct {
         return out;
     }
 
-    pub fn addRet(self: *FnSummary, gpa: std.mem.Allocator, slot: OriginSlot) !bool { return self.addRetOrigin(gpa, .{ .slot = slot }); }
+    pub fn addRet(self: *FnSummary, gpa: std.mem.Allocator, slot: OriginSlot) !bool {
+        return self.addRetOrigin(gpa, .{ .slot = slot });
+    }
     pub fn addRetOrigin(self: *FnSummary, gpa: std.mem.Allocator, entry: RetOrigin) !bool {
         for (self.ret.items) |r| if (r.eql(entry)) return false;
         try self.ret.ensureUnusedCapacity(gpa, 1);

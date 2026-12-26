@@ -24,7 +24,9 @@ pub const CompileUnit = struct {
     mono_mod: ?mono.MonoModule = null,
     llvm_art: ?codegen.LlvmArtifact = null,
 
-    pub fn init(gpa: std.mem.Allocator) !CompileUnit { return .{ .interner = try base.Interner.init(gpa) }; }
+    pub fn init(gpa: std.mem.Allocator) !CompileUnit {
+        return .{ .interner = try base.Interner.init(gpa) };
+    }
 
     pub fn deinit(self: *CompileUnit, gpa: std.mem.Allocator) void {
         if (self.llvm_art) |*x| x.deinit(gpa);
@@ -61,7 +63,9 @@ pub const CompileUnit = struct {
         self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
         if (self.diags.hasErrors() or output == .interpreter) return;
         if (output == .standalone) {
-            for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) { st.name = try self.interner.intern(gpa, ".mutual.printf"); };
+            for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
+                st.name = try self.interner.intern(gpa, ".mutual.printf");
+            };
             for (self.mono_mod.?.fns.items) |*f| {
                 if (std.mem.eql(u8, f.mangled_name, "main")) f.mangled_name = ".mutual.main";
                 if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
@@ -92,12 +96,15 @@ pub const CompileUnit = struct {
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
                 .try_op, .for_expr, .closure, .index, .string_lit, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => false,
-                .method_call => !native and typed.method_targets.contains(@enumFromInt(i)),
+                .method_call => !native and typed.method_targets.contains(@fromBackingInt(@intCast(i))),
                 .tuple_lit, .array_lit, .struct_lit, .field => !native,
                 .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
-                    else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) { .int_ty, .bool_ty => true, else => false },
+                    else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
+                        .int_ty, .bool_ty => true,
+                        else => false,
+                    },
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
@@ -106,7 +113,10 @@ pub const CompileUnit = struct {
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
                     break :blk typed.getFn(fid).body != null;
                 },
-                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) { .int_ty, .bool_ty => true, else => !native },
+                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) {
+                    .int_ty, .bool_ty => true,
+                    else => !native,
+                },
                 else => true,
             };
             if (!ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
@@ -121,7 +131,9 @@ pub const CompileUnit = struct {
 
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {
         const mod = &(self.nir_mod orelse return error.MissingNir);
-        const fid: types.FnId = for (mod.fns.items) |*f| { if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) break f.id; } else return error.MissingMain;
+        const fid: types.FnId = for (mod.fns.items) |*f| {
+            if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) break f.id;
+        } else return error.MissingMain;
         var vm = try interp.Interpreter.init(gpa, mod, fuel);
         defer vm.deinit();
         const after = try vm.val_arena.allocator().alloc(base.DenseBitMatrix, mod.fns.items.len);

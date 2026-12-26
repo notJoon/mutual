@@ -3,27 +3,79 @@ const base = @import("mutual_base");
 const SymbolId = base.SymbolId;
 
 pub const MonoTypeId = enum(u32) {
-    unit = 0, never = 1, bool_ty = 2, char_ty = 3, str_ty = 4, usize_ty = 5, isize_ty = 6,
-    u8_ty = 7, u32_ty = 8, u64_ty = 9, i32_ty = 10, i64_ty = 11, err_ty = 12, _,
-    pub fn index(self: MonoTypeId) usize { return @backingInt(self); }
+    unit = 0,
+    never = 1,
+    bool_ty = 2,
+    char_ty = 3,
+    str_ty = 4,
+    usize_ty = 5,
+    isize_ty = 6,
+    u8_ty = 7,
+    u32_ty = 8,
+    u64_ty = 9,
+    i32_ty = 10,
+    i64_ty = 11,
+    err_ty = 12,
+    _,
+    pub fn index(self: MonoTypeId) usize {
+        return @backingInt(self);
+    }
 };
-pub const TypeVarId = enum(u32) { _, pub fn index(self: TypeVarId) usize { return @backingInt(self); } };
-pub const TypeDefId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: TypeDefId) usize { return @backingInt(self); } };
-pub const TraitDefId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: TraitDefId) usize { return @backingInt(self); } };
-pub const FnId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: FnId) usize { return @backingInt(self); } };
-pub const StaticId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: StaticId) usize { return @backingInt(self); } };
-pub const ClosureId = enum(u32) { _, pub fn index(self: ClosureId) usize { return @backingInt(self); } };
+pub const TypeVarId = enum(u32) {
+    _,
+    pub fn index(self: TypeVarId) usize {
+        return @backingInt(self);
+    }
+};
+pub const TypeDefId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: TypeDefId) usize {
+        return @backingInt(self);
+    }
+};
+pub const TraitDefId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: TraitDefId) usize {
+        return @backingInt(self);
+    }
+};
+pub const FnId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: FnId) usize {
+        return @backingInt(self);
+    }
+};
+pub const StaticId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: StaticId) usize {
+        return @backingInt(self);
+    }
+};
+pub const ClosureId = enum(u32) {
+    _,
+    pub fn index(self: ClosureId) usize {
+        return @backingInt(self);
+    }
+};
 
 pub const IntType = struct {
-    signed: bool, bits: u16, is_ptr_sized: bool = false,
-    pub fn eql(a: IntType, b: IntType) bool { return a.signed == b.signed and a.bits == b.bits and a.is_ptr_sized == b.is_ptr_sized; }
+    signed: bool,
+    bits: u16,
+    is_ptr_sized: bool = false,
+    pub fn eql(a: IntType, b: IntType) bool {
+        return a.signed == b.signed and a.bits == b.bits and a.is_ptr_sized == b.is_ptr_sized;
+    }
     pub fn parseName(name: []const u8) ?IntType {
         return std.StaticStringMap(IntType).initComptime(.{
             .{ "usize", IntType{ .signed = false, .bits = 64, .is_ptr_sized = true } }, .{ "isize", IntType{ .signed = true, .bits = 64, .is_ptr_sized = true } },
-            .{ "u8", IntType{ .signed = false, .bits = 8 } }, .{ "u16", IntType{ .signed = false, .bits = 16 } },
-            .{ "u32", IntType{ .signed = false, .bits = 32 } }, .{ "u64", IntType{ .signed = false, .bits = 64 } },
-            .{ "i8", IntType{ .signed = true, .bits = 8 } }, .{ "i16", IntType{ .signed = true, .bits = 16 } },
-            .{ "i32", IntType{ .signed = true, .bits = 32 } }, .{ "i64", IntType{ .signed = true, .bits = 64 } },
+            .{ "u8", IntType{ .signed = false, .bits = 8 } },                           .{ "u16", IntType{ .signed = false, .bits = 16 } },
+            .{ "u32", IntType{ .signed = false, .bits = 32 } },                         .{ "u64", IntType{ .signed = false, .bits = 64 } },
+            .{ "i8", IntType{ .signed = true, .bits = 8 } },                            .{ "i16", IntType{ .signed = true, .bits = 16 } },
+            .{ "i32", IntType{ .signed = true, .bits = 32 } },                          .{ "i64", IntType{ .signed = true, .bits = 64 } },
         }).get(name);
     }
 };
@@ -38,12 +90,24 @@ pub const TypeDefKind = enum(u8) { struct_def, enum_def };
 pub const BuiltinTypeKind = enum(u8) { none, box_ty, vec_ty, option_ty, result_ty, reg_ty, mmio_ty, irq_lock_ty, mutex_ty, atomic_ty };
 
 pub const TypeProps = packed struct {
-    copy: bool = false, discard: bool = true, escape: bool = true, send: bool = true, share: bool = true,
+    copy: bool = false,
+    discard: bool = true,
+    escape: bool = true,
+    send: bool = true,
+    share: bool = true,
     pub const all_copy: TypeProps = .{ .copy = true };
-    pub fn usageGrade(self: TypeProps) UsageGrade { return if (!self.discard) .linear else if (self.copy) .copy else .affine; }
-    pub fn isViewKind(self: TypeProps) bool { return !self.escape; }
-    pub fn combineField(self: TypeProps, f: TypeProps) TypeProps { return .{ .copy = self.copy and f.copy, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share }; }
-    pub fn combineNoCopy(self: TypeProps, f: TypeProps) TypeProps { return .{ .copy = false, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share }; }
+    pub fn usageGrade(self: TypeProps) UsageGrade {
+        return if (!self.discard) .linear else if (self.copy) .copy else .affine;
+    }
+    pub fn isViewKind(self: TypeProps) bool {
+        return !self.escape;
+    }
+    pub fn combineField(self: TypeProps, f: TypeProps) TypeProps {
+        return .{ .copy = self.copy and f.copy, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share };
+    }
+    pub fn combineNoCopy(self: TypeProps, f: TypeProps) TypeProps {
+        return .{ .copy = false, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share };
+    }
 };
 
 pub const CallableBound = struct { kind: FnTraitKind, params: []const MonoTypeId, ret: MonoTypeId };
@@ -52,20 +116,41 @@ pub const FieldDef = struct { is_pub: bool = true, name: SymbolId, ty: MonoTypeI
 pub const VariantDef = struct { name: SymbolId, fields: []const FieldDef };
 
 pub const TypeDef = struct {
-    id: TypeDefId, name: SymbolId, kind: TypeDefKind,
-    is_pub: bool = false, is_view: bool = false, is_linear: bool = false, is_pinned: bool = false,
-    derive_copy: bool = false, has_drop: bool = false, layout: StructLayout = .default,
-    generic_params: []const GenericParamDef = &.{}, fields: []const FieldDef = &.{}, variants: []const VariantDef = &.{},
+    id: TypeDefId,
+    name: SymbolId,
+    kind: TypeDefKind,
+    is_pub: bool = false,
+    is_view: bool = false,
+    is_linear: bool = false,
+    is_pinned: bool = false,
+    derive_copy: bool = false,
+    has_drop: bool = false,
+    layout: StructLayout = .default,
+    generic_params: []const GenericParamDef = &.{},
+    fields: []const FieldDef = &.{},
+    variants: []const VariantDef = &.{},
     builtin: BuiltinTypeKind = .none,
 };
 
 pub const ClosureInfo = struct {
-    id: ClosureId, kind: FnTraitKind, is_move: bool, captures_view: bool,
-    param_types: []const MonoTypeId, ret_type: MonoTypeId, capture_types: []const MonoTypeId,
+    id: ClosureId,
+    kind: FnTraitKind,
+    is_move: bool,
+    captures_view: bool,
+    param_types: []const MonoTypeId,
+    ret_type: MonoTypeId,
+    capture_types: []const MonoTypeId,
 };
 
 pub const MonoType = union(enum) {
-    unit, never, bool_ty, char_ty, str_ty, int_ty: IntType, err_ty, type_var: TypeVarId,
+    unit,
+    never,
+    bool_ty,
+    char_ty,
+    str_ty,
+    int_ty: IntType,
+    err_ty,
+    type_var: TypeVarId,
     type_param: struct { index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false },
     named: struct { def: TypeDefId, args: []const MonoTypeId },
     ref_ty: struct { kind: RefKind, inner: MonoTypeId },
@@ -89,18 +174,18 @@ pub const TypeArena = struct {
         var self: TypeArena = .{ .slice_arena = std.heap.ArenaAllocator.init(gpa) };
         errdefer self.deinit(gpa);
         try self.monos.appendSlice(gpa, &.{
-            .unit, .never, .bool_ty, .char_ty, .str_ty,
-            .{ .int_ty = .{ .signed = false, .bits = 64, .is_ptr_sized = true } },
-            .{ .int_ty = .{ .signed = true, .bits = 64, .is_ptr_sized = true } },
-            .{ .int_ty = .{ .signed = false, .bits = 8 } }, .{ .int_ty = .{ .signed = false, .bits = 32 } },
-            .{ .int_ty = .{ .signed = false, .bits = 64 } }, .{ .int_ty = .{ .signed = true, .bits = 32 } },
-            .{ .int_ty = .{ .signed = true, .bits = 64 } }, .err_ty,
+            .unit,                                                                 .never,                                                               .bool_ty,                                       .char_ty,                                        .str_ty,
+            .{ .int_ty = .{ .signed = false, .bits = 64, .is_ptr_sized = true } }, .{ .int_ty = .{ .signed = true, .bits = 64, .is_ptr_sized = true } }, .{ .int_ty = .{ .signed = false, .bits = 8 } }, .{ .int_ty = .{ .signed = false, .bits = 32 } }, .{ .int_ty = .{ .signed = false, .bits = 64 } },
+            .{ .int_ty = .{ .signed = true, .bits = 32 } },                        .{ .int_ty = .{ .signed = true, .bits = 64 } },                       .err_ty,
         });
         return self;
     }
 
     pub fn deinit(self: *TypeArena, gpa: std.mem.Allocator) void {
-        self.monos.deinit(gpa); self.type_defs.deinit(gpa); self.closures.deinit(gpa); self.slice_arena.deinit();
+        self.monos.deinit(gpa);
+        self.type_defs.deinit(gpa);
+        self.closures.deinit(gpa);
+        self.slice_arena.deinit();
     }
     pub fn dupeSlice(self: *TypeArena, comptime T: type, items: []const T) ![]const T {
         return if (items.len == 0) &.{} else try self.slice_arena.allocator().dupe(T, items);
@@ -110,14 +195,20 @@ pub const TypeArena = struct {
         if (map.len == 0 and bindings.len == 0) return id;
         var ty = self.getMono(id);
         switch (ty) {
-            .type_param => |p| { for (map) |s| if (p.index == s.idx) return s.repl; return id; },
+            .type_param => |p| {
+                for (map) |s| if (p.index == s.idx) return s.repl;
+                return id;
+            },
             .type_var => |v| return if (v.index() < bindings.len and bindings[v.index()] != null) self.substitute(gpa, bindings[v.index()].?, map, bindings) else id,
             inline .ref_ty, .raw_ptr => |*r| r.inner = try self.substitute(gpa, r.inner, map, bindings),
             .array => |*a| a.elem = try self.substitute(gpa, a.elem, map, bindings),
             .slice => |*e| e.* = try self.substitute(gpa, e.*, map, bindings),
             .named => |*n| n.args = try self.substituteList(gpa, n.args, map, bindings),
             .tuple => |*es| es.* = try self.substituteList(gpa, es.*, map, bindings),
-            .fn_mono => |*f| { f.params = try self.substituteList(gpa, f.params, map, bindings); f.ret = try self.substitute(gpa, f.ret, map, bindings); },
+            .fn_mono => |*f| {
+                f.params = try self.substituteList(gpa, f.params, map, bindings);
+                f.ret = try self.substitute(gpa, f.ret, map, bindings);
+            },
             else => return id,
         }
         return if (std.meta.eql(self.getMono(id), ty)) id else self.addMono(gpa, ty);
@@ -135,7 +226,8 @@ pub const TypeArena = struct {
 
     pub fn sameMono(self: *const TypeArena, left: MonoTypeId, right: MonoTypeId) bool {
         if (left == right) return true;
-        const a = self.getMono(left); const b = self.getMono(right);
+        const a = self.getMono(left);
+        const b = self.getMono(right);
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
             .ref_ty => |r| r.kind == b.ref_ty.kind and self.sameMono(r.inner, b.ref_ty.inner),
@@ -156,8 +248,12 @@ pub const TypeArena = struct {
 
     pub fn addMono(self: *TypeArena, gpa: std.mem.Allocator, ty: MonoType) !MonoTypeId {
         switch (ty) {
-            .unit => return .unit, .never => return .never, .bool_ty => return .bool_ty,
-            .char_ty => return .char_ty, .str_ty => return .str_ty, .err_ty => return .err_ty,
+            .unit => return .unit,
+            .never => return .never,
+            .bool_ty => return .bool_ty,
+            .char_ty => return .char_ty,
+            .str_ty => return .str_ty,
+            .err_ty => return .err_ty,
             .int_ty => |it| {
                 if (it.is_ptr_sized) return if (it.signed) .isize_ty else .usize_ty;
                 if (!it.signed and it.bits == 8) return .u8_ty;
@@ -171,10 +267,18 @@ pub const TypeArena = struct {
         return id;
     }
 
-    pub fn getMono(self: *const TypeArena, id: MonoTypeId) MonoType { return self.monos.items[id.index()]; }
-    pub fn getTypeDef(self: *const TypeArena, id: TypeDefId) *const TypeDef { return &self.type_defs.items[id.index()]; }
-    pub fn getTypeDefMut(self: *TypeArena, id: TypeDefId) *TypeDef { return &self.type_defs.items[id.index()]; }
-    pub fn getClosure(self: *const TypeArena, id: ClosureId) *const ClosureInfo { return &self.closures.items[id.index()]; }
+    pub fn getMono(self: *const TypeArena, id: MonoTypeId) MonoType {
+        return self.monos.items[id.index()];
+    }
+    pub fn getTypeDef(self: *const TypeArena, id: TypeDefId) *const TypeDef {
+        return &self.type_defs.items[id.index()];
+    }
+    pub fn getTypeDefMut(self: *TypeArena, id: TypeDefId) *TypeDef {
+        return &self.type_defs.items[id.index()];
+    }
+    pub fn getClosure(self: *const TypeArena, id: ClosureId) *const ClosureInfo {
+        return &self.closures.items[id.index()];
+    }
 
     pub fn addTypeDef(self: *TypeArena, gpa: std.mem.Allocator, def: TypeDef) !TypeDefId {
         var copy = def;
@@ -189,7 +293,9 @@ pub const TypeArena = struct {
         return copy.id;
     }
 
-    pub fn propsOf(self: *const TypeArena, id: MonoTypeId) TypeProps { return self.propsOfDepth(id, 0); }
+    pub fn propsOf(self: *const TypeArena, id: MonoTypeId) TypeProps {
+        return self.propsOfDepth(id, 0);
+    }
 
     fn propsOfDepth(self: *const TypeArena, id: MonoTypeId, depth: u8) TypeProps {
         if (depth > 32) return .{};
@@ -197,13 +303,23 @@ pub const TypeArena = struct {
             .unit, .never, .bool_ty, .char_ty, .str_ty, .int_ty, .err_ty => TypeProps.all_copy,
             .raw_ptr => .{ .copy = true, .send = false, .share = false },
             .ref_ty => |r| switch (r.kind) {
-                .shared => blk: { const ip = self.propsOfDepth(r.inner, depth + 1); break :blk .{ .copy = true, .escape = false, .send = ip.share, .share = ip.share }; },
-                .exclusive => blk: { const ip = self.propsOfDepth(r.inner, depth + 1); break :blk .{ .escape = false, .send = ip.send, .share = ip.share }; },
+                .shared => blk: {
+                    const ip = self.propsOfDepth(r.inner, depth + 1);
+                    break :blk .{ .copy = true, .escape = false, .send = ip.share, .share = ip.share };
+                },
+                .exclusive => blk: {
+                    const ip = self.propsOfDepth(r.inner, depth + 1);
+                    break :blk .{ .escape = false, .send = ip.send, .share = ip.share };
+                },
                 .out => .{ .discard = false, .escape = false, .send = false, .share = false },
             },
             .slice => |e| self.propsOfDepth(e, depth + 1),
             .array => |a| self.propsOfDepth(a.elem, depth + 1),
-            .tuple => |es| blk: { var p = TypeProps.all_copy; for (es) |e| p = p.combineField(self.propsOfDepth(e, depth + 1)); break :blk p; },
+            .tuple => |es| blk: {
+                var p = TypeProps.all_copy;
+                for (es) |e| p = p.combineField(self.propsOfDepth(e, depth + 1));
+                break :blk p;
+            },
             .fn_mono => |f| .{ .copy = f.callable == .fn_ptr },
             .type_param => |tp| .{ .discard = !tp.allow_linear, .escape = !tp.allow_non_escape },
             .type_var => .{},
@@ -217,7 +333,10 @@ pub const TypeArena = struct {
                 const def = self.getTypeDef(n.def);
                 var p: TypeProps = .{ .copy = def.derive_copy and !def.is_linear and !def.is_pinned, .discard = !def.is_linear, .escape = !def.is_view };
                 switch (def.builtin) {
-                    .box_ty, .vec_ty => { for (n.args) |a| p = p.combineNoCopy(self.propsOfDepth(a, depth + 1)); break :blk p; },
+                    .box_ty, .vec_ty => {
+                        for (n.args) |a| p = p.combineNoCopy(self.propsOfDepth(a, depth + 1));
+                        break :blk p;
+                    },
                     .irq_lock_ty, .mutex_ty, .atomic_ty => {
                         p.copy = false;
                         for (n.args) |a| {
@@ -230,19 +349,39 @@ pub const TypeArena = struct {
                     else => {},
                 }
                 for (def.fields) |f| p = p.combineField(self.propsOfDepth(f.ty, depth + 1));
-                for (def.variants) |v| for (v.fields) |f| { p = p.combineField(self.propsOfDepth(f.ty, depth + 1)); };
-                for (n.args) |a| { const ap = self.propsOfDepth(a, depth + 1); p.discard = p.discard and ap.discard; p.escape = p.escape and ap.escape; p.copy = p.copy and ap.copy; }
+                for (def.variants) |v| for (v.fields) |f| {
+                    p = p.combineField(self.propsOfDepth(f.ty, depth + 1));
+                };
+                for (n.args) |a| {
+                    const ap = self.propsOfDepth(a, depth + 1);
+                    p.discard = p.discard and ap.discard;
+                    p.escape = p.escape and ap.escape;
+                    p.copy = p.copy and ap.copy;
+                }
                 break :blk p;
             },
         };
     }
 
     pub fn passModeOf(self: *const TypeArena, id: MonoTypeId) PassMode {
-        return switch (self.getMono(id)) { .ref_ty => |r| switch (r.kind) { .shared => .shared_view, .exclusive => .mut_view, .out => .out_view }, else => .owned };
+        return switch (self.getMono(id)) {
+            .ref_ty => |r| switch (r.kind) {
+                .shared => .shared_view,
+                .exclusive => .mut_view,
+                .out => .out_view,
+            },
+            else => .owned,
+        };
     }
-    pub fn isViewKind(self: *const TypeArena, id: MonoTypeId) bool { return self.propsOf(id).isViewKind(); }
-    pub fn isLinear(self: *const TypeArena, id: MonoTypeId) bool { return self.propsOf(id).usageGrade() == .linear; }
-    pub fn isCopy(self: *const TypeArena, id: MonoTypeId) bool { return self.propsOf(id).copy; }
+    pub fn isViewKind(self: *const TypeArena, id: MonoTypeId) bool {
+        return self.propsOf(id).isViewKind();
+    }
+    pub fn isLinear(self: *const TypeArena, id: MonoTypeId) bool {
+        return self.propsOf(id).usageGrade() == .linear;
+    }
+    pub fn isCopy(self: *const TypeArena, id: MonoTypeId) bool {
+        return self.propsOf(id).copy;
+    }
 };
 
 test "TypeArena derives Copy/Affine/Linear, Escape, and standard integer widths" {

@@ -4,7 +4,7 @@ pub const SymbolId = enum(u32) {
     empty = 0,
     _,
     pub fn index(self: SymbolId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -30,7 +30,7 @@ pub const Interner = struct {
         try self.strings.ensureUnusedCapacity(gpa, 1);
         try self.map.ensureUnusedCapacity(gpa, 1);
         const dup = try gpa.dupe(u8, text);
-        const id: SymbolId = @enumFromInt(@as(u32, @intCast(self.strings.items.len)));
+        const id: SymbolId = @fromBackingInt(@intCast(@as(u32, @intCast(self.strings.items.len))));
         self.strings.appendAssumeCapacity(dup);
         self.map.putAssumeCapacityNoClobber(dup, id);
         return id;

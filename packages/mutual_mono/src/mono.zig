@@ -6,14 +6,26 @@ const check = @import("mutual_check");
 
 pub const FieldLayout = struct { source_index: u16, name: base.SymbolId, ty: types.MonoTypeId, byte_offset: u32 = 0 };
 pub const TypeLayout = struct {
-    def_id: types.TypeDefId, size_bytes: u32, align_bytes: u32, is_zst: bool, fields: []FieldLayout,
-    pub fn deinit(self: *TypeLayout, gpa: std.mem.Allocator) void { if (self.fields.len > 0) gpa.free(self.fields); }
+    def_id: types.TypeDefId,
+    size_bytes: u32,
+    align_bytes: u32,
+    is_zst: bool,
+    fields: []FieldLayout,
+    pub fn deinit(self: *TypeLayout, gpa: std.mem.Allocator) void {
+        if (self.fields.len > 0) gpa.free(self.fields);
+    }
 };
 pub const WitnessTable = struct { type_name: []const u8, size_bytes: u32, align_bytes: u32 };
 
 pub const MonoFn = struct {
-    source_fn: types.FnId, mangled_name: []const u8, nir_fn: *const nir.NirFn,
-    is_pure: bool, is_readonly: bool, param_noalias: []bool, param_is_zst: []bool, ret_is_zst: bool,
+    source_fn: types.FnId,
+    mangled_name: []const u8,
+    nir_fn: *const nir.NirFn,
+    is_pure: bool,
+    is_readonly: bool,
+    param_noalias: []bool,
+    param_is_zst: []bool,
+    ret_is_zst: bool,
     cell_reuse_points: []nir.StmtPoint,
 };
 
@@ -28,7 +40,11 @@ pub const MonoModule = struct {
     pub fn deinit(self: *MonoModule, gpa: std.mem.Allocator) void {
         for (self.layouts.items) |*l| l.deinit(gpa);
         self.layouts.deinit(gpa);
-        for (self.fns.items) |f| { gpa.free(f.param_noalias); gpa.free(f.param_is_zst); gpa.free(f.cell_reuse_points); }
+        for (self.fns.items) |f| {
+            gpa.free(f.param_noalias);
+            gpa.free(f.param_is_zst);
+            gpa.free(f.cell_reuse_points);
+        }
         self.fns.deinit(gpa);
         self.witnesses.deinit(gpa);
         self.arena.deinit();
@@ -50,7 +66,10 @@ pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) str
             const bytes: u32 = (@as(u32, it.bits) + 7) / 8;
             break :blk .{ .size = bytes, .align_b = if (bytes <= 1) 1 else if (bytes <= 2) 2 else if (bytes <= 4) 4 else 8, .bits = it.bits };
         },
-        .array => |a| blk: { const e = computeSizeAlign(arena, a.elem); break :blk .{ .size = e.size * @as(u32, @intCast(a.len)), .align_b = e.align_b, .bits = 0 }; },
+        .array => |a| blk: {
+            const e = computeSizeAlign(arena, a.elem);
+            break :blk .{ .size = e.size * @as(u32, @intCast(a.len)), .align_b = e.align_b, .bits = 0 };
+        },
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
             if (td.builtin == .box_ty or td.builtin == .mmio_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
@@ -58,15 +77,22 @@ pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) str
             if (td.builtin == .reg_ty and n.args.len >= 1) break :blk computeSizeAlign(arena, n.args[0]);
             if (td.kind == .enum_def) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             if (td.fields.len == 0 and td.variants.len == 0) break :blk .{ .size = 0, .align_b = 1, .bits = 0 };
-            var total: u32 = 0; var max_a: u32 = 1;
-            for (td.fields) |f| { const sa = computeSizeAlign(arena, f.ty); max_a = @max(max_a, sa.align_b); total = alignUp(total, sa.align_b) + sa.size; }
+            var total: u32 = 0;
+            var max_a: u32 = 1;
+            for (td.fields) |f| {
+                const sa = computeSizeAlign(arena, f.ty);
+                max_a = @max(max_a, sa.align_b);
+                total = alignUp(total, sa.align_b) + sa.size;
+            }
             break :blk .{ .size = alignUp(total, max_a), .align_b = max_a, .bits = 0 };
         },
         else => .{ .size = 8, .align_b = 8, .bits = 64 },
     };
 }
 
-fn alignUp(v: u32, a: u32) u32 { return if (a <= 1) v else (v + a - 1) & ~(a - 1); }
+fn alignUp(v: u32, a: u32) u32 {
+    return if (a <= 1) v else (v + a - 1) & ~(a - 1);
+}
 
 const Instance = struct { source: types.FnId, args: []const types.MonoTypeId, parent: ?usize };
 
@@ -75,7 +101,10 @@ fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, queue: *std.Arra
     const source = call.callee.direct;
     const args = try arena.alloc(types.MonoTypeId, call.type_args.len);
     for (call.type_args, args) |ty, *arg| arg.* = try ta.substitute(gpa, ty, subst, &.{});
-    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) { call.callee.direct = @fromBackingInt(@intCast(i)); return true; };
+    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) {
+        call.callee.direct = @fromBackingInt(@intCast(i));
+        return true;
+    };
     var anc: ?usize = parent;
     while (anc) |i| : (anc = queue.items[i].parent) if (queue.items[i].source == source) {
         try diags.addError(gpa, .polymorphic_recursion_requires_dyn, span, "polymorphic recursion requires dyn", .{});
@@ -116,7 +145,10 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
             bb.stmts = try arena.dupe(nir.Stmt, bb.stmts);
             for (bb.stmts) |*st| {
                 if (st.kind == .call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &st.kind.call, st.span, diags)) return out;
-                if (st.kind == .assign) switch (st.kind.assign.rvalue) { inline .binary, .unary => |*op| op.operand_ty = try ta.substitute(gpa, op.operand_ty, subst, &.{}), else => {} };
+                if (st.kind == .assign) switch (st.kind.assign.rvalue) {
+                    inline .binary, .unary => |*op| op.operand_ty = try ta.substitute(gpa, op.operand_ty, subst, &.{}),
+                    else => {},
+                };
             }
             if (bb.terminator.kind == .tail_call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &bb.terminator.kind.tail_call, bb.terminator.span, diags)) return out;
             if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try ta.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
@@ -138,8 +170,11 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         try out.fns.append(gpa, .{
             .source_fn = item.source,
             .mangled_name = if (item.args.len == 0) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
-            .nir_fn = f, .is_pure = mem.is_pure, .is_readonly = mem.is_readonly,
-            .param_noalias = param_noalias, .param_is_zst = param_is_zst,
+            .nir_fn = f,
+            .is_pure = mem.is_pure,
+            .is_readonly = mem.is_readonly,
+            .param_noalias = param_noalias,
+            .param_is_zst = param_is_zst,
             .ret_is_zst = computeSizeAlign(ta, f.ret_type).size == 0,
             .cell_reuse_points = try reuse_pts.toOwnedSlice(gpa),
         });
@@ -149,13 +184,16 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
 
 fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: bool } {
     if (!f.has_body) return .{ .is_pure = false, .is_readonly = false };
-    var write_or_call = false; var read = false;
+    var write_or_call = false;
+    var read = false;
     for (f.blocks) |blk| {
         for (blk.stmts) |st| switch (st.kind) {
             .call => write_or_call = true,
             .assign => |a| {
                 if (a.rvalue == .box_new or a.rvalue == .mmio_read or a.dest.root == .static_var) write_or_call = true;
-                if (a.rvalue == .use) if (a.rvalue.use.place()) |p| if (p.root == .static_var) { read = true; };
+                if (a.rvalue == .use) if (a.rvalue.use.place()) |p| if (p.root == .static_var) {
+                    read = true;
+                };
             },
             else => {},
         };
@@ -171,11 +209,14 @@ fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *con
     if (td.layout == .default) {
         const Ctx = struct {
             arena: *const types.TypeArena,
-            pub fn lessThan(ctx: @This(), a: FieldLayout, b: FieldLayout) bool { return computeSizeAlign(ctx.arena, a.ty).align_b > computeSizeAlign(ctx.arena, b.ty).align_b; }
+            pub fn lessThan(ctx: @This(), a: FieldLayout, b: FieldLayout) bool {
+                return computeSizeAlign(ctx.arena, a.ty).align_b > computeSizeAlign(ctx.arena, b.ty).align_b;
+            }
         };
         std.mem.sort(FieldLayout, flayouts, Ctx{ .arena = arena }, Ctx.lessThan);
     }
-    var off: u32 = 0; var max_a: u32 = 1;
+    var off: u32 = 0;
+    var max_a: u32 = 1;
     for (flayouts) |*fl| {
         const sa = computeSizeAlign(arena, fl.ty);
         max_a = @max(max_a, sa.align_b);
@@ -192,11 +233,11 @@ test "Layout engine supports reordered struct, C-ABI extern struct, and ZST toke
     var arena = try types.TypeArena.init(gpa);
     defer arena.deinit(gpa);
     const flds = [_]types.FieldDef{ .{ .name = .empty, .ty = .u8_ty }, .{ .name = .empty, .ty = .u64_ty }, .{ .name = .empty, .ty = .u8_ty } };
-    var dl = try layoutTypeDef(gpa, &arena, &.{ .id = @enumFromInt(1), .name = .empty, .kind = .struct_def, .layout = .default, .fields = &flds });
+    var dl = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .kind = .struct_def, .layout = .default, .fields = &flds });
     defer dl.deinit(gpa);
-    var el = try layoutTypeDef(gpa, &arena, &.{ .id = @enumFromInt(2), .name = .empty, .kind = .struct_def, .layout = .@"extern", .fields = &flds });
+    var el = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(2)), .name = .empty, .kind = .struct_def, .layout = .@"extern", .fields = &flds });
     defer el.deinit(gpa);
-    var zl = try layoutTypeDef(gpa, &arena, &.{ .id = @enumFromInt(3), .name = .empty, .kind = .struct_def, .is_linear = true, .fields = &.{} });
+    var zl = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(3)), .name = .empty, .kind = .struct_def, .is_linear = true, .fields = &.{} });
     defer zl.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 16), dl.size_bytes);
     try std.testing.expectEqual(@as(u32, 24), el.size_bytes);

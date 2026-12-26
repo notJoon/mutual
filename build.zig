@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const opts = .{ .target = target, .optimize = optimize };
     const pkg_names = [_][]const u8{
         "mutual_base", "mutual_types", "mutual_syntax", "mutual_resolve", "mutual_sema",
-        "mutual_nir", "mutual_check", "mutual_interp", "mutual_mono", "mutual_codegen",
+        "mutual_nir",  "mutual_check", "mutual_interp", "mutual_mono",    "mutual_codegen",
     };
     var imports: [pkg_names.len]std.Build.Module.Import = undefined;
     inline for (pkg_names, 0..) |name, i| imports[i] = .{ .name = name, .module = b.dependency(name, opts).module(name) };
@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/scalar/borrow_call.mt", "42\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
-        interp.addArgs(&.{ "run" });
+        interp.addArgs(&.{"run"});
         interp.addFileArg(b.path(case[0]));
         interp.expectStdOutEqual(case[1]);
         parity.dependOn(&interp.step);

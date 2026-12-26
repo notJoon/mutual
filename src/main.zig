@@ -67,7 +67,12 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn writeNativeEntry(out: *Io.Writer, ret: mutual.types.MonoType) !void {
-    const fmt: []const u8 = switch (ret) { .int_ty => |it| if (it.signed) "%lld" else "%llu", .bool_ty => "%s", .unit => "()", else => unreachable };
+    const fmt: []const u8 = switch (ret) {
+        .int_ty => |it| if (it.signed) "%lld" else "%llu",
+        .bool_ty => "%s",
+        .unit => "()",
+        else => unreachable,
+    };
     try out.print("\n@.mutual.fmt = private constant [{d} x i8] c\"{s}\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\n", .{ fmt.len + 2, fmt });
     if (ret == .bool_ty) try out.writeAll("@.mutual.true = private constant [5 x i8] c\"true\\00\"\n@.mutual.false = private constant [6 x i8] c\"false\\00\"\n");
     try out.writeAll("define i32 @main() {\n");

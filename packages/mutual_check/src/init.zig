@@ -32,7 +32,8 @@ fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(ni
     errdefer paths.deinit(gpa);
     try paths.appendSlice(gpa, f.field_paths);
     const Ctx = struct {
-        gpa: std.mem.Allocator, paths: *std.ArrayList(nir.Place),
+        gpa: std.mem.Allocator,
+        paths: *std.ArrayList(nir.Place),
         fn add(c: @This(), op: nir.Operand) !void {
             if (op != .move or op.move.projs.len == 0) return;
             for (c.paths.items) |p| if (p.eql(op.move)) return;
@@ -80,9 +81,18 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
     em.clearAll();
     var ey = may_in.rowMut(0);
     ey.clearAll();
-    for (f.locals, 0..) |l, i| if (l.is_param and l.pass_mode != .out_view) { em.set(i); ey.set(i); };
-    for (0..sc) |si| { em.set(lc + si); ey.set(lc + si); }
-    for (paths, 0..) |p, i| if (em.isSet(rootIdx(p, lc))) { em.set(lc + sc + i); ey.set(lc + sc + i); };
+    for (f.locals, 0..) |l, i| if (l.is_param and l.pass_mode != .out_view) {
+        em.set(i);
+        ey.set(i);
+    };
+    for (0..sc) |si| {
+        em.set(lc + si);
+        ey.set(lc + si);
+    }
+    for (paths, 0..) |p, i| if (em.isSet(rootIdx(p, lc))) {
+        em.set(lc + sc + i);
+        ey.set(lc + sc + i);
+    };
 
     var cm = try BitSet.initEmpty(gpa, pc);
     defer cm.deinit(gpa);
@@ -94,16 +104,23 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
         changed = false;
         for (0..bc) |bi| {
             if (bi > 0 and f.pred_csr.slice(bi).len > 0) {
-                var mi = must_in.rowMut(bi); mi.setAll();
-                var yi = may_in.rowMut(bi); yi.clearAll();
-                for (f.pred_csr.slice(bi)) |p| { _ = mi.intersectWith(must_out.row(p)); _ = yi.unionWith(may_out.row(p)); }
+                var mi = must_in.rowMut(bi);
+                mi.setAll();
+                var yi = may_in.rowMut(bi);
+                yi.clearAll();
+                for (f.pred_csr.slice(bi)) |p| {
+                    _ = mi.intersectWith(must_out.row(p));
+                    _ = yi.unionWith(may_out.row(p));
+                }
             }
             cm.copyFrom(must_in.row(bi));
             cy.copyFrom(may_in.row(bi));
             try transferBlock(gpa, paths, mod, f, bi, summaries, &cm, &cy, lc, null, null, null);
             if (!must_out.row(bi).eql(cm) or !may_out.row(bi).eql(cy)) {
-                var mo = must_out.rowMut(bi); mo.copyFrom(cm);
-                var yo = may_out.rowMut(bi); yo.copyFrom(cy);
+                var mo = must_out.rowMut(bi);
+                mo.copyFrom(cm);
+                var yo = may_out.rowMut(bi);
+                yo.copyFrom(cy);
                 changed = true;
             }
         }
@@ -123,7 +140,10 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
             .tail_call, .return_val => {
                 if (term.kind == .tail_call) {
                     const tc = term.kind.tail_call;
-                    for (tc.args) |a| { try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags); applyMove(paths, lc + sc, f, a, &cm, &cy); }
+                    for (tc.args) |a| {
+                        try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags);
+                        applyMove(paths, lc + sc, f, a, &cm, &cy);
+                    }
                     applyCallOutInit(paths, lc + sc, lc, f, summaries, tc.callee, tc.args, &cm, &cy);
                 } else if (term.kind.return_val) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
                 has_ret = true;
@@ -158,7 +178,12 @@ fn checkRetParams(gpa: std.mem.Allocator, paths: []const nir.Place, f: *const ni
     }
 }
 
-fn rootIdx(p: nir.Place, lc: usize) usize { return switch (p.root) { .local => |l| l.index(), .static_var => |s| lc + s.index() }; }
+fn rootIdx(p: nir.Place, lc: usize) usize {
+    return switch (p.root) {
+        .local => |l| l.index(),
+        .static_var => |s| lc + s.index(),
+    };
+}
 
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
@@ -175,12 +200,20 @@ fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.Nir
 
 fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
     const root = rootIdx(p, lc);
-    var any = false; var all_m = true; var any_y = false;
+    var any = false;
+    var all_m = true;
+    var any_y = false;
     for (paths, 0..) |leaf, i| {
         if (!p.root.eql(leaf.root)) continue;
         any = true;
         if (p.overlaps(leaf) and p.projs.len <= leaf.projs.len) {
-            if (init) { must.set(off + i); may.set(off + i); } else { must.unset(off + i); may.unset(off + i); }
+            if (init) {
+                must.set(off + i);
+                may.set(off + i);
+            } else {
+                must.unset(off + i);
+                may.unset(off + i);
+            }
         }
         all_m = all_m and must.isSet(off + i);
         any_y = any_y or may.isSet(off + i);
@@ -199,7 +232,10 @@ fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: 
     if (depth > 32) return false;
     return switch (arena.getMono(ty)) {
         .type_param => |tp| if (tp.index < targs.len) arena.isLinear(targs[tp.index]) else tp.allow_linear,
-        .tuple => |es| blk: { for (es) |e| if (isLinearWithArgs(arena, e, targs, depth + 1)) break :blk true; break :blk false; },
+        .tuple => |es| blk: {
+            for (es) |e| if (isLinearWithArgs(arena, e, targs, depth + 1)) break :blk true;
+            break :blk false;
+        },
         .array => |a| isLinearWithArgs(arena, a.elem, targs, depth + 1),
         .slice => |e| isLinearWithArgs(arena, e, targs, depth + 1),
         .named => |n| blk: {
@@ -212,16 +248,29 @@ fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: 
 }
 
 fn placeMayInit(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, cy: BitSet) bool {
-    var matched = false; var any = false;
-    for (paths, 0..) |leaf, i| if (p.overlaps(leaf)) { matched = true; if (cy.isSet(off + i)) any = true; };
+    var matched = false;
+    var any = false;
+    for (paths, 0..) |leaf, i| if (p.overlaps(leaf)) {
+        matched = true;
+        if (cy.isSet(off + i)) any = true;
+    };
     return if (matched) any else cy.isSet(rootIdx(p, lc));
 }
 
 fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, bi: usize, summaries: []const FnSummary, cm: *BitSet, cy: *BitSet, lc: usize, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag, drops: ?*std.ArrayList(DropDecision)) !void {
     const off = lc + mod.statics.items.len;
     const OpCtx = struct {
-        gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn,
-        cm: *BitSet, cy: *BitSet, lc: usize, off: usize, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag,
+        gpa: std.mem.Allocator,
+        paths: []const nir.Place,
+        mod: *const nir.NirModule,
+        f: *const nir.NirFn,
+        cm: *BitSet,
+        cy: *BitSet,
+        lc: usize,
+        off: usize,
+        span: base.Span,
+        intr: ?*const base.Interner,
+        diags: ?*base.DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
             try checkOp(c.gpa, c.paths, c.mod, c.f, op, c.cm.*, c.lc, c.span, c.intr, c.diags);
             applyMove(c.paths, c.off, c.f, op, c.cm, c.cy);
@@ -252,8 +301,10 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .box_unbox => |bu| {
                 try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
-                cm.unset(bu.src.index()); cy.unset(bu.src.index());
-                cm.set(bu.dest.index()); cy.set(bu.dest.index());
+                cm.unset(bu.src.index());
+                cy.unset(bu.src.index());
+                cm.set(bu.dest.index());
+                cy.set(bu.dest.index());
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
@@ -263,7 +314,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             .drop => |dr| if (f.getLocal(dr.local).usage == .affine) {
                 const strat: DropStrategy = if (cm.isSet(dr.local.index())) .static_drop else if (!cy.isSet(dr.local.index())) .noop else .drop_flag;
                 if (drops) |dd| try dd.append(gpa, .{ .point = stmt.point, .local = dr.local, .strategy = strat });
-                cm.unset(dr.local.index()); cy.unset(dr.local.index());
+                cm.unset(dr.local.index());
+                cy.unset(dr.local.index());
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);

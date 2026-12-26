@@ -27,7 +27,9 @@ pub const CheckedNirModule = struct {
         gpa.free(self.cell_reuses);
     }
 
-    pub fn summaryOf(self: *const CheckedNirModule, id: types.FnId) *const FnSummary { return &self.summaries[id.index()]; }
+    pub fn summaryOf(self: *const CheckedNirModule, id: types.FnId) *const FnSummary {
+        return &self.summaries[id.index()];
+    }
 };
 
 fn initDeclaredContractSummary(gpa: std.mem.Allocator, f: *const nir.NirFn, sum: *FnSummary) !void {
@@ -54,7 +56,10 @@ fn initDeclaredContractSummary(gpa: std.mem.Allocator, f: *const nir.NirFn, sum:
 pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: *const base.Interner, diags: *base.DiagnosticBag) !CheckedNirModule {
     const fc = mod.fns.items.len;
     const summaries = try gpa.alloc(FnSummary, fc);
-    errdefer { for (summaries) |*s| s.deinit(gpa); gpa.free(summaries); }
+    errdefer {
+        for (summaries) |*s| s.deinit(gpa);
+        gpa.free(summaries);
+    }
     for (mod.fns.items, 0..) |*f, i| {
         summaries[i] = .{ .is_pub = f.is_pub, .declared = f.declared_bounds };
         if (!f.has_body or f.is_pub) try initDeclaredContractSummary(gpa, f, &summaries[i]);
@@ -66,18 +71,25 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
         const members = scc.components.slice(cid);
         for (0..64) |_| {
             var changed = false;
-            for (members) |fi| if (mod.fns.items[fi].has_body and try updateMaySummary(gpa, mod, &mod.fns.items[fi], summaries, &summaries[fi])) { changed = true; };
+            for (members) |fi| if (mod.fns.items[fi].has_body and try updateMaySummary(gpa, mod, &mod.fns.items[fi], summaries, &summaries[fi])) {
+                changed = true;
+            };
             if (!changed) break;
         }
         for (members) |fi| {
             const f = &mod.fns.items[fi];
-            if (f.has_body) { summaries[fi].init_is_top = true; summaries[fi].init.clearRetainingCapacity(); } else for (0..f.param_count) |pi| {
+            if (f.has_body) {
+                summaries[fi].init_is_top = true;
+                summaries[fi].init.clearRetainingCapacity();
+            } else for (0..f.param_count) |pi| {
                 if (f.param(pi).pass_mode == .out_view) _ = try summaries[fi].addInit(gpa, .{ .out_param = @intCast(pi) });
             }
         }
         for (0..64) |_| {
             var changed = false;
-            for (members) |fi| if (mod.fns.items[fi].has_body and try updateMustSummary(gpa, mod, &mod.fns.items[fi], summaries, interner, &summaries[fi])) { changed = true; };
+            for (members) |fi| if (mod.fns.items[fi].has_body and try updateMustSummary(gpa, mod, &mod.fns.items[fi], summaries, interner, &summaries[fi])) {
+                changed = true;
+            };
             if (!changed) break;
         }
         if (builtin.mode == .debug) for (members) |fi| if (mod.fns.items[fi].has_body) {
@@ -88,7 +100,10 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
     }
 
     const drop_plans = try gpa.alloc([]init_mod.DropDecision, fc);
-    errdefer { for (drop_plans) |dp| gpa.free(dp); gpa.free(drop_plans); }
+    errdefer {
+        for (drop_plans) |dp| gpa.free(dp);
+        gpa.free(drop_plans);
+    }
     @memset(drop_plans, &.{});
     var reuses: std.ArrayList(CellReuseSite) = .empty;
     errdefer reuses.deinit(gpa);
@@ -121,8 +136,12 @@ fn updateMaySummary(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const
     var res = try origin_mod.analyzeOrigin(gpa, mod, f, all);
     defer res.deinit(gpa);
     var changed = false;
-    for (res.inferred_ret.items) |e| if (try target.addRetOrigin(gpa, e)) { changed = true; };
-    for (res.inferred_flow.items) |p| if (try target.addFlow(gpa, p)) { changed = true; };
+    for (res.inferred_ret.items) |e| if (try target.addRetOrigin(gpa, e)) {
+        changed = true;
+    };
+    for (res.inferred_flow.items) |p| if (try target.addFlow(gpa, p)) {
+        changed = true;
+    };
     return changed;
 }
 
@@ -134,7 +153,9 @@ fn updateMustSummary(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     defer next.deinit(gpa);
     for (0..f.param_count) |pi| if (f.param(pi).pass_mode == .out_view and res.ret_must_init.isSet(pi)) try next.append(gpa, .{ .out_param = @intCast(pi) });
     const same = !target.init_is_top and target.init.items.len == next.items.len and blk: {
-        for (target.init.items) |o| { for (next.items) |n| if (o.eql(n)) break else {} else break :blk false; }
+        for (target.init.items) |o| {
+            for (next.items) |n| if (o.eql(n)) break else {} else break :blk false;
+        }
         break :blk true;
     };
     if (same) return false;

@@ -18,7 +18,9 @@ pub const LivenessResult = struct {
         gpa.free(self.view_to_local);
     }
 
-    pub fn viewCount(self: *const LivenessResult) usize { return self.view_to_local.len; }
+    pub fn viewCount(self: *const LivenessResult) usize {
+        return self.view_to_local.len;
+    }
 };
 
 pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessResult {
@@ -27,7 +29,10 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
     @memset(local_to_view, null);
     var views: std.ArrayList(nir.NirLocalId) = .empty;
     errdefer views.deinit(gpa);
-    for (f.locals, 0..) |l, i| if (l.is_view) { local_to_view[i] = @intCast(views.items.len); try views.append(gpa, l.id); };
+    for (f.locals, 0..) |l, i| if (l.is_view) {
+        local_to_view[i] = @intCast(views.items.len);
+        try views.append(gpa, l.id);
+    };
     const vc = views.items.len;
     const bc = f.blocks.len;
     var live_in = try DenseBitMatrix.initEmpty(gpa, bc, vc);
@@ -56,7 +61,10 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
         if (!live_in.row(bi).eql(cur)) {
             var li = live_in.rowMut(bi);
             li.copyFrom(cur);
-            for (f.pred_csr.slice(bi)) |p| if (!in_wl[p]) { in_wl[p] = true; try wl.append(gpa, p); };
+            for (f.pred_csr.slice(bi)) |p| if (!in_wl[p]) {
+                in_wl[p] = true;
+                try wl.append(gpa, p);
+            };
         }
     }
     return .{ .live_in = live_in, .live_out = live_out, .local_to_view = local_to_view, .view_to_local = try views.toOwnedSlice(gpa) };
@@ -80,14 +88,25 @@ pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live
 }
 
 pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, live: *BitSet) void {
-    const Ctx = struct { l2v: []const ?u32, live: *BitSet, fn go(c: @This(), op: nir.Operand) void { markOp(c.l2v, op, c.live); } };
+    const Ctx = struct {
+        l2v: []const ?u32,
+        live: *BitSet,
+        fn go(c: @This(), op: nir.Operand) void {
+            markOp(c.l2v, op, c.live);
+        }
+    };
     switch (stmt.kind) {
         .assign => |a| {
-            if (a.dest.root == .local and a.dest.projs.len == 0) { if (l2v[a.dest.root.local.index()]) |vi| live.unset(vi); } else markPlace(l2v, a.dest, live);
+            if (a.dest.root == .local and a.dest.projs.len == 0) {
+                if (l2v[a.dest.root.local.index()]) |vi| live.unset(vi);
+            } else markPlace(l2v, a.dest, live);
             a.rvalue.forOperands(Ctx{ .l2v = l2v, .live = live }, Ctx.go);
             switch (a.rvalue) {
                 .borrow => |br| markPlace(l2v, br.place, live),
-                .reborrow => |rb| { if (l2v[rb.source_view.index()]) |vi| live.set(vi); markPlace(l2v, rb.place, live); },
+                .reborrow => |rb| {
+                    if (l2v[rb.source_view.index()]) |vi| live.set(vi);
+                    markPlace(l2v, rb.place, live);
+                },
                 .mmio_read, .len_of => |p| markPlace(l2v, p, live),
                 else => {},
             }
@@ -100,10 +119,17 @@ pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, 
         },
         .drop => |dr| if (f.getLocal(dr.local).is_view and f.getLocal(dr.local).has_drop) if (l2v[dr.local.index()]) |vi| live.set(vi),
         .scope_end => |lid| if (f.getLocal(lid).is_view and f.getLocal(lid).has_drop) if (l2v[lid.index()]) |vi| live.set(vi),
-        .box_unbox => |bu| { if (l2v[bu.dest.index()]) |vi| live.unset(vi); if (l2v[bu.src.index()]) |vi| live.set(vi); },
+        .box_unbox => |bu| {
+            if (l2v[bu.dest.index()]) |vi| live.unset(vi);
+            if (l2v[bu.src.index()]) |vi| live.set(vi);
+        },
         .nop => {},
     }
 }
 
-fn markPlace(l2v: []const ?u32, place: nir.Place, live: *BitSet) void { if (place.root == .local) if (l2v[place.root.local.index()]) |vi| live.set(vi); }
-pub fn markOp(l2v: []const ?u32, op: nir.Operand, live: *BitSet) void { if (op.place()) |p| markPlace(l2v, p, live); }
+fn markPlace(l2v: []const ?u32, place: nir.Place, live: *BitSet) void {
+    if (place.root == .local) if (l2v[place.root.local.index()]) |vi| live.set(vi);
+}
+pub fn markOp(l2v: []const ?u32, op: nir.Operand, live: *BitSet) void {
+    if (op.place()) |p| markPlace(l2v, p, live);
+}

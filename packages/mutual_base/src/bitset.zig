@@ -9,13 +9,32 @@ pub const BitSet = struct {
         @memset(words, 0);
         return .{ .bit_len = bit_len, .words = words };
     }
-    pub fn initFull(gpa: std.mem.Allocator, bit_len: usize) !BitSet { var bs = try initEmpty(gpa, bit_len); bs.setAll(); return bs; }
-    pub fn deinit(self: *BitSet, gpa: std.mem.Allocator) void { if (self.words.len > 0) gpa.free(self.words); self.* = .{}; }
-    pub fn wordCount(bit_len: usize) usize { return (bit_len + 63) / 64; }
-    pub fn set(self: *BitSet, idx: usize) void { std.debug.assert(idx < self.bit_len); self.words[idx >> 6] |= @as(u64, 1) << @as(u6, @intCast(idx & 63)); }
-    pub fn unset(self: *BitSet, idx: usize) void { std.debug.assert(idx < self.bit_len); self.words[idx >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(idx & 63))); }
-    pub fn isSet(self: BitSet, idx: usize) bool { return idx < self.bit_len and (self.words[idx >> 6] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0; }
-    pub fn clearAll(self: *BitSet) void { @memset(self.words, 0); }
+    pub fn initFull(gpa: std.mem.Allocator, bit_len: usize) !BitSet {
+        var bs = try initEmpty(gpa, bit_len);
+        bs.setAll();
+        return bs;
+    }
+    pub fn deinit(self: *BitSet, gpa: std.mem.Allocator) void {
+        if (self.words.len > 0) gpa.free(self.words);
+        self.* = .{};
+    }
+    pub fn wordCount(bit_len: usize) usize {
+        return (bit_len + 63) / 64;
+    }
+    pub fn set(self: *BitSet, idx: usize) void {
+        std.debug.assert(idx < self.bit_len);
+        self.words[idx >> 6] |= @as(u64, 1) << @as(u6, @intCast(idx & 63));
+    }
+    pub fn unset(self: *BitSet, idx: usize) void {
+        std.debug.assert(idx < self.bit_len);
+        self.words[idx >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+    }
+    pub fn isSet(self: BitSet, idx: usize) bool {
+        return idx < self.bit_len and (self.words[idx >> 6] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0;
+    }
+    pub fn clearAll(self: *BitSet) void {
+        @memset(self.words, 0);
+    }
     pub fn setAll(self: *BitSet) void {
         @memset(self.words, ~@as(u64, 0));
         const rem = self.bit_len & 63;
@@ -27,16 +46,32 @@ pub const BitSet = struct {
         var changed = false;
         for (self.words, other.words) |*dst, src| {
             const next = if (is_or) dst.* | src else dst.* & src;
-            if (next != dst.*) { dst.* = next; changed = true; }
+            if (next != dst.*) {
+                dst.* = next;
+                changed = true;
+            }
         }
         return changed;
     }
 
-    pub fn unionWith(self: *BitSet, other: BitSet) bool { return self.bitOp(other, true); }
-    pub fn intersectWith(self: *BitSet, other: BitSet) bool { return self.bitOp(other, false); }
-    pub fn eql(self: BitSet, other: BitSet) bool { return self.bit_len == other.bit_len and std.mem.eql(u64, self.words, other.words); }
-    pub fn copyFrom(self: *BitSet, other: BitSet) void { std.debug.assert(self.words.len == other.words.len); @memcpy(self.words, other.words); }
-    pub fn count(self: BitSet) usize { var n: usize = 0; for (self.words) |w| n += @popCount(w); return n; }
+    pub fn unionWith(self: *BitSet, other: BitSet) bool {
+        return self.bitOp(other, true);
+    }
+    pub fn intersectWith(self: *BitSet, other: BitSet) bool {
+        return self.bitOp(other, false);
+    }
+    pub fn eql(self: BitSet, other: BitSet) bool {
+        return self.bit_len == other.bit_len and std.mem.eql(u64, self.words, other.words);
+    }
+    pub fn copyFrom(self: *BitSet, other: BitSet) void {
+        std.debug.assert(self.words.len == other.words.len);
+        @memcpy(self.words, other.words);
+    }
+    pub fn count(self: BitSet) usize {
+        var n: usize = 0;
+        for (self.words) |w| n += @popCount(w);
+        return n;
+    }
 
     pub const Iterator = struct {
         words: []const u64,
@@ -53,11 +88,16 @@ pub const BitSet = struct {
             return (self.word_idx - 1) * 64 + tz;
         }
     };
-    pub fn iterator(self: BitSet) Iterator { return .{ .words = self.words }; }
+    pub fn iterator(self: BitSet) Iterator {
+        return .{ .words = self.words };
+    }
 };
 
 pub const DenseBitMatrix = struct {
-    rows: usize = 0, cols: usize = 0, words_per_row: usize = 0, data: []u64 = &.{},
+    rows: usize = 0,
+    cols: usize = 0,
+    words_per_row: usize = 0,
+    data: []u64 = &.{},
 
     pub fn initEmpty(gpa: std.mem.Allocator, rows: usize, cols: usize) !DenseBitMatrix {
         const wpr = BitSet.wordCount(cols);
@@ -67,25 +107,43 @@ pub const DenseBitMatrix = struct {
     }
     pub fn initFull(gpa: std.mem.Allocator, rows: usize, cols: usize) !DenseBitMatrix {
         var m = try initEmpty(gpa, rows, cols);
-        for (0..rows) |r| { var bs = m.rowMut(r); bs.setAll(); }
+        for (0..rows) |r| {
+            var bs = m.rowMut(r);
+            bs.setAll();
+        }
         return m;
     }
-    pub fn deinit(self: *DenseBitMatrix, gpa: std.mem.Allocator) void { if (self.data.len > 0) gpa.free(self.data); self.* = .{}; }
+    pub fn deinit(self: *DenseBitMatrix, gpa: std.mem.Allocator) void {
+        if (self.data.len > 0) gpa.free(self.data);
+        self.* = .{};
+    }
     pub fn row(self: *const DenseBitMatrix, r: usize) BitSet {
         std.debug.assert(r < self.rows);
         return .{ .bit_len = self.cols, .words = self.data[r * self.words_per_row .. (r + 1) * self.words_per_row] };
     }
-    pub fn rowMut(self: *DenseBitMatrix, r: usize) BitSet { return self.row(r); }
-    pub fn set(self: *DenseBitMatrix, r: usize, c: usize) void { var bs = self.rowMut(r); bs.set(c); }
-    pub fn isSet(self: *const DenseBitMatrix, r: usize, c: usize) bool { return self.row(r).isSet(c); }
-    pub fn orRow(self: *DenseBitMatrix, dst: usize, src: usize) bool { var d = self.rowMut(dst); return d.unionWith(self.row(src)); }
+    pub fn rowMut(self: *DenseBitMatrix, r: usize) BitSet {
+        return self.row(r);
+    }
+    pub fn set(self: *DenseBitMatrix, r: usize, c: usize) void {
+        var bs = self.rowMut(r);
+        bs.set(c);
+    }
+    pub fn isSet(self: *const DenseBitMatrix, r: usize, c: usize) bool {
+        return self.row(r).isSet(c);
+    }
+    pub fn orRow(self: *DenseBitMatrix, dst: usize, src: usize) bool {
+        var d = self.rowMut(dst);
+        return d.unionWith(self.row(src));
+    }
 };
 
 test "BitSet and DenseBitMatrix operations" {
     const gpa = std.testing.allocator;
     var mat = try DenseBitMatrix.initEmpty(gpa, 3, 130);
     defer mat.deinit(gpa);
-    mat.set(0, 1); mat.set(0, 129); mat.set(1, 64);
+    mat.set(0, 1);
+    mat.set(0, 129);
+    mat.set(1, 64);
     try std.testing.expect(mat.orRow(1, 0) and !mat.orRow(1, 0));
     try std.testing.expect(mat.isSet(1, 1) and mat.isSet(1, 64) and mat.isSet(1, 129) and mat.row(1).count() == 3);
     var it = mat.row(1).iterator();

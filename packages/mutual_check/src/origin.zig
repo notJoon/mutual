@@ -47,7 +47,10 @@ pub const OriginResult = struct {
         gpa.free(self.param_deref_pseudo);
         for (self.inferred_ret.items) |r| r.deinit(gpa);
         self.inferred_ret.deinit(gpa);
-        for (self.inferred_flow.items) |p| { p.from.deinit(gpa); p.to.deinit(gpa); }
+        for (self.inferred_flow.items) |p| {
+            p.from.deinit(gpa);
+            p.to.deinit(gpa);
+        }
         self.inferred_flow.deinit(gpa);
     }
 };
@@ -129,7 +132,10 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                             if (op.place()) |sp| if (sp.root == .local and sp.projs.len == 0) {
                                 const sl = f.getLocal(sp.root.local);
                                 const n = @min(dcs.len, sl.component_origins.len);
-                                if (n > 0) { prop = true; for (0..n) |ci| try addEdge(gpa, &edges, sl.component_origins[ci], dcs[ci]); }
+                                if (n > 0) {
+                                    prop = true;
+                                    for (0..n) |ci| try addEdge(gpa, &edges, sl.component_origins[ci], dcs[ci]);
+                                }
                                 try linkContent(gpa, &edges, f, a.dest, sl.content_origin_var);
                             };
                             if (!prop) if (so_opt) |so| for (dcs) |co| try addEdge(gpa, &edges, so, co);
@@ -210,7 +216,9 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             const ms = scc.components.slice(c_idx);
             for (ms[1..]) |m| _ = origin_mat.orRow(ms[0], m);
             for (ms[1..]) |m| _ = origin_mat.orRow(m, ms[0]);
-            for (ms) |u| for (constraint_csr.slice(u)) |v| if (scc.comp_of[v] != c_idx) { _ = origin_mat.orRow(v, u); };
+            for (ms) |u| for (constraint_csr.slice(u)) |v| if (scc.comp_of[v] != c_idx) {
+                _ = origin_mat.orRow(v, u);
+            };
         }
         var next_first = end;
         for (projects.items) |pr| {
@@ -235,7 +243,10 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                     const loan = &loans.items[id];
                     if (loan.kind.concrete.borrow_kind != kind or !loan.kind.concrete.place.eql(place)) continue;
                     if (std.mem.indexOfScalar(LoanId, loan.parents.items, parent.id) == null) try loan.parents.append(alloc, parent.id);
-                    if (widened and !loan.widened) { loan.widened = true; next_first = @min(next_first, id); }
+                    if (widened and !loan.widened) {
+                        loan.widened = true;
+                        next_first = @min(next_first, id);
+                    }
                     continue :parents;
                 }
                 const id: LoanId = @intCast(loans.items.len);
@@ -260,9 +271,18 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     errdefer local_loan_csr.deinit(gpa);
 
     var inferred_ret: std.ArrayList(RetOrigin) = .empty;
-    errdefer { for (inferred_ret.items) |r| r.deinit(gpa); inferred_ret.deinit(gpa); }
+    errdefer {
+        for (inferred_ret.items) |r| r.deinit(gpa);
+        inferred_ret.deinit(gpa);
+    }
     var inferred_flow: std.ArrayList(FlowPair) = .empty;
-    errdefer { for (inferred_flow.items) |p| { p.from.deinit(gpa); p.to.deinit(gpa); } inferred_flow.deinit(gpa); }
+    errdefer {
+        for (inferred_flow.items) |p| {
+            p.from.deinit(gpa);
+            p.to.deinit(gpa);
+        }
+        inferred_flow.deinit(gpa);
+    }
 
     for (f.blocks) |blk| {
         if (!f.ret_is_view) continue;
@@ -318,7 +338,11 @@ fn linkContent(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: 
 
 pub fn returnOrigin(f: *const nir.NirFn, term: nir.Terminator) ?nir.OriginVarId {
     if (!f.ret_is_view) return null;
-    return switch (term.kind) { .return_val => |rv| originOfOperand(f, null, rv orelse return null), .tail_call => @fromBackingInt(f.origin_var_count), else => null };
+    return switch (term.kind) {
+        .return_val => |rv| originOfOperand(f, null, rv orelse return null),
+        .tail_call => @fromBackingInt(f.origin_var_count),
+        else => null,
+    };
 }
 
 fn resolveDestOrigin(f: *const nir.NirFn, dest: nir.Place, ssa: nir.OriginVarId) nir.OriginVarId {
@@ -345,7 +369,10 @@ fn originOfArgSlot(f: *const nir.NirFn, active: []const nir.OriginVarId, args: [
 }
 
 fn contentOriginOfArgSlot(f: *const nir.NirFn, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
-    const pi: u16 = switch (slot) { .param, .content => |i| i, .param_deref => |d| d.param };
+    const pi: u16 = switch (slot) {
+        .param, .content => |i| i,
+        .param_deref => |d| d.param,
+    };
     if (pi >= args.len) return null;
     const p = args[pi].place() orelse return null;
     return if (p.root == .local and f.getLocal(p.root.local).content_origin_var != .none) f.getLocal(p.root.local).content_origin_var else null;

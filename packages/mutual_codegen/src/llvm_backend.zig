@@ -6,7 +6,9 @@ const mono = @import("mutual_mono");
 
 pub const LlvmArtifact = struct {
     ir_text: []u8,
-    pub fn deinit(self: *LlvmArtifact, gpa: std.mem.Allocator) void { gpa.free(self.ir_text); }
+    pub fn deinit(self: *LlvmArtifact, gpa: std.mem.Allocator) void {
+        gpa.free(self.ir_text);
+    }
 };
 
 pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner: *const base.Interner) !LlvmArtifact {
@@ -42,7 +44,11 @@ const FnEmitter = struct {
     buf: *std.ArrayList(u8),
     tmp: u32 = 0,
 
-    fn nextTmp(self: *FnEmitter) u32 { const id = self.tmp; self.tmp += 1; return id; }
+    fn nextTmp(self: *FnEmitter) u32 {
+        const id = self.tmp;
+        self.tmp += 1;
+        return id;
+    }
     fn trapIf(self: *FnEmitter, cond: u32) !void {
         try self.buf.print(self.gpa, "  br i1 %t{0d}, label %trap{0d}, label %ok{0d}\ntrap{0d}:\n  call void @llvm.trap()\n  unreachable\nok{0d}:\n", .{cond});
     }
@@ -63,16 +69,26 @@ const FnEmitter = struct {
         switch (op) {
             .add, .sub, .mul, .add_sat, .sub_sat => {
                 const wide: u32 = 2 * @as(u32, it.bits) + 1;
-                const a = self.nextTmp(); const b = self.nextTmp(); const full = self.nextTmp();
-                const inst: []const u8 = switch (op) { .add, .add_sat => "add", .sub, .sub_sat => "sub", else => "mul" };
+                const a = self.nextTmp();
+                const b = self.nextTmp();
+                const full = self.nextTmp();
+                const inst: []const u8 = switch (op) {
+                    .add, .add_sat => "add",
+                    .sub, .sub_sat => "sub",
+                    else => "mul",
+                };
                 try self.buf.print(self.gpa, "  %t{d} = {s} {s} {s} to i{d}\n  %t{d} = {s} {s} {s} to i{d}\n  %t{d} = {s} i{d} %t{d}, %t{d}\n", .{ a, ext, ty, lhs, wide, b, ext, ty, rhs, wide, full, inst, wide, a, b });
                 if (op == .add_sat or op == .sub_sat) {
                     const lim: i128 = @as(i128, 1) << @intCast(it.bits - @as(u16, @intFromBool(it.signed)));
                     const min: i128 = if (it.signed) -lim else 0;
-                    const lo = self.nextTmp(); const hi = self.nextTmp(); const low = self.nextTmp(); const cl = self.nextTmp();
+                    const lo = self.nextTmp();
+                    const hi = self.nextTmp();
+                    const low = self.nextTmp();
+                    const cl = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = icmp slt i{d} %t{d}, {d}\n  %t{d} = icmp sgt i{d} %t{d}, {d}\n  %t{d} = select i1 %t{d}, i{d} {d}, i{d} %t{d}\n  %t{d} = select i1 %t{d}, i{d} {d}, i{d} %t{d}\n  %t{d} = trunc i{d} %t{d} to {s}\n", .{ lo, wide, full, min, hi, wide, full, lim - 1, low, lo, wide, min, wide, full, cl, hi, wide, lim - 1, wide, low, r, wide, cl, ty });
                 } else {
-                    const rest = self.nextTmp(); const ov = self.nextTmp();
+                    const rest = self.nextTmp();
+                    const ov = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = trunc i{d} %t{d} to {s}\n  %t{d} = {s} {s} %t{d} to i{d}\n  %t{d} = icmp ne i{d} %t{d}, %t{d}\n", .{ r, wide, full, ty, rest, ext, ty, r, wide, ov, wide, full, rest });
                     try self.trapIf(ov);
                 }
@@ -83,7 +99,9 @@ const FnEmitter = struct {
                 try self.buf.print(self.gpa, "  %t{d} = icmp eq {s} {s}, 0\n", .{ z, ty, rhs });
                 try self.trapIf(z);
                 if (it.signed) {
-                    const mn = self.nextTmp(); const neg1 = self.nextTmp(); const ov = self.nextTmp();
+                    const mn = self.nextTmp();
+                    const neg1 = self.nextTmp();
+                    const ov = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = icmp eq {s} {s}, {d}\n  %t{d} = icmp eq {s} {s}, -1\n  %t{d} = and i1 %t{d}, %t{d}\n", .{ mn, ty, lhs, -(@as(i128, 1) << @intCast(it.bits - 1)), neg1, ty, rhs, ov, mn, neg1 });
                     try self.trapIf(ov);
                 }
@@ -96,11 +114,22 @@ const FnEmitter = struct {
             else => {},
         }
         const inst: []const u8 = switch (op) {
-            .add_wrap => "add", .sub_wrap => "sub", .mul_wrap => "mul", .eq => "icmp eq", .ne => "icmp ne",
-            .lt => if (it.signed) "icmp slt" else "icmp ult", .le => if (it.signed) "icmp sle" else "icmp ule",
-            .gt => if (it.signed) "icmp sgt" else "icmp ugt", .ge => if (it.signed) "icmp sge" else "icmp uge",
-            .div => if (it.signed) "sdiv" else "udiv", .rem => if (it.signed) "srem" else "urem",
-            .bit_and => "and", .bit_or => "or", .bit_xor => "xor", .shl => "shl", .shr => if (it.signed) "ashr" else "lshr",
+            .add_wrap => "add",
+            .sub_wrap => "sub",
+            .mul_wrap => "mul",
+            .eq => "icmp eq",
+            .ne => "icmp ne",
+            .lt => if (it.signed) "icmp slt" else "icmp ult",
+            .le => if (it.signed) "icmp sle" else "icmp ule",
+            .gt => if (it.signed) "icmp sgt" else "icmp ugt",
+            .ge => if (it.signed) "icmp sge" else "icmp uge",
+            .div => if (it.signed) "sdiv" else "udiv",
+            .rem => if (it.signed) "srem" else "urem",
+            .bit_and => "and",
+            .bit_or => "or",
+            .bit_xor => "xor",
+            .shl => "shl",
+            .shr => if (it.signed) "ashr" else "lshr",
             else => unreachable,
         };
         try self.buf.print(self.gpa, "  %t{d} = {s} {s} {s}, {s}\n", .{ r, inst, ty, lhs, rhs });
@@ -144,16 +173,24 @@ const FnEmitter = struct {
                 const lty = try llvmTypeStr(self.gpa, ta, dty);
                 defer self.gpa.free(lty);
                 switch (a.rvalue) {
-                    .use => |op| { const val = try self.emitOperand(op, lty); defer self.gpa.free(val); try self.storeTo(lty, val, a.dest); },
+                    .use => |op| {
+                        const val = try self.emitOperand(op, lty);
+                        defer self.gpa.free(val);
+                        try self.storeTo(lty, val, a.dest);
+                    },
                     .binary => |b| {
-                        const olty = try llvmTypeStr(self.gpa, ta, b.operand_ty); defer self.gpa.free(olty);
-                        const lv = try self.emitOperand(b.lhs, olty); defer self.gpa.free(lv);
-                        const rv = try self.emitOperand(b.rhs, olty); defer self.gpa.free(rv);
+                        const olty = try llvmTypeStr(self.gpa, ta, b.operand_ty);
+                        defer self.gpa.free(olty);
+                        const lv = try self.emitOperand(b.lhs, olty);
+                        defer self.gpa.free(lv);
+                        const rv = try self.emitOperand(b.rhs, olty);
+                        defer self.gpa.free(rv);
                         const m = ta.getMono(b.operand_ty);
                         try self.storeTmp(lty, try self.emitBinary(b.op, if (m == .int_ty) m.int_ty else .{ .signed = false, .bits = 1 }, olty, lv, rv), a.dest);
                     },
                     .unary => |u| {
-                        const val = try self.emitOperand(u.operand, lty); defer self.gpa.free(val);
+                        const val = try self.emitOperand(u.operand, lty);
+                        defer self.gpa.free(val);
                         const r = if (u.op == .not) blk: {
                             const id = self.nextTmp();
                             try self.buf.print(self.gpa, "  %t{d} = xor i1 {s}, true\n", .{ id, val });
@@ -161,9 +198,14 @@ const FnEmitter = struct {
                         } else try self.emitBinary(.sub, ta.getMono(u.operand_ty).int_ty, lty, "0", val);
                         try self.storeTmp(lty, r, a.dest);
                     },
-                    inline .borrow, .reborrow => |br| { const sp = try self.emitPlacePtr(br.place); defer self.gpa.free(sp); try self.storeTo("ptr", sp, a.dest); },
+                    inline .borrow, .reborrow => |br| {
+                        const sp = try self.emitPlacePtr(br.place);
+                        defer self.gpa.free(sp);
+                        try self.storeTo("ptr", sp, a.dest);
+                    },
                     .mmio_read => |p| {
-                        const sp = try self.emitPlacePtr(p); defer self.gpa.free(sp);
+                        const sp = try self.emitPlacePtr(p);
+                        defer self.gpa.free(sp);
                         const r = self.nextTmp();
                         try self.buf.print(self.gpa, "  %t{d} = load volatile {s}, ptr {s}\n", .{ r, lty, sp });
                         try self.storeTmp(lty, r, a.dest);
@@ -174,9 +216,12 @@ const FnEmitter = struct {
             .call => |c| if (c.callee == .intrinsic and c.callee.intrinsic == .mmio_write and c.args.len == 2) {
                 const recv = ta.getMono(if (c.args[0].place()) |p| mod.placeType(ta, self.f, p) else .err_ty);
                 if (recv == .ref_ty) if (ta.getMono(recv.ref_ty.inner) == .named and ta.getMono(recv.ref_ty.inner).named.args.len == 2) {
-                    const ty = try llvmTypeStr(self.gpa, ta, ta.getMono(recv.ref_ty.inner).named.args[0]); defer self.gpa.free(ty);
-                    const ptr = try self.emitOperand(c.args[0], "ptr"); defer self.gpa.free(ptr);
-                    const val = try self.emitOperand(c.args[1], ty); defer self.gpa.free(val);
+                    const ty = try llvmTypeStr(self.gpa, ta, ta.getMono(recv.ref_ty.inner).named.args[0]);
+                    defer self.gpa.free(ty);
+                    const ptr = try self.emitOperand(c.args[0], "ptr");
+                    defer self.gpa.free(ptr);
+                    const val = try self.emitOperand(c.args[1], ty);
+                    defer self.gpa.free(val);
                     try self.buf.print(self.gpa, "  store volatile {s} {s}, ptr {s}\n", .{ ty, val, ptr });
                 };
             } else if (c.callee == .direct) try self.emitCall(&self.mmod.fns.items[c.callee.direct.index()], c.args, c.dest, false),
@@ -188,20 +233,25 @@ const FnEmitter = struct {
         switch (term.kind) {
             .goto => |t| try self.buf.print(self.gpa, "  br label %bb{d}\n", .{t.index()}),
             .branch => |br| {
-                const cv = try self.emitOperand(br.cond, "i1"); defer self.gpa.free(cv);
+                const cv = try self.emitOperand(br.cond, "i1");
+                defer self.gpa.free(cv);
                 try self.buf.print(self.gpa, "  br i1 {s}, label %bb{d}, label %bb{d}\n", .{ cv, br.then_bb.index(), br.else_bb.index() });
             },
             .switch_int => |sw| {
-                const ty = try llvmTypeStr(self.gpa, self.mmod.type_arena, sw.discr_ty); defer self.gpa.free(ty);
-                const val = try self.emitOperand(sw.discr, ty); defer self.gpa.free(val);
+                const ty = try llvmTypeStr(self.gpa, self.mmod.type_arena, sw.discr_ty);
+                defer self.gpa.free(ty);
+                const val = try self.emitOperand(sw.discr, ty);
+                defer self.gpa.free(val);
                 try self.buf.print(self.gpa, "  switch {s} {s}, label %bb{d} [\n", .{ ty, val, sw.otherwise.index() });
                 for (sw.values, sw.targets) |n, t| try self.buf.print(self.gpa, "    {s} {d}, label %bb{d}\n", .{ ty, n, t.index() });
                 try self.buf.appendSlice(self.gpa, "  ]\n");
             },
             .return_val => |rv| {
                 if (self.mf.ret_is_zst or rv == null) return self.buf.appendSlice(self.gpa, "  ret void\n");
-                const rty = try llvmTypeStr(self.gpa, self.mmod.type_arena, self.f.ret_type); defer self.gpa.free(rty);
-                const v = try self.emitOperand(rv.?, rty); defer self.gpa.free(v);
+                const rty = try llvmTypeStr(self.gpa, self.mmod.type_arena, self.f.ret_type);
+                defer self.gpa.free(rty);
+                const v = try self.emitOperand(rv.?, rty);
+                defer self.gpa.free(v);
                 try self.buf.print(self.gpa, "  ret {s} {s}\n", .{ rty, v });
             },
             .tail_call => |tc| if (tc.callee == .direct) try self.emitCall(&self.mmod.fns.items[tc.callee.direct.index()], tc.args, null, true) else try self.buf.appendSlice(self.gpa, "  ret void\n"),
@@ -251,7 +301,8 @@ const FnEmitter = struct {
                 .unit, .str_val => self.gpa.dupe(u8, "0"),
             },
             .copy, .move => |p| {
-                const ptr = try self.emitPlacePtr(p); defer self.gpa.free(ptr);
+                const ptr = try self.emitPlacePtr(p);
+                defer self.gpa.free(ptr);
                 const r = self.nextTmp();
                 try self.buf.print(self.gpa, "  %t{d} = load {s}, ptr {s}\n", .{ r, expected_ty, ptr });
                 return std.fmt.allocPrint(self.gpa, "%t{d}", .{r});
@@ -270,11 +321,17 @@ fn emitFunction(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const
         if (mf.param_is_zst[pi]) continue;
         if (emitted > 0) try buf.appendSlice(gpa, ", ");
         emitted += 1;
-        const pty = try llvmTypeStr(gpa, mmod.type_arena, f.param(pi).ty); defer gpa.free(pty);
+        const pty = try llvmTypeStr(gpa, mmod.type_arena, f.param(pi).ty);
+        defer gpa.free(pty);
         try buf.print(gpa, "{s} {s}%p{d}", .{ pty, if (mf.param_noalias[pi]) "noalias " else "", pi });
     }
-    var reads_arg = false; var writes_arg = false;
-    for (f.locals[0..f.param_count]) |l| switch (l.pass_mode) { .shared_view => reads_arg = true, .mut_view, .out_view => writes_arg = true, .owned => {} };
+    var reads_arg = false;
+    var writes_arg = false;
+    for (f.locals[0..f.param_count]) |l| switch (l.pass_mode) {
+        .shared_view => reads_arg = true,
+        .mut_view, .out_view => writes_arg = true,
+        .owned => {},
+    };
     const mem_attr: []const u8 = if (writes_arg) "" else if (mf.is_pure and reads_arg) " memory(argmem: read)" else if (mf.is_pure) " memory(none)" else if (mf.is_readonly) " memory(read)" else "";
     if (!f.has_body) return buf.print(gpa, ") nounwind{s}\n\n", .{mem_attr});
     try buf.print(gpa, ") nounwind{s} {{\n", .{mem_attr});
@@ -282,7 +339,8 @@ fn emitFunction(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const
         try buf.appendSlice(gpa, "entry_allocas:\n");
         for (f.locals, 0..) |l, li| {
             if (mono.computeSizeAlign(mmod.type_arena, l.ty).size == 0) continue;
-            const lty = try llvmTypeStr(gpa, mmod.type_arena, l.ty); defer gpa.free(lty);
+            const lty = try llvmTypeStr(gpa, mmod.type_arena, l.ty);
+            defer gpa.free(lty);
             try buf.print(gpa, "  %slot_{d} = alloca {s}\n", .{ li, lty });
             if (l.is_param and !mf.param_is_zst[l.param_index]) try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ lty, l.param_index, li });
         }

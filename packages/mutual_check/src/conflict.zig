@@ -21,9 +21,15 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
     defer reserved.deinit(gpa);
 
     const OpCtx = struct {
-        gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn,
-        live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet,
-        span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag,
+        gpa: std.mem.Allocator,
+        mod: *const nir.NirModule,
+        f: *const nir.NirFn,
+        live_loans: BitSet,
+        origin_res: *const origin_mod.OriginResult,
+        reserved: BitSet,
+        span: base.Span,
+        interner: *const base.Interner,
+        diags: *DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
             const p = op.place() orelse return;
             const ak: AccessKind = if (op == .move and !(p.root == .local and c.f.getLocal(p.root.local).is_view)) .move_or_drop else .read;
@@ -91,7 +97,9 @@ fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginRes
     while (it.next()) |vi| {
         const l = f.getLocal(live_res.view_to_local[vi]);
         if (l.origin_var != .none) _ = out.unionWith(origin_res.origin_mat.row(l.origin_var.index()));
-        for (l.component_origins) |co| if (co != .none) { _ = out.unionWith(origin_res.origin_mat.row(co.index())); };
+        for (l.component_origins) |co| if (co != .none) {
+            _ = out.unionWith(origin_res.origin_mat.row(co.index()));
+        };
     }
 }
 
@@ -115,7 +123,10 @@ fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.
         }
     }
     if (conflict) |kind| {
-        const name = switch (place.root) { .local => |l| interner.resolve(f.getLocal(l).name), .static_var => |s| interner.resolve(mod.statics.items[s.index()].name) };
+        const name = switch (place.root) {
+            .local => |l| interner.resolve(f.getLocal(l).name),
+            .static_var => |s| interner.resolve(mod.statics.items[s.index()].name),
+        };
         try diags.addError(gpa, .borrow_conflict, span, "cannot perform `{s}` on `{s}` while a live {s} borrow overlaps it", .{ @tagName(access), name, if (kind == .shared) "shared" else "exclusive" });
     }
 }
@@ -132,7 +143,10 @@ fn conflictingLoan(gpa: std.mem.Allocator, place: nir.Place, access: AccessKind,
         if (ignore_pt == c.creation_point or !c.place.overlaps(place)) continue;
         if (through_disj) |td| if (loan.disjoint_tag) |ld| if (td.root_loan == ld.root_loan and (td.point != ld.point or td.comp != ld.comp)) {
             var is_parent = false;
-            if (through_id) |tid| { try origin_mod.collectAncestors(gpa, origin_res.loans, lid, &live_anc); is_parent = live_anc.contains(tid); }
+            if (through_id) |tid| {
+                try origin_mod.collectAncestors(gpa, origin_res.loans, lid, &live_anc);
+                is_parent = live_anc.contains(tid);
+            }
             if (!is_parent) continue;
         };
         const is_res = if (c.two_phase_local) |tpl| reserved.isSet(tpl.index()) else false;
@@ -163,8 +177,7 @@ fn checkOriginVarReturnBounds(gpa: std.mem.Allocator, f: *const nir.NirFn, ro: n
     while (it.next()) |lid| {
         const slot = origin_res.loans[lid].slot orelse return diags.addError(gpa, .dangling_return_view, span, "returned view originates from local stack place and would dangle", .{});
         if (f.declared_bounds.has_from_clause) {
-            for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else
-                return diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
+            for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else return diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
         }
     }
 }

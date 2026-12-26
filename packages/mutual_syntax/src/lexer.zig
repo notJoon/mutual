@@ -113,9 +113,17 @@ pub const Lexer = struct {
             return self.make(if (self.matchChar('\'')) .char_lit else .invalid, start);
         }
         const kind: TokenKind = switch (ch) {
-            '(' => .l_paren, ')' => .r_paren, '{' => .l_brace, '}' => .r_brace,
-            '[' => .l_bracket, ']' => .r_bracket, ',' => .comma, ';' => .semi,
-            '?' => .question, '@' => .at, '^' => .caret,
+            '(' => .l_paren,
+            ')' => .r_paren,
+            '{' => .l_brace,
+            '}' => .r_brace,
+            '[' => .l_bracket,
+            ']' => .r_bracket,
+            ',' => .comma,
+            ';' => .semi,
+            '?' => .question,
+            '@' => .at,
+            '^' => .caret,
             '%' => if (self.matchChar('=')) .percent_eq else .percent,
             ':' => if (self.matchChar(':')) .colon_colon else if (self.matchChar('=')) .store else .colon,
             '.' => if (self.matchChar('.')) (if (self.matchChar('=')) .dot_dot_eq else .dot_dot) else .dot,

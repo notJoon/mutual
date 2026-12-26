@@ -10,35 +10,59 @@ const FnId = types.FnId;
 const StaticId = types.StaticId;
 const TypeDefId = types.TypeDefId;
 
-pub const BlockId = enum(u32) { entry = 0, _, pub fn index(self: BlockId) usize { return @backingInt(self); } };
+pub const BlockId = enum(u32) {
+    entry = 0,
+    _,
+    pub fn index(self: BlockId) usize {
+        return @backingInt(self);
+    }
+};
 pub const NirLocalId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
-    pub fn index(self: NirLocalId) usize { return @backingInt(self); }
-    pub fn from(i: usize) NirLocalId { return @fromBackingInt(@intCast(@as(u32, @intCast(i)))); }
+    pub fn index(self: NirLocalId) usize {
+        return @backingInt(self);
+    }
+    pub fn from(i: usize) NirLocalId {
+        return @fromBackingInt(@intCast(@as(u32, @intCast(i))));
+    }
 };
-pub const OriginVarId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: OriginVarId) usize { return @backingInt(self); } };
+pub const OriginVarId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: OriginVarId) usize {
+        return @backingInt(self);
+    }
+};
 pub const StmtPoint = u32;
 
 pub const PlaceRoot = union(enum) {
     local: NirLocalId,
     static_var: StaticId,
-    pub fn eql(a: PlaceRoot, b: PlaceRoot) bool { return std.meta.eql(a, b); }
+    pub fn eql(a: PlaceRoot, b: PlaceRoot) bool {
+        return std.meta.eql(a, b);
+    }
 };
 
 pub const Projection = union(enum) {
     field: u16,
     index,
     deref,
-    pub fn eql(a: Projection, b: Projection) bool { return std.meta.eql(a, b); }
+    pub fn eql(a: Projection, b: Projection) bool {
+        return std.meta.eql(a, b);
+    }
 };
 
 pub const Place = struct {
     root: PlaceRoot,
     projs: []const Projection = &.{},
 
-    pub fn local(id: NirLocalId) Place { return .{ .root = .{ .local = id } }; }
-    pub fn staticVar(id: StaticId) Place { return .{ .root = .{ .static_var = id } }; }
+    pub fn local(id: NirLocalId) Place {
+        return .{ .root = .{ .local = id } };
+    }
+    pub fn staticVar(id: StaticId) Place {
+        return .{ .root = .{ .static_var = id } };
+    }
 
     pub fn eql(a: Place, b: Place) bool {
         if (!a.root.eql(b.root) or a.projs.len != b.projs.len) return false;
@@ -79,7 +103,12 @@ pub const Operand = union(enum) {
     constant: ConstVal,
     copy: Place,
     move: Place,
-    pub fn place(self: Operand) ?Place { return switch (self) { .copy, .move => |p| p, .constant => null }; }
+    pub fn place(self: Operand) ?Place {
+        return switch (self) {
+            .copy, .move => |p| p,
+            .constant => null,
+        };
+    }
 };
 
 pub const BinOp = enum { add, add_wrap, add_sat, sub, sub_wrap, sub_sat, mul, mul_wrap, div, rem, eq, ne, lt, le, gt, ge, bit_and, bit_or, bit_xor, shl, shr };
@@ -101,7 +130,13 @@ pub const Rvalue = union(enum) {
         const is_err = @typeInfo(@typeInfo(@TypeOf(cb)).@"fn".return_type.?) == .error_union;
         switch (self) {
             .use => |op| if (is_err) try cb(ctx, op) else cb(ctx, op),
-            .binary => |b| if (is_err) { try cb(ctx, b.lhs); try cb(ctx, b.rhs); } else { cb(ctx, b.lhs); cb(ctx, b.rhs); },
+            .binary => |b| if (is_err) {
+                try cb(ctx, b.lhs);
+                try cb(ctx, b.rhs);
+            } else {
+                cb(ctx, b.lhs);
+                cb(ctx, b.rhs);
+            },
             .unary => |u| if (is_err) try cb(ctx, u.operand) else cb(ctx, u.operand),
             .aggregate => |ag| for (ag.fields) |op| if (is_err) try cb(ctx, op) else cb(ctx, op),
             .box_new => |bn| if (is_err) try cb(ctx, bn.inner) else cb(ctx, bn.inner),
@@ -166,8 +201,12 @@ pub const NirFn = struct {
         self.pred_csr.deinit(gpa);
     }
 
-    pub fn getLocal(self: *const NirFn, id: NirLocalId) *const NirLocal { return &self.locals[id.index()]; }
-    pub fn param(self: *const NirFn, i: usize) *const NirLocal { return &self.locals[i]; }
+    pub fn getLocal(self: *const NirFn, id: NirLocalId) *const NirLocal {
+        return &self.locals[id.index()];
+    }
+    pub fn param(self: *const NirFn, i: usize) *const NirLocal {
+        return &self.locals[i];
+    }
 };
 
 pub const ResolvedPlace = struct { ty: MonoTypeId, type_args: []const MonoTypeId = &.{} };
@@ -198,7 +237,10 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
                 .ref_ty => |r| ty = r.inner,
                 .named => |n| {
                     const bk = arena.getTypeDef(n.def).builtin;
-                    if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) { ty = n.args[0]; args = &.{}; } else break;
+                    if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) {
+                        ty = n.args[0];
+                        args = &.{};
+                    } else break;
                 },
                 else => break,
             };
@@ -209,7 +251,10 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
                     if (fi >= td.fields.len) break :blk null;
                     var ft = td.fields[fi].ty;
                     var fa = n.args;
-                    if (arena.getMono(ft) == .type_param and arena.getMono(ft).type_param.index < fa.len) { ft = fa[arena.getMono(ft).type_param.index]; fa = &.{}; }
+                    if (arena.getMono(ft) == .type_param and arena.getMono(ft).type_param.index < fa.len) {
+                        ft = fa[arena.getMono(ft).type_param.index];
+                        fa = &.{};
+                    }
                     break :blk .{ .ty = ft, .type_args = fa };
                 },
                 else => break :blk null,
@@ -231,7 +276,9 @@ pub const NirModule = struct {
     call_graph_csr: Csr(u32) = .{},
     arena: std.heap.ArenaAllocator,
 
-    pub fn init(gpa: std.mem.Allocator) NirModule { return .{ .arena = std.heap.ArenaAllocator.init(gpa) }; }
+    pub fn init(gpa: std.mem.Allocator) NirModule {
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
 
     pub fn deinit(self: *NirModule, gpa: std.mem.Allocator) void {
         for (self.fns.items) |*f| f.deinit(gpa);
@@ -241,9 +288,14 @@ pub const NirModule = struct {
         self.arena.deinit();
     }
 
-    pub fn getFn(self: *const NirModule, id: FnId) *const NirFn { return &self.fns.items[id.index()]; }
+    pub fn getFn(self: *const NirModule, id: FnId) *const NirFn {
+        return &self.fns.items[id.index()];
+    }
     pub fn rootType(self: *const NirModule, f: *const NirFn, p: Place) MonoTypeId {
-        return switch (p.root) { .local => |l| f.getLocal(l).ty, .static_var => |s| self.statics.items[s.index()].ty };
+        return switch (p.root) {
+            .local => |l| f.getLocal(l).ty,
+            .static_var => |s| self.statics.items[s.index()].ty,
+        };
     }
     pub fn resolvePlace(self: *const NirModule, arena: *const types.TypeArena, f: *const NirFn, p: Place) ?ResolvedPlace {
         var cur = ResolvedPlace{ .ty = self.rootType(f, p) };

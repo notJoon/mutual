@@ -4,7 +4,7 @@ pub const FileId = enum(u32) {
     none = std.math.maxInt(u32),
     _,
     pub fn index(self: FileId) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -55,7 +55,7 @@ pub const SourceMap = struct {
     }
 
     pub fn addFile(self: *SourceMap, gpa: std.mem.Allocator, path: []const u8, source: []const u8) !FileId {
-        const id: FileId = @enumFromInt(@as(u32, @intCast(self.files.items.len)));
+        const id: FileId = @fromBackingInt(@intCast(@as(u32, @intCast(self.files.items.len))));
         const path_copy = try gpa.dupe(u8, path);
         errdefer gpa.free(path_copy);
         const src_copy = try gpa.dupe(u8, source);
