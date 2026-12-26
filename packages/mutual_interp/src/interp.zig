@@ -9,13 +9,17 @@ pub const MemAddr = struct {
     frame_id: u32,
     slot: u32,
     fields: []const u16 = &.{},
+    /// Pseudo frame for `Box` cells: `slot` indexes the heap.
+    pub const heap_frame: u32 = std.math.maxInt(u32);
     pub fn overlaps(a: MemAddr, b: MemAddr) bool {
         const n = @min(a.fields.len, b.fields.len);
         return a.frame_id == b.frame_id and a.slot == b.slot and std.mem.eql(u16, a.fields[0..n], b.fields[0..n]);
     }
 };
 
-pub const BorrowTag = struct { target: MemAddr, kind: nir.BorrowKind, expired_target: bool = false, parent: ?u32 = null, reserved: bool = false, active: bool, owner_frame: u32, owner_local: u32 };
+/// A borrow stays usable until a conflicting access invalidates it; using it afterwards traps.
+/// Nothing here depends on the static liveness analysis.
+pub const BorrowTag = struct { target: MemAddr, kind: nir.BorrowKind, expired_target: bool = false, parent: ?u32 = null, reserved: bool = false, invalidated: bool = false, owner_frame: u32, owner_local: u32 };
 
 pub const Value = union(enum) {
     uninit,
@@ -26,9 +30,16 @@ pub const Value = union(enum) {
     box_ptr: u32,
     aggregate: struct { variant: u16, fields: []Value },
 
-    fn holdsBorrow(self: Value, id: usize) bool {
-        if (self == .ref_val) return self.ref_val.borrow_id == id;
-        if (self == .aggregate) for (self.aggregate.fields) |fld| if (fld.holdsBorrow(id)) return true;
+    /// Does a partially moved value still hold anything?
+    fn anyLive(self: Value) bool {
+        if (self == .uninit) return false;
+        if (self != .aggregate or self.aggregate.fields.len == 0) return true;
+        for (self.aggregate.fields) |fld| if (fld.anyLive()) return true;
+        return false;
+    }
+    fn hasHole(self: Value) bool {
+        if (self == .uninit) return true;
+        if (self == .aggregate) for (self.aggregate.fields) |fld| if (fld.hasHole()) return true;
         return false;
     }
 };
@@ -44,7 +55,6 @@ pub const Interpreter = struct {
     heap: std.ArrayList(Value) = .empty,
     borrows: std.ArrayList(BorrowTag) = .empty,
     next_frame_id: u32 = 1,
-    live_after: []const base.DenseBitMatrix = &.{},
     val_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, mod: *const nir.NirModule, fuel: u64) !Interpreter {
@@ -84,21 +94,14 @@ pub const Interpreter = struct {
         };
         const fi = self.frames.items.len;
         self.frames.appendAssumeCapacity(.{ .id = fid, .fn_id = fn_id, .slots = slots });
-        defer {
-            self.frames.items[fi].alive = false;
-            self.expireBorrows(fid, null);
-        }
+        defer self.frames.items[fi].alive = false;
 
         var cur_bb: usize = 0;
         while (true) {
             if (self.fuel == 0) return error.FuelExhausted;
             self.fuel -= 1;
             const blk = f.blocks[cur_bb];
-            self.expireDeadViews(fn_id, fid, slots, blk.terminator.point);
-            for (blk.stmts) |stmt| {
-                try self.execStmt(fi, f, stmt);
-                self.expireDeadViews(fn_id, fid, slots, stmt.point);
-            }
+            for (blk.stmts) |stmt| try self.execStmt(fi, f, stmt);
             switch (blk.terminator.kind) {
                 .goto => |bb| cur_bb = bb.index(),
                 .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) {
@@ -135,23 +138,15 @@ pub const Interpreter = struct {
         }
     }
 
-    fn expireDeadViews(self: *Interpreter, fn_id: types.FnId, fid: u32, slots: []const Value, pt: nir.StmtPoint) void {
-        if (self.live_after.len == 0) return;
-        const live = self.live_after[fn_id.index()].row(pt);
-        for (self.borrows.items, 0..) |*tag, id| if (tag.owner_frame == fid and tag.active) {
-            var it = live.iterator();
-            while (it.next()) |lid| if (slots[lid].holdsBorrow(id)) break else {} else tag.active = false;
-        };
-    }
-
     fn execStmt(self: *Interpreter, fi: usize, f: *const nir.NirFn, stmt: nir.Stmt) InterpError!void {
         const fid = self.frames.items[fi].id;
         switch (stmt.kind) {
             .assign => |a| try self.writePlace(fi, a.dest, try self.evalRvalue(fi, f, a.dest, a.rvalue)),
             .activate_two_phase => |lid| for (self.borrows.items) |*b| if (!b.expired_target and b.owner_frame == fid and b.owner_local == lid.index() and b.reserved) {
-                try self.checkDynamic(b.target, b.parent, true);
+                const was = b.invalidated;
                 b.reserved = false;
-                b.active = true;
+                try self.checkDynamic(b.target, b.parent, true);
+                b.invalidated = was;
             },
             .call => |c| {
                 const avals = try self.evalArgs(fi, f, c.args);
@@ -161,35 +156,23 @@ pub const Interpreter = struct {
                     .intrinsic => |ik| if (ik == .panic_abort) return error.DynamicTrapAbort else .unit,
                     else => .unit,
                 };
-                if (res == .ref_val and c.dest.root == .local) {
-                    const tag = &self.borrows.items[res.ref_val.borrow_id];
-                    if (!tag.active) {
-                        tag.owner_frame = fid;
-                        tag.owner_local = @backingInt(c.dest.root.local);
-                        tag.active = true;
-                    }
-                }
                 try self.writePlace(fi, c.dest, res);
             },
             .drop => |dr| {
                 try self.checkDynamic(.{ .frame_id = fid, .slot = @backingInt(dr.local) }, null, true);
                 self.frames.items[fi].slots[dr.local.index()] = .uninit;
-                self.expireBorrows(fid, dr.local.index());
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
                 const sv = self.frames.items[fi].slots[lid.index()];
                 if (l.is_param and l.pass_mode == .out_view) {
-                    if (sv != .ref_val or (try self.resolveAddr(sv.ref_val.target)).* == .uninit) return error.DynamicUninitializedRead;
-                    self.borrows.items[sv.ref_val.borrow_id].active = false;
-                } else if (l.usage == .linear and sv != .uninit) return error.DynamicLinearLeak;
+                    if (sv != .ref_val or (try self.resolveAddr(sv.ref_val.target)).hasHole()) return error.DynamicUninitializedRead;
+                } else if (l.usage == .linear and self.owesLinear(sv, l.ty)) return error.DynamicLinearLeak;
                 const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
                 for (self.borrows.items) |*b| if (b.target.overlaps(addr)) {
                     b.expired_target = true;
-                    b.active = false;
                 };
                 self.frames.items[fi].slots[lid.index()] = .uninit;
-                self.expireBorrows(fid, lid.index());
             },
             .box_unbox => |bu| {
                 const bv = try self.readPlace(fi, nir.Place.local(bu.src));
@@ -198,6 +181,19 @@ pub const Interpreter = struct {
             },
             .nop => {},
         }
+    }
+
+    /// A linear value is still owed while a linear part of it is live. Inside a declared-`linear`
+    /// type any live content counts; a tuple owes only through its linear elements.
+    fn owesLinear(self: *const Interpreter, v: Value, ty: types.MonoTypeId) bool {
+        if (v == .uninit) return false;
+        const arena = self.mod.type_arena orelse return true;
+        if (!arena.isLinear(ty)) return false;
+        if (arena.getMono(ty) == .tuple and v == .aggregate) {
+            for (arena.getMono(ty).tuple, 0..) |ety, i| if (i < v.aggregate.fields.len and self.owesLinear(v.aggregate.fields[i], ety)) return true;
+            return false;
+        }
+        return v.anyLive();
     }
 
     fn intBin(self: *const Interpreter, op: nir.BinOp, ty: types.MonoTypeId, lhs: u64, rhs: u64) InterpError!Value {
@@ -269,8 +265,9 @@ pub const Interpreter = struct {
                 const reserved = tag == .borrow and br.two_phase;
                 if (parent != null and br.kind != .shared and self.borrows.items[parent.?].kind == .shared) return error.DynamicAliasViolation;
                 if (!reserved) try self.checkDynamic(addr, parent, br.kind != .shared);
+                if ((try self.resolveAddr(addr)).hasHole() and br.kind != .out) return error.DynamicUninitializedRead;
                 const bid: u32 = @intCast(self.borrows.items.len);
-                try self.borrows.append(self.gpa, .{ .target = addr, .kind = br.kind, .parent = parent, .reserved = reserved, .active = !reserved, .owner_frame = self.frames.items[fi].id, .owner_local = if (dest.root == .local) @backingInt(dest.root.local) else 0 });
+                try self.borrows.append(self.gpa, .{ .target = addr, .kind = br.kind, .parent = parent, .reserved = reserved, .owner_frame = self.frames.items[fi].id, .owner_local = if (dest.root == .local) @backingInt(dest.root.local) else 0 });
                 break :blk .{ .ref_val = .{ .target = addr, .kind = br.kind, .borrow_id = bid } };
             },
             .aggregate => |ag| blk: {
@@ -290,12 +287,21 @@ pub const Interpreter = struct {
     fn evalOp(self: *Interpreter, fi: usize, f: *const nir.NirFn, op: nir.Operand) InterpError!Value {
         return switch (op) {
             .constant => |c| constToValue(c),
-            .copy => |p| self.readPlace(fi, p),
+            .copy => |p| blk: {
+                const val = try self.readPlace(fi, p);
+                break :blk if (val.hasHole()) error.DynamicUninitializedRead else val;
+            },
+            // A move empties the place it reads, wherever that place resolves to.
             .move => |p| blk: {
                 const val = try self.readPlace(fi, p);
-                if (p.root == .local and p.projs.len == 0 and f.getLocal(p.root.local).usage != .copy) {
-                    try self.checkDynamic(.{ .frame_id = self.frames.items[fi].id, .slot = @backingInt(p.root.local) }, null, true);
-                    self.frames.items[fi].slots[p.root.local.index()] = .uninit;
+                if (val.hasHole()) return error.DynamicUninitializedRead;
+                const is_copy = if (p.projs.len == 0 and p.root == .local) f.getLocal(p.root.local).usage == .copy else if (self.mod.type_arena) |arena| (if (self.mod.resolvePlace(arena, f, p)) |rp| arena.isCopy(rp.ty) else false) else false;
+                if (!is_copy) {
+                    var through: ?u32 = null;
+                    const addr = try self.addrOfPlace(fi, p, &through);
+                    if (through != null and self.borrows.items[through.?].kind == .shared) return error.DynamicAliasViolation;
+                    try self.checkDynamic(addr, through, true);
+                    (try self.resolveAddr(addr)).* = .uninit;
                 }
                 break :blk val;
             },
@@ -311,17 +317,20 @@ pub const Interpreter = struct {
             if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} }) else if (proj == .deref) {
                 const v = (try self.resolveAddr(addr)).*;
                 if (v == .ref_val) {
+                    // Only accesses that overlap this borrow's own target end it, so a field view
+                    // outlives the whole-value view it was derived from.
                     if (self.borrows.items[v.ref_val.borrow_id].expired_target) return error.DynamicUseAfterFree;
+                    if (self.borrows.items[v.ref_val.borrow_id].invalidated) return error.DynamicAliasViolation;
                     if (through) |out| out.* = v.ref_val.borrow_id;
                     addr = v.ref_val.target;
-                }
+                } else if (v == .box_ptr) addr = .{ .frame_id = MemAddr.heap_frame, .slot = v.box_ptr } else if (v == .uninit) return error.DynamicUninitializedRead;
             }
         }
         return addr;
     }
 
     fn resolveAddr(self: *Interpreter, addr: MemAddr) InterpError!*Value {
-        var value = if (addr.frame_id == 0) &self.statics[addr.slot] else blk: {
+        var value = if (addr.frame_id == 0) &self.statics[addr.slot] else if (addr.frame_id == MemAddr.heap_frame) &self.heap.items[addr.slot] else blk: {
             for (self.frames.items) |fr| if (fr.id == addr.frame_id) break :blk if (fr.alive) &fr.slots[addr.slot] else return error.DynamicUseAfterFree;
             return error.DynamicUseAfterFree;
         };
@@ -351,20 +360,16 @@ pub const Interpreter = struct {
         (try self.resolveAddr(addr)).* = val;
     }
 
-    fn checkDynamic(self: *const Interpreter, addr: MemAddr, through: ?u32, is_write: bool) InterpError!void {
-        for (self.borrows.items, 0..) |b, i| {
+    /// An access that conflicts with a borrow it does not go through ends that borrow.
+    fn checkDynamic(self: *Interpreter, addr: MemAddr, through: ?u32, is_write: bool) InterpError!void {
+        for (self.borrows.items, 0..) |*b, i| {
             var tag = through;
             const auth = while (tag) |id| : (tag = self.borrows.items[id].parent) {
                 if (id == i) break true;
             } else false;
-            if (!auth and b.active and (is_write or b.kind != .shared) and b.target.overlaps(addr)) return error.DynamicAliasViolation;
+            // A reserved two-phase borrow only observes until it is activated.
+            if (!auth and (is_write or (b.kind != .shared and !b.reserved)) and b.target.overlaps(addr)) b.invalidated = true;
         }
-    }
-
-    fn expireBorrows(self: *Interpreter, fid: u32, owner: ?usize) void {
-        for (self.borrows.items) |*b| if (b.owner_frame == fid and (owner == null or b.owner_local == owner.?)) {
-            b.active = false;
-        };
     }
 };
 
@@ -402,7 +407,7 @@ test "NIR interpreter executes valid arithmetic and catches dynamic aliasing / l
         .span = base.Span.dummy,
         .has_body = true,
         .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @fromBackingInt(@intCast(0)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false }, .{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true } }),
-        .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{ .{ .point = 0, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } }, .{ .point = 1, .kind = .{ .assign = .{ .dest = l1, .rvalue = .{ .borrow = .{ .kind = .shared, .place = l0 } } } } }, .{ .point = 2, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } } }), .terminator = .{ .point = 3, .kind = .{ .return_val = null } } }}),
+        .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{ .{ .point = 0, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } }, .{ .point = 1, .kind = .{ .assign = .{ .dest = l1, .rvalue = .{ .borrow = .{ .kind = .shared, .place = l0 } } } } }, .{ .point = 2, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } } }), .terminator = .{ .point = 3, .kind = .{ .return_val = .{ .copy = .{ .root = l1.root, .projs = &.{.deref} } } } } }}),
         .succ_csr = try base.Csr(u32).empty(gpa, 1),
         .pred_csr = try base.Csr(u32).empty(gpa, 1),
     });

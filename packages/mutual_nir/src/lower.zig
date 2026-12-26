@@ -225,17 +225,19 @@ const FnLowerer = struct {
                 else => return null,
             },
             .field => |f| {
-                const base_p = (try self.lowerPlace(f.base)) orelse return null;
+                const base_p = try self.lowerPlaceOrStage(f.base);
                 var list: std.ArrayList(ir.Projection) = .empty;
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
                 const bty = self.typed.expr_types[f.base.index()];
-                if (self.typed.type_arena.getMono(bty) == .ref_ty) try list.append(self.gpa, .deref);
-                if (self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty) base.trace.log("nir.box_field_no_deref", "field access on a Box lowers without a deref, so `b.f` and `(*b).f` are distinct places", .{});
+                // `b.f` on a view or a Box names the same place as `(*b).f`.
+                const is_box = self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty;
+                if (self.typed.type_arena.getMono(bty) == .ref_ty or is_box) try list.append(self.gpa, .deref);
                 const fidx = self.findFieldIndex(bty, f.name);
                 try list.append(self.gpa, .{ .field = fidx });
                 var cont = self.typed.type_arena.getMono(bty);
                 if (cont == .ref_ty) cont = self.typed.type_arena.getMono(cont.ref_ty.inner);
+                if (is_box and cont.named.args.len >= 1) cont = self.typed.type_arena.getMono(cont.named.args[0]);
                 if (cont == .named) for (0..self.typed.type_arena.getTypeDef(cont.named.def).fields.len) |i| {
                     list.items[list.items.len - 1] = .{ .field = @intCast(i) };
                     const cand = ir.Place{ .root = base_p.root, .projs = list.items };
@@ -246,7 +248,7 @@ const FnLowerer = struct {
             },
             .index => |ix| {
                 _ = try self.lowerExpr(ix.idx);
-                var base_p = (try self.lowerPlace(ix.base)) orelse return null;
+                var base_p = try self.lowerPlaceOrStage(ix.base);
                 if (self.typed.type_arena.getMono(self.typed.expr_types[ix.base.index()]) == .ref_ty) base_p = try self.appendProj(base_p, .deref);
                 return try self.appendProj(base_p, .index);
             },
@@ -257,6 +259,18 @@ const FnLowerer = struct {
             },
             else => return null,
         }
+    }
+
+    /// Type of the value a `let` initialiser yields (the borrowed type when sema inserted an implicit borrow).
+    fn letInitType(self: *const FnLowerer, eid: ast_mod.ExprId) MonoTypeId {
+        return self.typed.implicit_borrows.get(eid) orelse self.typed.expr_types[eid.index()];
+    }
+
+    /// A non-place base (e.g. a call result) is evaluated once into a tracked temp, so the
+    /// expression is not dropped and a linear temporary is still owed at scope end.
+    fn lowerPlaceOrStage(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Place {
+        if (try self.lowerPlace(eid)) |p| return p;
+        return ir.Place.local(try self.stageVal(try self.lowerExpr(eid), self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span));
     }
 
     fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, fname: SymbolId) u16 {
@@ -286,6 +300,16 @@ const FnLowerer = struct {
         const ty = self.typed.expr_types[eid.index()];
         const m = self.typed.type_arena.getMono(ty);
         return if (op == .copy and (m == .int_ty or m == .bool_ty)) .{ .copy = ir.Place.local(try self.stageVal(op, ty, true, self.ast.exprs.items[eid.index()].span)) } else op;
+    }
+
+    /// An argument that moves out of a named place is moved when it is evaluated, not when the
+    /// call runs, so a later argument of the same call cannot still read or borrow that place.
+    fn lowerArg(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
+        const op = try self.snapshotScalar(eid);
+        // Passing a view on keeps its identity (an `&out` parameter stays the caller's slot).
+        if (self.typed.type_arena.getMono(self.typed.expr_types[eid.index()]) == .ref_ty) return op;
+        if (op != .move or (op.move.root == .local and op.move.projs.len == 0 and self.locals.items[op.move.root.local.index()].name == .empty)) return op;
+        return .{ .move = ir.Place.local(try self.stageVal(op, self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span)) };
     }
 
     fn lowerBorrow(self: *FnLowerer, place: ir.Place, ty: MonoTypeId, kind: ir.BorrowKind, span: Span) !ir.Operand {
@@ -321,7 +345,7 @@ const FnLowerer = struct {
         self.cur_block = body;
         if (for_in) |fi| {
             try self.pushScope();
-            try self.lowerPatternBind(fi.pat, iter_op, span);
+            try self.lowerPatternBind(fi.pat, iter_op, self.typed.expr_types[fi.iter.index()], false, span);
             _ = try self.lowerExpr(body_e);
             try self.popScope(span);
         } else {
@@ -358,7 +382,15 @@ const FnLowerer = struct {
             .char_lit => |c| return .{ .constant = .{ .char_val = c } },
             .string_lit => |s| return .{ .constant = .{ .str_val = s } },
             .unit_lit => return .{ .constant = .unit },
-            .path, .field, .index => return if (try self.lowerPlace(eid)) |p| self.operandForPlace(p, ty) else .{ .constant = .unit },
+            .path, .field, .index => {
+                if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
+                // A payload-free variant is a value of its enum, not unit.
+                if (expr.kind == .path) switch (self.resolved.expr_res[eid.index()]) {
+                    .def => |did| if (self.resolved.getDef(did).kind == .variant_def) return self.emitAggregate(ty, .none, @intCast(self.resolved.getDef(did).sub_index), &.{}, false, false, expr.span),
+                    else => {},
+                };
+                return .{ .constant = .unit };
+            },
             .unsafe_block => |blk| return self.lowerExpr(blk),
             .ascribe => |asc| return self.lowerExpr(asc.expr),
             .unary => |u| switch (u.op) {
@@ -375,13 +407,16 @@ const FnLowerer = struct {
                     return self.lowerBorrow(place, ty, bk, expr.span);
                 },
                 .deref => {
+                    // `*b` on a Box only gives the cell up when its content has to move out;
+                    // a Copy content is read in place and the Box stays usable.
                     const op_m = self.typed.type_arena.getMono(self.typed.expr_types[u.operand.index()]);
-                    if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty) if (try self.lowerPlace(u.operand)) |p| if (p.root == .local and p.projs.len == 0) {
+                    const p = (try self.lowerPlace(eid)) orelse return .{ .constant = .unit };
+                    if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty and p.root == .local and p.projs.len == 1 and !self.typed.type_arena.isCopy(ty)) {
                         const dest = try self.allocTemp(ty, expr.span);
                         try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest, .type_def = op_m.named.def } } });
                         return self.operandForPlace(ir.Place.local(dest), ty);
-                    };
-                    return if (try self.lowerPlace(eid)) |p| self.operandForPlace(p, ty) else .{ .constant = .unit };
+                    }
+                    return self.operandForPlace(p, ty);
                 },
                 .neg, .not => {
                     const ok = self.ast.exprs.items[u.operand.index()].kind;
@@ -485,8 +520,7 @@ const FnLowerer = struct {
                 const err_bb = try self.newBlock();
                 self.branchBb(val, ok_bb, err_bb, expr.span);
                 self.cur_block = err_bb;
-                try self.emitAllScopesExit(expr.span);
-                self.terminate(.{ .span = expr.span, .kind = .{ .return_val = val } });
+                _ = try self.emitReturn(val, true, expr.span);
                 self.cur_block = ok_bb;
                 return self.operandForPlace(ir.Place.local(try self.stageVal(val, ty, true, expr.span)), ty);
             },
@@ -508,7 +542,7 @@ const FnLowerer = struct {
             .block => |blk| {
                 try self.pushScope();
                 for (blk.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
-                    .let_stmt => |ls| try self.lowerPatternBind(ls.pattern, if (ls.init) |ie| try self.lowerExpr(ie) else null, self.ast.stmts.items[sid.index()].span),
+                    .let_stmt => |ls| try self.lowerPatternBind(ls.pattern, if (ls.init) |ie| try self.lowerExpr(ie) else null, if (ls.init) |ie| self.letInitType(ie) else null, false, self.ast.stmts.items[sid.index()].span),
                     .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
                     .item_stmt => {},
                 };
@@ -559,8 +593,10 @@ const FnLowerer = struct {
                         self.cur_block = matched;
                     };
                     try self.pushScope();
-                    try self.lowerPatternBind(arm.pattern, scr, arm.span);
+                    const scr_ty = self.typed.expr_types[me.scrutinee.index()];
                     if (arm.guard) |guard| {
+                        // The guard sees read-only copies; the arm only moves out of the scrutinee once it commits.
+                        try self.lowerPatternBind(arm.pattern, scr, scr_ty, true, arm.span);
                         const body_bb = try self.newBlock();
                         const fail_bb = try self.newBlock();
                         self.branchBb(try self.lowerExpr(guard), body_bb, fail_bb, arm.span);
@@ -569,6 +605,7 @@ const FnLowerer = struct {
                         self.gotoBb(next, arm.span);
                         self.cur_block = body_bb;
                     }
+                    try self.lowerPatternBind(arm.pattern, scr, scr_ty, false, arm.span);
                     try self.emitAssignLocal(dest, .{ .use = try self.lowerExpr(arm.body) }, arm.span);
                     try self.popScope(arm.span);
                     self.gotoBb(join_bb, arm.span);
@@ -652,7 +689,8 @@ const FnLowerer = struct {
             },
             .unbox_fn => if (c.args.len == 1) {
                 const p_opt = try self.lowerPlace(c.args[0]);
-                const src = if (p_opt != null and p_opt.?.root == .local and p_opt.?.projs.len == 0) p_opt.?.root.local else try self.stageVal(try self.lowerExpr(c.args[0]), self.typed.expr_types[c.args[0].index()], true, span);
+                const aty = self.typed.expr_types[c.args[0].index()];
+                const src = if (p_opt != null and p_opt.?.root == .local and p_opt.?.projs.len == 0) p_opt.?.root.local else try self.stageVal(if (p_opt) |p| self.operandForPlace(p, aty) else try self.lowerExpr(c.args[0]), aty, true, span);
                 const dest = try self.allocTemp(ty, span);
                 try self.emit(.{ .span = span, .kind = .{ .box_unbox = .{ .src = src, .dest = dest } } });
                 return self.operandForPlace(ir.Place.local(dest), ty);
@@ -693,7 +731,7 @@ const FnLowerer = struct {
                     continue;
                 }
             }
-            arg_ops[i] = try self.snapshotScalar(a);
+            arg_ops[i] = try self.lowerArg(a);
         }
         const dest = try self.emitCallStmt(eid, callee, arg_ops, ty, span);
         if (callee == .direct and self.typed.type_arena.propsOf(ty).escape) {
@@ -743,10 +781,10 @@ const FnLowerer = struct {
                 }
             } else if (tmode == .shared_view and rmode != .shared_view) {
                 try args.append(self.gpa, try self.lowerBorrow(if (rmode == .mut_view) try self.dupPlace(rp.root, &.{.deref}) else rp, self.typed.receiver_borrows.get(eid) orelse rty, .shared, span));
-            } else try args.append(self.gpa, try self.lowerExpr(mc.receiver));
-        } else try args.append(self.gpa, try self.lowerExpr(mc.receiver));
+            } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
+        } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
 
-        for (mc.args) |a| try args.append(self.gpa, try self.lowerExpr(a));
+        for (mc.args) |a| try args.append(self.gpa, try self.lowerArg(a));
         if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
 
         const callee: ir.CallCallee = if (m_push) .{ .intrinsic = .vec_push } else if (m_write) .{ .intrinsic = .mmio_write } else if (target) |fid| blk: {
@@ -765,53 +803,139 @@ const FnLowerer = struct {
         return self.operandForPlace(ir.Place.local(dest), ty);
     }
 
-    fn stagePatternInput(self: *FnLowerer, init_op: ?ir.Operand, span: Span) !struct { place: ?ir.Place, ty: MonoTypeId } {
-        const op = init_op orelse return .{ .place = null, .ty = .unit };
-        const op_ty: MonoTypeId = if (op.place()) |p| (if (p.root == .local) self.locals.items[p.root.local.index()].ty else .unit) else .unit;
-        return .{ .place = ir.Place.local(try self.stageVal(op, op_ty, false, span)), .ty = op_ty };
+    fn addFieldPath(self: *FnLowerer, p: ir.Place) !void {
+        for (self.field_paths.items) |k| if (k.eql(p)) return;
+        try self.field_paths.append(self.gpa, p);
     }
 
-    fn bindLocal(self: *FnLowerer, rlid: resolve.LocalId, name: SymbolId, is_mut: bool, init_op: ?ir.Operand, local_span: Span, bind_span: Span) !void {
-        const nlid = try self.addLocal(name, self.typed.local_types[rlid.index()], false, 0, is_mut, local_span);
+    /// Type of component `i` of `ty` destructured as a tuple or struct (`variant` null) or as that enum variant.
+    /// ponytail: only a bare type-parameter field is substituted; a nested generic field keeps its raw
+    /// parameters. Binders take sema's local types, so this only steers how unbound components are treated.
+    fn compTy(self: *const FnLowerer, ty: ?MonoTypeId, variant: ?u16, i: usize) ?MonoTypeId {
+        const arena = &self.typed.type_arena;
+        var cur = ty orelse return null;
+        if (arena.getMono(cur) == .ref_ty) cur = arena.getMono(cur).ref_ty.inner;
+        switch (arena.getMono(cur)) {
+            .tuple => |es| return if (i < es.len) es[i] else null,
+            .named => |n| {
+                const td = arena.getTypeDef(n.def);
+                const flds = if (variant) |v| (if (v < td.variants.len) td.variants[v].fields else return null) else td.fields;
+                if (i >= flds.len) return null;
+                const fm = arena.getMono(flds[i].ty);
+                return if (fm == .type_param and fm.type_param.index < n.args.len) n.args[fm.type_param.index] else flds[i].ty;
+            },
+            else => return null,
+        }
+    }
+
+    /// Does matching `pid` against a value of type `ty` leave a possibly-linear component unbound?
+    /// Nested struct and variant patterns stage their own value and answer for themselves.
+    fn patOwes(self: *const FnLowerer, pid: ast_mod.PatternId, ty: ?MonoTypeId) bool {
+        switch (self.ast.patterns.items[pid.index()].kind) {
+            .wildcard, .path => return if (ty) |t| self.typed.type_arena.isLinear(t) else true,
+            .tuple => |elems| {
+                for (elems, 0..) |e, i| if (self.patOwes(e, self.compTy(ty, null, i))) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// A scrutinee read through a view is matched in place: the pattern consumes nothing, and a
+    /// binder that would move a component out is judged as a move through that view.
+    fn behindView(self: *const FnLowerer, p: ir.Place) bool {
+        return p.root == .local and p.projs.len > 0 and p.projs[0] == .deref and self.locals.items[p.root.local.index()].is_view;
+    }
+
+    const PatBase = struct { place: ?ir.Place = null, staged: ?ir.NirLocalId = null };
+
+    /// Where a destructuring pattern reads its components from. Through a view the scrutinee stays
+    /// put; an owned non-Copy scrutinee is moved into a temp, so destructuring consumes it and
+    /// whatever the pattern leaves unbound is still owed there.
+    fn patternBase(self: *FnLowerer, init_op: ?ir.Operand, ty: ?MonoTypeId, peek: bool, span: Span) !PatBase {
+        const op = init_op orelse return .{};
+        const p = op.place() orelse return .{};
+        const t = ty orelse return .{ .place = p };
+        if (self.typed.type_arena.getMono(t) == .ref_ty) return .{ .place = try self.appendProj(p, .deref) };
+        if (peek or op == .copy or self.behindView(p)) return .{ .place = p };
+        const tmp = try self.stageVal(op, t, false, span);
+        return .{ .place = ir.Place.local(tmp), .staged = tmp };
+    }
+
+    fn compOp(self: *const FnLowerer, parent: ir.Operand, p: ir.Place, cty: ?MonoTypeId) ir.Operand {
+        return if (cty) |t| self.operandForPlace(p, t) else if (parent == .copy) .{ .copy = p } else .{ .move = p };
+    }
+
+    /// `peek` binds read-only copies that own nothing (match guards run before the arm commits).
+    fn bindLocal(self: *FnLowerer, rlid: resolve.LocalId, name: SymbolId, is_mut: bool, init_op: ?ir.Operand, peek: bool, local_span: Span, bind_span: Span) !void {
+        const lty = self.typed.local_types[rlid.index()];
+        const nlid = try self.addLocal(name, lty, false, 0, is_mut, local_span);
         try self.resolve_to_nir.put(self.gpa, rlid, nlid);
-        try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, nlid);
-        if (init_op) |op| try self.emitAssignLocal(nlid, .{ .use = op }, bind_span);
+        if (peek) self.locals.items[nlid.index()].guard_binder = true else try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, nlid);
+        const op = init_op orelse return;
+        try self.emitAssignLocal(nlid, .{ .use = if (op.place()) |p| (if (peek) ir.Operand{ .copy = p } else self.operandForPlace(p, lty)) else op }, bind_span);
     }
 
-    fn lowerPatternBind(self: *FnLowerer, pid: ast_mod.PatternId, init_op: ?ir.Operand, span: Span) anyerror!void {
+    fn lowerPatternBind(self: *FnLowerer, pid: ast_mod.PatternId, init_op: ?ir.Operand, ty: ?MonoTypeId, peek: bool, span: Span) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
+        const res = self.resolved.pat_res[pid.index()];
         switch (pat.kind) {
             .literal, .borrow, .alternatives => return error.UnsupportedPattern,
-            .wildcard, .int_lit, .bool_lit, .path => {},
-            .ident => |id| if (self.resolved.pat_res[pid.index()] == .local) try self.bindLocal(self.resolved.pat_res[pid.index()].local, id.name, id.is_mut, init_op, pat.span, span),
-            .tuple => |elems| for (elems, 0..) |e, i| {
-                if (init_op) |op| if (op.place()) |p| {
-                    if (p.projs.len > 0) base.trace.log("nir.tuple_pattern_parent_proj_dropped", "nested tuple pattern drops {d} parent projection(s)", .{p.projs.len});
-                    if (op == .move and self.ast.patterns.items[e.index()].kind == .wildcard) base.trace.log("nir.pattern_unbound_component", "tuple component {d} is neither moved nor tracked", .{i});
-                };
-                const eop: ?ir.Operand = if (init_op) |op| switch (op) {
-                    .copy => |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
-                    .move => |p| .{ .move = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
-                    .constant => op,
-                } else null;
-                try self.lowerPatternBind(e, eop, span);
+            .wildcard, .int_lit, .bool_lit => {},
+            // Matching a payload-free constructor consumes the scrutinee: nothing in it can still be owed.
+            .path => if (!peek and res == .def and init_op != null and init_op.? == .move and !self.behindView(init_op.?.move)) if (ty) |t| {
+                if (self.typed.type_arena.getMono(t) != .ref_ty) _ = try self.stageVal(init_op.?, t, false, span);
+            },
+            .ident => |id| if (res == .local) try self.bindLocal(res.local, id.name, id.is_mut, init_op, peek, pat.span, span),
+            .tuple => |elems| {
+                const parent = init_op orelse return;
+                const bp = parent.place() orelse return;
+                for (elems, 0..) |e, i| {
+                    const cty = self.compTy(ty, null, i);
+                    try self.lowerPatternBind(e, self.compOp(parent, try self.appendProj(bp, .{ .field = @intCast(i) }), cty), cty, peek, span);
+                }
             },
             .variant_tuple => |vt| {
-                const st = try self.stagePatternInput(init_op, span);
-                for (vt.elems, 0..) |e, i| if (self.ast.patterns.items[e.index()].kind == .wildcard) base.trace.log("nir.pattern_unbound_component", "variant payload {d} vanishes with the staged temp", .{i});
-                for (vt.elems, 0..) |e, i| try self.lowerPatternBind(e, if (st.place) |sp| .{ .move = try self.dupPlace(sp.root, &.{.{ .field = @intCast(i) }}) } else null, span);
+                const variant: ?u16 = if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) @intCast(self.resolved.getDef(res.def).sub_index) else null;
+                const pb = try self.patternBase(init_op, ty, peek, span);
+                var owes = false;
+                for (vt.elems, 0..) |e, i| {
+                    const cty = self.compTy(ty, variant, i);
+                    owes = owes or self.patOwes(e, cty);
+                    const bp = pb.place orelse continue;
+                    const cp = try self.appendProj(bp, .{ .field = @intCast(i) });
+                    if (pb.staged != null) try self.addFieldPath(cp);
+                    try self.lowerPatternBind(e, self.compOp(init_op.?, cp, cty), cty, peek, span);
+                }
+                if (owes) if (pb.staged) |tmp| try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
             },
             .struct_pat => |sp| {
-                const st = try self.stagePatternInput(init_op, span);
-                if (init_op) |op| if (op.place()) |p| if (p.projs.len > 0) base.trace.log("nir.pattern_input_typed_by_root", "struct pattern on a projected place is typed by the root local", .{});
-                if (self.typed.type_arena.getMono(st.ty) == .named and sp.fields.len < self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(st.ty).named.def).fields.len) base.trace.log("nir.pattern_unbound_component", "struct pattern binds {d} field(s); the rest vanish with the staged temp", .{sp.fields.len});
+                const pb = try self.patternBase(init_op, ty, peek, span);
+                var owes = false;
+                if (ty) |t| {
+                    const arena = &self.typed.type_arena;
+                    const inner = if (arena.getMono(t) == .ref_ty) arena.getMono(t).ref_ty.inner else t;
+                    if (arena.getMono(inner) == .named) for (arena.getTypeDef(arena.getMono(inner).named.def).fields, 0..) |fd, fi| {
+                        for (sp.fields) |f| if (f.name == fd.name) break else {} else owes = owes or arena.isLinear(self.compTy(ty, null, fi) orelse fd.ty);
+                    };
+                } else owes = true;
                 for (sp.fields) |f| {
-                    const fop: ir.Operand = if (st.place) |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = self.findFieldIndex(st.ty, f.name) }}) } else .{ .constant = .{ .int = 0 } };
-                    if (f.pattern) |sub| try self.lowerPatternBind(sub, fop, span) else if (self.resolved.fn_locals.get(self.fn_info.def_id)) |locals| for (locals) |rlid| {
+                    const idx = if (ty) |t| self.findFieldIndex(t, f.name) else 0;
+                    const cty = self.compTy(ty, null, idx);
+                    const fop: ?ir.Operand = if (pb.place) |bp| blk: {
+                        const cp = try self.appendProj(bp, .{ .field = idx });
+                        if (pb.staged != null) try self.addFieldPath(cp);
+                        break :blk self.compOp(init_op.?, cp, cty);
+                    } else null;
+                    if (f.pattern) |sub| {
+                        owes = owes or self.patOwes(sub, cty);
+                        try self.lowerPatternBind(sub, fop, cty, peek, span);
+                    } else if (self.resolved.fn_locals.get(self.fn_info.def_id)) |locals| for (locals) |rlid| {
                         const li = self.resolved.getLocal(rlid);
-                        if (li.name == f.name and li.span.start == f.span.start) try self.bindLocal(rlid, f.name, false, fop, f.span, span);
+                        if (li.name == f.name and li.span.start == f.span.start) try self.bindLocal(rlid, f.name, false, fop, peek, f.span, span);
                     };
                 }
+                if (owes) if (pb.staged) |tmp| try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
             },
         }
     }

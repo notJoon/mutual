@@ -27,7 +27,23 @@ pub const InitResult = struct {
     }
 };
 
-fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(nir.Place) {
+/// Number of sibling components addressable by `.field` on a value of type `ty` (0 if unknown).
+fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId) usize {
+    var cur = ty;
+    for (0..8) |_| switch (arena.getMono(cur)) {
+        .ref_ty => |r| cur = r.inner,
+        .tuple => |es| return es.len,
+        .named => |n| {
+            const td = arena.getTypeDef(n.def);
+            if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
+        },
+        else => return 0,
+    };
+    return 0;
+}
+
+/// Leaf move paths. `scratch` owns the projection slices of sibling paths added here.
+fn projectedMoves(gpa: std.mem.Allocator, scratch: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn) !std.ArrayList(nir.Place) {
     var paths: std.ArrayList(nir.Place) = .empty;
     errdefer paths.deinit(gpa);
     try paths.appendSlice(gpa, f.field_paths);
@@ -46,6 +62,24 @@ fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(ni
         .call => |c| for (c.args) |op| try Ctx.add(ctx, op),
         else => {},
     };
+    // A moved component makes its siblings leaves too: an untouched sibling must keep the
+    // aggregate (partly) initialised instead of vanishing with the derived root bit.
+    if (mod.type_arena) |arena| {
+        var pi: usize = 0;
+        while (pi < paths.items.len) : (pi += 1) {
+            const mp = paths.items[pi];
+            for (mp.projs, 0..) |pr, depth| {
+                if (pr != .field) continue;
+                const rp = mod.resolvePlace(arena, f, .{ .root = mp.root, .projs = mp.projs[0..depth] }) orelse continue;
+                for (0..fieldCount(arena, rp.ty)) |fi| {
+                    const projs = try scratch.dupe(nir.Projection, mp.projs[0 .. depth + 1]);
+                    projs[depth] = .{ .field = @intCast(fi) };
+                    const cand = nir.Place{ .root = mp.root, .projs = projs };
+                    for (paths.items) |k| if (k.eql(cand)) break else {} else try paths.append(gpa, cand);
+                }
+            }
+        }
+    }
     var i: usize = 0;
     while (i < paths.items.len) {
         for (paths.items) |child| if (child.projs.len > paths.items[i].projs.len and child.overlaps(paths.items[i])) {
@@ -59,7 +93,9 @@ fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(ni
 pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary, interner: *const base.Interner, diags: ?*base.DiagnosticBag) !InitResult {
     const lc = f.locals.len;
     const sc = mod.statics.items.len;
-    var moves = try projectedMoves(gpa, f);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var moves = try projectedMoves(gpa, scratch.allocator(), mod, f);
     defer moves.deinit(gpa);
     const paths = moves.items;
     const pc = lc + sc + paths.len;
@@ -89,7 +125,8 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
         em.set(lc + si);
         ey.set(lc + si);
     }
-    for (paths, 0..) |p, i| if (em.isSet(rootIdx(p, lc))) {
+    // A pointee starts whole whatever the view's own state; only a move through the view opens a hole.
+    for (paths, 0..) |p, i| if (isPointeeLeaf(f, p) or em.isSet(rootIdx(p, lc))) {
         em.set(lc + sc + i);
         ey.set(lc + sc + i);
     };
@@ -144,7 +181,12 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
                         try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags);
                         applyMove(paths, lc + sc, f, a, &cm, &cy);
                     }
-                    applyCallOutInit(paths, lc + sc, lc, f, summaries, tc.callee, tc.args, &cm, &cy);
+                    if (calleeLocal(f, tc.callee)) |cl| {
+                        const cop: nir.Operand = if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) };
+                        try checkOp(gpa, paths, mod, f, cop, cm, lc, term.span, interner, diags);
+                        applyMove(paths, lc + sc, f, cop, &cm, &cy);
+                    }
+                    applyCallOutInit(paths, lc + sc, mod, f, summaries, tc.callee, tc.args, &cm, &cy);
                 } else if (term.kind.return_val) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
                 has_ret = true;
                 _ = ret_must.intersectWith(cm);
@@ -156,12 +198,22 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
     return .{ .must_in = must_in, .may_in = may_in, .ret_init_is_top = !has_ret, .ret_must_init = ret_must, .drop_decisions = drops, .local_count = lc, .static_count = sc };
 }
 
-fn applyCallOutInit(paths: []const nir.Place, off: usize, lc: usize, f: *const nir.NirFn, summaries: []const FnSummary, callee: nir.CallCallee, args: []const nir.Operand, cm: *BitSet, cy: *BitSet) void {
+fn applyCallOutInit(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary, callee: nir.CallCallee, args: []const nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (callee != .direct) return;
-    for (summaries[callee.direct.index()].init.items) |it| if (it.out_param < args.len) if (args[it.out_param].place()) |p| {
-        const target = if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).out_target orelse p else p;
-        updatePlace(paths, off, lc, target, cm, cy, true);
+    const sum = &summaries[callee.direct.index()];
+    const Ctx = struct {
+        fn mark(ps: []const nir.Place, o: usize, fun: *const nir.NirFn, as: []const nir.Operand, out_param: usize, m: *BitSet, y: *BitSet) void {
+            if (out_param >= as.len) return;
+            const p = as[out_param].place() orelse return;
+            const target = if (p.root == .local and p.projs.len == 0) fun.getLocal(p.root.local).out_target orelse p else p;
+            updatePlace(ps, o, fun, target, m, y, true);
+        }
     };
+    // While a recursive callee's `init` is still ⊤ it promises every `&out` parameter.
+    if (sum.init_is_top) {
+        const cf = mod.getFn(callee.direct);
+        for (0..cf.param_count) |pi| if (cf.param(pi).pass_mode == .out_view) Ctx.mark(paths, off, f, args, pi, cm, cy);
+    } else for (sum.init.items) |it| Ctx.mark(paths, off, f, args, it.out_param, cm, cy);
 }
 
 fn checkRetParams(gpa: std.mem.Allocator, paths: []const nir.Place, f: *const nir.NirFn, cm: BitSet, lc: usize, sc: usize, span: base.Span, interner: *const base.Interner, db: *base.DiagnosticBag) !void {
@@ -185,30 +237,79 @@ fn rootIdx(p: nir.Place, lc: usize) usize {
     };
 }
 
+/// For a `&T` / `&mut T` local the root bit is the view itself; a leaf behind its deref is a hole
+/// in the pointee. (`&out` keeps the root bit as "target initialised".)
+fn isPointeeLeaf(f: *const nir.NirFn, p: nir.Place) bool {
+    if (p.root != .local or p.projs.len == 0 or p.projs[0] != .deref) return false;
+    const pm = f.getLocal(p.root.local).pass_mode;
+    return pm == .mut_view or pm == .shared_view;
+}
+
+/// A move may leave a hole behind a view only directly behind a `&mut` parameter, whose
+/// refill is checked on every return. Any other view (`&T`, a local `&mut`, a view held in a
+/// field, a view reached through another view) and any indexed element must stay whole.
+/// Derefs of an owned `Box` are not views.
+fn moveThroughViewOk(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place) bool {
+    const arena = mod.type_arena orelse return true;
+    var through_view = false;
+    for (place.projs, 0..) |pr, i| switch (pr) {
+        .index => if (through_view) return false,
+        .field => {},
+        .deref => {
+            const rp = mod.resolvePlace(arena, f, .{ .root = place.root, .projs = place.projs[0..i] }) orelse return false;
+            const m = arena.getMono(rp.ty);
+            if (m == .named and arena.getTypeDef(m.named.def).builtin == .box_ty) continue;
+            if (i != 0 or place.root != .local or m != .ref_ty or m.ref_ty.kind != .exclusive) return false;
+            const l = f.getLocal(place.root.local);
+            if (!l.is_param or l.pass_mode != .mut_view) return false;
+            through_view = true;
+        },
+    };
+    return true;
+}
+
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
+    if (op == .move) if (diags) |db| if (!moveThroughViewOk(mod, f, place))
+        try db.addError(gpa, .borrow_conflict, span, "cannot move out through a view; only a `&mut` parameter can be moved out of directly, and it must be refilled before returning", .{});
+    // A bare `&out` parameter may be forwarded before its target is initialised.
+    if (place.root == .local and place.projs.len == 0 and f.getLocal(place.root.local).is_param and f.getLocal(place.root.local).pass_mode == .out_view) return;
     var ok = cm.isSet(rootIdx(place, lc));
     var matched = false;
+    var pointee_ok = true;
     for (paths, 0..) |p, i| if (place.overlaps(p)) {
+        const set = cm.isSet(lc + mod.statics.items.len + i);
+        if (isPointeeLeaf(f, p)) {
+            pointee_ok = pointee_ok and set;
+            continue;
+        }
         if (!matched) ok = true;
         matched = true;
-        ok = ok and cm.isSet(lc + mod.statics.items.len + i);
+        ok = ok and set;
     };
-    if (!ok) if (diags) |db| if (place.root == .local and f.getLocal(place.root.local).name != .empty)
+    if (!(ok and pointee_ok)) if (diags) |db| if (place.root == .local and f.getLocal(place.root.local).name != .empty)
         try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(f.getLocal(place.root.local).name)});
 }
 
-fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
-    const root = rootIdx(p, lc);
+fn updatePlace(paths: []const nir.Place, off: usize, f: *const nir.NirFn, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
+    const root = rootIdx(p, f.locals.len);
+    const through_view = isPointeeLeaf(f, p);
+    // An indexed write cannot prove the whole aggregate initialised.
+    var proves = init;
+    for (p.projs) |pr| if (pr == .index) {
+        proves = false;
+    };
     var any = false;
     var all_m = true;
     var any_y = false;
     for (paths, 0..) |leaf, i| {
         if (!p.root.eql(leaf.root)) continue;
+        // Pointee holes are not the view's own state: moving or rebinding the view leaves them alone.
+        if (isPointeeLeaf(f, leaf) != through_view) continue;
         any = true;
         if (p.overlaps(leaf) and p.projs.len <= leaf.projs.len) {
             if (init) {
-                must.set(off + i);
+                if (proves) must.set(off + i);
                 may.set(off + i);
             } else {
                 must.unset(off + i);
@@ -218,15 +319,23 @@ fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, mu
         all_m = all_m and must.isSet(off + i);
         any_y = any_y or may.isSet(off + i);
     }
-    if (if (any) all_m else init) must.set(root) else must.unset(root);
-    if (if (any) any_y else init) may.set(root) else may.unset(root);
+    if (through_view) return;
+    if (any) {
+        if (all_m) must.set(root) else must.unset(root);
+        if (any_y) may.set(root) else may.unset(root);
+    } else if (init) {
+        if (proves) must.set(root);
+        may.set(root);
+    } else {
+        must.unset(root);
+        may.unset(root);
+    }
 }
 
 fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (op != .move) return;
     if (op.move.projs.len == 0 and op.move.root == .local and f.getLocal(op.move.root.local).usage == .copy) return;
-    for (op.move.projs) |pr| if (pr == .deref) base.trace.log("check.move_through_deref", "move out through a view: only the view's own path is un-initialised, not the referent", .{});
-    updatePlace(paths, off, f.locals.len, op.move, cm, cy, false);
+    updatePlace(paths, off, f, op.move, cm, cy, false);
 }
 
 fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: []const types.MonoTypeId, depth: u8) bool {
@@ -258,6 +367,57 @@ fn placeMayInit(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, c
     return if (matched) any else cy.isSet(rootIdx(p, lc));
 }
 
+/// Is a linear local still owed? With tracked leaves, a may-initialised leaf counts when its own
+/// type is linear (or unknown) or when it sits inside a declared-`linear` type, which is only
+/// discharged whole. A leftover Copy or affine component of a tuple is not an obligation.
+fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId, cy: BitSet) bool {
+    var any = false;
+    for (paths, 0..) |leaf, i| {
+        if (!leaf.root.eql(nir.Place.local(lid).root)) continue;
+        any = true;
+        if (!cy.isSet(off + i)) continue;
+        const arena = mod.type_arena orelse return true;
+        for (0..leaf.projs.len + 1) |depth| {
+            const rp = mod.resolvePlace(arena, f, .{ .root = leaf.root, .projs = leaf.projs[0..depth] }) orelse return true;
+            const m = arena.getMono(rp.ty);
+            if (m == .named and arena.getTypeDef(m.named.def).is_linear) return true;
+            if (depth == leaf.projs.len and isLinearWithArgs(arena, rp.ty, rp.type_args, 0)) return true;
+        }
+    }
+    return !any and cy.isSet(lid.index());
+}
+
+fn calleeLocal(f: *const nir.NirFn, callee: nir.CallCallee) ?nir.NirLocalId {
+    return switch (callee) {
+        .indirect_local => |l| l,
+        .indirect_param => |pi| f.param(pi).id,
+        else => null,
+    };
+}
+
+fn isOnceCallable(mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId) bool {
+    const arena = mod.type_arena orelse return false;
+    return switch (arena.getMono(f.getLocal(lid).ty)) {
+        .closure => |cid| arena.getClosure(cid).kind == .fn_once,
+        .fn_mono => |fm| fm.kind == .fn_once,
+        else => false,
+    };
+}
+
+/// Storing into `dest` (by `:=` or by handing it out as `&out`) must not bury a linear value it may still hold.
+fn checkLinearOverwrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, dest: nir.Place, cy: BitSet, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
+    const db = diags orelse return;
+    if (dest.root != .local) return;
+    const dl = f.getLocal(dest.root.local);
+    if (dest.projs.len == 0) {
+        if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
+            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
+    } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, dest)) |rp| {
+        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, f.locals.len, dest, cy))
+            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
+    };
+}
+
 fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, bi: usize, summaries: []const FnSummary, cm: *BitSet, cy: *BitSet, lc: usize, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag, drops: ?*std.ArrayList(DropDecision)) !void {
     const off = lc + mod.statics.items.len;
     const OpCtx = struct {
@@ -273,6 +433,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
         intr: ?*const base.Interner,
         diags: ?*base.DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
+            if (op == .move and op.move.root == .local and c.f.getLocal(op.move.root.local).guard_binder) if (c.diags) |db|
+                try db.addError(c.gpa, .borrow_conflict, c.span, "a `match` guard may only read its bindings; `{s}` cannot be moved here", .{c.intr.?.resolve(c.f.getLocal(op.move.root.local).name)});
             try checkOp(c.gpa, c.paths, c.mod, c.f, op, c.cm.*, c.lc, c.span, c.intr, c.diags);
             applyMove(c.paths, c.off, c.f, op, c.cm, c.cy);
         }
@@ -283,34 +445,45 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             .assign => |a| {
                 try a.rvalue.forOperands(ctx, OpCtx.go);
                 switch (a.rvalue) {
-                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else if (br.place.root == .local and br.place.projs.len == 0 and cy.isSet(br.place.root.local.index())) base.trace.log("check.out_over_initialised", "`&out` of a place that may be initialised: old value neither dropped nor reported", .{}),
+                    // `&out p` hands the callee an empty slot, so it overwrites whatever `p` still holds.
+                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else try checkLinearOverwrite(gpa, paths, off, mod, f, br.place, cy.*, stmt.span, intr, diags),
                     .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
                     .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
                     else => {},
                 }
                 if (diags) |db| if (a.dest.root == .local) {
                     const dl = f.getLocal(a.dest.root.local);
-                    if (a.dest.projs.len == 0) {
-                        if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
-                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
-                    } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, a.dest)) |rp| {
-                        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, lc, a.dest, cy.*) and !(dl.is_param and dl.pass_mode == .out_view))
-                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
-                    };
+                    // Storing behind a view or a Box needs the pointer itself; a hole in the pointee is what the store fills.
+                    // ponytail: a Box has no bit of its own, so it counts as present while any part of it is
+                    // definitely initialised; a Box emptied field by field is treated as gone (strict).
+                    const first_deref = for (a.dest.projs, 0..) |pr, i| {
+                        if (pr == .deref) break i;
+                    } else null;
+                    const ptr_ok = if (first_deref) |i| (if (i == 0) (dl.is_param and dl.pass_mode == .out_view) or (if (dl.pass_mode == .mut_view or dl.pass_mode == .shared_view) cm.isSet(dl.id.index()) else placeMayInit(paths, off, lc, nir.Place.local(dl.id), cm.*)) else placeMayInit(paths, off, lc, .{ .root = a.dest.root, .projs = a.dest.projs[0..i] }, cm.*)) else true;
+                    if (!ptr_ok and dl.name != .empty)
+                        try db.addError(gpa, .use_of_moved_value, stmt.span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(dl.name)});
                 };
-                updatePlace(paths, off, lc, a.dest, cm, cy, true);
+                try checkLinearOverwrite(gpa, paths, off, mod, f, a.dest, cy.*, stmt.span, intr, diags);
+                updatePlace(paths, off, f, a.dest, cm, cy, true);
             },
             .box_unbox => |bu| {
                 try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
-                cm.unset(bu.src.index());
-                cy.unset(bu.src.index());
-                cm.set(bu.dest.index());
-                cy.set(bu.dest.index());
+                updatePlace(paths, off, f, nir.Place.local(bu.src), cm, cy, false);
+                updatePlace(paths, off, f, nir.Place.local(bu.dest), cm, cy, true);
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
-                applyCallOutInit(paths, off, lc, f, summaries, c.callee, c.args, cm, cy);
-                updatePlace(paths, off, lc, c.dest, cm, cy, true);
+                // Calling a function value reads it, and calling a `once` one consumes it.
+                if (calleeLocal(f, c.callee)) |cl| try OpCtx.go(ctx, if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) });
+                // Forwarding an `&out` parameter to a callee `&out` slot overwrites its target too.
+                if (c.callee == .direct) for (c.args, 0..) |a, ai| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
+                    const al = f.getLocal(ap.root.local);
+                    const cf = mod.getFn(c.callee.direct);
+                    if (al.is_param and al.pass_mode == .out_view and ai < cf.param_count and cf.param(ai).pass_mode == .out_view)
+                        try checkLinearOverwrite(gpa, paths, off, mod, f, .{ .root = ap.root, .projs = &.{.deref} }, cy.*, stmt.span, intr, diags);
+                };
+                applyCallOutInit(paths, off, mod, f, summaries, c.callee, c.args, cm, cy);
+                updatePlace(paths, off, f, c.dest, cm, cy, true);
             },
             .drop => |dr| if (f.getLocal(dr.local).usage == .affine) {
                 const strat: DropStrategy = if (cm.isSet(dr.local.index())) .static_drop else if (!cy.isSet(dr.local.index())) .noop else .drop_flag;
@@ -320,10 +493,10 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and cy.isSet(lid.index())) if (diags) |db|
+                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*)) if (diags) |db|
                     try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
                 if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
-                    updatePlace(paths, off, lc, nir.Place.local(lid), cm, cy, false);
+                    updatePlace(paths, off, f, nir.Place.local(lid), cm, cy, false);
             },
             .activate_two_phase, .nop => {},
         }

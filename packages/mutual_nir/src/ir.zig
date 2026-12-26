@@ -90,6 +90,8 @@ pub const NirLocal = struct {
     pass_mode: types.PassMode = .owned,
     is_mut: bool = false,
     address_taken: bool = false,
+    /// Read-only copy bound for a `match` guard; it owns nothing and must not be moved.
+    guard_binder: bool = false,
     has_drop: bool = false,
     origin_var: OriginVarId = .none,
     component_origins: []const OriginVarId = &.{},
