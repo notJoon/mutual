@@ -291,30 +291,36 @@ pub const TypeArena = struct {
     }
 
     pub fn propsOf(self: *const TypeArena, id: MonoTypeId) TypeProps {
-        return self.propsOfDepth(id, 0);
+        var stack: [33]MonoTypeId = undefined;
+        return self.propsOfDepthIn(&stack, id, 0);
     }
 
-    fn propsOfDepth(self: *const TypeArena, id: MonoTypeId, depth: u8) TypeProps {
+    /// `stack[0..depth]` holds the named types being computed. Meeting one again is a recursive
+    /// occurrence (`Box<J>` inside `J`), which adds no constraint of its own: it contributes the
+    /// identity of `combineField`, so a recursive type is not unfolded once per path.
+    fn propsOfDepthIn(self: *const TypeArena, stack: *[33]MonoTypeId, id: MonoTypeId, depth: u8) TypeProps {
         if (depth > 32) return .{};
+        if (self.getMono(id) == .named) for (stack[0..depth]) |s| if (s == id) return TypeProps.all_copy;
+        stack[depth] = id; // every level, so no slot is left over from a sibling
         return switch (self.getMono(id)) {
             .unit, .never, .bool_ty, .char_ty, .str_ty, .int_ty, .err_ty => TypeProps.all_copy,
             .raw_ptr => .{ .copy = true, .send = false, .share = false },
             .ref_ty => |r| switch (r.kind) {
                 .shared => blk: {
-                    const ip = self.propsOfDepth(r.inner, depth + 1);
+                    const ip = self.propsOfDepthIn(stack, r.inner, depth + 1);
                     break :blk .{ .copy = true, .escape = false, .send = ip.share, .share = ip.share };
                 },
                 .exclusive => blk: {
-                    const ip = self.propsOfDepth(r.inner, depth + 1);
+                    const ip = self.propsOfDepthIn(stack, r.inner, depth + 1);
                     break :blk .{ .escape = false, .send = ip.send, .share = ip.share };
                 },
                 .out => .{ .discard = false, .escape = false, .send = false, .share = false },
             },
-            .slice => |e| self.propsOfDepth(e, depth + 1),
-            .array => |a| self.propsOfDepth(a.elem, depth + 1),
+            .slice => |e| self.propsOfDepthIn(stack, e, depth + 1),
+            .array => |a| self.propsOfDepthIn(stack, a.elem, depth + 1),
             .tuple => |es| blk: {
                 var p = TypeProps.all_copy;
-                for (es) |e| p = p.combineField(self.propsOfDepth(e, depth + 1));
+                for (es) |e| p = p.combineField(self.propsOfDepthIn(stack, e, depth + 1));
                 break :blk p;
             },
             // Only a function pointer is known to capture nothing; any other callable may hold views of its environment.
@@ -324,7 +330,7 @@ pub const TypeArena = struct {
             .closure => |cid| blk: {
                 const c = self.getClosure(cid);
                 var p: TypeProps = .{ .escape = !c.captures_view };
-                for (c.capture_types) |ct| p = p.combineNoCopy(self.propsOfDepth(ct, depth + 1));
+                for (c.capture_types) |ct| p = p.combineNoCopy(self.propsOfDepthIn(stack, ct, depth + 1));
                 break :blk p;
             },
             .named => |n| blk: {
@@ -332,13 +338,13 @@ pub const TypeArena = struct {
                 var p: TypeProps = .{ .copy = def.derive_copy and !def.is_linear and !def.is_pinned, .discard = !def.is_linear, .escape = !def.is_view };
                 switch (def.builtin) {
                     .box_ty, .vec_ty => {
-                        for (n.args) |a| p = p.combineNoCopy(self.propsOfDepth(a, depth + 1));
+                        for (n.args) |a| p = p.combineNoCopy(self.propsOfDepthIn(stack, a, depth + 1));
                         break :blk p;
                     },
                     .irq_lock_ty, .mutex_ty, .atomic_ty => {
                         p.copy = false;
                         for (n.args) |a| {
-                            const ap = self.propsOfDepth(a, depth + 1);
+                            const ap = self.propsOfDepthIn(stack, a, depth + 1);
                             const ok = if (def.builtin == .atomic_ty) ap.copy else ap.send;
                             p = .{ .copy = false, .discard = p.discard and ap.discard, .escape = p.escape and ap.escape, .send = p.send and ok, .share = p.share and ok };
                         }
@@ -346,12 +352,12 @@ pub const TypeArena = struct {
                     },
                     else => {},
                 }
-                for (def.fields) |f| p = p.combineField(self.propsOfDepth(f.ty, depth + 1));
+                for (def.fields) |f| p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
                 for (def.variants) |v| for (v.fields) |f| {
-                    p = p.combineField(self.propsOfDepth(f.ty, depth + 1));
+                    p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
                 };
                 for (n.args) |a| {
-                    const ap = self.propsOfDepth(a, depth + 1);
+                    const ap = self.propsOfDepthIn(stack, a, depth + 1);
                     p.discard = p.discard and ap.discard;
                     p.escape = p.escape and ap.escape;
                     p.copy = p.copy and ap.copy;

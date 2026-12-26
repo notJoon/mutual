@@ -1,0 +1,24 @@
+examples/programs/json.mt:64:5: error[borrow_conflict]: assignment requires a writable place
+examples/programs/json.mt:64:5: error[type_mismatch]: assignment type mismatch
+examples/programs/json.mt:69:14: error[type_mismatch]: invalid operand types for mul
+examples/programs/json.mt:69:14: error[type_mismatch]: invalid operand types for add
+examples/programs/json.mt:69:9: error[borrow_conflict]: assignment requires a writable place
+examples/programs/json.mt:138:25: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:141:25: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:144:25: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:400:18: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:401:18: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:426:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:429:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:432:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:435:19: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:438:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:441:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:444:19: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:447:19: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:450:19: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:453:19: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:456:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:459:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:462:20: error[type_mismatch]: type mismatch in expression
+examples/programs/json.mt:465:20: error[type_mismatch]: type mismatch in expression

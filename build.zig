@@ -144,7 +144,7 @@ pub fn build(b: *std.Build) void {
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
-        \\sema/a30_pat_alternatives sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
+        \\sema/a30_pat_alternatives sema/recursive_box_props sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn
     , null);
     for ([_]struct { []const u8, []const u8 }{
@@ -163,6 +163,11 @@ pub fn build(b: *std.Build) void {
         .{ "match_alternatives", "3060\n" },
         .{ "literal_array_elem", "0\n" },
         .{ "literal_if_branch", "0\n" },
+        .{ "literal_backprop", "0\n" },
+        .{ "literal_backprop_uses", "29\n" },
+        .{ "literal_array_backprop", "3\n" },
+        .{ "char_compare_match", "4272\n" },
+        .{ "unbox_run", "42\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -176,6 +181,7 @@ pub fn build(b: *std.Build) void {
         .{ "diff", "6065842034433838019\n" },
         .{ "collections", "1384144352\n" },
         .{ "vm", "798659706\n" },
+        .{ "json", "535520970\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("program {s}", .{case[0]}));
@@ -266,7 +272,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/literal_backprop sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.

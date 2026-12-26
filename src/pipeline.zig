@@ -109,12 +109,13 @@ pub const CompileUnit = struct {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
                     else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
                         .int_ty, .bool_ty => true,
+                        .char_ty => !native,
                         else => false,
                     },
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
-                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and cr.builtin == .box_new_fn);
+                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and (cr.builtin == .box_new_fn or cr.builtin == .unbox_fn));
                     if (cr != .def) break :blk false;
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
                     break :blk typed.getFn(fid).body != null;

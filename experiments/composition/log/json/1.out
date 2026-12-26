@@ -1,0 +1,24 @@
+examples/programs/json.mt:283:13: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:285:23: error[unresolved_name]: unresolved name `items`
+examples/programs/json.mt:287:13: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:289:26: error[unresolved_name]: unresolved name `members`
+examples/programs/json.mt:297:14: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:297:21: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:298:20: error[unresolved_name]: unresolved name `head`
+examples/programs/json.mt:299:25: error[unresolved_name]: unresolved name `tail`
+examples/programs/json.mt:307:21: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:307:29: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:309:20: error[unresolved_name]: unresolved name `value`
+examples/programs/json.mt:310:28: error[unresolved_name]: unresolved name `tail`
+examples/programs/json.mt:330:21: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:330:29: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:331:47: error[unresolved_name]: unresolved name `value`
+examples/programs/json.mt:331:72: error[unresolved_name]: unresolved name `tail`
+examples/programs/json.mt:339:14: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:339:21: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:340:31: error[unresolved_name]: unresolved name `head`
+examples/programs/json.mt:340:52: error[unresolved_name]: unresolved name `tail`
+examples/programs/json.mt:348:17: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:348:37: error[unresolved_name]: unresolved name `members`
+examples/programs/json.mt:352:17: error[unsupported_feature]: binding or matching this pattern is not implemented
+examples/programs/json.mt:352:32: error[unresolved_name]: unresolved name `items`

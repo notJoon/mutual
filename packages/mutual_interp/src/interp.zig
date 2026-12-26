@@ -209,7 +209,16 @@ pub const Interpreter = struct {
     }
 
     fn intBin(self: *const Interpreter, op: nir.BinOp, ty: types.MonoTypeId, lhs: u64, rhs: u64) InterpError!Value {
-        const it: types.IntType = if (self.mod.type_arena) |a| (if (a.getMono(ty) == .int_ty) a.getMono(ty).int_ty else return error.UnsupportedOperation) else .{ .bits = 64, .signed = false };
+        const it: types.IntType = if (self.mod.type_arena) |a| switch (a.getMono(ty)) {
+            .int_ty => |t| t,
+            // A `char` is an unsigned code at run time. (A comparison through `t: Ord` stays closed:
+            // the interpreter runs generic code unspecialised and cannot tell a signed instance.)
+            .char_ty => switch (op) {
+                .eq, .ne, .lt, .le, .gt, .ge => .{ .bits = 64, .signed = false },
+                else => return error.UnsupportedOperation,
+            },
+            else => return error.UnsupportedOperation,
+        } else .{ .bits = 64, .signed = false };
         if (it.bits > 64) return error.UnsupportedOperation;
         const mod_v = @as(i256, 1) << @intCast(it.bits);
         const min = if (it.signed) -@divTrunc(mod_v, 2) else 0;

@@ -594,6 +594,10 @@ const FnLowerer = struct {
                         const v: ?u64 = switch (self.ast.patterns.items[ap.index()].kind) {
                             .int_lit => |n| n,
                             .bool_lit => |b| @intFromBool(b),
+                            .literal => |le| switch (self.ast.exprs.items[le.index()].kind) {
+                                .char_lit => |ch| ch,
+                                else => null,
+                            },
                             else => if (r == .def and self.resolved.getDef(r.def).kind == .variant_def) self.resolved.getDef(r.def).sub_index else null,
                         };
                         if (v) |x| try vals.append(arena, x) else catch_all = true;
@@ -934,8 +938,7 @@ const FnLowerer = struct {
         const pat = self.ast.patterns.items[pid.index()];
         const res = self.resolved.pat_res[pid.index()];
         switch (pat.kind) {
-            .literal => return error.UnsupportedPattern,
-            .alternatives => {},
+            .literal, .alternatives => {},
             .borrow => |b| if (res == .local) {
                 const lty = self.typed.local_types[res.local.index()];
                 const bp = (init_op orelse return).place() orelse return;

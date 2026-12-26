@@ -513,11 +513,11 @@ const Resolver = struct {
     fn resolvePattern(self: *Resolver, pid: ast_mod.PatternId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
-            .literal => try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
+            .literal => |e| if (self.ast.exprs.items[e.index()].kind != .char_lit) try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
             // ponytail: alternatives are top-level and binder-free (`A | B -> ...`); binders in them would need one local per name across all alternatives.
             .alternatives => |alts| for (alts) |a| {
                 switch (self.ast.patterns.items[a.index()].kind) {
-                    .path, .int_lit, .bool_lit, .wildcard => try self.resolvePattern(a),
+                    .path, .int_lit, .bool_lit, .wildcard, .literal => try self.resolvePattern(a),
                     else => try self.diags.addError(self.gpa, .unsupported_feature, self.ast.patterns.items[a.index()].span, "alternatives may only list payload-free variants and literals", .{}),
                 }
             },

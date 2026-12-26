@@ -94,6 +94,9 @@ const Checker = struct {
     opaque_types: u32 = 0,
     /// Expected type of the constructor or call being inferred; lets `w: W<u64> = W(v: 3)` type the literal as `u64`.
     result_hint: ?MonoTypeId = null,
+    /// Types of unannotated bindings initialised only from integer literals (`v = 0`): later uses
+    /// decide them (grammar rule 26); whatever is still open when the function ends becomes `u32`.
+    lit_vars: std.ArrayList(MonoTypeId) = .empty,
     /// Set by a caller whose declared parameter or field type is not `&T`: the next `checkMono` must not insert an implicit borrow.
     no_implicit_borrow: bool = false,
     /// Enclosing loops of the expression being checked. `break_ty` is null for `while`/`for`, which carry no value.
@@ -801,6 +804,9 @@ const Checker = struct {
             self.cur_fn_def = fi.def_id;
             self.in_unsafe = false;
             try self.checkMono(body, fi.ret_type);
+            // ponytail: an unconstrained literal binding falls back to `u32`; rule 26 would make it an error.
+            for (self.lit_vars.items) |v| if (self.out.type_arena.getMono(self.unifier.resolveMono(v)) == .type_var) self.unifier.unifyMono(v, .u32_ty) catch {};
+            self.lit_vars.clearRetainingCapacity();
         };
         var neg = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.ast.exprs.items.len);
         defer neg.deinit(self.gpa);
@@ -1002,9 +1008,29 @@ const Checker = struct {
         try self.unifyOrErr(actual, expected, .type_mismatch, expr.span, "type mismatch in expression");
     }
 
+    fn intOrVar(self: *const Checker, t: MonoTypeId) bool {
+        const m = self.out.type_arena.getMono(self.unifier.resolveMono(t));
+        return m == .int_ty or m == .type_var;
+    }
+
     fn negativeLiteral(self: *Checker, eid: ast_mod.ExprId) bool {
         const k = self.ast.exprs.items[eid.index()].kind;
         return k == .unary and k.unary.op == .neg and self.ast.exprs.items[k.unary.operand.index()].kind == .int_lit;
+    }
+
+    /// An expression whose integer type comes only from its literals (`0`, `if c { 1 } else { 2 }`, `3 * 4`).
+    fn literalOnly(self: *const Checker, eid: ast_mod.ExprId) bool {
+        return switch (self.ast.exprs.items[eid.index()].kind) {
+            .int_lit => true,
+            .unary => |u| u.op == .neg and self.literalOnly(u.operand),
+            .binary => |b| switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .bit_and, .bit_or, .bit_xor => self.literalOnly(b.lhs) and self.literalOnly(b.rhs),
+                else => false,
+            },
+            .if_expr => |e| self.literalOnly(e.then_branch) and (if (e.else_branch) |o| self.literalOnly(o) else false),
+            .block => |b| b.stmts.len == 0 and (if (b.tail) |t| self.literalOnly(t) else false),
+            else => false,
+        };
     }
 
     fn contextualizeLiterals(self: *Checker, eid: ast_mod.ExprId, ty: MonoTypeId) void {
@@ -1205,8 +1231,18 @@ const Checker = struct {
             },
             .binary => |b| blk: {
                 var rlt = self.unifier.resolveMono(try self.inferMono(b.lhs));
-                if (self.out.type_arena.getMono(rlt) == .int_ty and self.ast.exprs.items[b.lhs.index()].kind != .int_lit) self.contextualizeLiterals(b.rhs, rlt);
+                if (self.intOrVar(rlt) and self.ast.exprs.items[b.lhs.index()].kind != .int_lit) self.contextualizeLiterals(b.rhs, rlt);
                 var rrt = self.unifier.resolveMono(try self.inferMono(b.rhs));
+                // A literal binding's open type is fixed by the integer on the other side.
+                if (b.op != .assign and b.op != .log_and and b.op != .log_or and b.op != .shl and b.op != .shr and self.intOrVar(rlt) and self.intOrVar(rrt) and
+                    (self.out.type_arena.getMono(rlt) == .type_var or self.out.type_arena.getMono(rrt) == .type_var))
+                {
+                    if (self.ast.exprs.items[b.lhs.index()].kind == .int_lit) self.out.expr_types[b.lhs.index()] = rrt;
+                    if (self.ast.exprs.items[b.rhs.index()].kind == .int_lit) self.out.expr_types[b.rhs.index()] = rlt;
+                    self.unifier.unifyMono(rlt, rrt) catch {};
+                    rlt = self.unifier.resolveMono(rlt);
+                    rrt = self.unifier.resolveMono(rrt);
+                }
                 if (self.negativeLiteral(b.lhs) and self.ast.exprs.items[b.rhs.index()].kind != .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
                     self.contextualizeLiterals(b.lhs, rrt);
                     rlt = try self.inferMono(b.lhs);
@@ -1235,7 +1271,7 @@ const Checker = struct {
                         if (!comparable) try self.err(.trait_not_implemented, expr.span, "operand type does not support {s}; a type parameter needs an `Ord` bound", .{@tagName(b.op)});
                         break :cmp true;
                     },
-                    else => left == .int_ty and right == .int_ty and left.int_ty.eql(right.int_ty),
+                    else => (left == .int_ty and right == .int_ty and left.int_ty.eql(right.int_ty)) or (left == .type_var and rlt == rrt),
                 };
                 if (!ok and rlt != .err_ty and rrt != .err_ty) try self.err(.type_mismatch, expr.span, "invalid operand types for {s}", .{@tagName(b.op)});
                 break :blk switch (b.op) {
@@ -1270,7 +1306,8 @@ const Checker = struct {
                 const bty = self.stripRefAndMmio(try self.inferMono(ix.base));
                 if (self.ast.exprs.items[ix.idx.index()].kind == .int_lit) self.out.expr_types[ix.idx.index()] = .usize_ty;
                 const ity = try self.inferMono(ix.idx);
-                if (ity != .err_ty and self.out.type_arena.getMono(ity) != .int_ty) try self.err(.type_mismatch, expr.span, "index must be an integer", .{});
+                if (self.out.type_arena.getMono(ity) == .type_var) self.unifier.unifyMono(ity, .usize_ty) catch {};
+                if (ity != .err_ty and !self.intOrVar(ity)) try self.err(.type_mismatch, expr.span, "index must be an integer", .{});
                 break :blk if (self.elemTypeOf(bty)) |el| el else try self.notA(bty, expr.span, "cannot index a value that is not an array, slice or `Vec`");
             },
             .call => |c| try self.inferCall(eid, c, hint),
@@ -1310,7 +1347,15 @@ const Checker = struct {
                     .let_stmt => |ls| {
                         var bty = if (ls.ty) |t| try self.lowerTypeExpr(t) else try self.unifier.freshVar();
                         if (ls.init) |ie| {
-                            if (ls.ty != null) try self.checkMono(ie, bty) else bty = try self.inferMono(ie);
+                            const ik = self.ast.exprs.items[ie.index()].kind;
+                            const lit_array = ik == .array_lit and ik.array_lit.len > 0 and for (ik.array_lit) |e| (if (!self.literalOnly(e)) break false) else true;
+                            if (ls.ty != null) try self.checkMono(ie, bty) else if (self.literalOnly(ie) or lit_array) {
+                                if (lit_array) {
+                                    for (ik.array_lit) |e| self.contextualizeLiterals(e, bty);
+                                } else self.contextualizeLiterals(ie, bty);
+                                try self.lit_vars.append(self.out.arena.allocator(), bty);
+                                bty = try self.inferMono(ie);
+                            } else bty = try self.inferMono(ie);
                         }
                         try self.bindPatternType(ls.pattern, self.unifier.resolveMono(bty));
                         try self.checkIrrefutable(ls.pattern, bty);
@@ -1735,7 +1780,7 @@ const Checker = struct {
     fn bindPatternType(self: *Checker, pid: ast_mod.PatternId, ty: MonoTypeId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
-            .literal => return error.UnsupportedPattern,
+            .literal => |e| if (self.ast.exprs.items[e.index()].kind == .char_lit) try self.unifyOrErr(ty, .char_ty, .type_mismatch, pat.span, scrutinee_msg) else return error.UnsupportedPattern,
             .alternatives => |alts| for (alts) |a| try self.bindPatternType(a, ty),
             // `&x` / `&mut x` bind a view of the component (grammar rule 10).
             .borrow => |b| if (self.resolved.pat_res[pid.index()] == .local) {
