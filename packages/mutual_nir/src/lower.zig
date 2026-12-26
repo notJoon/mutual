@@ -397,13 +397,16 @@ const FnLowerer = struct {
                     return self.lowerBorrow(place, ty, bk, expr.span);
                 },
                 .deref => {
+                    // `*b` on a Box only gives the cell up when its content has to move out;
+                    // a Copy content is read in place and the Box stays usable.
                     const op_m = self.typed.type_arena.getMono(self.typed.expr_types[u.operand.index()]);
-                    if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty) if (try self.lowerPlace(u.operand)) |p| if (p.root == .local and p.projs.len == 0) {
+                    const p = (try self.lowerPlace(eid)) orelse return .{ .constant = .unit };
+                    if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty and p.root == .local and p.projs.len == 1 and !self.typed.type_arena.isCopy(ty)) {
                         const dest = try self.allocTemp(ty, expr.span);
                         try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest, .type_def = op_m.named.def } } });
                         return self.operandForPlace(ir.Place.local(dest), ty);
-                    };
-                    return if (try self.lowerPlace(eid)) |p| self.operandForPlace(p, ty) else .{ .constant = .unit };
+                    }
+                    return self.operandForPlace(p, ty);
                 },
                 .neg, .not => {
                     const ok = self.ast.exprs.items[u.operand.index()].kind;
