@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     const stdout = &fw.interface;
 
     if (args.len < 3) {
-        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\nAppend --trace to log suspected soundness holes to stderr.\n");
+        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\n  mutualc oracle <file.mt>   (experiments: borrow-check verdict, then run the interpreter anyway)\nAppend --trace to log suspected soundness holes to stderr.\n");
         return stdout.flush();
     }
     const cmd = args[1];
@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cu = try mutual.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
-    const out_mode: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else .analysis;
+    const out_mode: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else if (std.mem.eql(u8, cmd, "oracle")) .oracle else .analysis;
     try cu.compile(gpa, path, source, out_mode);
 
     if (cu.diags.hasErrors()) {
@@ -37,6 +37,28 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
+    if (std.mem.eql(u8, cmd, "oracle")) {
+        // Line 1: static verdict (OK or the check-stage codes). Line 2: dynamic result.
+        var any = false;
+        try stdout.writeAll("check:");
+        for (cu.diags.items.items) |d| if (d.severity == .warning) {
+            try stdout.print(" {s}", .{@tagName(d.code)});
+            any = true;
+        };
+        if (!any) try stdout.writeAll(" OK");
+        try stdout.writeAll("\nrun: ");
+        const v = cu.runMainInterp(gpa, 1_000_000) catch |err| {
+            try stdout.print("{s}\n", .{@errorName(err)});
+            return stdout.flush();
+        };
+        switch (v) {
+            .int => |n| try stdout.print("{d}\n", .{n}),
+            .bool_val => |b| try stdout.print("{}\n", .{b}),
+            .unit => try stdout.writeAll("()\n"),
+            else => try stdout.print("{s}\n", .{@tagName(v)}),
+        }
+        return stdout.flush();
+    }
     if (std.mem.eql(u8, cmd, "check")) {
         try stdout.print("OK: {s} passed all 8 stages ({d} functions checked)\n", .{ path, cu.nir_mod.?.fns.items.len });
     } else if (std.mem.eql(u8, cmd, "emit-nir")) {

@@ -10,7 +10,7 @@ pub const interp = @import("mutual_interp");
 pub const mono = @import("mutual_mono");
 pub const codegen = @import("mutual_codegen");
 
-pub const Output = enum { analysis, interpreter, llvm, standalone };
+pub const Output = enum { analysis, interpreter, llvm, standalone, oracle };
 
 pub const CompileUnit = struct {
     source_map: base.SourceMap = .{},
@@ -58,10 +58,15 @@ pub const CompileUnit = struct {
             if (self.diags.hasErrors()) return;
         }
         self.nir_mod = try nir.lowerToNir(gpa, &self.ast.?, &self.resolved.?, &self.typed.?, &self.interner);
+        const before_check = self.diags.items.items.len;
         self.checked = try check.checkModule(gpa, &self.nir_mod.?, &self.interner, &self.diags);
+        // ponytail: experiment-only mode; borrow-check errors become warnings so the dynamic oracle still runs.
+        if (output == .oracle) for (self.diags.items.items[before_check..]) |*d| {
+            if (d.severity == .@"error") d.severity = .warning;
+        };
         if (self.diags.hasErrors()) return;
         self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
-        if (self.diags.hasErrors() or output == .interpreter) return;
+        if (self.diags.hasErrors() or output == .interpreter or output == .oracle) return;
         if (output == .standalone) {
             for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
                 st.name = try self.interner.intern(gpa, ".mutual.printf");
@@ -78,13 +83,13 @@ pub const CompileUnit = struct {
         const ast = &self.ast.?;
         const resolved = &self.resolved.?;
         const typed = &self.typed.?;
-        const native = output != .interpreter;
+        const native = output != .interpreter and output != .oracle;
         var valid_main = false;
         for (typed.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) {
             const ret = typed.type_arena.getMono(f.ret_type);
             valid_main = f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and (ret == .int_ty or ret == .bool_ty or ret == .unit);
         };
-        if ((output == .interpreter or output == .standalone) and !valid_main)
+        if ((output == .interpreter or output == .oracle or output == .standalone) and !valid_main)
             try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
         for (ast.items.items) |item| if (item.kind == .static_decl) if (item.kind.static_decl.init) |v| switch (ast.exprs.items[v.index()].kind) {
             .int_lit, .bool_lit => {},
@@ -119,7 +124,12 @@ pub const CompileUnit = struct {
                 },
                 else => true,
             };
-            if (!ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
+            // ponytail: the oracle opens only constructs the NIR interpreter runs correctly (loops, become).
+            const oracle_ok = output == .oracle and switch (e.kind) {
+                .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => true,
+                else => false,
+            };
+            if (!ok and !oracle_ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
         }
         for (ast.stmts.items) |st| if (st.kind == .item_stmt) try self.diags.addError(gpa, .unsupported_feature, st.span, "executing nested function declarations is not implemented", .{});
     }
