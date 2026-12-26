@@ -68,14 +68,15 @@ fn projectedMoves(gpa: std.mem.Allocator, scratch: std.mem.Allocator, mod: *cons
         var pi: usize = 0;
         while (pi < paths.items.len) : (pi += 1) {
             const mp = paths.items[pi];
-            if (mp.projs.len == 0 or mp.projs[mp.projs.len - 1] != .field) continue;
-            const parent = nir.Place{ .root = mp.root, .projs = mp.projs[0 .. mp.projs.len - 1] };
-            const rp = mod.resolvePlace(arena, f, parent) orelse continue;
-            for (0..fieldCount(arena, rp.ty)) |fi| {
-                const projs = try scratch.dupe(nir.Projection, mp.projs);
-                projs[projs.len - 1] = .{ .field = @intCast(fi) };
-                const cand = nir.Place{ .root = mp.root, .projs = projs };
-                for (paths.items) |k| if (k.eql(cand)) break else {} else try paths.append(gpa, cand);
+            for (mp.projs, 0..) |pr, depth| {
+                if (pr != .field) continue;
+                const rp = mod.resolvePlace(arena, f, .{ .root = mp.root, .projs = mp.projs[0..depth] }) orelse continue;
+                for (0..fieldCount(arena, rp.ty)) |fi| {
+                    const projs = try scratch.dupe(nir.Projection, mp.projs[0 .. depth + 1]);
+                    projs[depth] = .{ .field = @intCast(fi) };
+                    const cand = nir.Place{ .root = mp.root, .projs = projs };
+                    for (paths.items) |k| if (k.eql(cand)) break else {} else try paths.append(gpa, cand);
+                }
             }
         }
     }
@@ -293,6 +294,26 @@ fn placeMayInit(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, c
     return if (matched) any else cy.isSet(rootIdx(p, lc));
 }
 
+/// Is a linear local still owed? With tracked leaves, a may-initialised leaf counts when its own
+/// type is linear (or unknown) or when it sits inside a declared-`linear` type, which is only
+/// discharged whole. A leftover Copy or affine component of a tuple is not an obligation.
+fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId, cy: BitSet) bool {
+    var any = false;
+    for (paths, 0..) |leaf, i| {
+        if (!leaf.root.eql(nir.Place.local(lid).root)) continue;
+        any = true;
+        if (!cy.isSet(off + i)) continue;
+        const arena = mod.type_arena orelse return true;
+        for (0..leaf.projs.len + 1) |depth| {
+            const rp = mod.resolvePlace(arena, f, .{ .root = leaf.root, .projs = leaf.projs[0..depth] }) orelse return true;
+            const m = arena.getMono(rp.ty);
+            if (m == .named and arena.getTypeDef(m.named.def).is_linear) return true;
+            if (depth == leaf.projs.len and isLinearWithArgs(arena, rp.ty, rp.type_args, 0)) return true;
+        }
+    }
+    return !any and cy.isSet(lid.index());
+}
+
 fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, bi: usize, summaries: []const FnSummary, cm: *BitSet, cy: *BitSet, lc: usize, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag, drops: ?*std.ArrayList(DropDecision)) !void {
     const off = lc + mod.statics.items.len;
     const OpCtx = struct {
@@ -308,6 +329,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
         intr: ?*const base.Interner,
         diags: ?*base.DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
+            if (op == .move and op.move.root == .local and c.f.getLocal(op.move.root.local).guard_binder) if (c.diags) |db|
+                try db.addError(c.gpa, .borrow_conflict, c.span, "a `match` guard may only read its bindings; `{s}` cannot be moved here", .{c.intr.?.resolve(c.f.getLocal(op.move.root.local).name)});
             try checkOp(c.gpa, c.paths, c.mod, c.f, op, c.cm.*, c.lc, c.span, c.intr, c.diags);
             applyMove(c.paths, c.off, c.f, op, c.cm, c.cy);
         }
@@ -355,7 +378,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and cy.isSet(lid.index())) if (diags) |db|
+                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*)) if (diags) |db|
                     try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
                 if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
                     updatePlace(paths, off, lc, nir.Place.local(lid), cm, cy, false);
