@@ -243,7 +243,7 @@ pub fn build(b: *std.Build) void {
             "type_mismatch",
             \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
-            \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f
+            \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
         },
         .{
             "use_of_moved_value",

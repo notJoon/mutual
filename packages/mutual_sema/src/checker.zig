@@ -1008,6 +1008,13 @@ const Checker = struct {
         try self.unifyOrErr(actual, expected, .type_mismatch, expr.span, "type mismatch in expression");
     }
 
+    fn exprName(self: *const Checker, eid: ast_mod.ExprId) []const u8 {
+        return switch (self.ast.exprs.items[eid.index()].kind) {
+            .path => |segs| if (segs.len > 0) self.interner.resolve(segs[segs.len - 1]) else "v",
+            else => "v",
+        };
+    }
+
     fn intOrVar(self: *const Checker, t: MonoTypeId) bool {
         const m = self.out.type_arena.getMono(self.unifier.resolveMono(t));
         return m == .int_ty or m == .type_var;
@@ -1277,6 +1284,13 @@ const Checker = struct {
                 break :blk switch (b.op) {
                     .eq, .ne, .lt, .le, .gt, .ge, .log_and, .log_or => .bool_ty,
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => blk2: {
+                        // `o := 7` with `o: &out u32` (or `&mut`): the store goes through the view.
+                        if (left == .ref_ty and left.ref_ty.kind != .shared and right != .ref_ty and rrt != .err_ty) {
+                            if (self.unifier.unifyMono(left.ref_ty.inner, rrt)) |_| {
+                                try self.err(.type_mismatch, expr.span, "cannot assign to the view itself; write `*{s} := ...` to store through it", .{self.exprName(b.lhs)});
+                                break :blk2 .unit;
+                            } else |_| {}
+                        }
                         if (!self.writablePlace(b.lhs)) try self.err(.borrow_conflict, expr.span, "assignment requires a writable place", .{});
                         if (rlt != .err_ty and rrt != .err_ty) try self.unifyOrErr(rlt, rrt, .type_mismatch, expr.span, "assignment type mismatch");
                         break :blk2 .unit;
