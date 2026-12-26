@@ -14,7 +14,6 @@
         .mutual_interp = .{ .path = "packages/mutual_interp" },
         .mutual_mono = .{ .path = "packages/mutual_mono" },
         .mutual_codegen = .{ .path = "packages/mutual_codegen" },
-        .mutual_link = .{ .path = "packages/mutual_link" },
     },
     .paths = .{
         "build.zig",

@@ -8,7 +8,6 @@ const DenseBitMatrix = base.DenseBitMatrix;
 const DiagnosticBag = base.DiagnosticBag;
 const Interner = base.Interner;
 const FnSummary = types.FnSummary;
-const StaticId = types.StaticId;
 
 pub const DropStrategy = enum(u8) {
     noop, // !may_init
@@ -20,14 +19,6 @@ pub const DropDecision = struct {
     point: nir.StmtPoint,
     local: nir.NirLocalId,
     strategy: DropStrategy,
-};
-
-pub const CallInit = struct {
-    callee: ?types.FnId,
-    initialized: BitSet,
-    pub fn deinit(self: *CallInit, gpa: std.mem.Allocator) void {
-        self.initialized.deinit(gpa);
-    }
 };
 
 fn collectMove(gpa: std.mem.Allocator, paths: *std.ArrayList(nir.Place), op: nir.Operand) !void {
@@ -81,32 +72,22 @@ pub const InitResult = struct {
     /// Computed must-init summary at normal returns (init_is_top = true if no normal return exists)
     ret_init_is_top: bool,
     ret_must_init: BitSet,
-    requires_init: BitSet,
     /// Drop elaboration decisions for every affine drop statement
     drop_decisions: std.ArrayList(DropDecision) = .empty,
-    /// Move path counts: [0..local_count) = locals, [local_count..local_count+static_count) = statics
+    /// Move path counts: [0..local_count) = locals, [local_count..local_count+static_count) = immutable statics
     local_count: usize,
     static_count: usize,
-    /// Whether `irq_enable` was called and which late statics were must-init at each call
-    call_inits: std.ArrayList(CallInit) = .empty,
 
     pub fn deinit(self: *InitResult, gpa: std.mem.Allocator) void {
         self.must_in.deinit(gpa);
         self.may_in.deinit(gpa);
         self.ret_must_init.deinit(gpa);
-        self.requires_init.deinit(gpa);
         self.drop_decisions.deinit(gpa);
-        for (self.call_inits.items) |*bs| bs.deinit(gpa);
-        self.call_inits.deinit(gpa);
-    }
-
-    pub fn staticPathIdx(self: *const InitResult, sid: StaticId) usize {
-        return self.local_count + sid.index();
     }
 };
 
-/// Forward Initialization Analysis (`must-init` and `may-init`, design doc p. 8-9).
-/// Runs both in downward `must` fixpoint (emit_diags = false) and final check pass (emit_diags = true).
+/// Forward Initialization Analysis (`must-init` and `may-init`).
+/// Runs both in downward `must` fixpoint (`diags == null`) and final check pass (`diags != null`).
 pub fn analyzeInit(
     gpa: std.mem.Allocator,
     mod: *const nir.NirModule,
@@ -134,8 +115,6 @@ pub fn analyzeInit(
 
     var ret_must_init = try BitSet.initFull(gpa, path_count);
     errdefer ret_must_init.deinit(gpa);
-    var requires_init = try BitSet.initEmpty(gpa, static_count);
-    errdefer requires_init.deinit(gpa);
     var has_normal_return = false;
 
     if (block_count == 0) {
@@ -144,7 +123,6 @@ pub fn analyzeInit(
             .may_in = may_in,
             .ret_init_is_top = true,
             .ret_must_init = ret_must_init,
-            .requires_init = requires_init,
             .local_count = local_count,
             .static_count = static_count,
         };
@@ -152,7 +130,7 @@ pub fn analyzeInit(
 
     // Entry block initial state:
     // - Parameters are initialized EXCEPT `&out` parameters (which start uninitialized!)
-    // - Non-late statics are initialized; `late static` starts uninitialized
+    // - All immutable statics are always initialized
     var entry_must = must_in.rowMut(0);
     entry_must.clearAll();
     var entry_may = may_in.rowMut(0);
@@ -163,27 +141,9 @@ pub fn analyzeInit(
             entry_may.set(i);
         }
     }
-    for (mod.statics.items, 0..) |st, si| {
-        // Non-late statics are always initialized.
-        // Inside #[interrupt] handlers, `late static`s are initialized prior to `irq_enable()`
-        // and verified globally at link time in Stage 9 (`mutual_link`, design doc p. 13)!
-        if (!st.is_late or f.is_interrupt) {
-            entry_must.set(local_count + si);
-            entry_may.set(local_count + si);
-        }
-    }
-
-    // Only the diagnostic pass may assume preconditions checked by direct callers.
-    const requirements = summaries[f.id.index()].requires_init.items;
-    if (diags != null and requirements.len != 0 and !mod.fn_values.contains(f.id) and
-        std.mem.indexOfScalar(u32, mod.call_graph_csr.targets, @backingInt(f.id)) != null)
-    {
-        for (mod.context_roots.items) |root| {
-            if (root.fn_id == f.id) break;
-        } else for (requirements) |sid| {
-            entry_must.set(local_count + sid.index());
-            entry_may.set(local_count + sid.index());
-        }
+    for (0..static_count) |si| {
+        entry_must.set(local_count + si);
+        entry_may.set(local_count + si);
     }
 
     for (paths, 0..) |p, i| if (entry_must.isSet(pathIndexOfPlace(p, local_count))) {
@@ -221,7 +181,7 @@ pub fn analyzeInit(
             cur_must.copyFrom(must_in.row(bi));
             cur_may.copyFrom(may_in.row(bi));
 
-            try transferBlock(gpa, paths, mod, f, bi, summaries, &cur_must, &cur_may, local_count, null, null, null, null, null);
+            try transferBlock(gpa, paths, mod, f, bi, summaries, &cur_must, &cur_may, local_count, null, null, null);
 
             old_must.copyFrom(must_out.row(bi));
             old_may.copyFrom(may_out.row(bi));
@@ -238,11 +198,6 @@ pub fn analyzeInit(
     // Final pass: collect drop decisions, return must-init summary, and emit diagnostics (if diags != null)
     var drop_decisions: std.ArrayList(DropDecision) = .empty;
     errdefer drop_decisions.deinit(gpa);
-    var call_inits: std.ArrayList(CallInit) = .empty;
-    errdefer {
-        for (call_inits.items) |*bs| bs.deinit(gpa);
-        call_inits.deinit(gpa);
-    }
 
     for (0..block_count) |bi| {
         cur_must.copyFrom(must_in.row(bi));
@@ -260,39 +215,50 @@ pub fn analyzeInit(
             local_count,
             interner,
             diags,
-            &requires_init,
             &drop_decisions,
-            &call_inits,
         );
 
         const term = f.blocks[bi].terminator;
         switch (term.kind) {
-            .branch => |br| try checkOperandInit(gpa, paths, mod, f, br.cond, cur_must, local_count, term.span, interner, diags, &requires_init),
-            .switch_int => |sw| try checkOperandInit(gpa, paths, mod, f, sw.discr, cur_must, local_count, term.span, interner, diags, &requires_init),
+            .branch => |br| try checkOperandInit(gpa, paths, mod, f, br.cond, cur_must, local_count, term.span, interner, diags),
+            .switch_int => |sw| try checkOperandInit(gpa, paths, mod, f, sw.discr, cur_must, local_count, term.span, interner, diags),
             .tail_call => |tc| {
+                for (tc.args) |arg| {
+                    try checkOperandInit(gpa, paths, mod, f, arg, cur_must, local_count, term.span, interner, diags);
+                    applyOperandMove(paths, local_count + static_count, f, arg, &cur_must, &cur_may);
+                }
                 if (tc.callee == .direct) {
-                    try checkRequirements(gpa, mod, &summaries[tc.callee.direct.index()], cur_must, local_count, term.span, interner, diags, &requires_init);
-                    try call_inits.ensureUnusedCapacity(gpa, 1);
-                    call_inits.appendAssumeCapacity(.{ .callee = tc.callee.direct, .initialized = try cur_must.clone(gpa) });
+                    const callee_sum = &summaries[tc.callee.direct.index()];
+                    for (callee_sum.init.items) |it| {
+                        const pidx = it.out_param;
+                        if (pidx < tc.args.len) {
+                            const p_opt: ?nir.Place = switch (tc.args[pidx]) {
+                                .copy => |p| p,
+                                .move => |p| p,
+                                .constant => null,
+                            };
+                            if (p_opt) |p| {
+                                const target = if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).out_target orelse p else p;
+                                updatePlace(paths, local_count + static_count, local_count, target, &cur_must, &cur_may, true);
+                            }
+                        }
+                    }
+                }
+                has_normal_return = true;
+                _ = ret_must_init.intersectWith(cur_must);
+                if (diags) |db| {
+                    try checkReturnParamInit(gpa, paths, f, cur_must, local_count, static_count, term.span, interner, db);
                 }
             },
             .return_val => |rv| {
                 if (rv) |op| {
-                    try checkOperandInit(gpa, paths, mod, f, op, cur_must, local_count, term.span, interner, diags, &requires_init);
+                    try checkOperandInit(gpa, paths, mod, f, op, cur_must, local_count, term.span, interner, diags);
                 }
                 has_normal_return = true;
                 _ = ret_must_init.intersectWith(cur_must);
 
-                // On normal return: &out params and &mut targets must be must-init (p. 9)!
                 if (diags) |db| {
-                    for (f.locals, 0..) |l, li| {
-                        if (!l.is_param) continue;
-                        if (l.pass_mode == .out_view and !cur_must.isSet(li)) {
-                            try db.addError(gpa, .out_param_uninit, term.span, "`&out` parameter `{s}` is not initialized on all return paths", .{interner.resolve(l.name)});
-                        } else if (l.pass_mode == .mut_view and !cur_must.isSet(li)) {
-                            try db.addError(gpa, .mut_ref_uninit_on_return, term.span, "`&mut` parameter `{s}` target left uninitialized on return", .{interner.resolve(l.name)});
-                        }
-                    }
+                    try checkReturnParamInit(gpa, paths, f, cur_must, local_count, static_count, term.span, interner, db);
                 }
             },
             else => {},
@@ -304,12 +270,36 @@ pub fn analyzeInit(
         .may_in = may_in,
         .ret_init_is_top = !has_normal_return,
         .ret_must_init = ret_must_init,
-        .requires_init = requires_init,
         .drop_decisions = drop_decisions,
         .local_count = local_count,
         .static_count = static_count,
-        .call_inits = call_inits,
     };
+}
+
+fn checkReturnParamInit(
+    gpa: std.mem.Allocator,
+    paths: []const nir.Place,
+    f: *const nir.NirFn,
+    cur_must: BitSet,
+    local_count: usize,
+    static_count: usize,
+    span: base.Span,
+    interner: *const Interner,
+    db: *DiagnosticBag,
+) !void {
+    for (f.locals, 0..) |l, li| {
+        if (!l.is_param) continue;
+        if (l.pass_mode == .out_view and !cur_must.isSet(li)) {
+            try db.addError(gpa, .out_param_uninit, span, "`&out` parameter `{s}` is not initialized on all return paths", .{interner.resolve(l.name)});
+        } else if (l.pass_mode == .mut_view) {
+            for (paths, 0..) |p, pi| {
+                if (p.root == .local and p.root.local.index() == li and p.projs.len > 0 and p.projs[0] == .deref and !cur_must.isSet(local_count + static_count + pi)) {
+                    try db.addError(gpa, .mut_ref_uninit_on_return, span, "`&mut` parameter `{s}` target left uninitialized on return", .{interner.resolve(l.name)});
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn pathIndexOfPlace(p: nir.Place, local_count: usize) usize {
@@ -330,7 +320,6 @@ fn checkOperandInit(
     span: base.Span,
     interner: ?*const Interner,
     diags: ?*DiagnosticBag,
-    requires_init: ?*BitSet,
 ) !void {
     const place: nir.Place = switch (op) {
         .constant => return,
@@ -346,23 +335,16 @@ fn checkOperandInit(
         initialized = initialized and cur_must.isSet(local_count + mod.statics.items.len + i);
     };
     if (!initialized) {
-        if (place.root == .static_var and mod.statics.items[place.root.static_var.index()].is_late) {
-            if (requires_init) |set| set.set(place.root.static_var.index());
-        }
         if (diags) |db| {
             const intr = interner.?;
             switch (place.root) {
                 .local => |lid| {
                     const l = f.getLocal(lid);
-                    // Only report on user-named variables (or params), skip internal unit temps
                     if (l.name != .empty) {
                         try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{intr.resolve(l.name)});
                     }
                 },
-                .static_var => |sid| {
-                    const st = mod.statics.items[sid.index()];
-                    try db.addError(gpa, .late_static_uninit, span, "read of `late static` `{s}` before it is must-initialized", .{intr.resolve(st.name)});
-                },
+                .static_var => {},
             }
         }
     }
@@ -399,28 +381,109 @@ fn applyOperandMove(paths: []const nir.Place, offset: usize, f: *const nir.NirFn
     updatePlace(paths, offset, f.locals.len, p, cur_must, cur_may, false);
 }
 
-fn checkRequirements(
-    gpa: std.mem.Allocator,
-    mod: *const nir.NirModule,
-    callee_sum: *const FnSummary,
-    must: BitSet,
-    local_count: usize,
-    span: base.Span,
-    interner: ?*const Interner,
-    diags: ?*DiagnosticBag,
-    requires_init: ?*BitSet,
-) !void {
-    for (callee_sum.requires_init.items) |sid| {
-        if (must.isSet(local_count + sid.index())) continue;
-        if (requires_init) |set| set.set(sid.index());
-        if (diags) |db| try db.addError(
-            gpa,
-            .late_static_uninit,
-            span,
-            "callee reads `late static` `{s}` which is not must-initialized here",
-            .{interner.?.resolve(mod.statics.items[sid.index()].name)},
-        );
+fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, type_args: []const types.MonoTypeId, depth: u8) bool {
+    if (depth > 32) return false;
+    return switch (arena.getMono(ty)) {
+        .type_param => |tp| if (tp.index < type_args.len) arena.isLinear(type_args[tp.index]) else tp.allow_linear,
+        .tuple => |es| blk: {
+            for (es) |e| if (isLinearWithArgs(arena, e, type_args, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        .array => |a| isLinearWithArgs(arena, a.elem, type_args, depth + 1),
+        .slice => |e| isLinearWithArgs(arena, e, type_args, depth + 1),
+        .named => |n| blk: {
+            const td = arena.getTypeDef(n.def);
+            if (td.is_linear) break :blk true;
+            for (n.args) |a| if (isLinearWithArgs(arena, a, type_args, depth + 1)) break :blk true;
+            break :blk arena.isLinear(ty);
+        },
+        else => arena.isLinear(ty),
+    };
+}
+
+fn placeMayBeLinear(mod: *const nir.NirModule, root_ty: types.MonoTypeId, projs: []const nir.Projection) bool {
+    const arena = mod.type_arena orelse return false;
+    var cur = root_ty;
+    var cur_args: []const types.MonoTypeId = &.{};
+    for (projs) |proj| {
+        switch (proj) {
+            .deref => switch (arena.getMono(cur)) {
+                .ref_ty => |r| cur = r.inner,
+                .raw_ptr => |r| cur = r.inner,
+                .named => |n| {
+                    const td = arena.getTypeDef(n.def);
+                    if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) {
+                        cur = n.args[0];
+                        cur_args = &.{};
+                    } else return false;
+                },
+                else => return false,
+            },
+            .field => |fi| {
+                while (true) {
+                    switch (arena.getMono(cur)) {
+                        .ref_ty => |r| cur = r.inner,
+                        .named => |n| {
+                            const td = arena.getTypeDef(n.def);
+                            if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) {
+                                cur = n.args[0];
+                                cur_args = &.{};
+                                continue;
+                            }
+                            break;
+                        },
+                        else => break,
+                    }
+                }
+                switch (arena.getMono(cur)) {
+                    .tuple => |es| {
+                        if (fi >= es.len) return false;
+                        cur = es[fi];
+                    },
+                    .named => |n| {
+                        const td = arena.getTypeDef(n.def);
+                        if (fi >= td.fields.len) return false;
+                        cur = td.fields[fi].ty;
+                        cur_args = n.args;
+                        if (arena.getMono(cur) == .type_param) {
+                            const tp = arena.getMono(cur).type_param;
+                            if (tp.index < cur_args.len) {
+                                cur = cur_args[tp.index];
+                                cur_args = &.{};
+                            }
+                        }
+                    },
+                    else => return false,
+                }
+            },
+            .index => switch (arena.getMono(cur)) {
+                .slice => |e| cur = e,
+                .array => |a| cur = a.elem,
+                .named => |n| {
+                    const td = arena.getTypeDef(n.def);
+                    if (td.builtin == .vec_ty and n.args.len >= 1) {
+                        cur = n.args[0];
+                        cur_args = &.{};
+                    } else return false;
+                },
+                else => return false,
+            },
+        }
     }
+    return isLinearWithArgs(arena, cur, cur_args, 0);
+}
+
+fn placeMayInit(paths: []const nir.Place, offset: usize, local_count: usize, p: nir.Place, cur_may: BitSet) bool {
+    var matched = false;
+    var any_may = false;
+    for (paths, 0..) |leaf, i| {
+        if (p.overlaps(leaf)) {
+            matched = true;
+            if (cur_may.isSet(offset + i)) any_may = true;
+        }
+    }
+    if (matched) return any_may;
+    return cur_may.isSet(pathIndexOfPlace(p, local_count));
 }
 
 fn transferBlock(
@@ -435,57 +498,67 @@ fn transferBlock(
     local_count: usize,
     interner: ?*const Interner,
     diags: ?*DiagnosticBag,
-    requires_init: ?*BitSet,
     drop_decisions: ?*std.ArrayList(DropDecision),
-    call_inits: ?*std.ArrayList(CallInit),
 ) !void {
     for (f.blocks[bi].stmts) |stmt| {
         switch (stmt.kind) {
             .assign => |a| {
-                // First check & consume operands in rvalue
                 switch (a.rvalue) {
                     .use => |op| {
-                        try checkOperandInit(gpa, paths, mod, f, op, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, op, cur_must.*, local_count, stmt.span, interner, diags);
                         applyOperandMove(paths, local_count + mod.statics.items.len, f, op, cur_must, cur_may);
                     },
                     .binary => |b| {
-                        try checkOperandInit(gpa, paths, mod, f, b.lhs, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
-                        try checkOperandInit(gpa, paths, mod, f, b.rhs, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, b.lhs, cur_must.*, local_count, stmt.span, interner, diags);
+                        try checkOperandInit(gpa, paths, mod, f, b.rhs, cur_must.*, local_count, stmt.span, interner, diags);
                         applyOperandMove(paths, local_count + mod.statics.items.len, f, b.lhs, cur_must, cur_may);
                         applyOperandMove(paths, local_count + mod.statics.items.len, f, b.rhs, cur_must, cur_may);
                     },
                     .unary => |u| {
-                        try checkOperandInit(gpa, paths, mod, f, u.operand, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, u.operand, cur_must.*, local_count, stmt.span, interner, diags);
                         applyOperandMove(paths, local_count + mod.statics.items.len, f, u.operand, cur_must, cur_may);
                     },
                     .aggregate => |ag| {
                         for (ag.fields) |op| {
-                            try checkOperandInit(gpa, paths, mod, f, op, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                            try checkOperandInit(gpa, paths, mod, f, op, cur_must.*, local_count, stmt.span, interner, diags);
                             applyOperandMove(paths, local_count + mod.statics.items.len, f, op, cur_must, cur_may);
                         }
                     },
                     .box_new => |bn| {
-                        try checkOperandInit(gpa, paths, mod, f, bn.inner, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, bn.inner, cur_must.*, local_count, stmt.span, interner, diags);
                         applyOperandMove(paths, local_count + mod.statics.items.len, f, bn.inner, cur_must, cur_may);
                     },
                     .borrow => |br| {
                         if (br.kind != .out) {
-                            try checkOperandInit(gpa, paths, mod, f, .{ .copy = br.place }, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                            try checkOperandInit(gpa, paths, mod, f, .{ .copy = br.place }, cur_must.*, local_count, stmt.span, interner, diags);
                         }
                     },
                     .reborrow => |rb| {
-                        try checkOperandInit(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cur_must.*, local_count, stmt.span, interner, diags);
                     },
                     .mmio_read, .len_of => |p| {
-                        try checkOperandInit(gpa, paths, mod, f, .{ .copy = p }, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                        try checkOperandInit(gpa, paths, mod, f, .{ .copy = p }, cur_must.*, local_count, stmt.span, interner, diags);
                     },
                 }
 
-                // Then initialize dest move path!
+                // Overwriting a live linear value (direct local, field, or through `&mut`) is an error!
+                if (diags) |db| {
+                    if (a.dest.root == .local) {
+                        const dl = f.getLocal(a.dest.root.local);
+                        if (a.dest.projs.len == 0) {
+                            if (dl.usage == .linear and cur_may.isSet(dl.id.index()) and dl.name != .empty) {
+                                try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{interner.?.resolve(dl.name)});
+                            }
+                        } else if (placeMayBeLinear(mod, dl.ty, a.dest.projs) and placeMayInit(paths, local_count + mod.statics.items.len, local_count, a.dest, cur_may.*) and !(dl.is_param and dl.pass_mode == .out_view)) {
+                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{interner.?.resolve(dl.name)});
+                        }
+                    }
+                }
+
                 updatePlace(paths, local_count + mod.statics.items.len, local_count, a.dest, cur_must, cur_may, true);
             },
             .box_unbox => |bu| {
-                try checkOperandInit(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                try checkOperandInit(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cur_must.*, local_count, stmt.span, interner, diags);
                 cur_must.unset(bu.src.index());
                 cur_may.unset(bu.src.index());
                 cur_must.set(bu.dest.index());
@@ -493,40 +566,24 @@ fn transferBlock(
             },
             .call => |c| {
                 for (c.args) |arg| {
-                    try checkOperandInit(gpa, paths, mod, f, arg, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
+                    try checkOperandInit(gpa, paths, mod, f, arg, cur_must.*, local_count, stmt.span, interner, diags);
                     applyOperandMove(paths, local_count + mod.statics.items.len, f, arg, cur_must, cur_may);
-                }
-                if (c.callee == .direct or (c.callee == .intrinsic and c.callee.intrinsic == .irq_enable)) {
-                    if (call_inits) |list| {
-                        try list.ensureUnusedCapacity(gpa, 1);
-                        list.appendAssumeCapacity(.{ .callee = if (c.callee == .direct) c.callee.direct else null, .initialized = try cur_must.clone(gpa) });
-                    }
                 }
                 if (c.callee == .direct) {
                     const callee_sum = &summaries[c.callee.direct.index()];
-                    try checkRequirements(gpa, mod, callee_sum, cur_must.*, local_count, stmt.span, interner, diags, requires_init);
-                    // Postcondition: add callee's `init` targets to must/may!
                     for (callee_sum.init.items) |it| {
-                        switch (it) {
-                            .late_static => |sid| {
-                                cur_must.set(local_count + sid.index());
-                                cur_may.set(local_count + sid.index());
-                            },
-                            .out_param => |pidx| {
-                                if (pidx < c.args.len) {
-                                    // Mark the target of `&out` arg initialized if identifiable
-                                    const arg = c.args[pidx];
-                                    const p_opt: ?nir.Place = switch (arg) {
-                                        .copy => |p| p,
-                                        .move => |p| p,
-                                        .constant => null,
-                                    };
-                                    if (p_opt) |p| {
-                                        const target = if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).out_target orelse p else p;
-                                        updatePlace(paths, local_count + mod.statics.items.len, local_count, target, cur_must, cur_may, true);
-                                    }
-                                }
-                            },
+                        const pidx = it.out_param;
+                        if (pidx < c.args.len) {
+                            const arg = c.args[pidx];
+                            const p_opt: ?nir.Place = switch (arg) {
+                                .copy => |p| p,
+                                .move => |p| p,
+                                .constant => null,
+                            };
+                            if (p_opt) |p| {
+                                const target = if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).out_target orelse p else p;
+                                updatePlace(paths, local_count + mod.statics.items.len, local_count, target, cur_must, cur_may, true);
+                            }
                         }
                     }
                 }
@@ -550,16 +607,15 @@ fn transferBlock(
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                // Linear value rule (design doc p. 4 & 9):
-                // If `may-init` at scope end (or any exit edge), ERROR! Linear values have NO drop flag!
                 if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and cur_may.isSet(lid.index())) {
                     if (diags) |db| {
+                        const label: []const u8 = if (l.name != .empty) interner.?.resolve(l.name) else "<temporary>";
                         try db.addError(
                             gpa,
                             .linear_not_consumed,
                             stmt.span,
                             "linear value `{s}` leaves scope without being explicitly consumed",
-                            .{interner.?.resolve(l.name)},
+                            .{label},
                         );
                     }
                 }

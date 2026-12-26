@@ -52,11 +52,10 @@ pub const Attribute = struct {
 };
 
 pub const TypeBound = struct {
-    uses: ?[]const SymbolId = null,
     relaxed: bool = false, // `?Discard`, `?Escape`
     path: []const SymbolId,
     args: []const TypeExprId = &.{},
-    /// For callable trait bounds: Fn(A, B) -> R
+    /// For callable trait bounds: (a -> b), (mut a -> b), (once a -> b)
     fn_params: ?[]const TypeExprId = null,
     fn_ret: ?TypeExprId = null,
     span: Span,
@@ -64,8 +63,6 @@ pub const TypeBound = struct {
 
 pub const GenericParam = struct {
     name: SymbolId,
-    is_const: bool = false,
-    const_ty: ?TypeExprId = null,
     bounds: []const TypeBound = &.{},
     span: Span,
 };
@@ -73,6 +70,7 @@ pub const GenericParam = struct {
 pub const OriginExpr = struct {
     fields: []const SymbolId = &.{},
     is_deref: bool, // `*self` vs `v`
+    is_disjoint: bool = false, // `from disjoint *s`
     name: SymbolId,
     span: Span,
 };
@@ -85,18 +83,15 @@ pub const FnParam = struct {
 };
 
 pub const FnDecl = struct {
-    is_suspend: bool = false,
     is_pub: bool = false,
     is_unsafe: bool = false,
     is_extern: bool = false,
-    extern_abi: ?SymbolId = null,
     attrs: []const Attribute = &.{},
     name: SymbolId,
     generic_params: []const GenericParam = &.{},
     params: []const FnParam = &.{},
     ret_type: ?TypeExprId = null,
     from_clause: ?[]const OriginExpr = null,
-    uses_clause: ?[]const SymbolId = null,
     body: ?ExprId = null,
     span: Span,
 };
@@ -116,7 +111,6 @@ pub const StructDecl = struct {
     is_linear: bool = false,
     is_pinned: bool = false,
     is_extern: bool = false,
-    packed_backing: ?TypeExprId = null,
     name: SymbolId,
     generic_params: []const GenericParam = &.{},
     fields: []const StructField = &.{},
@@ -133,6 +127,10 @@ pub const EnumVariant = struct {
 pub const EnumDecl = struct {
     is_pub: bool = false,
     attrs: []const Attribute = &.{},
+    is_copy: bool = false,
+    is_view: bool = false,
+    is_linear: bool = false,
+    is_pinned: bool = false,
     name: SymbolId,
     generic_params: []const GenericParam = &.{},
     variants: []const EnumVariant = &.{},
@@ -172,8 +170,6 @@ pub const ImplDecl = struct {
 
 pub const StaticDecl = struct {
     is_pub: bool = false,
-    is_mut: bool = false,
-    is_late: bool = false,
     name: SymbolId,
     ty: TypeExprId,
     init: ?ExprId = null,
@@ -205,10 +201,8 @@ pub const Item = struct {
 pub const RefKind = enum { shared, exclusive, out };
 
 pub const TypeExpr = struct {
-    is_suspend: bool = false,
     span: Span,
     kind: union(enum) {
-        quantified: struct { params: []const GenericParam, body: TypeExprId },
         erased_fn: []const TypeBound,
         unit,
         never,
@@ -232,19 +226,16 @@ pub const TypeExpr = struct {
         },
         tuple: []const TypeExprId,
         fn_ptr: struct {
-            for_params: []const GenericParam,
             params: []const TypeExprId,
             ret: ?TypeExprId,
             from_clause: ?[]const OriginExpr,
-            uses_clause: ?[]const SymbolId,
         },
         impl_trait: struct {
-            for_params: []const GenericParam,
             bounds: []const TypeBound,
         },
         dyn_trait: struct {
-            for_params: []const GenericParam,
             bounds: []const TypeBound,
+            from_clause: ?[]const OriginExpr = null,
         },
     },
 };
@@ -304,7 +295,6 @@ pub const StructFieldInit = struct {
 };
 
 pub const ClosureParam = struct {
-    pattern: ?PatternId = null,
     name: SymbolId,
     ty: ?TypeExprId = null,
     span: Span,
@@ -343,15 +333,18 @@ pub const Expr = struct {
         },
         call: struct {
             callee: ExprId,
+            type_args: []const TypeExprId = &.{},
             args: []const ExprId,
         },
         method_call: struct {
             receiver: ExprId,
             method: SymbolId,
+            type_args: []const TypeExprId = &.{},
             args: []const ExprId,
         },
         struct_lit: struct {
             path: []const SymbolId,
+            type_args: []const TypeExprId = &.{},
             fields: []const StructFieldInit,
         },
         tuple_lit: []const ExprId,
@@ -370,12 +363,6 @@ pub const Expr = struct {
             scrutinee: ExprId,
             arms: []const MatchArm,
         },
-        wait_expr: ExprId,
-        join_expr: ExprId,
-        scope_expr: struct { parallel: bool, body: ExprId },
-        race_expr: []const ExprId,
-        all_expr: []const ExprId,
-        spawn_expr: struct { allocator: ?ExprId, path: []const SymbolId, types: []const TypeExprId, args: []const ExprId },
         while_expr: struct {
             cond: ExprId,
             body: ExprId,
@@ -411,9 +398,6 @@ pub const Stmt = struct {
             ty: ?TypeExprId,
             init: ?ExprId,
         },
-        on_cancel: ExprId,
-        defer_stmt: ExprId,
-        errdefer_stmt: ExprId,
         expr_stmt: struct {
             expr: ExprId,
             has_semi: bool,
@@ -424,7 +408,7 @@ pub const Stmt = struct {
 
 pub const PatternField = struct {
     name: SymbolId,
-    pattern: ?PatternId = null, // null means shorthand `{ saved }`
+    pattern: ?PatternId = null, // null means shorthand
     span: Span,
 };
 

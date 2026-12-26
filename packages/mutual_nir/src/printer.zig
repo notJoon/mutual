@@ -9,8 +9,7 @@ pub fn formatNirModule(gpa: std.mem.Allocator, mod: *const ir.NirModule, interne
     errdefer out.deinit(gpa);
 
     for (mod.statics.items) |st| {
-        const kind = if (st.is_late) "late static" else if (st.is_mut) "static mut" else "static";
-        const line = try std.fmt.allocPrint(gpa, "{s} @{s}\n", .{ kind, interner.resolve(st.name) });
+        const line = try std.fmt.allocPrint(gpa, "static @{s}\n", .{interner.resolve(st.name)});
         defer gpa.free(line);
         try out.appendSlice(gpa, line);
     }

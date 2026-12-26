@@ -25,11 +25,16 @@ pub const Lexer = struct {
             const t = self.next();
             if (list.getLastOrNull()) |prev| {
                 const in_block = delimiters.getLastOrNull() == null or delimiters.getLast() == .l_brace;
-                if (in_block and endsStatement(prev.kind) and startsStatement(t.kind)) {
+                const prev_ends = endsStatement(prev.kind) or (prev.kind == .shr and startsKeywordStatement(t.kind));
+                if (in_block and prev_ends and startsStatement(t.kind)) {
                     const gap = self.source[prev.span.end..t.span.start];
                     if (std.mem.indexOfScalar(u8, gap, '\n')) |offset| {
                         const start = prev.span.end + @as(u32, @intCast(offset));
-                        try list.append(gpa, .{ .kind = .semi, .span = .{ .file = self.file, .start = start, .end = start + 1 } });
+                        try list.append(gpa, .{
+                            .kind = .semi,
+                            .span = .{ .file = self.file, .start = start, .end = start + 1 },
+                            .implicit = true,
+                        });
                     }
                 }
             }
@@ -44,16 +49,23 @@ pub const Lexer = struct {
         return list.toOwnedSlice(gpa);
     }
 
+    fn startsKeywordStatement(kind: TokenKind) bool {
+        return switch (kind) {
+            .kw_fn, .kw_pub, .kw_extern, .kw_type, .kw_copy, .kw_view, .kw_linear, .kw_pinned, .kw_trait, .kw_instance, .kw_alias, .kw_static, .kw_use, .kw_return, .kw_break, .kw_continue, .kw_become, .kw_if, .kw_match, .kw_while, .kw_loop, .kw_for, .kw_mut, .kw_unsafe, .at => true,
+            else => false,
+        };
+    }
+
     fn endsStatement(kind: TokenKind) bool {
         return switch (kind) {
-            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .kw_true, .kw_false, .kw_return, .kw_continue, .kw_break, .question, .r_paren, .r_bracket, .r_brace => true,
+            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .kw_true, .kw_false, .kw_return, .kw_continue, .kw_break, .question, .r_paren, .r_bracket, .r_brace, .gt => true,
             else => false,
         };
     }
 
     fn startsStatement(kind: TokenKind) bool {
         return switch (kind) {
-            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .at, .hash, .l_paren, .l_bracket, .amp, .star, .minus, .kw_suspend, .kw_wait, .kw_join, .kw_race, .kw_spawn, .kw_parallel, .kw_scope, .kw_copy, .kw_instance, .kw_true, .kw_false, .kw_fn, .kw_let, .kw_mut, .kw_pub, .kw_return, .kw_break, .kw_continue, .kw_become, .kw_defer, .kw_errdefer, .kw_type, .kw_trait, .kw_alias, .kw_static, .kw_late, .kw_linear, .kw_pinned, .kw_view, .kw_extern, .kw_packed, .kw_if, .kw_for, .kw_loop, .kw_while, .kw_match, .kw_move, .kw_unsafe, .kw_not => true,
+            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .at, .l_paren, .l_bracket, .amp, .star, .minus, .kw_copy, .kw_instance, .kw_true, .kw_false, .kw_fn, .kw_mut, .kw_pub, .kw_return, .kw_break, .kw_continue, .kw_become, .kw_type, .kw_trait, .kw_alias, .kw_static, .kw_linear, .kw_pinned, .kw_view, .kw_extern, .kw_if, .kw_for, .kw_loop, .kw_while, .kw_match, .kw_move, .kw_unsafe, .kw_not, .kw_use => true,
             else => false,
         };
     }
@@ -127,7 +139,6 @@ pub const Lexer = struct {
             ',' => .comma,
             ';' => .semi,
             '?' => .question,
-            '#' => .hash,
             '@' => .at,
             '^' => .caret,
             '%' => if (self.matchChar('=')) .percent_eq else .percent,
@@ -137,12 +148,12 @@ pub const Lexer = struct {
             '-' => if (self.matchChar('>')) .arrow else if (self.matchChar('%')) .minus_percent else if (self.matchChar('|')) .minus_pipe else if (self.matchChar('=')) .minus_eq else .minus,
             '*' => if (self.matchChar('%')) .star_percent else if (self.matchChar('=')) .star_eq else .star,
             '/' => if (self.matchChar('=')) .slash_eq else .slash,
-            '=' => if (self.matchChar('=')) .eq_eq else if (self.matchChar('>')) .fat_arrow else .eq,
-            '!' => if (self.matchChar('=')) .bang_eq else .bang,
+            '=' => if (self.matchChar('=')) .eq_eq else .eq,
+            '!' => if (self.matchChar('=')) .bang_eq else .invalid,
             '<' => if (self.matchChar('<')) .shl else if (self.matchChar('=')) .lt_eq else .lt,
             '>' => if (self.matchChar('>')) .shr else if (self.matchChar('=')) .gt_eq else .gt,
-            '&' => if (self.matchChar('&')) .amp_amp else .amp,
-            '|' => if (self.matchChar('|')) .pipe_pipe else .pipe,
+            '&' => if (self.matchChar('&')) .invalid else .amp,
+            '|' => if (self.matchChar('|')) .invalid else .pipe,
             else => .invalid,
         };
         return self.make(kind, start);
@@ -188,15 +199,15 @@ pub const Lexer = struct {
     }
 };
 
-test "Lexer handles mutual operators and keywords" {
+test "Lexer tokenizes mutual v0.1.0 tokens" {
     const gpa = std.testing.allocator;
-    var lex = Lexer.init(.none, "linear type IrqOff(saved: usize) a +% b +| c -- comment\n");
+    const src = "pub fn add<t: Ord>(a: &t, b: &mut u64) -> u64 { a +% b }";
+    var lex = Lexer.init(.none, src);
     const toks = try lex.tokenizeAll(gpa);
     defer gpa.free(toks);
 
-    try std.testing.expectEqual(TokenKind.kw_linear, toks[0].kind);
-    try std.testing.expectEqual(TokenKind.kw_type, toks[1].kind);
+    try std.testing.expectEqual(TokenKind.kw_pub, toks[0].kind);
+    try std.testing.expectEqual(TokenKind.kw_fn, toks[1].kind);
     try std.testing.expectEqual(TokenKind.ident, toks[2].kind);
-    try std.testing.expectEqual(TokenKind.plus_percent, toks[9].kind);
-    try std.testing.expectEqual(TokenKind.plus_pipe, toks[11].kind);
+    try std.testing.expectEqual(TokenKind.lt, toks[3].kind);
 }

@@ -1,7 +1,7 @@
 -- rejects borrow_conflict
 type D(a: u32, b: u32)
-get(d: &D) -> &u32 { &d.a }
-test(flag: bool) -> u32 {
+fn get(d: &D) -> &u32 { &d.a }
+fn test(flag: bool) -> u32 {
     mut x = D(a: 1, b: 2)
     y = D(a: 3, b: 4)
     mut d = &x
@@ -10,4 +10,4 @@ test(flag: bool) -> u32 {
     x.a := 9
     *t
 }
-main() -> u32 { test(false) }
+fn main() -> u32 { test(false) }

@@ -1,10 +1,10 @@
 -- returns 1
-late static mut SLOT: u32
-fill(dst: &out u32, flag: bool) {
+fn fill(dst: &out u32, flag: bool) {
     if flag { *dst := 1; return }
     *dst := 0
 }
-main() -> u32 {
-    fill(&out SLOT, true)
-    SLOT
+fn main() -> u32 {
+    mut slot: u32 = 0
+    fill(&out slot, true)
+    slot
 }

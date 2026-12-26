@@ -8,7 +8,6 @@ const Span = base.Span;
 const SymbolId = base.SymbolId;
 const ExprId = syntax.ExprId;
 const MonoTypeId = types.MonoTypeId;
-const PolyTypeId = types.PolyTypeId;
 const TypeDefId = types.TypeDefId;
 const TraitDefId = types.TraitDefId;
 const FnId = types.FnId;
@@ -27,14 +26,11 @@ pub const TypedFnInfo = struct {
     is_pub: bool = false,
     is_unsafe: bool = false,
     is_extern: bool = false,
-    is_interrupt: bool = false,
-    interrupt_name: ?SymbolId = null,
     is_method: bool = false,
     owner_type: TypeDefId = .none,
     generic_params: []const types.GenericParamDef = &.{},
     param_locals: []const LocalId = &.{},
     param_types: []const MonoTypeId = &.{},
-    param_polys: []const PolyTypeId = &.{},
     ret_type: MonoTypeId = .unit,
     declared_bounds: DeclaredBounds = .{},
     body: ?ExprId = null,
@@ -46,8 +42,6 @@ pub const TypedStaticInfo = struct {
     name: SymbolId,
     span: Span,
     is_pub: bool = false,
-    is_mut: bool = false,
-    is_late: bool = false,
     ty: MonoTypeId = .unit,
     init: ?ExprId = null,
 };
@@ -73,7 +67,14 @@ pub const TypedModule = struct {
     expr_types: []MonoTypeId = &.{},
     /// Map from resolve LocalId.index() -> resolved MonoTypeId
     local_types: []MonoTypeId = &.{},
+    /// Auto-inserted receiver borrow types for method calls (`v.push(7)`, `d.body.normalize()`)
     receiver_borrows: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
+    /// Implicit shared borrows/reborrows inserted by `checkMono` for declared `&T` positions
+    implicit_borrows: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
+    /// `&mut p` expressions where `p` is already `&mut T` (treated as reborrow `&mut *p`)
+    mut_reborrow_exprs: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    /// Resolved target FnId for UFCS / inherent method calls
+    method_targets: std.AutoHashMapUnmanaged(ExprId, FnId) = .empty,
     call_type_args: std.AutoHashMapUnmanaged(ExprId, []MonoTypeId) = .empty,
     /// Map from ast ExprId (closure expr) -> ClosureId
     expr_closure: std.AutoHashMapUnmanaged(ExprId, ClosureId) = .empty,
@@ -81,7 +82,7 @@ pub const TypedModule = struct {
     closure_captures: std.AutoHashMapUnmanaged(ClosureId, []const CaptureEntry) = .empty,
     /// All typed functions & methods
     fns: std.ArrayList(TypedFnInfo) = .empty,
-    /// All typed statics
+    /// All typed immutable statics
     statics: std.ArrayList(TypedStaticInfo) = .empty,
     /// Coherence table of trait impls
     trait_impls: std.ArrayList(TraitImplInfo) = .empty,
@@ -99,6 +100,7 @@ pub const TypedModule = struct {
     builtin_mmio: TypeDefId = .none,
     builtin_irq_lock: TypeDefId = .none,
     builtin_mutex: TypeDefId = .none,
+    builtin_atomic: TypeDefId = .none,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *TypedModule, gpa: std.mem.Allocator) void {
@@ -108,6 +110,9 @@ pub const TypedModule = struct {
         self.expr_closure.deinit(gpa);
         self.call_type_args.deinit(gpa);
         self.receiver_borrows.deinit(gpa);
+        self.implicit_borrows.deinit(gpa);
+        self.mut_reborrow_exprs.deinit(gpa);
+        self.method_targets.deinit(gpa);
         self.closure_captures.deinit(gpa);
         self.fns.deinit(gpa);
         self.statics.deinit(gpa);

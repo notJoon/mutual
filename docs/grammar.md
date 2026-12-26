@@ -1,74 +1,70 @@
-# mutual 문법
+# mutual 문법 (v0.1.0)
 
-이 탭은 mutual의 전체 구문과, 구문만으로는 드러나지 않아 파서 다음 단계에서 검사하는 규칙을 담는다.
+이 문서는 mutual v0.1.0의 전체 구문과, 구문만으로는 드러나지 않아 파서 다음 단계에서 검사하는 규칙을 담는다.
 
 ## 구문
 
 ```
-(* mutual 문법
+(* mutual v0.1.0 문법
    LOWER = 소문자나 밑줄로 시작하는 이름, UPPER = 대문자로 시작하는 이름
-   NL    = 줄바꿈 또는 ";" (렉서 규칙은 파일 끝 참고) *)
+   NL    = 줄바꿈 또는 ";" (엄격한 ASI 및 렉서 규칙은 파일 끝 참고) *)
 
 (* 최상위 *)
 file        ::= (item (NL item)*)?
-item        ::= (attr NL?)* "pub"? decl
-attr        ::= "@" LOWER ("(" attr_arg ("," attr_arg)* ")")?
-attr_arg    ::= expr | "suspend"
+item        ::= "pub"? decl
 decl        ::= use | type_def | alias | trait_def | instance | func | extern_fn | const | static
 use         ::= "use" name ("." name)*
 alias       ::= "alias" UPPER type_params? "=" type
 const       ::= name ":" type "=" expr
-static      ::= "late"? "static" "mut"? UPPER ":" type ("=" expr)?
+static      ::= "static" UPPER ":" type "=" expr
 name        ::= LOWER | UPPER
 
 (* 함수 *)
-func        ::= "suspend"? (signature body | where_sig NL block)
-extern_fn   ::= "extern" signature
-signature   ::= LOWER type_params? "(" params? ")" ("->" type)? from? uses? where?
-where_sig   ::= LOWER type_params? "(" params? ")" ("->" type)? from? uses? where
+func        ::= "fn" (signature body | where_sig NL block)
+extern_fn   ::= "extern" "fn" signature
+signature   ::= LOWER type_params? "(" params? ")" ("->" type)? from? where?
+where_sig   ::= LOWER type_params? "(" params? ")" ("->" type)? from? where
 body        ::= "=" expr | block
 params      ::= param ("," param)* ","?
 param       ::= "mut"? LOWER ":" type
-from        ::= "from" slot ("," slot)*
-slot        ::= "*"? LOWER
-uses        ::= "uses" UPPER ("," UPPER)*
+from        ::= "from" from_item ("," from_item)*
+from_item   ::= "disjoint"? "*"? LOWER ("." LOWER)*
 where       ::= "where" constraint ("," constraint)*
 constraint  ::= LOWER ":" bounds
 bounds      ::= bound ("+" bound)*
-bound       ::= "?"? UPPER type_args? | "(" sig_type uses? ")"
+bound       ::= "?"? UPPER type_args? | arrow | "(" arrow ")"
 
 (* 타입 *)
-type        ::= sig_type | view_type
-sig_type    ::= "for" LOWER+ "." type | arrow
-arrow       ::= ("mut" | "once")? "suspend"? view_type "->" type
+type        ::= arrow | view_type
+arrow       ::= ("mut" | "once")? view_type "->" type
 view_type   ::= ("&" ("mut" | "out")? | "*" "mut"?) view_type
               | ("dyn" | "fn") erased
               | atom_type
 erased      ::= UPPER type_args?
-              | "(" sig_type uses? ")"
+              | "(" arrow ")"
               | "(" bound ("+" bound)+ ")"
 atom_type   ::= (name ".")* name type_args?
               | "[" type (";" type_arg)? "]"
               | "(" (type ("," type)*)? ")"
-type_args   ::= "[" type_arg ("," type_arg)* "]"
+type_args   ::= "<" type_arg ("," type_arg)* ">"
 type_arg    ::= type | INT
 
 type_def    ::= type_mod* "type" UPPER type_params? (fields | "=" "|"? variant ("|" variant)*)
-type_mod    ::= "copy" | "linear" | "view" | "extern" | "pinned" | "packed" "[" type "]"
-type_params ::= "[" type_param ("," type_param)* "]"
+type_mod    ::= "copy" | "linear" | "view" | "extern" | "pinned"
+type_params ::= "<" type_param ("," type_param)* ">"
 type_param  ::= LOWER (":" bounds)?
 variant     ::= UPPER fields?
 fields      ::= "(" field ("," field)* ","? ")"
-field       ::= (LOWER ":")? type
+field       ::= "pub"? (LOWER ":")? type
 
 trait_def   ::= "trait" UPPER type_params? "{" (trait_item (NL trait_item)*)? "}"
-trait_item  ::= (attr NL?)* "suspend"? signature body? | "type" UPPER (":" bounds)?
+trait_item  ::= "fn" signature body? | "type" UPPER (":" bounds)?
 instance    ::= "instance" type_params? UPPER type_args where? "{" (inst_item (NL inst_item)*)? "}"
 inst_item   ::= func | "type" UPPER "=" type
 
 (* 문장 *)
 block       ::= "{" (stmt (NL stmt)*)? "}"
-stmt        ::= func | binding | assign | ("defer" | "errdefer") expr | "on" "cancel" block | expr
+stmt        ::= func | binding | assign | expr
 binding     ::= pattern (":" type)? "=" expr
 assign      ::= unary (":=" | "+=" | "-=" | "*=" | "/=" | "%=") expr
 
@@ -82,33 +78,35 @@ and_expr    ::= not_expr ("and" not_expr)*
 not_expr    ::= "not" not_expr | compare
 compare     ::= range (("==" | "!=" | "<" | "<=" | ">" | ">=") range)?
 range       ::= bits (".." bits)?
-bits        ::= shift (("&" | "|" | "^") shift)*
+bits        ::= shift ("&" shift)*
+              | shift ("|" shift)*
+              | shift ("^" shift)*
 shift       ::= sum (("<<" | ">>") sum)*
 sum         ::= product (("+" | "-" | "+%" | "-%" | "+|" | "-|") product)*
 product     ::= unary (("*" | "/" | "%" | "*%") unary)*
-unary       ::= ("-" | "&" | "*") unary | ("wait" | "join") unary | "&" ("mut" | "out") "*"* place | postfix
+unary       ::= ("-" | "&" | "*") unary | "&" ("mut" | "out") "*"* place | postfix
 
 postfix     ::= callable | postfix "." name
 callable    ::= primary
-              | postfix "[" args "]"
+              | postfix "[" expr "]"
               | postfix "?"
+              | postfix turbofish
               | callable "(" args? ")"
-              | postfix "." name "(" args? ")"
-place       ::= name | "(" expr ")" | place "." name | place "[" args "]"
-args        ::= arg ("," arg)* ","?
-arg         ::= (LOWER ":")? expr
+              | postfix "." name turbofish? "(" args? ")"
+turbofish   ::= "::" type_args
+place       ::= name | "(" expr ")" | place "." name | place "[" expr "]"
+args        ::= expr ("," expr)* ","?
+ctor        ::= (name ".")* UPPER turbofish? "(" ctor_args? ")"
+ctor_args   ::= ctor_arg ("," ctor_arg)* ","?
+ctor_arg    ::= (LOWER ":")? expr
 
-primary     ::= literal | name | block | "unsafe" block
+primary     ::= literal | ctor | name | block | "unsafe" block
               | "(" ")" | "(" expr ("," expr)* ")" | "[" args? "]"
               | "if" cond block ("else" (block | else_if))?
               | "match" cond "{" arm (NL arm)* "}"
               | "for" pattern "in" cond block
               | "while" cond block
               | "loop" block
-              | "parallel"? "scope" block
-              | ("race" | "all") "{" expr (NL expr)* "}"
-              | "spawn" ("(" expr ")")? path type_args? "(" args? ")"
-path        ::= name ("." name)*
 else_if     ::= "if" cond block ("else" (block | else_if))?
 arm         ::= pattern ("if" cond)? "->" expr
 literal     ::= INT | FLOAT | STRING | CHAR | "true" | "false"
@@ -120,14 +118,19 @@ pat         ::= "_" | "mut"? LOWER | literal | "&" "mut"? LOWER
               | "(" pat ("," pat)* ")"
 pat_field   ::= (LOWER ":")? pattern | ".."
 
-(* 렉서 규칙
+(* 렉서 및 엄격한 ASI 규칙
    1. 가장 안쪽에 열린 괄호가 "(" 또는 "["이면 줄바꿈을 무시한다.
    2. 앞 토큰이 문장을 끝낼 수 없거나 (연산자, "," "=" "->" "{" 등),
-      다음 토큰이 문장을 시작할 수 없으면 ("." "->" "|" "else" "where" "from" "uses" "}" 등)
+      다음 토큰이 문장을 시작할 수 없으면 ("." "->" "|" "else" "where" "from" "}" 등)
       줄바꿈을 무시한다.
-   3. 남은 줄바꿈과 "[" 밖의 ";"는 NL이다. 연속한 NL은 하나로 합친다.
-   4. 주석은 "--"부터 줄 끝까지다.
-   5. "all", "on", "cancel"은 문맥 키워드다. 그 자리가 아니면 이름으로 쓸 수 있다. *)
+   3. 엄격한 ASI: 앞 토큰이 식을 끝낼 수 있는 토큰이고 줄바꿈 바로 뒤에
+      애매한 단항·후위 토큰("-" "*" "&" "(" "[")이 오면 조용히 두 문장으로
+      나누지 않고 구문 오류로 거부한다.
+   4. "return" 바로 뒤의 줄바꿈 다음에 식이 이어지는 경우에도 조용히 빈 return과
+      고아 식으로 나누지 않고 구문 오류로 거부한다(빈 return 뒤 문장을 이어 쓰려면
+      ";"를 쓰거나 블록을 닫는다).
+   5. 남은 줄바꿈과 "[" 밖의 ";"는 NL이다. 연속한 NL은 하나로 합친다.
+   6. 주석은 "--"부터 줄 끝까지다. *)
 ```
 
 ## 검사 규칙
@@ -137,62 +140,56 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 ### 뷰와 빌림
 
 1. `mut x`는 가변 바인딩에만 쓴다. 배타적 뷰는 타입, 식, 패턴 모두 `&mut`이다.
-2. 선언된 매개변수나 반환 타입의 맨 바깥이 `&`일 때만 공유 빌림을 넣는다. 값의 타입이 이미 `&`이면 그대로 넘기고, `&mut`이면 공유로 재대여하고, 그 밖의 장소는 빌린다. 맨 바깥 타입이 아직 미정이면 표기를 요구한다.
-3. 매개변수가 `&mut`이면 인자에도 `&mut`을 써야 한다. 변수가 이미 배타적 뷰여도 같으며, 이때 `&mut p`는 `&mut *p`와 같은 재대여다.
-4. `.`의 필드 접근은 장소 투영이며 뷰와 `Box`를 통과한다. 원시 포인터는 통과하지 않는다. 메서드 수신자는 규칙 2, 3 말고는 자동으로 바꾸지 않는다.
+2. 선언된 매개변수나 반환 타입의 맨 바깥이 `&`일 때만 공유 빌림을 암시적으로 넣는다. 값의 타입이 이미 `&`이면 그대로 넘기고, `&mut`이면 공유로 재대여하고, 그 밖의 장소는 빌린다. 맨 바깥 타입이 아직 미정이면 표기를 요구한다.
+3. 일반 함수 호출에서 매개변수가 `&mut`이면 인자에도 `&mut`을 써야 한다(`push(&mut v, 7)`). 변수가 이미 배타적 뷰여도 같으며, 이때 `&mut p`는 `&mut *p`와 같은 재대여다.
+4. `.`의 필드 접근은 장소 투영이며 뷰와 `Box`를 통과한다. 원시 포인터는 통과하지 않는다. **메서드 수신자**가 `&mut`을 요구할 때, 수신자가 `mut` 바인딩이거나 `&mut` 뷰이면 배타적 빌림을 자동으로 취한다(`v.push(7)`, `u.write_byte(*b)`).
 5. 비교 연산자는 피연산자를 소비하지 않고 공유 뷰로 읽는다.
+6. `from *p`는 `p: &mut V`일 때 안전 코드에서 공유 뷰(`&T`)를 반환하거나 내부 소유값을 이동·교체해 돌려줄 때만 허용한다. 단순 배타 재대여(`&mut *p.r`)는 부모 뷰 `p`의 배타성도 잠그므로 출처에 `p`가 포함된다. `from disjoint *p`는 `unsafe` 구현을 가진 표준 라이브러리 분할 연산(`split_at_mut`, `IterMut::next` 등)에만 허용하며, 반환된 조각은 `p`와 충돌하되 서로 다른 조각끼리는 충돌하지 않는다.
 
 ### 패턴
 
-6. 바인더 `x`는 이동 또는 복사, `&x`는 공유 뷰, `&mut x`는 배타적 뷰, `mut x`는 이동한 값의 가변 바인딩이다. `_`는 이동하지 않는다.
-7. 공유 뷰 너머의 장소에서는 `x`로 복사만 할 수 있다. 배타적 뷰 너머에서는 이동할 수 있지만, 반환과 취소 관찰 지점 전에 다시 채워야 한다.
-8. 가드 안에서 바인더는 읽기만 할 수 있고, 이동은 가드가 성공한 뒤 확정한다.
+7. 바인더 `x`는 이동 또는 복사, `&x`는 공유 뷰, `&mut x`는 배타적 뷰, `mut x`는 이동한 값의 가변 바인딩이다. `_`는 이동하지 않는다.
+8. 공유 뷰 너머의 장소에서는 `x`로 복사만 할 수 있다. 배타적 뷰 너머에서는 이동할 수 있지만, 반환 전에 다시 채워야 한다.
+9. 가드 안에서 바인더는 읽기만 할 수 있고, 이동은 가드가 성공한 뒤 확정한다.
 
 ### 바인딩과 저장
 
-9. 지역 이름끼리는 섀도잉할 수 없다. 모듈 수준의 이름은 가릴 수 있다.
-10. `:=`는 오른쪽을 먼저 평가한 뒤 옛값을 소멸시키고 저장한다. 옛값이 살아 있는 선형 값이면 오류다. 이미 이동한 자리에는 다시 저장할 수 있다.
-11. `_ = 식`은 값을 버린다. 선형 값에는 쓸 수 없다.
+10. `=`와 `:=`가 완전히 구분되므로 **지역 이름의 섀도잉을 허용한다**(`s = step(s)` 같은 상태 전이·선형 파이프라인에 사용한다). 모듈 수준의 이름도 가릴 수 있다.
+11. `:=`는 오른쪽을 먼저 평가한 뒤 옛값을 소멸시키고 저장한다. 옛값이 살아 있는 선형 값이면 오류다. 이미 이동한 자리에는 다시 저장할 수 있다.
+12. `_ = 식`은 값을 버린다. 선형 값에는 쓸 수 없다.
 
-### 타입
+### 타입, 제네릭, 산술
 
-12. 표시 없는 타입은 아핀이다. `copy type`은 모든 필드가 `Copy`여야 한다. 선형 필드를 가진 타입은 `linear`로, `pinned` 필드를 가진 타입은 `pinned`로 선언해야 한다.
-13. `->` 바로 왼쪽의 괄호는 인자 목록이다. 튜플 인자 하나는 괄호를 두 번 쓴다.
-14. `unbox`는 내장 연산이다. 비운 셀은 같은 레이아웃의 `box`가 재사용할 수 있다. `pinned` 타입에는 쓸 수 없다.
+13. 제네릭 타입 매개변수와 타입 인자는 `<T>`를 쓰고, 식에서 명시적 타입 인자는 `::<T>`를 쓴다(`f::<&mut u32>(x)`, `x.collect::<Vec<u8>>()`). `[T]`와 `[T; N]`은 슬라이스·배열 타입 전용이고 `arr[i]`는 인덱싱 전용이다.
+14. 표시 없는 타입은 아핀이다. `copy type`은 모든 필드가 `Copy`여야 한다. 선형 필드를 가진 타입은 `linear`로, `pinned` 필드를 가진 타입은 `pinned`로 선언해야 한다.
+15. 정수는 표준 폭(`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, `isize`)만 지원한다. `+`, `-`, `*`는 디버그 빌드에서 트랩, 릴리스 빌드에서 랩이며 컴파일 시간 상수 평가에서 오버플로가 나면 컴파일 오류다. `+%`, `-%`, `*%`는 모든 빌드에서 랩, `+|`, `-|`는 모든 빌드에서 포화다.
+16. 서로 다른 비트 연산자(`&`, `|`, `^`)를 괄호 없이 섞으면 구문 오류다(`a | b & c` 거부). 같은 연산자의 연쇄(`a | b | c`)는 허용한다.
+17. `->` 바로 왼쪽의 괄호는 인자 목록이다. 튜플 인자 하나는 괄호를 두 번 쓴다.
+18. `unbox`는 내장 연산이다. 비운 셀은 같은 레이아웃의 `box`가 재사용할 수 있다. `pinned` 타입에는 쓸 수 없다.
 
-### 함수 값
+### 함수 값과 고차 함수
 
-15. 함수 타입은 호출에 필요한 접근으로 나뉜다. `a -> b`는 공유 접근, `mut a -> b`는 배타적 접근, `once a -> b`는 소유권이 필요하다.
-16. 공유 호출은 `f(x)`다. 배타 호출은 `(&mut f)(x)`이고 `f`가 가변 바인딩이거나 배타적 뷰여야 한다. once 호출은 `f(x)`이고 `f`를 소비한다.
-17. 람다의 종류는 본문이 정한다. 캡처를 읽기만 하면 공유, 캡처에 `&mut`이나 `:=`를 쓰면 배타, 캡처한 값을 이동하면 once다. 공유 람다는 세 자리 모두에, 배타 람다는 `mut`과 `once` 자리에 맞는다.
-18. 불변 `Copy` 바인딩은 복사로 캡처한다. 그 밖의 바인딩은 본문이 쓰는 가장 약한 접근(공유 뷰, 배타적 뷰, 이동)으로 캡처한다. `move` 람다는 모두 값으로 캡처한다.
-19. 매개변수와 반환 자리의 함수 타입은 불투명 타입이다. 값마다 구체 타입이 다르고 단형화된다. 효과 조건이 필요하면 타입 변수에 이름을 붙여 경계로 쓴다: `[f: (once &mut t -> r) + NoBlock]`.
-20. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 둘 다 서명에 적힌 것이 요약의 상한이다.
+19. 함수 타입은 호출에 필요한 접근으로 나뉜다. `a -> b`는 공유 접근, `mut a -> b`는 배타적 접근, `once a -> b`는 소유권이 필요하다.
+20. 공유 호출과 `once` 호출은 `f(x)`다(`once`는 `f`를 소비한다). **배타 호출(`mut a -> b`)도 `f`가 `mut` 바인딩이거나 `&mut` 뷰이면 `f(x)`로 호출하며 배타적 빌림을 자동으로 취한다.**
+21. 람다의 종류는 본문이 정한다. 캡처를 읽기만 하면 공유, 캡처에 `&mut`이나 `:=`를 쓰면 배타, 캡처한 값을 이동하면 `once`다. 공유 람다는 세 자리 모두에, 배타 람다는 `mut`과 `once` 자리에 맞는다.
+22. 불변 `Copy` 바인딩은 복사로 캡처한다. 그 밖의 바인딩은 본문이 쓰는 가장 약한 접근(공유 뷰, 배타적 뷰, 이동)으로 캡처한다. `move` 람다는 모두 값으로 캡처한다.
+23. 다형 클로저를 단형화로 받는 고차 함수는 `<a, f: mut &a -> ()>`처럼 타입 변수를 명시적으로 양화한다. 매개변수의 맨 화살표 타입을 암묵적 불투명 제네릭으로 변환하지 않는다. 화살표 경계를 `+`로 다른 경계와 결합할 때는 괄호로 감싼다(`(once &mut t -> r) + Send`).
+24. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 둘 다 서명에 적힌 `from` 계약이 요약의 상한이다.
 
-### 선언
+### 선언과 공개 경계
 
-21. `extern` 선언은 본문 없는 C ABI 함수이고 호출은 `unsafe`다.
-22. 선언에 붙인 `@no(block, alloc, panic)`은 효과의 상한이다. 본문이 넘으면 오류다.
+25. 모든 함수 선언(최상위, `pub`, `extern`, 트레이트 메서드, 인스턴스, 지역 함수)은 `fn` 키워드를 반드시 쓴다.
+26. 이름 붙은 인자(`Point(x: 1, y: 2)`)는 구조체·배리언트 생성자에서만 허용하고 일반 함수 호출에서는 거부한다.
+27. `static`은 불변 전역만 허용하며 타입은 `Share`여야 하고 초기화 식이 필수다. 공유 가변 상태는 `IrqLock<T>`, `Mutex<T>`, `Atomic<T>`으로 감싼다.
+28. `extern fn`은 본문 없는 C ABI 함수이고 호출은 `unsafe`다.
+29. **공개 경계 단일 규칙:** 비공개 함수는 본문에서 3성분 요약(`ret`, `flow`, `init`)을 정밀 추론한다. 반면 `pub fn`, `trait` 메서드, `dyn`, `fn` 포인터, `extern fn`은 호출자에게 서명에 선언된 `from` 계약만 노출하며, `from`을 생략하면 관련된 모든 뷰 슬롯이라는 보수적 상한을 적용한다. `pub fn` 본문은 선언된 `from` 상한을 넘길 수 없고, `pub fn`의 `from` 절은 비공개 구조체 필드를 참조할 수 없다.
 
-### 동시성
+### v0.2.0+ 연기 항목
 
-23. `wait`, `join`, `race`, `all`은 `suspend` 함수 안에서만 쓴다. `suspend` 함수는 `wait f(x)`나 `spawn f(x)`로만 부른다. 본문에 `wait`가 있는 람다는 `suspend` 종류다.
-24. 취소 관찰 지점은 `wait`, `join`, `race`, `all`, 그리고 스코프의 닫는 중괄호다.
-25. `suspend`가 아닌 함수 안의 스코프는 자식이 끝날 때까지 현재 스레드를 쓰고 `block` 비트를 켠다.
-26. `spawn f(x)`는 프레임을 부모 프레임 안에 둔다. 스코프에 한 번 들어올 때 많아야 한 번 실행되는 자리에만 쓴다. 반복문과 람다 안은 오류다. `spawn(a) f(x)`는 할당자 `a`에서 프레임을 얻고 `Result[Task[r], AllocError]`를 낸다. 프레임을 먼저 확보한 뒤 인자를 평가하므로, 실패하면 인자는 평가되지 않는다.
-27. `Task[r]`는 선형이고 `Escape`가 아니다. `join`만 소비한다. `spawn`한 스코프의 끝에 살아 있는 핸들은 결과가 `Discard`일 때 컴파일러가 `join`한다. 문장 자리의 `Task` 값은 숨은 변수에 바인딩한 것으로 본다.
-28. `spawn`은 인자의 출처를 핸들에 묶는다. 그 대출은 `join`까지 산다.
-29. 취소로 나갈 때 `&mut` 매개변수가 가리키는 곳은 초기화되어 있고 `&out` 매개변수는 비어 있어야 한다. 모든 취소 관찰 지점에서 검사한다.
-30. 취소 관찰 지점에 살아 있는 선형 값은 `on cancel` 등록이나 `Abandon` 인스턴스로 처리되어야 한다. 둘 다 있으면 `on cancel`이 이긴다. 인자 슬롯, 결과 슬롯, 랑데부 슬롯의 값은 `Abandon`으로만 처리한다.
-31. `defer`는 취소를 포함한 모든 탈출에서, `errdefer`는 오류 반환에서, `on cancel`은 취소에서만 돈다. 취소 경로에서 도는 본문은 `suspend`가 아니고 `block` 비트가 없어야 한다.
-32. 타입 선언에 붙인 `@no(suspend, block)`은 그 타입의 값이 살아 있는 동안 해당 효과를 금지한다.
-33. 중단 지점에 `static mut` 대출이 살아 있으면 오류다. `parallel scope`의 `spawn`은 자식 요약의 `rd`와 `wr`를 핸들이 쥔 공유 대출과 배타 대출로 만든다.
-34. `parallel scope`의 `spawn`은 자식 프레임이 `Send`일 것을 요구한다. 프레임에는 인자와, 중단 지점을 넘어 살아 있는 값이 들어간다.
-35. `session[p]()`는 내장 연산이고 규칙 26의 자리 제한을 따른다. 엔드포인트의 출처는 둘러싼 스코프다. `Session[p]`는 선형이고 `Escape`와 `CrossRegion`이 아니다.
-36. `race`의 각 분기는 독립된 취소 영역이다. 분기가 밖에서 캡처하거나 옮겨 오는 값은 `CrossRegion`이어야 한다.
-37. `Dual`은 닫힌 종류 `Protocol` 위의 대합이다. `Dual[?a] = P`는 `?a := Dual[P]`로 푼다.
-38. `suspend` 호출의 순환은 `spawn(a)`를 지나야 한다. `wait`만으로는 재귀할 수 없다.
+다음 구문은 v0.1.0 문법에 포함하지 않는다.
 
-### 확인 범위
-
-이 구문은 그대로 파서로 변환해 예제 58개 항목과 추가 입력 38개가 한 가지로만 해석되는 것을 확인했다. 예전 표기와 잘못된 입력 19개는 모두 거부됐다. 검사 규칙은 글로만 정했고 구현해서 검증하지 않았다.
+- 구조적 동시성, 취소, 세션 타입(`suspend`, `wait`, `join`, `scope`, `parallel scope`, `spawn`, `race`, `all`, `on cancel`, `Session`, `Protocol`, `Dual`) — v0.2.0 로드맵([concurrent.md](concurrent.md))
+- 임의 랭크 다형성(`for a. T`)과 스콜렘화
+- `defer`와 `errdefer`
+- `static mut`, `late static`, `uses`, 고정 효과 비트와 `@no(...)`·`@interrupt(...)`
+- 임의 폭 정수(`u3`, `i12`)와 `packed` 비트필드

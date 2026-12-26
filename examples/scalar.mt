@@ -1,4 +1,4 @@
-choose(n: u32, enabled: bool) -> u32 {
+fn choose(n: u32, enabled: bool) -> u32 {
     mut result = n
     if enabled and not (n == 0) {
         result := match n {
@@ -9,4 +9,4 @@ choose(n: u32, enabled: bool) -> u32 {
     result
 }
 
-main() -> u32 = choose(7, true)
+fn main() -> u32 = choose(7, true)

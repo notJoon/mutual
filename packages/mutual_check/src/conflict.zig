@@ -19,10 +19,10 @@ pub const AccessKind = enum {
     scope_end,
 };
 
-/// Conflict Checking (design doc p. 9-10).
+/// Conflict Checking:
 /// Walks each block backward maintaining `Live(P) = Union_{v in live(P)} O[v]`,
-/// checks prefix-overlapping accesses, return origin bounds (`from(...)`),
-/// two-phase borrow reservations, and global `static mut` interference via callee `rd`/`wr`!
+/// checks prefix-overlapping accesses (respecting disjoint split tags),
+/// return origin bounds (`from`), and two-phase borrow reservations.
 pub fn checkConflicts(
     gpa: std.mem.Allocator,
     mod: *const nir.NirModule,
@@ -33,6 +33,7 @@ pub fn checkConflicts(
     interner: *const Interner,
     diags: *DiagnosticBag,
 ) !void {
+    _ = summaries;
     const view_count = live_res.viewCount();
     const loan_count = origin_res.loans.len;
 
@@ -40,7 +41,6 @@ pub fn checkConflicts(
     defer live_views.deinit(gpa);
     var live_loans = try BitSet.initEmpty(gpa, loan_count);
     defer live_loans.deinit(gpa);
-    // Tracks two-phase borrow locals currently in their reservation window (before activate_two_phase)
     var reserved_two_phase = try BitSet.initEmpty(gpa, f.locals.len);
     defer reserved_two_phase.deinit(gpa);
 
@@ -48,10 +48,22 @@ pub fn checkConflicts(
         if (view_count > 0) live_views.copyFrom(live_res.live_out.row(bi));
         reserved_two_phase.clearAll();
 
-        if (origin_mod.returnOrigin(f, blk.terminator)) |ro|
-            try checkReturnOrigin(gpa, f, ro, origin_res, blk.terminator.span, diags);
+        switch (blk.terminator.kind) {
+            .return_val => |rv| {
+                if (rv) |op| {
+                    try checkReturnOrigin(gpa, f, op, origin_res, blk.terminator.span, diags);
+                }
+                try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
+            },
+            .tail_call => {
+                if (origin_mod.returnOrigin(f, blk.terminator)) |ro| {
+                    try checkOriginVarReturnBounds(gpa, f, ro, origin_res, blk.terminator.span, diags);
+                }
+                try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
+            },
+            else => {},
+        }
 
-        // Update live views for terminator uses
         switch (blk.terminator.kind) {
             .branch => |br| markOp(live_res.local_to_view, br.cond, &live_views),
             .switch_int => |sw| markOp(live_res.local_to_view, sw.discr, &live_views),
@@ -60,20 +72,15 @@ pub fn checkConflicts(
             .goto, .abort => {},
         }
 
-        // Walk statements backward
         var i = blk.stmts.len;
         while (i > 0) {
             i -= 1;
             const stmt = blk.stmts[i];
 
-            // Compute Live(P) right AFTER statement (before stepping backward past stmt)
-            // Note: for conflict checking at statement P, loans live *across* P (needed after P) conflict with P!
             computeLiveLoans(f, origin_res, live_res, live_views, &live_loans);
 
             switch (stmt.kind) {
                 .activate_two_phase => |lid| {
-                    // Activating the reserved `&mut` borrow right before the call:
-                    // check exclusive borrow conflict against all currently live loans (excluding itself)!
                     for (origin_res.loans) |loan| {
                         if (loan.kind == .concrete and loan.kind.concrete.two_phase_local == lid) {
                             try checkAccessAgainstLive(
@@ -92,16 +99,12 @@ pub fn checkConflicts(
                             );
                         }
                     }
-                    // Going backward before activate_two_phase enters the reservation window!
                     reserved_two_phase.set(lid.index());
                 },
                 .assign => |a| {
-                    // Check write to dest (if writing through deref/field/static or overwriting borrowed local)
-                    if (a.dest.root == .static_var or a.dest.projs.len > 0 or a.dest.root == .local) {
-                        // A fresh init of an unused temp has no live loans; checking all writes catches overwrites of borrowed vars!
+                    if (a.dest.root == .local) {
                         try checkAccessAgainstLive(gpa, mod, f, a.dest, .write, live_loans, origin_res, reserved_two_phase, null, stmt.span, interner, diags);
                     }
-                    // Check rvalue accesses
                     switch (a.rvalue) {
                         .use => |op| try checkOperandAccess(gpa, mod, f, op, live_loans, origin_res, reserved_two_phase, stmt.span, interner, diags),
                         .binary => |b| {
@@ -112,7 +115,6 @@ pub fn checkConflicts(
                         .aggregate => |ag| for (ag.fields) |op| try checkOperandAccess(gpa, mod, f, op, live_loans, origin_res, reserved_two_phase, stmt.span, interner, diags),
                         .box_new => |bn| try checkOperandAccess(gpa, mod, f, bn.inner, live_loans, origin_res, reserved_two_phase, stmt.span, interner, diags),
                         .borrow => |br| {
-                            // If this was a two-phase reservation, we leave the reservation window now (going backward)
                             if (br.two_phase and a.dest.root == .local) {
                                 reserved_two_phase.unset(a.dest.root.local.index());
                             } else {
@@ -133,25 +135,11 @@ pub fn checkConflicts(
                     for (c.args) |op| {
                         try checkOperandAccess(gpa, mod, f, op, live_loans, origin_res, reserved_two_phase, stmt.span, interner, diags);
                     }
-                    // Global `static mut` interference rule (design doc p. 10-11 & 13):
-                    // - If `sid ∈ wr(f)` and ANY overlapping loan on `sid` is live -> ERROR!
-                    // - If `sid ∈ rd(f)` and ANY overlapping EXCLUSIVE loan on `sid` is live -> ERROR!
-                    if (c.callee == .direct) {
-                        const callee_sum = &summaries[c.callee.direct.index()];
-                        for (callee_sum.wr.items) |sid| {
-                            try checkGlobalInterference(gpa, mod, sid, true, live_loans, origin_res, stmt, interner, diags);
-                        }
-                        for (callee_sum.rd.items) |sid| {
-                            try checkGlobalInterference(gpa, mod, sid, false, live_loans, origin_res, stmt, interner, diags);
-                        }
-                    }
                 },
                 .drop => |dr| {
                     try checkAccessAgainstLive(gpa, mod, f, nir.Place.local(dr.local), .move_or_drop, live_loans, origin_res, reserved_two_phase, null, stmt.span, interner, diags);
                 },
                 .scope_end => |lid| {
-                    // Rule 5 (p. 5 & 10): A loan pointing to a local place MUST NOT be live at its scope end!
-                    // View parameters (`v: &Vec<T>`) borrow caller-owned memory, so reborrowing `&v[0]` outlives the param slot.
                     const l = f.getLocal(lid);
                     if (!(l.is_param and l.is_view)) {
                         try checkAccessAgainstLive(gpa, mod, f, nir.Place.local(lid), .scope_end, live_loans, origin_res, reserved_two_phase, null, stmt.span, interner, diags);
@@ -163,7 +151,6 @@ pub fn checkConflicts(
                 .nop => {},
             }
 
-            // Step live_views backward past stmt
             if (view_count > 0) {
                 liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
             }
@@ -198,6 +185,11 @@ fn computeLiveLoans(
         if (l.origin_var != .none) {
             _ = out.unionWith(origin_res.origin_mat.row(l.origin_var.index()));
         }
+        for (l.component_origins) |co| {
+            if (co != .none) {
+                _ = out.unionWith(origin_res.origin_mat.row(co.index()));
+            }
+        }
     }
 }
 
@@ -217,14 +209,12 @@ fn checkOperandAccess(
         .constant => {},
         .copy => |p| try checkAccessAgainstLive(gpa, mod, f, p, .read, live_loans, origin_res, reserved_two_phase, null, span, interner, diags),
         .move => |p| {
-            // Moving a non-Copy owned value conflicts with any live loan on that place
             const ak: AccessKind = if (p.root == .local and f.getLocal(p.root.local).is_view) .read else .move_or_drop;
             try checkAccessAgainstLive(gpa, mod, f, p, ak, live_loans, origin_res, reserved_two_phase, null, span, interner, diags);
         },
     }
 }
 
-/// Core alias-xor-mutation conflict table (design doc p. 10).
 fn checkAccessAgainstLive(
     gpa: std.mem.Allocator,
     mod: *const nir.NirModule,
@@ -239,8 +229,8 @@ fn checkAccessAgainstLive(
     interner: *const Interner,
     diags: *DiagnosticBag,
 ) !void {
-    var conflict = conflictingLoan(place, access, live_loans, origin_res, reserved_two_phase, ignore_point, null);
-    // A write through a local view must also be checked at the original borrowed place.
+    var conflict = try conflictingLoan(gpa, place, access, live_loans, origin_res, reserved_two_phase, ignore_point, null, null, null);
+    // An access through a local view must also be checked at the original borrowed place.
     if (conflict == null and place.root == .local and place.projs.len > 0 and place.projs[0] == .deref) {
         const src = f.getLocal(place.root.local).origin_var;
         if (src != .none) {
@@ -253,7 +243,7 @@ fn checkAccessAgainstLive(
                 const target = try origin_mod.projectPlace(gpa, loan, place.projs[1..]);
                 defer if (place.projs.len > 1) gpa.free(target.projs);
                 try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &ancestors);
-                conflict = conflictingLoan(target, access, live_loans, origin_res, reserved_two_phase, ignore_point, &ancestors);
+                conflict = try conflictingLoan(gpa, target, access, live_loans, origin_res, reserved_two_phase, ignore_point, &ancestors, loan.id, loan.disjoint_tag);
                 if (conflict != null) break;
             }
         }
@@ -275,6 +265,7 @@ fn checkAccessAgainstLive(
 }
 
 fn conflictingLoan(
+    gpa: std.mem.Allocator,
     place: nir.Place,
     access: AccessKind,
     live_loans: BitSet,
@@ -282,11 +273,16 @@ fn conflictingLoan(
     reserved_two_phase: BitSet,
     ignore_point: ?nir.StmtPoint,
     through: ?*const origin_mod.Ancestors,
-) ?nir.BorrowKind {
+    through_loan_id: ?origin_mod.LoanId,
+    through_disjoint: ?origin_mod.DisjointTag,
+) !?nir.BorrowKind {
     const candidate_loans: []const origin_mod.LoanId = switch (place.root) {
         .local => |lid| origin_res.local_loan_csr.slice(lid.index()),
-        .static_var => |sid| origin_res.static_loan_csr.slice(sid.index()),
+        .static_var => return null,
     };
+
+    var live_ancestors: origin_mod.Ancestors = .empty;
+    defer live_ancestors.deinit(gpa);
 
     for (candidate_loans) |loan_id| {
         if (through) |ancestors| if (ancestors.contains(loan_id)) continue;
@@ -298,8 +294,23 @@ fn conflictingLoan(
         if (ignore_point == c.creation_point) continue;
         if (!c.place.overlaps(place)) continue;
 
-        // Two-phase borrow reservation rule (p. 10):
-        // While reserved (not yet activated), reads & shared borrows are ALLOWED (so `v.push(v.len())` passes)!
+        // Disjoint split loans (`split_at_mut`, `IterMut::next`, including nested splits!) from the
+        // same root with distinct `(point, comp)` tags do not conflict with each other, PROVIDED
+        // neither loan is an ancestor of the other (so mutating parent `a` while sub-slice `a1`
+        // is live STILL conflicts, and mutating root `s` directly STILL conflicts!).
+        if (through_disjoint) |td| {
+            if (loan.disjoint_tag) |ld| {
+                if (td.root_loan == ld.root_loan and (td.point != ld.point or td.comp != ld.comp)) {
+                    var is_parent = false;
+                    if (through_loan_id) |tlid| {
+                        try origin_mod.collectAncestors(gpa, origin_res.loans, loan_id, &live_ancestors);
+                        is_parent = live_ancestors.contains(tlid);
+                    }
+                    if (!is_parent) continue;
+                }
+            }
+        }
+
         const is_reserved_only = if (c.two_phase_local) |tpl| reserved_two_phase.isSet(tpl.index()) else false;
 
         const conflict = switch (c.borrow_kind) {
@@ -318,43 +329,66 @@ fn conflictingLoan(
     return null;
 }
 
-fn checkGlobalInterference(
+/// Return origin rule:
+/// 1. Every loan in O[ret] must be a pseudo-loan or rooted at a parameter (NOT a local variable!).
+/// 2. If `from` bound is declared, every slot in O[ret] must lie within the declared upper bound!
+fn checkReturnOrigin(
     gpa: std.mem.Allocator,
-    mod: *const nir.NirModule,
-    sid: types.StaticId,
-    is_write: bool,
-    live_loans: BitSet,
+    f: *const nir.NirFn,
+    ret_op: nir.Operand,
     origin_res: *const origin_mod.OriginResult,
-    stmt: nir.Stmt,
-    interner: *const Interner,
+    span: base.Span,
     diags: *DiagnosticBag,
 ) !void {
-    const loans_for_static = origin_res.static_loan_csr.slice(sid.index());
-    for (loans_for_static) |loan_id| {
-        if (!live_loans.isSet(loan_id)) continue;
-        const loan = origin_res.loans[loan_id];
-        if (loan.kind != .concrete) continue;
-        if (loan.kind.concrete.creation_point == stmt.point) continue;
-        const is_excl = loan.kind.concrete.borrow_kind != .shared;
-        if (is_write or is_excl) {
-            const name = interner.resolve(mod.statics.items[sid.index()].name);
-            const rw = if (is_write) "writes" else "reads";
-            try diags.addError(
-                gpa,
-                .global_interference,
-                stmt.span,
-                "call {s} `static mut {s}` while a conflicting borrow is live",
-                .{ rw, name },
-            );
-            return;
+    if (!f.ret_is_view) return;
+    // Check per-component origins for tuple returns as well as the whole return origin!
+    const ret_place: ?nir.Place = switch (ret_op) {
+        .copy => |p| p,
+        .move => |p| p,
+        .constant => null,
+    };
+    if (ret_place) |rp| {
+        if (rp.root == .local and rp.projs.len == 0) {
+            const rl = f.getLocal(rp.root.local);
+            if (rl.component_origins.len > 0) {
+                for (rl.component_origins) |co| {
+                    if (co != .none) {
+                        try checkOriginVarReturnBounds(gpa, f, co, origin_res, span, diags);
+                    }
+                }
+            }
+        }
+    }
+    const ro = origin_mod.originOfOperand(f, null, ret_op) orelse return;
+    try checkOriginVarReturnBounds(gpa, f, ro, origin_res, span, diags);
+}
+
+fn checkParamContentEscape(
+    gpa: std.mem.Allocator,
+    f: *const nir.NirFn,
+    origin_res: *const origin_mod.OriginResult,
+    span: base.Span,
+    diags: *DiagnosticBag,
+) !void {
+    for (f.locals) |l| {
+        if (!l.is_param or l.content_origin_var == .none) continue;
+        var it = origin_res.origin_mat.row(l.content_origin_var.index()).iterator();
+        while (it.next()) |lid| {
+            if (origin_res.loans[lid].slot == null) {
+                try diags.addError(
+                    gpa,
+                    .dangling_return_view,
+                    span,
+                    "view written through `&mut`/`&out` parameter originates from local stack place and would dangle",
+                    .{},
+                );
+                return;
+            }
         }
     }
 }
 
-/// Return origin rule (design doc p. 3, 5, 10):
-/// 1. Every loan in O[ret] must be a pseudo-loan or rooted at a parameter (NOT a local variable!).
-/// 2. If `from(...)` bound is declared, every slot in O[ret] must lie within the declared upper bound!
-fn checkReturnOrigin(
+fn checkOriginVarReturnBounds(
     gpa: std.mem.Allocator,
     f: *const nir.NirFn,
     ro: nir.OriginVarId,
@@ -379,8 +413,8 @@ fn checkReturnOrigin(
         const slot = slot_opt.?;
         if (f.declared_bounds.has_from_clause) {
             var allowed = false;
-            for (f.declared_bounds.from_slots) |bound_slot| {
-                if (bound_slot.contains(slot) or (slot == .content and (bound_slot.contains(.{ .param = slot.content }) or bound_slot.contains(types.OriginSlot.pointee(slot.content, &.{}))))) {
+            for (f.declared_bounds.from_slots) |bound_entry| {
+                if (bound_entry.slot.contains(slot)) {
                     allowed = true;
                     break;
                 }
@@ -390,7 +424,7 @@ fn checkReturnOrigin(
                     gpa,
                     .origin_bound_violation,
                     span,
-                    "returned view origin escapes declared `from(...)` upper bound",
+                    "returned view origin escapes declared `from` upper bound",
                     .{},
                 );
                 return;

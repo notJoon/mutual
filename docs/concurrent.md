@@ -1,5 +1,8 @@
 # 구조적 동시성과 선형 세션 타입
 
+> [!NOTE]
+> **v0.2.0 로드맵 문서.** 이 문서에 정리된 구조적 동시성(`scope`, `parallel scope`, `spawn`, `join`, `suspend`, `wait`, `race`, `all`), 취소 정리(`on cancel`, `Abandon`), 선형 세션 타입(`Session`, `Protocol`, `Dual`, `CrossRegion`)은 **mutual v0.1.0 핵심 명세에서 제외되어 v0.2.0 로드맵으로 연기**되었다. 아래 본문과 문법 예제는 v0.2.0 확장 초안을 그대로 보존한 것이며, 확정된 v0.1.0 핵심 문법·명세는 [mutual 언어 설계 v0.1 (export).md](mutual%20언어%20설계%20v0.1%20(export).md)와 [grammar.md](grammar.md)를 기준으로 한다.
+
 부모 스코프가 자식의 수명을 책임지고, 선형 값의 소유자는 정상 반환과 취소 양쪽에서 그 값을 정확히 한 번 처리한다. 이 탭은 mutual의 태스크, 취소, 세션 타입의 의미와 런타임 계약, 검증 기준을 정한다.
 
 ## 설계의 중심

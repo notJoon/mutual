@@ -1,6 +1,6 @@
-fail() -> bool = 1 / 0 == 0
+fn fail() -> bool = 1 / 0 == 0
 
-main() -> bool {
+fn main() -> bool {
     a = false and fail()
     b = true or fail()
     match a != b {

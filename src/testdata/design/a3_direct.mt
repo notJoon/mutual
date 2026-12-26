@@ -2,15 +2,15 @@
 type Header(title: u32, sub: u32)
 type Body(n: u32)
 type Document(header: Header, body: Body)
-show(t: &u32) -> u32 { *t }
-clr(t: &mut u32) { *t := 0 }
-example(d: &mut Document) -> u32 {
+fn show(t: &u32) -> u32 { *t }
+fn clr(t: &mut u32) { *t := 0 }
+fn example(d: &mut Document) -> u32 {
     t = &d.header.title
     n = show(t)
     clr(&mut d.header.title)
     n
 }
-main() -> u32 {
+fn main() -> u32 {
     mut doc = Document(header: Header(title: 5, sub: 1), body: Body(n: 3))
     example(&mut doc)
 }

@@ -15,21 +15,17 @@ pub const TokenKind = enum {
 
     // Keywords
     kw_fn,
-    kw_let,
     kw_mut,
     kw_out,
-    kw_struct,
-    kw_enum,
     kw_trait,
-    kw_impl,
+    kw_instance,
     kw_type,
+    kw_copy,
     kw_view,
     kw_linear,
     kw_pinned,
     kw_extern,
-    kw_packed,
     kw_static,
-    kw_late,
     kw_pub,
     kw_unsafe,
     kw_move,
@@ -44,17 +40,16 @@ pub const TokenKind = enum {
     kw_break,
     kw_continue,
     kw_become,
-    kw_defer,
-    kw_errdefer,
     kw_from,
-    kw_uses,
     kw_dyn,
     kw_where,
-    kw_as,
+    kw_once,
+    kw_alias,
+    kw_not,
+    kw_or,
+    kw_and,
     kw_true,
     kw_false,
-    kw_const,
-    kw_mod,
     kw_use,
 
     // Delimiters
@@ -74,9 +69,7 @@ pub const TokenKind = enum {
     dot_dot, // ..
     dot_dot_eq, // ..=
     arrow, // ->
-    fat_arrow, // =>
     question, // ?
-    hash, // #
     at, // @
 
     plus, // +
@@ -90,25 +83,9 @@ pub const TokenKind = enum {
     slash, // /
     percent, // %
 
-    store,
-    percent_eq,
-    kw_copy,
-    kw_instance,
-    kw_suspend,
-    kw_race,
-    kw_parallel,
-    kw_spawn,
-    kw_wait,
-    kw_join,
-    kw_scope,
-    kw_once,
-    kw_alias,
-    kw_not,
-    kw_or,
-    kw_and,
+    store, // :=
     eq, // =
     eq_eq, // ==
-    bang, // !
     bang_eq, // !=
     lt, // <
     lt_eq, // <=
@@ -121,30 +98,24 @@ pub const TokenKind = enum {
     minus_eq, // -=
     star_eq, // *=
     slash_eq, // /=
+    percent_eq, // %=
 
     amp, // &
-    amp_amp, // &&
     pipe, // |
-    pipe_pipe, // ||
     caret, // ^
 };
 
 pub const Token = struct {
     kind: TokenKind,
     span: Span,
+    /// True when `.semi` was synthesized by automatic newline statement termination.
+    implicit: bool = false,
 };
 
 pub fn keywordLookup(text: []const u8) ?TokenKind {
     const map = std.StaticStringMap(TokenKind).initComptime(.{
         .{ "copy", .kw_copy },
         .{ "instance", .kw_instance },
-        .{ "suspend", .kw_suspend },
-        .{ "race", .kw_race },
-        .{ "parallel", .kw_parallel },
-        .{ "spawn", .kw_spawn },
-        .{ "wait", .kw_wait },
-        .{ "join", .kw_join },
-        .{ "scope", .kw_scope },
         .{ "once", .kw_once },
         .{ "alias", .kw_alias },
         .{ "not", .kw_not },
@@ -159,9 +130,7 @@ pub fn keywordLookup(text: []const u8) ?TokenKind {
         .{ "linear", .kw_linear },
         .{ "pinned", .kw_pinned },
         .{ "extern", .kw_extern },
-        .{ "packed", .kw_packed },
         .{ "static", .kw_static },
-        .{ "late", .kw_late },
         .{ "pub", .kw_pub },
         .{ "unsafe", .kw_unsafe },
         .{ "move", .kw_move },
@@ -176,10 +145,7 @@ pub fn keywordLookup(text: []const u8) ?TokenKind {
         .{ "break", .kw_break },
         .{ "continue", .kw_continue },
         .{ "become", .kw_become },
-        .{ "defer", .kw_defer },
-        .{ "errdefer", .kw_errdefer },
         .{ "from", .kw_from },
-        .{ "uses", .kw_uses },
         .{ "dyn", .kw_dyn },
         .{ "where", .kw_where },
         .{ "true", .kw_true },

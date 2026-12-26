@@ -24,8 +24,6 @@ pub const TerminatorKind = ir.TerminatorKind;
 pub const Terminator = ir.Terminator;
 pub const BasicBlock = ir.BasicBlock;
 pub const NirStatic = ir.NirStatic;
-pub const ContextRootKind = ir.ContextRootKind;
-pub const ContextRoot = ir.ContextRoot;
 pub const NirFn = ir.NirFn;
 pub const NirModule = ir.NirModule;
 

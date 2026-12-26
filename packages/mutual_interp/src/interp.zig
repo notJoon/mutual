@@ -94,7 +94,7 @@ pub const Interpreter = struct {
 
         self.statics = try gpa.alloc(Value, mod.statics.items.len);
         for (mod.statics.items, 0..) |st, i| {
-            self.statics[i] = if (st.is_late) .uninit else constToValue(st.init_val);
+            self.statics[i] = constToValue(st.init_val);
         }
         return self;
     }

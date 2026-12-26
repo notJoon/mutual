@@ -15,7 +15,6 @@ pub fn build(b: *std.Build) void {
     const m_interp = b.dependency("mutual_interp", opts).module("mutual_interp");
     const m_mono = b.dependency("mutual_mono", opts).module("mutual_mono");
     const m_codegen = b.dependency("mutual_codegen", opts).module("mutual_codegen");
-    const m_link = b.dependency("mutual_link", opts).module("mutual_link");
 
     const all_imports: []const std.Build.Module.Import = &.{
         .{ .name = "mutual_base", .module = m_base },
@@ -28,7 +27,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mutual_interp", .module = m_interp },
         .{ .name = "mutual_mono", .module = m_mono },
         .{ .name = "mutual_codegen", .module = m_codegen },
-        .{ .name = "mutual_link", .module = m_link },
     };
 
     const lib_mod = b.addModule("mutual", .{
@@ -61,7 +59,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run the mutualc compiler CLI").dependOn(&run_cmd.step);
 
-    // Master test step: runs unit tests for ALL 11 layer packages + root E2E suite!
+    // Master test step: runs unit tests for ALL 10 layer packages + root E2E suite!
     const test_step = b.step("test", "Run all unit and end-to-end tests across all packages");
 
     // Run the compiler output through an independent optimizing LLVM toolchain.
@@ -104,7 +102,6 @@ pub fn build(b: *std.Build) void {
         m_interp,
         m_mono,
         m_codegen,
-        m_link,
         lib_mod,
     };
     for (pkg_modules) |mod| {

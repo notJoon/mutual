@@ -44,7 +44,6 @@ pub fn parseSource(
             try p.ast.top_level_items.append(gpa, id);
             if (!p.isAt(.eof)) _ = try p.expect(.semi);
         } else if (p.pos == before) {
-            // Recovery: skip offending token
             try p.diags.addError(gpa, .syntax_error, p.peek().span, "unexpected token at top level", .{});
             p.advance();
         }
@@ -57,16 +56,25 @@ const Parser = struct {
     source: []const u8,
     tokens: []const Token,
     pos: usize = 0,
+    pending_gt: bool = false,
+    pending_gt_span: Span = Span.dummy,
     interner: *Interner,
     diags: *DiagnosticBag,
     ast: Ast,
 
     fn peek(self: *const Parser) Token {
+        if (self.pending_gt) return .{ .kind = .gt, .span = self.pending_gt_span };
         if (self.pos >= self.tokens.len) return self.tokens[self.tokens.len - 1];
         return self.tokens[self.pos];
     }
 
     fn peekAt(self: *const Parser, offset: usize) Token {
+        if (self.pending_gt) {
+            if (offset == 0) return .{ .kind = .gt, .span = self.pending_gt_span };
+            const idx = self.pos + offset - 1;
+            if (idx >= self.tokens.len) return self.tokens[self.tokens.len - 1];
+            return self.tokens[idx];
+        }
         const idx = self.pos + offset;
         if (idx >= self.tokens.len) return self.tokens[self.tokens.len - 1];
         return self.tokens[idx];
@@ -77,6 +85,10 @@ const Parser = struct {
     }
 
     fn advance(self: *Parser) void {
+        if (self.pending_gt) {
+            self.pending_gt = false;
+            return;
+        }
         if (self.pos + 1 < self.tokens.len) self.pos += 1;
     }
 
@@ -85,6 +97,42 @@ const Parser = struct {
             self.advance();
             return true;
         }
+        return false;
+    }
+
+    /// Consume a closing `>` in generic parameter/argument lists, splitting `>>` (`.shr`) if needed.
+    fn isAtGt(self: *const Parser) bool {
+        return self.pending_gt or self.isAt(.gt) or self.isAt(.shr);
+    }
+
+    fn eatGt(self: *Parser) bool {
+        if (self.pending_gt) {
+            self.pending_gt = false;
+            return true;
+        }
+        if (self.isAt(.gt)) {
+            self.advance();
+            return true;
+        }
+        if (self.isAt(.shr)) {
+            const sp = self.peek().span;
+            self.advance();
+            self.pending_gt = true;
+            self.pending_gt_span = .{ .file = sp.file, .start = sp.start + 1, .end = sp.end };
+            return true;
+        }
+        return false;
+    }
+
+    fn expectGt(self: *Parser) ParseError!bool {
+        if (self.eatGt()) return true;
+        try self.diags.addError(
+            self.gpa,
+            .syntax_error,
+            self.peek().span,
+            "expected `>`, found `{s}`",
+            .{@tagName(self.peek().kind)},
+        );
         return false;
     }
 
@@ -144,12 +192,8 @@ const Parser = struct {
             defer args.deinit(self.gpa);
             var arg: ?SymbolId = null;
             if (self.eat(.l_paren)) {
-                while (true) {
-                    const token = self.peek();
-                    const value = if (self.eat(.kw_suspend)) blk: {
-                        const path = try self.ast.dupe(SymbolId, &.{try self.internToken(token)});
-                        break :blk try self.ast.addExpr(self.gpa, .{ .span = token.span, .kind = .{ .path = path } });
-                    } else try self.parseExpr();
+                while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
+                    const value = try self.parseExpr();
                     if (args.items.len == 0 and self.ast.exprs.items[value.index()].kind == .path) {
                         const path = self.ast.exprs.items[value.index()].kind.path;
                         if (path.len == 1) arg = path[0];
@@ -190,14 +234,13 @@ const Parser = struct {
             return try self.ast.addItem(self.gpa, .{ .span = span, .kind = .{ .static_decl = .{ .span = span, .is_pub = is_pub, .name = name, .ty = ty, .init = value } } });
         }
 
-        if (self.isAt(.kw_suspend) or self.isAt(.ident) or (self.isAt(.kw_extern) and self.peekAt(1).kind == .ident)) {
+        if (self.isAt(.kw_fn) or (self.isAt(.kw_extern) and self.peekAt(1).kind == .kw_fn)) {
             const decl = try self.parseFnDecl(is_pub, attrs, start_span, false);
             return try self.ast.addItem(self.gpa, .{ .span = decl.span, .kind = .{ .fn_decl = decl } });
         }
 
         if (self.isAt(.kw_copy) or self.isAt(.kw_type) or self.isAt(.kw_view) or self.isAt(.kw_linear) or
-            self.isAt(.kw_pinned) or self.isAt(.kw_packed) or
-            (self.isAt(.kw_extern) and self.peekAt(1).kind == .kw_type))
+            self.isAt(.kw_pinned) or self.isAt(.kw_extern))
         {
             return try self.parseTypeDecl(is_pub, attrs, start_span);
         }
@@ -212,7 +255,7 @@ const Parser = struct {
             return try self.ast.addItem(self.gpa, .{ .span = decl.span, .kind = .{ .impl_decl = decl } });
         }
 
-        if (self.isAt(.kw_static) or self.isAt(.kw_late)) {
+        if (self.isAt(.kw_static)) {
             const decl = try self.parseStaticDecl(is_pub, start_span);
             return try self.ast.addItem(self.gpa, .{ .span = decl.span, .kind = .{ .static_decl = decl } });
         }
@@ -226,11 +269,11 @@ const Parser = struct {
     }
 
     fn parseGenericParams(self: *Parser) ParseError![]const ast_mod.GenericParam {
-        if (!self.eat(.l_bracket)) return &.{};
+        if (!self.eat(.lt)) return &.{};
         var params: std.ArrayList(ast_mod.GenericParam) = .empty;
         defer params.deinit(self.gpa);
 
-        while (!self.isAt(.r_bracket) and !self.isAt(.eof)) {
+        while (!self.isAtGt() and !self.isAt(.eof)) {
             const sp = self.peek().span;
             const name = (try self.parseName(false)) orelse break;
             var bounds_list: std.ArrayList(ast_mod.TypeBound) = .empty;
@@ -249,22 +292,52 @@ const Parser = struct {
             });
             if (!self.eat(.comma)) break;
         }
-        _ = try self.expect(.r_bracket);
+        _ = try self.expectGt();
         return try self.ast.dupe(ast_mod.GenericParam, params.items);
     }
 
     fn parseTypeBound(self: *Parser) ParseError!ast_mod.TypeBound {
         const start = self.peek().span;
-        if (self.eat(.l_paren)) {
+        // Support both parenthesized `(mut a -> b)` and unparenthesized `mut &a -> ()`, `once &mut t -> r`, `a -> b`!
+        if (self.isAt(.kw_mut) or self.isAt(.kw_once) or self.isAt(.amp) or self.isAt(.star) or self.isAt(.l_bracket)) {
             const sig = try self.parseTypeExpr();
-            const uses = try self.parseUsesClause();
-            _ = try self.expect(.r_paren);
             switch (self.ast.types.items[sig.index()].kind) {
-                .impl_trait => |callable| {
-                    var bound = callable.bounds[0];
-                    bound.uses = uses;
-                    return bound;
-                },
+                .impl_trait => |callable| return callable.bounds[0],
+                else => try self.diags.addError(self.gpa, .syntax_error, start, "expected a callable bound", .{}),
+            }
+            return .{ .span = start, .path = &.{} };
+        }
+        if (self.eat(.l_paren)) {
+            // Check if this is `() -> r` or `(a, b) -> r` vs `(mut a -> b)`
+            if (self.isAt(.r_paren)) {
+                self.advance();
+                if (self.eat(.arrow)) {
+                    const unit_ty = try self.ast.addType(self.gpa, .{ .span = start, .kind = .unit });
+                    return try self.callableBound(unit_ty, try self.parseTypeExpr(), .ident, start);
+                }
+                try self.diags.addError(self.gpa, .syntax_error, start, "expected a callable bound", .{});
+                return .{ .span = start, .path = &.{} };
+            }
+            const sig = try self.parseTypeExpr();
+            if (self.eat(.comma)) {
+                var elems: std.ArrayList(ast_mod.TypeExprId) = .empty;
+                defer elems.deinit(self.gpa);
+                try elems.append(self.gpa, sig);
+                while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
+                    try elems.append(self.gpa, try self.parseTypeExpr());
+                    if (!self.eat(.comma)) break;
+                }
+                _ = try self.expect(.r_paren);
+                _ = try self.expect(.arrow);
+                const tup = try self.ast.addType(self.gpa, .{ .span = start, .kind = .{ .tuple = try self.ast.dupe(ast_mod.TypeExprId, elems.items) } });
+                return try self.callableBound(tup, try self.parseTypeExpr(), .ident, start);
+            }
+            _ = try self.expect(.r_paren);
+            if (self.eat(.arrow)) {
+                return try self.callableBound(sig, try self.parseTypeExpr(), .ident, start);
+            }
+            switch (self.ast.types.items[sig.index()].kind) {
+                .impl_trait => |callable| return callable.bounds[0],
                 else => try self.diags.addError(self.gpa, .syntax_error, start, "expected a callable bound", .{}),
             }
             return .{ .span = start, .path = &.{} };
@@ -273,7 +346,14 @@ const Parser = struct {
         const path = try self.parseTypePath();
         var args: []const ast_mod.TypeExprId = &.{};
 
-        if (self.isAt(.l_bracket)) args = try self.parseTypeArgs();
+        if (self.isAt(.lt)) args = try self.parseTypeArgs();
+        if (!relaxed and self.eat(.arrow)) {
+            const input = try self.ast.addType(self.gpa, .{
+                .span = Span.merge(start, self.peek().span),
+                .kind = .{ .named = .{ .path = path, .args = args } },
+            });
+            return try self.callableBound(input, try self.parseTypeExpr(), .ident, start);
+        }
         return .{
             .relaxed = relaxed,
             .path = path,
@@ -315,6 +395,8 @@ const Parser = struct {
         defer list.deinit(self.gpa);
         while (true) {
             const sp = self.peek().span;
+            const is_disjoint = self.wordAt(0, "disjoint");
+            if (is_disjoint) self.advance();
             const is_deref = self.eat(.star);
             const name = (try self.parseIdent()) orelse break;
             var fields: std.ArrayList(SymbolId) = .empty;
@@ -323,6 +405,7 @@ const Parser = struct {
             try list.append(self.gpa, .{
                 .fields = try self.ast.dupe(SymbolId, fields.items),
                 .is_deref = is_deref,
+                .is_disjoint = is_disjoint,
                 .name = name,
                 .span = Span.merge(sp, self.peek().span),
             });
@@ -331,21 +414,9 @@ const Parser = struct {
         return try self.ast.dupe(ast_mod.OriginExpr, list.items);
     }
 
-    fn parseUsesClause(self: *Parser) ParseError!?[]const SymbolId {
-        if (!self.eat(.kw_uses)) return null;
-        var list: std.ArrayList(SymbolId) = .empty;
-        defer list.deinit(self.gpa);
-        while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
-            const name = (try self.parseName(true)) orelse break;
-            try list.append(self.gpa, name);
-            if (!self.eat(.comma)) break;
-        }
-        return try self.ast.dupe(SymbolId, list.items);
-    }
-
     fn parseFnDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start_span: Span, trait_method: bool) ParseError!ast_mod.FnDecl {
         const is_extern = self.eat(.kw_extern);
-        const is_suspend = self.eat(.kw_suspend);
+        _ = try self.expect(.kw_fn);
         const name = (try self.parseName(false)) orelse .empty;
         const generics = try self.parseGenericParams();
 
@@ -373,7 +444,6 @@ const Parser = struct {
             ret_type = try self.parseTypeExpr();
         }
         const from_clause = try self.parseOriginClause();
-        const uses_clause = try self.parseUsesClause();
         const has_where = self.isAt(.kw_where);
         const constrained = try self.parseWhere(generics);
         if (has_where and self.isAt(.semi) and self.peekAt(1).kind == .l_brace) self.advance();
@@ -389,7 +459,6 @@ const Parser = struct {
 
         return .{
             .is_pub = is_pub,
-            .is_suspend = is_suspend,
             .is_extern = is_extern,
             .attrs = attrs,
             .name = name,
@@ -397,7 +466,6 @@ const Parser = struct {
             .params = try self.ast.dupe(ast_mod.FnParam, params.items),
             .ret_type = ret_type,
             .from_clause = from_clause,
-            .uses_clause = uses_clause,
             .body = body,
             .span = Span.merge(start_span, self.peek().span),
         };
@@ -405,7 +473,6 @@ const Parser = struct {
 
     fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start_span: Span) ParseError!ast_mod.ItemId {
         var is_copy = false;
-        var packed_backing: ?ast_mod.TypeExprId = null;
         var is_view = false;
         var is_linear = false;
         var is_pinned = false;
@@ -421,11 +488,6 @@ const Parser = struct {
                 is_pinned = true;
             } else if (self.eat(.kw_extern)) {
                 is_extern = true;
-            } else if (self.eat(.kw_packed)) {
-                if (try self.expect(.l_bracket)) {
-                    packed_backing = try self.parseTypeExpr();
-                    _ = try self.expect(.r_bracket);
-                }
             } else break;
         }
         _ = try self.expect(.kw_type);
@@ -434,20 +496,25 @@ const Parser = struct {
 
         if (self.eat(.eq)) {
             _ = self.eat(.pipe);
-            const decl = try self.parseVariants(is_pub, attrs, start_span, name, generics);
+            var decl = try self.parseVariants(is_pub, attrs, start_span, name, generics);
+            decl.is_copy = is_copy;
+            decl.is_view = is_view;
+            decl.is_linear = is_linear;
+            decl.is_pinned = is_pinned;
             return try self.ast.addItem(self.gpa, .{ .span = decl.span, .kind = .{ .enum_decl = decl } });
         }
         var fields: std.ArrayList(ast_mod.StructField) = .empty;
         defer fields.deinit(self.gpa);
 
         _ = try self.expect(.l_paren);
-        while (true) {
+        while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
             const span = self.peek().span;
+            const field_pub = self.eat(.kw_pub);
             const name_field = self.isAt(.ident) and self.peekAt(1).kind == .colon;
             const field_name = if (name_field) (try self.parseIdent()).? else SymbolId.empty;
             if (name_field) self.advance();
             const ty = try self.parseTypeExpr();
-            try fields.append(self.gpa, .{ .name = field_name, .ty = ty, .span = span });
+            try fields.append(self.gpa, .{ .is_pub = field_pub, .name = field_name, .ty = ty, .span = span });
             if (!self.eat(.comma) or self.isAt(.r_paren)) break;
         }
         _ = try self.expect(.r_paren);
@@ -460,7 +527,6 @@ const Parser = struct {
             .is_linear = is_linear,
             .is_pinned = is_pinned,
             .is_extern = is_extern,
-            .packed_backing = packed_backing,
             .name = name,
             .generic_params = generics,
             .fields = try self.ast.dupe(ast_mod.StructField, fields.items),
@@ -482,12 +548,12 @@ const Parser = struct {
             defer named_fields.deinit(self.gpa);
 
             if (self.eat(.l_paren)) {
-                while (true) {
+                while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
                     const sp = self.peek().span;
                     if (self.isAt(.ident) and self.peekAt(1).kind == .colon) {
                         const field = (try self.parseIdent()).?;
                         self.advance();
-                        try named_fields.append(self.gpa, .{ .name = field, .ty = try self.parseTypeExpr(), .span = sp });
+                        try named_fields.append(self.gpa, .{ .is_pub = true, .name = field, .ty = try self.parseTypeExpr(), .span = sp });
                     } else try payload.append(self.gpa, try self.parseTypeExpr());
                     if (!self.eat(.comma) or self.isAt(.r_paren)) break;
                 }
@@ -549,9 +615,8 @@ const Parser = struct {
             } else {
                 const msp = self.peek().span;
                 const mattrs = try self.parseAttributes();
-                const mpub = false;
                 const before = self.pos;
-                const m = try self.parseFnDecl(mpub, mattrs, msp, true);
+                const m = try self.parseFnDecl(false, mattrs, msp, true);
                 if (self.pos == before) self.advance();
                 try methods.append(self.gpa, m);
             }
@@ -573,15 +638,13 @@ const Parser = struct {
         const first_ty = try self.parseTypeExpr();
         const trait_ref = first_ty;
         var target_type = first_ty;
-        {
-            switch (self.ast.types.items[first_ty.index()].kind) {
-                .named => |ref| if (ref.args.len != 0) {
-                    target_type = ref.args[0];
-                } else {
-                    try self.diags.addError(self.gpa, .syntax_error, start_span, "instance requires a type argument", .{});
-                },
-                else => try self.diags.addError(self.gpa, .syntax_error, start_span, "expected trait name", .{}),
-            }
+        switch (self.ast.types.items[first_ty.index()].kind) {
+            .named => |ref| if (ref.args.len != 0) {
+                target_type = ref.args[0];
+            } else {
+                try self.diags.addError(self.gpa, .syntax_error, start_span, "instance requires a type argument", .{});
+            },
+            else => try self.diags.addError(self.gpa, .syntax_error, start_span, "expected trait name", .{}),
         }
         const constrained = try self.parseWhere(generics);
         _ = try self.expect(.l_brace);
@@ -604,9 +667,8 @@ const Parser = struct {
             } else {
                 const msp = self.peek().span;
                 const mattrs = try self.parseAttributes();
-                const mpub = false;
                 const before = self.pos;
-                const m = try self.parseFnDecl(mpub, mattrs, msp, false);
+                const m = try self.parseFnDecl(false, mattrs, msp, false);
                 if (self.pos == before) self.advance();
                 try methods.append(self.gpa, m);
             }
@@ -623,20 +685,17 @@ const Parser = struct {
     }
 
     fn parseStaticDecl(self: *Parser, is_pub: bool, start_span: Span) ParseError!ast_mod.StaticDecl {
-        const is_late = self.eat(.kw_late);
         _ = try self.expect(.kw_static);
-        const is_mut = self.eat(.kw_mut);
+        if (self.eat(.kw_mut)) {
+            try self.diags.addError(self.gpa, .syntax_error, start_span, "`static mut` is not supported in v0.1.0; use immutable `static` with `IrqLock<T>` or `Mutex<T>`", .{});
+        }
         const name = (try self.parseName(true)) orelse .empty;
         _ = try self.expect(.colon);
         const ty = try self.parseTypeExpr();
-        var init_expr: ?ast_mod.ExprId = null;
-        if (self.eat(.eq)) {
-            init_expr = try self.parseExpr();
-        }
+        _ = try self.expect(.eq);
+        const init_expr = try self.parseExpr();
         return .{
             .is_pub = is_pub,
-            .is_mut = is_mut,
-            .is_late = is_late,
             .name = name,
             .ty = ty,
             .init = init_expr,
@@ -672,31 +731,18 @@ const Parser = struct {
 
     fn parseTypeExpr(self: *Parser) ParseError!ast_mod.TypeExprId {
         const start = self.peek().span;
-        var vars: std.ArrayList(ast_mod.GenericParam) = .empty;
-        defer vars.deinit(self.gpa);
-        if (self.eat(.kw_for)) {
-            while (true) {
-                const span = self.peek().span;
-                const name = (try self.parseIdent()) orelse break;
-                try vars.append(self.gpa, .{ .name = name, .span = span });
-                if (!self.isAt(.ident)) break;
-            }
-            _ = try self.expect(.dot);
-            const body = try self.parseTypeExpr();
-            const quantified = try self.ast.dupe(ast_mod.GenericParam, vars.items);
-            return try self.ast.addType(self.gpa, .{ .span = Span.merge(start, self.peek().span), .kind = .{ .quantified = .{ .params = quantified, .body = body } } });
-        }
         const access = self.peek().kind;
         const qualified = self.eat(.kw_mut) or self.eat(.kw_once);
-        const is_suspend = self.eat(.kw_suspend);
         const input = try self.parseViewType();
-        if (!qualified and !is_suspend and !self.isAt(.arrow)) return input;
+        if (!qualified and !self.isAt(.arrow)) return input;
         _ = try self.expect(.arrow);
         const bound = try self.callableBound(input, try self.parseTypeExpr(), access, start);
-        return try self.ast.addType(self.gpa, .{ .span = Span.merge(start, self.peek().span), .is_suspend = is_suspend, .kind = .{ .impl_trait = .{
-            .for_params = &.{},
-            .bounds = try self.ast.dupe(ast_mod.TypeBound, &.{bound}),
-        } } });
+        return try self.ast.addType(self.gpa, .{
+            .span = Span.merge(start, self.peek().span),
+            .kind = .{ .impl_trait = .{
+                .bounds = try self.ast.dupe(ast_mod.TypeBound, &.{bound}),
+            } },
+        });
     }
 
     fn callableBound(self: *Parser, input: ast_mod.TypeExprId, ret: ast_mod.TypeExprId, access: TokenKind, span: Span) ParseError!ast_mod.TypeBound {
@@ -772,14 +818,10 @@ const Parser = struct {
             if (!dynamic) self.advance();
             var bounds: std.ArrayList(ast_mod.TypeBound) = .empty;
             defer bounds.deinit(self.gpa);
+            var from_clause: ?[]const ast_mod.OriginExpr = null;
             if (!self.eat(.l_paren)) {
                 try bounds.append(self.gpa, try self.parseTypeBound());
-            } else if (self.isAt(.question) or self.isAt(.l_paren) or (self.isAt(.ident) and self.peekAt(1).kind == .plus)) blk: {
-                // A parenthesized argument list can also start a callable signature.
-                if (self.isAt(.l_paren)) {
-                    const end = self.afterGroup(0, .l_paren, .r_paren);
-                    if (end != null and self.peekAt(end.?).kind == .arrow) break :blk;
-                }
+            } else if (self.hasTopLevelPlusInParens()) {
                 try bounds.append(self.gpa, try self.parseTypeBound());
                 _ = try self.expect(.plus);
                 while (true) {
@@ -789,31 +831,37 @@ const Parser = struct {
                 _ = try self.expect(.r_paren);
             }
             if (bounds.items.len == 0) {
+                if (!dynamic and (self.isAt(.kw_mut) or self.isAt(.kw_once))) {
+                    try self.diags.addError(self.gpa, .syntax_error, self.peek().span, "code pointer `fn (...)` cannot be `mut` or `once`", .{});
+                }
                 const sig = try self.parseTypeExpr();
-                const uses = try self.parseUsesClause();
+                from_clause = try self.parseOriginClause();
                 _ = try self.expect(.r_paren);
                 switch (self.ast.types.items[sig.index()].kind) {
                     .impl_trait => |it| {
-                        var bound = it.bounds[0];
-                        bound.uses = uses;
-                        if (!dynamic) return try self.ast.addType(self.gpa, .{ .span = Span.merge(start, self.peek().span), .is_suspend = self.ast.types.items[sig.index()].is_suspend, .kind = .{ .fn_ptr = .{
-                            .for_params = &.{},
-                            .params = bound.fn_params.?,
-                            .ret = bound.fn_ret,
-                            .from_clause = null,
-                            .uses_clause = uses,
-                        } } });
+                        const bound = it.bounds[0];
+                        if (!dynamic) return try self.ast.addType(self.gpa, .{
+                            .span = Span.merge(start, self.peek().span),
+                            .kind = .{ .fn_ptr = .{
+                                .params = bound.fn_params.?,
+                                .ret = bound.fn_ret,
+                                .from_clause = from_clause,
+                            } },
+                        });
                         try bounds.append(self.gpa, bound);
                     },
                     else => try self.diags.addError(self.gpa, .syntax_error, start, "expected callable signature", .{}),
                 }
             }
             const items = try self.ast.dupe(ast_mod.TypeBound, bounds.items);
-            return try self.ast.addType(self.gpa, .{ .span = Span.merge(start, self.peek().span), .kind = if (dynamic) .{ .dyn_trait = .{ .for_params = &.{}, .bounds = items } } else .{ .erased_fn = items } });
+            return try self.ast.addType(self.gpa, .{
+                .span = Span.merge(start, self.peek().span),
+                .kind = if (dynamic) .{ .dyn_trait = .{ .bounds = items, .from_clause = from_clause } } else .{ .erased_fn = items },
+            });
         }
 
         const path = try self.parseTypePath();
-        const args = if (self.isAt(.l_bracket)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
+        const args = if (self.isAt(.lt)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
         return try self.ast.addType(self.gpa, .{
             .span = Span.merge(start, self.peek().span),
             .kind = .{ .named = .{ .path = path, .args = args } },
@@ -821,44 +869,31 @@ const Parser = struct {
     }
 
     fn parseTypeArgs(self: *Parser) ParseError![]const ast_mod.TypeExprId {
-        _ = try self.expect(.l_bracket);
+        _ = try self.expect(.lt);
         var args: std.ArrayList(ast_mod.TypeExprId) = .empty;
         defer args.deinit(self.gpa);
-        while (true) {
+        while (!self.isAtGt() and !self.isAt(.eof)) {
             const token = self.peek();
             const ty = if (self.eat(.int_lit)) try self.ast.addType(self.gpa, .{ .span = token.span, .kind = .{ .int_arg = try self.integer(token) } }) else try self.parseTypeExpr();
             try args.append(self.gpa, ty);
             if (!self.eat(.comma)) break;
         }
-        _ = try self.expect(.r_bracket);
+        _ = try self.expectGt();
         return try self.ast.dupe(ast_mod.TypeExprId, args.items);
-    }
-
-    fn startsLocalFunction(self: *const Parser) bool {
-        if (self.isAt(.kw_suspend)) return true;
-        if (!self.isAt(.ident) or !std.ascii.isLower(self.tokenText(self.peek())[0])) return false;
-        var offset: usize = 1;
-        if (self.peekAt(offset).kind == .l_bracket) {
-            offset = self.afterGroup(offset, .l_bracket, .r_bracket) orelse return false;
-        }
-        if (self.peekAt(offset).kind != .l_paren) return false;
-        offset = self.afterGroup(offset, .l_paren, .r_paren) orelse return false;
-        return switch (self.peekAt(offset).kind) {
-            .l_brace, .eq, .arrow, .kw_uses, .kw_where, .kw_from => true,
-            else => false,
-        };
     }
 
     fn afterGroup(self: *const Parser, offset: usize, open: TokenKind, close: TokenKind) ?usize {
         var depth: usize = 0;
-        for (self.tokens[self.pos + offset ..], offset..) |token, i| {
+        var i = offset;
+        while (true) : (i += 1) {
+            const token = self.peekAt(i);
+            if (token.kind == .eof) return null;
             if (token.kind == open) depth += 1;
             if (token.kind == close) {
                 depth -= 1;
                 if (depth == 0) return i + 1;
             }
         }
-        return null;
     }
 
     fn startsBinding(self: *const Parser) bool {
@@ -867,7 +902,9 @@ const Parser = struct {
             else => return false,
         }
         var depth: usize = 0;
-        for (self.tokens[self.pos..]) |token| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const token = self.peekAt(i);
             switch (token.kind) {
                 .l_paren, .l_bracket => depth += 1,
                 .r_paren, .r_bracket => if (depth == 0) return false else {
@@ -879,7 +916,161 @@ const Parser = struct {
                 else => {},
             }
         }
-        return false;
+    }
+
+    fn startsStore(self: *const Parser) bool {
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const token = self.peekAt(i);
+            switch (token.kind) {
+                .l_paren, .l_bracket => depth += 1,
+                .r_paren, .r_bracket => if (depth == 0) return false else {
+                    depth -= 1;
+                },
+                .store, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => return depth == 0,
+                .eof, .l_brace, .r_brace, .eq => return false,
+                .semi => if (depth == 0) return false,
+                else => {},
+            }
+        }
+    }
+
+    fn isTupleOrUnitParen(self: *const Parser) bool {
+        if (!self.isAt(.l_paren)) return false;
+        if (self.peekAt(1).kind == .r_paren) return true;
+        var depth: usize = 0;
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            const t = self.peekAt(i);
+            switch (t.kind) {
+                .eof => return false,
+                .l_paren, .l_bracket, .l_brace => depth += 1,
+                .r_paren => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                },
+                .r_bracket, .r_brace => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                },
+                .comma => if (depth == 0) return true,
+                else => {},
+            }
+        }
+    }
+
+    fn hasWhitespaceAfter(self: *const Parser, t: Token) bool {
+        if (t.span.end >= self.source.len) return false;
+        const c = self.source[t.span.end];
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    }
+
+    fn hasTopLevelPlusInParens(self: *const Parser) bool {
+        var paren_depth: usize = 0;
+        var angle_depth: usize = 0;
+        var bracket_depth: usize = 0;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const t = self.peekAt(i);
+            switch (t.kind) {
+                .eof => return false,
+                .l_paren => paren_depth += 1,
+                .r_paren => {
+                    if (paren_depth == 0) return false;
+                    paren_depth -= 1;
+                },
+                .l_bracket => bracket_depth += 1,
+                .r_bracket => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                .lt => angle_depth += 1,
+                .gt => if (angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                .shr => {
+                    if (angle_depth >= 2) angle_depth -= 2 else angle_depth = 0;
+                },
+                .plus => if (paren_depth == 0 and angle_depth == 0 and bracket_depth == 0) return true,
+                else => {},
+            }
+        }
+    }
+
+    fn afterAngleGroup(self: *const Parser, offset: usize) ?usize {
+        if (self.peekAt(offset).kind != .lt) return null;
+        var depth: usize = 0;
+        var i = offset;
+        while (true) : (i += 1) {
+            const t = self.peekAt(i);
+            switch (t.kind) {
+                .eof, .semi, .l_brace, .r_brace => return null,
+                .lt => depth += 1,
+                .gt => {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                    if (depth == 0) return i + 1;
+                },
+                .shr => {
+                    if (depth == 0) return null;
+                    if (depth <= 2) return i + 1;
+                    depth -= 2;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn isCommaBracket(self: *const Parser) bool {
+        if (!self.isAt(.l_bracket)) return false;
+        if (self.peekAt(1).kind == .r_bracket) return true;
+        var depth: usize = 0;
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            const t = self.peekAt(i);
+            switch (t.kind) {
+                .eof => return false,
+                .l_paren, .l_bracket, .l_brace => depth += 1,
+                .r_bracket => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                },
+                .r_paren, .r_brace => {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                },
+                .comma => if (depth == 0) return true,
+                else => {},
+            }
+        }
+    }
+
+    fn checkStrictAsi(self: *Parser, prev_was_jump_no_val: bool, prev_was_expr_stmt: bool) ParseError!void {
+        const next = self.peek();
+        if (next.kind == .r_brace or next.kind == .eof) return;
+        if (prev_was_jump_no_val) {
+            try self.diags.addError(self.gpa, .syntax_error, next.span, "ambiguous newline after `return`/`break`; put the value on the same line or terminate with `;`", .{});
+            return;
+        }
+        if (self.startsBinding() or self.startsLambda() or self.startsStore()) return;
+        switch (next.kind) {
+            .minus, .star, .amp => {
+                if (self.hasWhitespaceAfter(next)) {
+                    try self.diags.addError(self.gpa, .syntax_error, next.span, "ambiguous newline before `{s}`; put binary operators at the end of the previous line or terminate with `;`", .{self.tokenText(next)});
+                }
+            },
+            .l_paren => {
+                if (!self.isTupleOrUnitParen()) {
+                    try self.diags.addError(self.gpa, .syntax_error, next.span, "ambiguous newline before `(`; keep call arguments on the same line or terminate the previous statement with `;`", .{});
+                }
+            },
+            .l_bracket => {
+                if (prev_was_expr_stmt and !self.isCommaBracket()) {
+                    try self.diags.addError(self.gpa, .syntax_error, next.span, "ambiguous newline before `[`; keep indexing on the same line or terminate the previous statement with `;`", .{});
+                }
+            },
+            else => {},
+        }
     }
 
     fn parseBlockExpr(self: *Parser) ParseError!ast_mod.ExprId {
@@ -888,14 +1079,25 @@ const Parser = struct {
         var stmts: std.ArrayList(ast_mod.StmtId) = .empty;
         defer stmts.deinit(self.gpa);
         var tail: ?ast_mod.ExprId = null;
+        var prev_was_return = false;
+        var prev_was_expr_stmt = false;
 
         while (!self.isAt(.r_brace) and !self.isAt(.eof)) {
-            if (stmts.items.len != 0) _ = try self.expect(.semi);
+            if (stmts.items.len != 0) {
+                const semi_tok = self.peek();
+                const ok = try self.expect(.semi);
+                if (ok and semi_tok.implicit) {
+                    try self.checkStrictAsi(prev_was_return, prev_was_expr_stmt);
+                }
+            }
             while (self.eat(.semi)) {}
             if (self.isAt(.r_brace) or self.isAt(.eof)) break;
+            prev_was_return = false;
+            prev_was_expr_stmt = false;
             const ssp = self.peek().span;
-            // A call and a local function share their leading name and parentheses.
-            if (self.startsLocalFunction()) {
+
+            // Local function declarations always start cleanly with `fn`
+            if (self.isAt(.kw_fn)) {
                 if (try self.parseItem()) |item_id| {
                     try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{
                         .span = Span.merge(ssp, self.peek().span),
@@ -916,29 +1118,6 @@ const Parser = struct {
                 }));
                 continue;
             }
-            if (self.wordAt(0, "on") and self.wordAt(1, "cancel") and self.peekAt(2).kind == .l_brace) {
-                self.advance();
-                self.advance();
-                const body = try self.parseBlockExpr();
-                try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{ .span = Span.merge(ssp, self.peek().span), .kind = .{ .on_cancel = body } }));
-                continue;
-            }
-            if (self.eat(.kw_defer)) {
-                const e = try self.parseExpr();
-                try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{
-                    .span = Span.merge(ssp, self.peek().span),
-                    .kind = .{ .defer_stmt = e },
-                }));
-                continue;
-            }
-            if (self.eat(.kw_errdefer)) {
-                const e = try self.parseExpr();
-                try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{
-                    .span = Span.merge(ssp, self.peek().span),
-                    .kind = .{ .errdefer_stmt = e },
-                }));
-                continue;
-            }
             var expr = try self.parseExpr();
             if (binPrecedence(self.peek().kind)) |info| {
                 if (info.prec == 1) {
@@ -952,6 +1131,12 @@ const Parser = struct {
                 tail = expr;
                 break;
             }
+            const ek = self.ast.exprs.items[expr.index()].kind;
+            prev_was_return = (ek == .return_expr and ek.return_expr == null) or (ek == .break_expr and ek.break_expr == null);
+            prev_was_expr_stmt = self.ast.exprs.items[expr.index()].kind != .binary or switch (self.ast.exprs.items[expr.index()].kind.binary.op) {
+                .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => false,
+                else => true,
+            };
             try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{
                 .span = Span.merge(ssp, self.peek().span),
                 .kind = .{ .expr_stmt = .{ .expr = expr, .has_semi = has_semi } },
@@ -1036,15 +1221,28 @@ const Parser = struct {
 
     fn parseBinary(self: *Parser, min_prec: u8) ParseError!ast_mod.ExprId {
         var lhs = try self.parseUnary();
+        var prev_bit_op: ?ast_mod.BinaryOp = null;
         while (true) {
             if (min_prec <= 5 and self.eat(.dot_dot)) {
                 const rhs = try self.parseBinary(6);
                 lhs = try self.ast.addExpr(self.gpa, .{ .span = Span.merge(self.ast.exprs.items[lhs.index()].span, self.peek().span), .kind = .{ .range_expr = .{ .start = lhs, .end = rhs } } });
                 if (self.isAt(.dot_dot)) try self.diags.addError(self.gpa, .syntax_error, self.peek().span, "range operators cannot be chained", .{});
+                prev_bit_op = null;
                 continue;
             }
             const info = binPrecedence(self.peek().kind) orelse break;
             if (info.prec < min_prec) break;
+            const op_span = self.peek().span;
+            if (info.prec == 6) {
+                if (prev_bit_op) |prev| {
+                    if (prev != info.op) {
+                        try self.diags.addError(self.gpa, .syntax_error, op_span, "mixed bitwise operators require parentheses", .{});
+                    }
+                }
+                prev_bit_op = info.op;
+            } else {
+                prev_bit_op = null;
+            }
             self.advance();
             const next_min = if (info.right_assoc) info.prec else info.prec + 1;
             const rhs = try self.parseBinary(next_min);
@@ -1064,12 +1262,6 @@ const Parser = struct {
 
     fn parseUnary(self: *Parser) ParseError!ast_mod.ExprId {
         const start = self.peek().span;
-        if (self.isAt(.kw_wait) or self.isAt(.kw_join)) {
-            const wait = self.eat(.kw_wait);
-            if (!wait) self.advance();
-            const operand = try self.parseUnary();
-            return try self.ast.addExpr(self.gpa, .{ .span = Span.merge(start, self.peek().span), .kind = if (wait) .{ .wait_expr = operand } else .{ .join_expr = operand } });
-        }
         if (self.eat(.minus)) {
             const inner = try self.parseUnary();
             return try self.ast.addExpr(self.gpa, .{
@@ -1109,18 +1301,30 @@ const Parser = struct {
                 });
             } else if (self.eat(.dot)) {
                 const name = (try self.parseIdent()) orelse break;
+                const type_args = if (self.eat(.colon_colon)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
                 if (self.eat(.l_paren)) {
                     const args = try self.parseArgList(.r_paren);
                     expr = try self.ast.addExpr(self.gpa, .{
                         .span = Span.merge(self.ast.exprs.items[expr.index()].span, self.peek().span),
-                        .kind = .{ .method_call = .{ .receiver = expr, .method = name, .args = args } },
+                        .kind = .{ .method_call = .{ .receiver = expr, .method = name, .type_args = type_args, .args = args } },
                     });
                 } else {
+                    if (type_args.len > 0) {
+                        try self.diags.addError(self.gpa, .syntax_error, self.peek().span, "expected `(` after method type arguments", .{});
+                    }
                     expr = try self.ast.addExpr(self.gpa, .{
                         .span = Span.merge(self.ast.exprs.items[expr.index()].span, self.peek().span),
                         .kind = .{ .field = .{ .base = expr, .name = name } },
                     });
                 }
+            } else if (self.eat(.colon_colon)) {
+                const type_args = try self.parseTypeArgs();
+                _ = try self.expect(.l_paren);
+                const args = try self.parseArgList(.r_paren);
+                expr = try self.ast.addExpr(self.gpa, .{
+                    .span = Span.merge(self.ast.exprs.items[expr.index()].span, self.peek().span),
+                    .kind = .{ .call = .{ .callee = expr, .type_args = type_args, .args = args } },
+                });
             } else if (self.eat(.l_paren)) {
                 const args = try self.parseArgList(.r_paren);
                 expr = try self.ast.addExpr(self.gpa, .{
@@ -1172,20 +1376,6 @@ const Parser = struct {
 
     fn parsePrimary(self: *Parser) ParseError!ast_mod.ExprId {
         const t = self.peek();
-        if (self.isAt(.kw_race) or (self.wordAt(0, "all") and self.peekAt(1).kind == .l_brace)) {
-            const race = self.isAt(.kw_race);
-            self.advance();
-            _ = try self.expect(.l_brace);
-            var arms: std.ArrayList(ast_mod.ExprId) = .empty;
-            defer arms.deinit(self.gpa);
-            while (true) {
-                try arms.append(self.gpa, try self.parseExpr());
-                if (!self.eat(.semi)) break;
-            }
-            _ = try self.expect(.r_brace);
-            const exprs = try self.ast.dupe(ast_mod.ExprId, arms.items);
-            return try self.ast.addExpr(self.gpa, .{ .span = Span.merge(t.span, self.peek().span), .kind = if (race) .{ .race_expr = exprs } else .{ .all_expr = exprs } });
-        }
         switch (t.kind) {
             .float_lit => {
                 self.advance();
@@ -1218,25 +1408,6 @@ const Parser = struct {
                 const txt = self.tokenText(t);
                 const c: u8 = if (txt.len >= 3) txt[1] else 0;
                 return try self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .char_lit = c } });
-            },
-            .kw_parallel, .kw_scope => {
-                const parallel = self.eat(.kw_parallel);
-                _ = try self.expect(.kw_scope);
-                const body = try self.parseBlockExpr();
-                return try self.ast.addExpr(self.gpa, .{ .span = Span.merge(t.span, self.peek().span), .kind = .{ .scope_expr = .{ .parallel = parallel, .body = body } } });
-            },
-            .kw_spawn => {
-                self.advance();
-                const allocator = if (self.eat(.l_paren)) blk: {
-                    const a = try self.parseExpr();
-                    _ = try self.expect(.r_paren);
-                    break :blk a;
-                } else null;
-                const path = try self.parseTypePath();
-                const types = if (self.isAt(.l_bracket)) try self.parseTypeArgs() else &.{};
-                _ = try self.expect(.l_paren);
-                const args = try self.parseArgList(.r_paren);
-                return try self.ast.addExpr(self.gpa, .{ .span = Span.merge(t.span, self.peek().span), .kind = .{ .spawn_expr = .{ .allocator = allocator, .path = path, .types = types, .args = args } } });
             },
             .l_brace => return try self.parseBlockExpr(),
             .kw_unsafe => {
@@ -1390,9 +1561,38 @@ const Parser = struct {
                 });
             },
             .ident => {
-                const path = try self.ast.dupe(SymbolId, &.{(try self.parseIdent()).?});
-                const named = self.isAt(.l_paren) and std.ascii.isUpper(self.tokenText(t)[0]) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon;
-                if (named) {
+                const first_name = (try self.parseIdent()).?;
+                var path_list: std.ArrayList(SymbolId) = .empty;
+                defer path_list.deinit(self.gpa);
+                try path_list.append(self.gpa, first_name);
+                // Check for module-qualified uppercase constructor `mod.Point(x: 1)` without eating normal field access `a.b`
+                while (self.isAt(.dot) and self.peekAt(1).kind == .ident) {
+                    const next_tok = self.peekAt(1);
+                    const is_upper_ctor = std.ascii.isUpper(self.tokenText(next_tok)[0]);
+                    if (!is_upper_ctor) break;
+                    self.advance(); // .
+                    try path_list.append(self.gpa, (try self.parseIdent()).?);
+                }
+                const last_sym = path_list.items[path_list.items.len - 1];
+                const last_text = self.interner.resolve(last_sym);
+                const is_upper = last_text.len > 0 and std.ascii.isUpper(last_text[0]);
+                const path = try self.ast.dupe(SymbolId, path_list.items);
+
+                var type_args: []const ast_mod.TypeExprId = &.{};
+                var is_named_ctor = false;
+                if (is_upper and self.isAt(.colon_colon)) {
+                    if (self.afterAngleGroup(1)) |after_gt| {
+                        if (self.peekAt(after_gt).kind == .l_paren and self.peekAt(after_gt + 1).kind == .ident and self.peekAt(after_gt + 2).kind == .colon) {
+                            self.advance(); // ::
+                            type_args = try self.parseTypeArgs();
+                            is_named_ctor = true;
+                        }
+                    }
+                } else if (is_upper and self.isAt(.l_paren) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon) {
+                    is_named_ctor = true;
+                }
+
+                if (is_named_ctor) {
                     self.advance();
                     var fields: std.ArrayList(ast_mod.StructFieldInit) = .empty;
                     defer fields.deinit(self.gpa);
@@ -1413,6 +1613,7 @@ const Parser = struct {
                         .span = Span.merge(t.span, self.peek().span),
                         .kind = .{ .struct_lit = .{
                             .path = path,
+                            .type_args = type_args,
                             .fields = try self.ast.dupe(ast_mod.StructFieldInit, fields.items),
                         } },
                     });
@@ -1538,8 +1739,6 @@ const Parser = struct {
             });
         }
         if (path.len == 1) {
-            // Single lowercase ident vs uppercase variant path is disambiguated in resolve layer;
-            // we keep single-segment uppercase as path or ident cleanly via resolve!
             const text = self.interner.resolve(path[0]);
             if (text.len > 0 and std.ascii.isUpper(text[0])) {
                 return try self.ast.addPattern(self.gpa, .{ .span = start, .kind = .{ .path = path } });
@@ -1553,11 +1752,11 @@ const Parser = struct {
     }
 };
 
-test "Parser parses all key examples from mutual design doc v0.1" {
+test "Parser parses v0.1.0 core language examples" {
     const gpa = std.testing.allocator;
     const sample =
-        \\type Tree[t] = Leaf | Node(Box[Tree[t]], t, Box[Tree[t]])
-        \\insert[t: Ord](t: Box[Tree[t]], x: t) -> Box[Tree[t]] {
+        \\type Tree<t> = Leaf | Node(Box<Tree<t>>, t, Box<Tree<t>>)
+        \\fn insert<t: Ord>(t: Box<Tree<t>>, x: t) -> Box<Tree<t>> {
         \\    match *t {
         \\        Leaf -> box(Node(box(Leaf), x, box(Leaf)))
         \\        Node(l, v, r) ->
@@ -1565,48 +1764,30 @@ test "Parser parses all key examples from mutual design doc v0.1" {
         \\            else { box(Node(l, v, insert(r, x))) }
         \\    }
         \\}
-        \\longest(a: &str, b: &str) -> &str {
+        \\fn longest(a: &str, b: &str) -> &str {
         \\    if a.len() >= b.len() { a } else { b }
         \\}
-        \\head[t](v: &Vec[t], log: &mut Vec[u32]) -> &t from v {
-        \\    log.push(1);
+        \\pub fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v {
+        \\    log.push(1)
         \\    &v[0]
         \\}
-        \\type Idx[b](i: usize)
-        \\view type Arr[b, t](s: &[t])
-        \\extern with_arr[t, r](s: &[t], k: for b. once Arr[b, t] -> r) -> r
-        \\trait Access[b, t] {
-        \\    check(self: &Self, i: usize) -> Option[Idx[b]];
-        \\    get(self: &Self, i: Idx[b]) -> &t from *self;
-        \\}
         \\linear type IrqOff(saved: usize)
-        \\irq_save() -> IrqOff { IrqOff(saved: unsafe { arch.cli_save() }) }
-        \\irq_restore(t: IrqOff) { IrqOff(saved: saved) = t; unsafe { arch.restore(saved) } }
-        \\trait Iterator {
-        \\    type Item: ?Escape;
-        \\    next(self: &mut Self) -> Option[Self.Item] from *self;
+        \\fn irq_save() -> IrqOff { IrqOff(saved: unsafe { arch.cli_save() }) }
+        \\fn irq_restore(t: IrqOff) { IrqOff(saved: saved) = t; unsafe { arch.restore(saved) } }
+        \\trait Iterator<t> {
+        \\    type Item: ?Escape
+        \\    fn next(it: &mut t) -> Option<Item> from *it
         \\}
-        \\trait LendingIterator {
-        \\    type Item: ?Escape;
-        \\    next(self: &mut Self) -> Option[Self.Item] from self;
-        \\}
-        \\@interrupt(uart0)
-        \\on_rx() {}
-        \\static mut TICKS: u64 = 0;
-        \\late static CONFIG: u32;
-        \\packed[u8] type LineStatus(
-        \\    data_ready: bool,
-        \\    overrun: bool,
-        \\    _r0: u3,
-        \\    thr_empty: bool,
-        \\    _r1: u2,
-        \\)
+        \\extern fn split_at_mut<t>(s: &mut [t], mid: usize) -> (&mut [t], &mut [t]) from disjoint *s
         \\extern type Uart16550(
-        \\    data: Reg[u8, RW],
-        \\    ier: Reg[u8, RW],
+        \\    pub data: Reg<u8, RW>,
+        \\    pub ier: Reg<u8, RW>,
         \\    _pad: [u8; 3],
-        \\    lsr: Reg[LineStatus, RO],
+        \\    pub lsr: Reg<u8, RO>,
         \\)
+        \\fn call_explicit(x: &mut u32) -> &mut u32 {
+        \\    id::<&mut u32>(x)
+        \\}
     ;
 
     var interner = try Interner.init(gpa);
@@ -1623,51 +1804,55 @@ test "Parser parses all key examples from mutual design doc v0.1" {
         std.debug.print("Parse errors:\n{s}\n", .{msg});
     }
     try std.testing.expect(!diags.hasErrors());
-    try std.testing.expectEqual(@as(usize, 18), ast.top_level_items.items.len);
+    try std.testing.expectEqual(@as(usize, 11), ast.top_level_items.items.len);
 }
 
-test "surface grammar separates declarations, task expressions and contextual names" {
+test "Parser rejects removed v0.2 features, mixed bitwise ops, and ambiguous ASI" {
     const gpa = std.testing.allocator;
     var interner = try Interner.init(gpa);
     defer interner.deinit(gpa);
-    var diags: DiagnosticBag = .{};
-    defer diags.deinit(gpa);
-    const source =
-        \\use io.reader
-        \\alias Bytes = [u8]
-        \\ANSWER: u32 = 42
-        \\@no(suspend, block)
-        \\suspend worker[t](x: t) where t: Copy {
-        \\    parallel scope {
-        \\        h = spawn(pool) jobs.run[t](x)
-        \\        on cancel { release(x) }
-        \\        race { join h; wait other(x) }
-        \\    }
-        \\}
-        \\all(on: u32, cancel: u32) = on + cancel
-        \\check(mut x: u32) {
-        \\    x %= 4 -- reduce before comparing
-        \\    not x == 0 and true
-        \\}
-    ;
-    var ast = try parseSource(gpa, .none, source, &interner, &diags);
-    defer ast.deinit(gpa);
-    try std.testing.expect(!diags.hasErrors());
-    const worker = ast.items.items[ast.top_level_items.items[3].index()].kind.fn_decl;
-    try std.testing.expect(worker.is_suspend);
-    try std.testing.expectEqual(@as(usize, 2), worker.attrs[0].args.len);
-    try std.testing.expectEqual(@as(usize, 1), worker.generic_params[0].bounds.len);
-}
-
-test "reject obsolete declarations, operators and chained comparisons" {
-    const gpa = std.testing.allocator;
-    var interner = try Interner.init(gpa);
-    defer interner.deinit(gpa);
-    for ([_][]const u8{ "fn old() {}", "f() { let x = 1 }", "struct Old { x: u32 }", "f[t](x: Vec<t>) {}", "f() = true && false", "f() = 0 < 1 < 2", "extern f() {}" }) |source| {
+    for ([_][]const u8{
+        "old_no_fn() {}",
+        "fn f() { let x = 1 }",
+        "struct Old { x: u32 }",
+        "fn f[t](x: Vec[t]) {}",
+        "fn f() = true && false",
+        "fn f() = 0 < 1 < 2",
+        "extern fn f() {}",
+        "static mut TICKS: u64 = 0",
+        "late static CONFIG: u32",
+        "fn f(a: u32, b: u32, c: u32) -> u32 = a | b & c",
+        "fn f(a: u32, b: u32) -> u32 {\n x = a\n - b\n}",
+        "fn f(a: u32) -> u32 {\n return\n a\n}",
+        "fn f() {\n g()\n (1)\n}",
+        "fn f() {\n arr\n [0]\n}",
+    }) |source| {
         var diags: DiagnosticBag = .{};
         defer diags.deinit(gpa);
         var ast = try parseSource(gpa, .none, source, &interner, &diags);
         defer ast.deinit(gpa);
+        if (!diags.hasErrors()) {
+            std.debug.print("Expected syntax error for: {s}\n", .{source});
+        }
         try std.testing.expect(diags.hasErrors());
     }
+}
+
+test "Parser accepts parenthesized bitwise ops, same-op chaining, and unambiguous unary lines" {
+    const gpa = std.testing.allocator;
+    var interner = try Interner.init(gpa);
+    defer interner.deinit(gpa);
+    const source =
+        \\fn ok(a: u32, b: u32, c: u32) -> u32 {
+        \\    x = a | b | c
+        \\    y = a | (b & c)
+        \\    r = &x
+        \\    *r
+        \\}
+    ;
+    var diags: DiagnosticBag = .{};
+    defer diags.deinit(gpa);
+    var ast = try parseSource(gpa, .none, source, &interner, &diags);
+    defer ast.deinit(gpa);
+    try std.testing.expect(!diags.hasErrors());
 }

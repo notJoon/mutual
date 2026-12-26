@@ -19,7 +19,7 @@ const FnId = types.FnId;
 const StaticId = types.StaticId;
 
 /// Stage 4: Lower `TypedModule` (TIR) into RPO-ordered CSR `NirModule`.
-/// Expands `?`, `defer`, `errdefer`, explicit drops, scope ends, two-phase borrows,
+/// Expands `?`, explicit drops, scope ends, two-phase borrows, implicit shared borrows,
 /// SSA view origin variables, and constructs module call graph CSR.
 pub fn lowerToNir(
     gpa: std.mem.Allocator,
@@ -50,8 +50,6 @@ pub fn lowerToNir(
             .name = st.name,
             .ty = st.ty,
             .is_pub = st.is_pub,
-            .is_mut = st.is_mut,
-            .is_late = st.is_late,
             .init_val = init_val,
             .span = st.span,
         });
@@ -64,20 +62,6 @@ pub fn lowerToNir(
     for (typed.fns.items) |fn_info| {
         const nir_fn = try lowerFn(gpa, ast, resolved, typed, interner, &mod, fn_info, &call_edges);
         try mod.fns.append(gpa, nir_fn);
-
-        // Identify execution context roots (Stage 9)
-        if (fn_info.is_interrupt) {
-            try mod.context_roots.append(gpa, .{
-                .fn_id = fn_info.id,
-                .kind = .interrupt_handler,
-                .irq_name = fn_info.interrupt_name,
-            });
-        } else if (std.mem.eql(u8, interner.resolve(fn_info.name), "main")) {
-            try mod.context_roots.append(gpa, .{
-                .fn_id = fn_info.id,
-                .kind = .main_entry,
-            });
-        }
     }
 
     mod.call_graph_csr = try Csr(u32).buildFromEdges(gpa, mod.fns.items.len, call_edges.items);
@@ -95,13 +79,9 @@ const RawBlock = struct {
 
 const ScopeFrame = struct {
     locals: std.ArrayList(ir.NirLocalId) = .empty,
-    defers: std.ArrayList(ast_mod.ExprId) = .empty,
-    errdefers: std.ArrayList(ast_mod.ExprId) = .empty,
 
     fn deinit(self: *ScopeFrame, gpa: std.mem.Allocator) void {
         self.locals.deinit(gpa);
-        self.defers.deinit(gpa);
-        self.errdefers.deinit(gpa);
     }
 };
 
@@ -123,7 +103,7 @@ const FnLowerer = struct {
     scopes: std.ArrayList(ScopeFrame) = .empty,
     next_origin: u32 = 0,
     return_local: ir.NirLocalId = .none,
-    loop_stack: std.ArrayList(struct { break_bb: u32, cont_bb: u32 }) = .empty,
+    loop_stack: std.ArrayList(struct { break_bb: u32, cont_bb: u32, scope_depth: usize }) = .empty,
 
     fn deinit(self: *FnLowerer) void {
         self.locals.deinit(self.gpa);
@@ -158,8 +138,16 @@ const FnLowerer = struct {
             self.allocOrigin()
         else
             ir.OriginVarId.none;
+        var comp_origins: []const ir.OriginVarId = &.{};
+        if (mono == .tuple and is_view) {
+            const arr = try self.mod.arena.allocator().alloc(ir.OriginVarId, mono.tuple.len);
+            for (mono.tuple, arr) |elem_ty, *ov| {
+                ov.* = if (self.typed.type_arena.isViewKind(elem_ty)) self.allocOrigin() else .none;
+            }
+            comp_origins = arr;
+        }
         var has_drop = false;
-        switch (self.typed.type_arena.getMono(ty)) {
+        switch (mono) {
             .named => |n| has_drop = self.typed.type_arena.getTypeDef(n.def).has_drop,
             else => {},
         }
@@ -175,6 +163,7 @@ const FnLowerer = struct {
             .is_mut = is_mut,
             .has_drop = has_drop,
             .origin_var = origin_var,
+            .component_origins = comp_origins,
             .content_origin_var = content_origin,
             .span = span,
         });
@@ -182,6 +171,15 @@ const FnLowerer = struct {
     }
 
     fn allocTemp(self: *FnLowerer, ty: MonoTypeId, span: Span) !ir.NirLocalId {
+        const id = try self.addLocal(.empty, ty, false, 0, true, span);
+        // Track linear temporaries in the active scope so discarded/unbound linear values cannot leak!
+        if (self.locals.items[id.index()].usage == .linear and self.scopes.items.len > 0) {
+            try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, id);
+        }
+        return id;
+    }
+
+    fn allocReturnTemp(self: *FnLowerer, ty: MonoTypeId, span: Span) !ir.NirLocalId {
         return try self.addLocal(.empty, ty, false, 0, true, span);
     }
 
@@ -209,20 +207,7 @@ const FnLowerer = struct {
         try self.scopes.append(self.gpa, .{});
     }
 
-    fn emitScopeExit(self: *FnLowerer, frame_idx: usize, is_err_exit: bool, span: Span) anyerror!void {
-        // Run defers (and errdefers on error exit) in LIFO order
-        if (is_err_exit) {
-            var i = self.scopes.items[frame_idx].errdefers.items.len;
-            while (i > 0) {
-                i -= 1;
-                _ = try self.lowerExpr(self.scopes.items[frame_idx].errdefers.items[i]);
-            }
-        }
-        var d = self.scopes.items[frame_idx].defers.items.len;
-        while (d > 0) {
-            d -= 1;
-            _ = try self.lowerExpr(self.scopes.items[frame_idx].defers.items[d]);
-        }
+    fn emitScopeExit(self: *FnLowerer, frame_idx: usize, span: Span) anyerror!void {
         // Emit explicit drops and scope_end for locals in LIFO order
         var li = self.scopes.items[frame_idx].locals.items.len;
         while (li > 0) {
@@ -236,17 +221,36 @@ const FnLowerer = struct {
         }
     }
 
-    fn emitAllScopesExit(self: *FnLowerer, is_err_exit: bool, span: Span) anyerror!void {
+    fn emitScopesDownTo(self: *FnLowerer, target_depth: usize, span: Span) anyerror!void {
         var i = self.scopes.items.len;
-        while (i > 0) {
+        while (i > target_depth) {
             i -= 1;
-            try self.emitScopeExit(i, is_err_exit, span);
+            try self.emitScopeExit(i, span);
         }
+    }
+
+    fn emitParamExits(self: *FnLowerer, span: Span) anyerror!void {
+        var pi = self.fn_info.param_locals.len;
+        while (pi > 0) {
+            pi -= 1;
+            const lid: ir.NirLocalId = @fromBackingInt(@intCast(@as(u32, @intCast(pi))));
+            const l = self.locals.items[lid.index()];
+            if (l.pass_mode != .owned) continue;
+            if (l.usage == .affine) {
+                try self.emit(.{ .span = span, .kind = .{ .drop = .{ .local = lid } } });
+            }
+            try self.emit(.{ .span = span, .kind = .{ .scope_end = lid } });
+        }
+    }
+
+    fn emitAllScopesExit(self: *FnLowerer, span: Span) anyerror!void {
+        try self.emitScopesDownTo(0, span);
+        try self.emitParamExits(span);
     }
 
     fn popScope(self: *FnLowerer, span: Span) anyerror!void {
         const idx = self.scopes.items.len - 1;
-        try self.emitScopeExit(idx, false, span);
+        try self.emitScopeExit(idx, span);
         var frame = self.scopes.pop().?;
         frame.deinit(self.gpa);
     }
@@ -393,6 +397,41 @@ const FnLowerer = struct {
 
     fn lowerExpr(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
         const expr = self.ast.exprs.items[eid.index()];
+        if (self.typed.implicit_borrows.get(eid)) |ref_ty| {
+            const orig_ty = self.typed.expr_types[eid.index()];
+            const orig_mode = self.typed.type_arena.passModeOf(orig_ty);
+            if (try self.lowerPlace(eid)) |p| {
+                if (orig_mode == .mut_view) {
+                    const projs = try self.mod.arena.allocator().alloc(ir.Projection, p.projs.len + 1);
+                    @memcpy(projs[0..p.projs.len], p.projs);
+                    projs[p.projs.len] = .deref;
+                    return try self.lowerBorrow(.{ .root = p.root, .projs = projs }, ref_ty, .shared, expr.span);
+                }
+                return try self.lowerBorrow(p, ref_ty, .shared, expr.span);
+            }
+            const val = try self.lowerExprInner(eid);
+            const tmp = try self.allocTemp(orig_ty, expr.span);
+            if (self.scopes.items.len > 0 and self.locals.items[tmp.index()].usage != .linear) {
+                try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+            }
+            try self.emit(.{
+                .span = expr.span,
+                .kind = .{ .assign = .{
+                    .dest = ir.Place.local(tmp),
+                    .rvalue = .{ .use = val },
+                    .ssa_origin = self.locals.items[tmp.index()].origin_var,
+                } },
+            });
+            if (orig_mode == .mut_view) {
+                return try self.lowerBorrow(.{ .root = .{ .local = tmp }, .projs = &.{.deref} }, ref_ty, .shared, expr.span);
+            }
+            return try self.lowerBorrow(ir.Place.local(tmp), ref_ty, .shared, expr.span);
+        }
+        return try self.lowerExprInner(eid);
+    }
+
+    fn lowerExprInner(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
+        const expr = self.ast.exprs.items[eid.index()];
         const ty = self.typed.expr_types[eid.index()];
         switch (expr.kind) {
             .multi_index, .range_expr, .float_lit => return error.UnsupportedOperand,
@@ -422,7 +461,7 @@ const FnLowerer = struct {
                             .ref_out => .out,
                             else => unreachable,
                         };
-                        const place = (try self.lowerPlace(u.operand)) orelse blk: {
+                        var place = (try self.lowerPlace(u.operand)) orelse blk: {
                             const val = try self.lowerExpr(u.operand);
                             const tmp = try self.allocTemp(self.typed.expr_types[u.operand.index()], expr.span);
                             try self.emit(.{
@@ -431,7 +470,12 @@ const FnLowerer = struct {
                             });
                             break :blk ir.Place.local(tmp);
                         };
-                        // Mark view local as address_taken if taking address of a view local directly (p. 8)
+                        if (self.typed.mut_reborrow_exprs.contains(eid)) {
+                            const projs = try self.mod.arena.allocator().alloc(ir.Projection, place.projs.len + 1);
+                            @memcpy(projs[0..place.projs.len], place.projs);
+                            projs[place.projs.len] = .deref;
+                            place = .{ .root = place.root, .projs = projs };
+                        }
                         if (place.projs.len == 0 and place.root == .local) {
                             const target_l = &self.locals.items[place.root.local.index()];
                             if (target_l.is_view) target_l.address_taken = true;
@@ -584,7 +628,7 @@ const FnLowerer = struct {
                 return .{ .copy = ir.Place.local(dest) };
             },
             .try_op => |inner| {
-                // Lower `e?` into explicit branch + errdefer cleanup + early return!
+                // Lower `e?` into explicit branch + scope cleanup + early return
                 const val = try self.lowerExpr(inner);
                 const ok_bb = try self.newBlock();
                 const err_bb = try self.newBlock();
@@ -592,9 +636,8 @@ const FnLowerer = struct {
                     .span = expr.span,
                     .kind = .{ .branch = .{ .cond = val, .then_bb = @fromBackingInt(@intCast(ok_bb)), .else_bb = @fromBackingInt(@intCast(err_bb)) } },
                 });
-                // Error path: run errdefers + defers + drops, then return!
                 self.cur_block = err_bb;
-                try self.emitAllScopesExit(true, expr.span);
+                try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .return_val = val } });
                 // Ok path continues
                 self.cur_block = ok_bb;
@@ -616,6 +659,24 @@ const FnLowerer = struct {
                     });
                     return .{ .move = ir.Place.local(dest) };
                 }
+                if (res == .builtin and res.builtin == .unbox_fn and c.args.len == 1) {
+                    if (try self.lowerPlace(c.args[0])) |p| {
+                        if (p.root == .local and p.projs.len == 0) {
+                            const dest = try self.allocTemp(ty, expr.span);
+                            try self.emit(.{
+                                .span = expr.span,
+                                .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest } },
+                            });
+                            return self.operandForPlace(ir.Place.local(dest), ty);
+                        }
+                    }
+                    const inner = try self.lowerExpr(c.args[0]);
+                    const tmp = try self.allocTemp(self.typed.expr_types[c.args[0].index()], expr.span);
+                    try self.emit(.{ .span = expr.span, .kind = .{ .assign = .{ .dest = ir.Place.local(tmp), .rvalue = .{ .use = inner } } } });
+                    const dest = try self.allocTemp(ty, expr.span);
+                    try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = tmp, .dest = dest } } });
+                    return self.operandForPlace(ir.Place.local(dest), ty);
+                }
                 if (res == .builtin and res.builtin == .panic_fn) {
                     for (c.args) |a| _ = try self.lowerExpr(a);
                     try self.emit(.{
@@ -625,14 +686,14 @@ const FnLowerer = struct {
                     self.terminate(.{ .span = expr.span, .kind = .abort });
                     return .{ .constant = .unit };
                 }
-                var callee: ir.CallCallee = .{ .intrinsic = .alloc };
+                var callee: ir.CallCallee = .{ .intrinsic = .panic_abort };
                 switch (res) {
                     .def => |did| {
                         if (self.typed.def_to_fn.get(did)) |fid| {
                             callee = .{ .direct = fid };
                             try self.call_edges.append(self.gpa, .{ .from = @backingInt(self.fn_info.id), .to = @backingInt(fid) });
                         } else {
-                            // Variant constructor!
+                            // Struct / Variant constructor
                             var fields = try self.gpa.alloc(ir.Operand, c.args.len);
                             defer self.gpa.free(fields);
                             for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
@@ -645,7 +706,9 @@ const FnLowerer = struct {
                                     .rvalue = .{ .aggregate = .{
                                         .variant_index = @intCast(dinfo.sub_index),
                                         .fields = try self.mod.arena.allocator().dupe(ir.Operand, fields),
+                                        .is_view_struct = self.typed.type_arena.isViewKind(ty),
                                     } },
+                                    .ssa_origin = self.locals.items[dest.index()].origin_var,
                                 } },
                             });
                             return self.operandForPlace(ir.Place.local(dest), ty);
@@ -659,12 +722,8 @@ const FnLowerer = struct {
                     },
                     .builtin => |bk| {
                         callee = switch (bk) {
-                            .alloc_fn => .{ .intrinsic = .alloc },
-                            .dealloc_fn => .{ .intrinsic = .dealloc },
-                            .block_yield_fn => .{ .intrinsic = .block_yield },
-                            .irq_enable_fn => .{ .intrinsic = .irq_enable },
-                            .thread_spawn_fn => .{ .intrinsic = .thread_spawn },
-                            else => .{ .intrinsic = .alloc },
+                            .panic_fn => .{ .intrinsic = .panic_abort },
+                            else => .{ .intrinsic = .panic_abort },
                         };
                     },
                     else => {},
@@ -748,31 +807,50 @@ const FnLowerer = struct {
                     });
                     return .{ .copy = ir.Place.local(dest) };
                 }
-                // Two-phase borrow for `&mut self` receiver (e.g. `v.push(v.len())` on p. 10!):
-                // Step 1: Reserve exclusive borrow of receiver BEFORE evaluating args!
+                // Two-phase borrow for `&mut` receiver (`v.push(v.len())`, `d.body.normalize()`, `u.write_byte(b)`):
                 var reserved_borrow: ?ir.NirLocalId = null;
                 var arg_list: std.ArrayList(ir.Operand) = .empty;
                 defer arg_list.deinit(self.gpa);
 
+                const resolved_target = self.typed.method_targets.get(eid);
+                const target_needs_mut = if (resolved_target) |fid| blk: {
+                    const f = self.typed.getFn(fid);
+                    break :blk f.param_types.len > 0 and self.typed.type_arena.passModeOf(f.param_types[0]) == .mut_view;
+                } else false;
+                const target_needs_shared = if (resolved_target) |fid| blk: {
+                    const f = self.typed.getFn(fid);
+                    break :blk f.param_types.len > 0 and self.typed.type_arena.passModeOf(f.param_types[0]) == .shared_view;
+                } else false;
+
                 if (recv_place) |rp| {
-                    if (std.mem.eql(u8, mname, "push") or std.mem.eql(u8, mname, "write")) {
-                        const rty = self.typed.expr_types[mc.receiver.index()];
+                    const rty = self.typed.expr_types[mc.receiver.index()];
+                    const rmode = self.typed.type_arena.passModeOf(rty);
+                    if (std.mem.eql(u8, mname, "push") or std.mem.eql(u8, mname, "write") or target_needs_mut) {
                         const mut_ref_ty = self.typed.receiver_borrows.get(eid) orelse rty;
-                        const btmp = try self.allocTemp(mut_ref_ty, expr.span);
-                        self.locals.items[btmp.index()].is_view = true;
-                        if (self.locals.items[btmp.index()].origin_var == .none) {
-                            self.locals.items[btmp.index()].origin_var = self.allocOrigin();
+                        if (rmode == .mut_view and target_needs_mut and rp.projs.len == 0) {
+                            const reborrow_place = try self.dupPlace(rp.root, &.{.deref});
+                            try arg_list.append(self.gpa, try self.lowerBorrow(reborrow_place, rty, .exclusive, expr.span));
+                        } else {
+                            const btmp = try self.allocTemp(mut_ref_ty, expr.span);
+                            self.locals.items[btmp.index()].is_view = true;
+                            if (self.locals.items[btmp.index()].origin_var == .none) {
+                                self.locals.items[btmp.index()].origin_var = self.allocOrigin();
+                            }
+                            try self.emit(.{
+                                .span = expr.span,
+                                .kind = .{ .assign = .{
+                                    .dest = ir.Place.local(btmp),
+                                    .rvalue = .{ .borrow = .{ .kind = .exclusive, .place = rp, .two_phase = true } },
+                                    .ssa_origin = self.locals.items[btmp.index()].origin_var,
+                                } },
+                            });
+                            reserved_borrow = btmp;
+                            try arg_list.append(self.gpa, .{ .move = ir.Place.local(btmp) });
                         }
-                        try self.emit(.{
-                            .span = expr.span,
-                            .kind = .{ .assign = .{
-                                .dest = ir.Place.local(btmp),
-                                .rvalue = .{ .borrow = .{ .kind = .exclusive, .place = rp, .two_phase = true } },
-                                .ssa_origin = self.locals.items[btmp.index()].origin_var,
-                            } },
-                        });
-                        reserved_borrow = btmp;
-                        try arg_list.append(self.gpa, .{ .move = ir.Place.local(btmp) });
+                    } else if (target_needs_shared and rmode != .shared_view) {
+                        const sh_ty = self.typed.receiver_borrows.get(eid) orelse rty;
+                        const target_place = if (rmode == .mut_view) try self.dupPlace(rp.root, &.{.deref}) else rp;
+                        try arg_list.append(self.gpa, try self.lowerBorrow(target_place, sh_ty, .shared, expr.span));
                     } else {
                         try arg_list.append(self.gpa, try self.lowerExpr(mc.receiver));
                     }
@@ -792,8 +870,10 @@ const FnLowerer = struct {
                     .{ .intrinsic = .vec_push }
                 else if (std.mem.eql(u8, mname, "write"))
                     .{ .intrinsic = .mmio_write }
-                else blk: {
-                    // Find inherent method by name
+                else if (resolved_target) |fid| blk: {
+                    try self.call_edges.append(self.gpa, .{ .from = @backingInt(self.fn_info.id), .to = @backingInt(fid) });
+                    break :blk .{ .direct = fid };
+                } else blk: {
                     for (self.typed.fns.items) |fi| {
                         if (fi.is_method and fi.name == mc.method) {
                             try self.call_edges.append(self.gpa, .{ .from = @backingInt(self.fn_info.id), .to = @backingInt(fi.id) });
@@ -809,11 +889,17 @@ const FnLowerer = struct {
                     .span = expr.span,
                     .kind = .{ .call = .{
                         .callee = callee,
+                        .type_args = self.typed.call_type_args.get(eid) orelse &.{},
                         .args = try self.mod.arena.allocator().dupe(ir.Operand, arg_list.items),
                         .dest = ir.Place.local(dest),
                         .dest_origin = dest_o,
                     } },
                 });
+                if (reserved_borrow) |btmp| {
+                    if (self.typed.type_arena.propsOf(ty).escape) {
+                        try self.emit(.{ .span = expr.span, .kind = .{ .scope_end = btmp } });
+                    }
+                }
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
             .struct_lit => |sl| {
@@ -878,16 +964,13 @@ const FnLowerer = struct {
                             const init_op: ?ir.Operand = if (ls.init) |ie| try self.lowerExpr(ie) else null;
                             try self.lowerPatternBind(ls.pattern, init_op, st.span);
                         },
-                        .on_cancel => return error.UnsupportedTask,
-                        .defer_stmt => |e| try self.scopes.items[self.scopes.items.len - 1].defers.append(self.gpa, e),
-                        .errdefer_stmt => |e| try self.scopes.items[self.scopes.items.len - 1].errdefers.append(self.gpa, e),
                         .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
                         .item_stmt => {},
                     }
                 }
                 const tail_op: ir.Operand = if (blk.tail) |t| try self.lowerExpr(t) else .{ .constant = .unit };
                 // Preserve tail value in a temp OUTSIDE the popping scope so local scope_end doesn't kill return value prematurely unless it borrows a local!
-                const res_tmp = try self.allocTemp(ty, expr.span);
+                const res_tmp = try self.allocReturnTemp(ty, expr.span);
                 try self.emit(.{
                     .span = expr.span,
                     .kind = .{ .assign = .{
@@ -897,6 +980,9 @@ const FnLowerer = struct {
                     } },
                 });
                 try self.popScope(expr.span);
+                if (self.locals.items[res_tmp.index()].usage == .linear and self.scopes.items.len > 0) {
+                    try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, res_tmp);
+                }
                 return self.operandForPlace(ir.Place.local(res_tmp), ty);
             },
             .unsafe_block => |blk| return try self.lowerExpr(blk),
@@ -965,7 +1051,7 @@ const FnLowerer = struct {
                         const failed = try self.newBlock();
                         self.terminate(.{ .span = arm.span, .kind = .{ .branch = .{ .cond = cond, .then_bb = @fromBackingInt(@intCast(body)), .else_bb = @fromBackingInt(@intCast(failed)) } } });
                         self.cur_block = failed;
-                        try self.emitScopeExit(self.scopes.items.len - 1, false, arm.span);
+                        try self.emitScopeExit(self.scopes.items.len - 1, arm.span);
                         self.terminate(.{ .span = arm.span, .kind = .{ .goto = @fromBackingInt(@intCast(next)) } });
                         self.cur_block = body;
                     }
@@ -982,7 +1068,6 @@ const FnLowerer = struct {
                 self.cur_block = join_bb;
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
-            .wait_expr, .join_expr, .spawn_expr, .scope_expr, .race_expr, .all_expr => return error.UnsupportedTask,
             .while_expr => |we| {
                 const head_bb = try self.newBlock();
                 const body_bb = try self.newBlock();
@@ -996,7 +1081,7 @@ const FnLowerer = struct {
                     .kind = .{ .branch = .{ .cond = cond, .then_bb = @fromBackingInt(@intCast(body_bb)), .else_bb = @fromBackingInt(@intCast(exit_bb)) } },
                 });
 
-                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = head_bb });
+                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = head_bb, .scope_depth = self.scopes.items.len });
                 self.cur_block = body_bb;
                 _ = try self.lowerExpr(we.body);
                 self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(head_bb)) } });
@@ -1009,7 +1094,7 @@ const FnLowerer = struct {
                 const body_bb = try self.newBlock();
                 const exit_bb = try self.newBlock();
                 self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(body_bb)) } });
-                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = body_bb });
+                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = body_bb, .scope_depth = self.scopes.items.len });
                 self.cur_block = body_bb;
                 _ = try self.lowerExpr(body);
                 self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(body_bb)) } });
@@ -1028,7 +1113,7 @@ const FnLowerer = struct {
                     .span = expr.span,
                     .kind = .{ .branch = .{ .cond = iter_op, .then_bb = @fromBackingInt(@intCast(body_bb)), .else_bb = @fromBackingInt(@intCast(exit_bb)) } },
                 });
-                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = head_bb });
+                try self.loop_stack.append(self.gpa, .{ .break_bb = exit_bb, .cont_bb = head_bb, .scope_depth = self.scopes.items.len });
                 self.cur_block = body_bb;
                 try self.pushScope();
                 try self.lowerPatternBind(fe.pattern, iter_op, expr.span);
@@ -1039,15 +1124,46 @@ const FnLowerer = struct {
                 self.cur_block = exit_bb;
                 return .{ .constant = .unit };
             },
-            .closure => {
-                // Construct closure aggregate capturing free variables (propagates capture origins!)
+            .closure => |cl| {
                 var caps: std.ArrayList(ir.Operand) = .empty;
                 defer caps.deinit(self.gpa);
                 if (self.typed.expr_closure.get(eid)) |cid| {
                     if (self.typed.closure_captures.get(cid)) |entries| {
                         for (entries) |ce| {
                             if (self.resolve_to_nir.get(ce.local)) |nlid| {
-                                try caps.append(self.gpa, self.operandForPlace(ir.Place.local(nlid), ce.ty));
+                                if (!cl.is_move and ce.mutated) {
+                                    const btmp = try self.allocTemp(ty, expr.span);
+                                    self.locals.items[btmp.index()].is_view = true;
+                                    if (self.locals.items[btmp.index()].origin_var == .none) {
+                                        self.locals.items[btmp.index()].origin_var = self.allocOrigin();
+                                    }
+                                    try self.emit(.{
+                                        .span = expr.span,
+                                        .kind = .{ .assign = .{
+                                            .dest = ir.Place.local(btmp),
+                                            .rvalue = .{ .borrow = .{ .kind = .exclusive, .place = ir.Place.local(nlid) } },
+                                            .ssa_origin = self.locals.items[btmp.index()].origin_var,
+                                        } },
+                                    });
+                                    try caps.append(self.gpa, .{ .move = ir.Place.local(btmp) });
+                                } else if (!cl.is_move and !ce.moved and !self.typed.type_arena.isCopy(ce.ty)) {
+                                    const btmp = try self.allocTemp(ty, expr.span);
+                                    self.locals.items[btmp.index()].is_view = true;
+                                    if (self.locals.items[btmp.index()].origin_var == .none) {
+                                        self.locals.items[btmp.index()].origin_var = self.allocOrigin();
+                                    }
+                                    try self.emit(.{
+                                        .span = expr.span,
+                                        .kind = .{ .assign = .{
+                                            .dest = ir.Place.local(btmp),
+                                            .rvalue = .{ .borrow = .{ .kind = .shared, .place = ir.Place.local(nlid) } },
+                                            .ssa_origin = self.locals.items[btmp.index()].origin_var,
+                                        } },
+                                    });
+                                    try caps.append(self.gpa, .{ .copy = ir.Place.local(btmp) });
+                                } else {
+                                    try caps.append(self.gpa, self.operandForPlace(ir.Place.local(nlid), ce.ty));
+                                }
                             }
                         }
                     }
@@ -1068,7 +1184,7 @@ const FnLowerer = struct {
             },
             .return_expr => |rv| {
                 const val = if (rv) |e| try self.lowerExpr(e) else ir.Operand{ .constant = .unit };
-                const ret_tmp = try self.allocTemp(self.fn_info.ret_type, expr.span);
+                const ret_tmp = try self.allocReturnTemp(self.fn_info.ret_type, expr.span);
                 try self.emit(.{
                     .span = expr.span,
                     .kind = .{ .assign = .{
@@ -1077,22 +1193,24 @@ const FnLowerer = struct {
                         .ssa_origin = self.locals.items[ret_tmp.index()].origin_var,
                     } },
                 });
-                try self.emitAllScopesExit(false, expr.span);
+                try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .return_val = self.operandForPlace(ir.Place.local(ret_tmp), self.fn_info.ret_type) } });
                 return .{ .constant = .unit };
             },
             .break_expr => |bv| {
                 if (bv) |e| _ = try self.lowerExpr(e);
                 if (self.loop_stack.items.len > 0) {
-                    const target = self.loop_stack.items[self.loop_stack.items.len - 1].break_bb;
-                    self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(target)) } });
+                    const top = self.loop_stack.items[self.loop_stack.items.len - 1];
+                    try self.emitScopesDownTo(top.scope_depth, expr.span);
+                    self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(top.break_bb)) } });
                 }
                 return .{ .constant = .unit };
             },
             .continue_expr => {
                 if (self.loop_stack.items.len > 0) {
-                    const target = self.loop_stack.items[self.loop_stack.items.len - 1].cont_bb;
-                    self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(target)) } });
+                    const top = self.loop_stack.items[self.loop_stack.items.len - 1];
+                    try self.emitScopesDownTo(top.scope_depth, expr.span);
+                    self.terminate(.{ .span = expr.span, .kind = .{ .goto = @fromBackingInt(@intCast(top.cont_bb)) } });
                 }
                 return .{ .constant = .unit };
             },
@@ -1109,8 +1227,29 @@ const FnLowerer = struct {
                     }
                     var args = try self.gpa.alloc(ir.Operand, c.args.len);
                     defer self.gpa.free(args);
-                    for (c.args, 0..) |a, i| args[i] = try self.lowerExpr(a);
-                    try self.emitAllScopesExit(false, expr.span);
+                    for (c.args, 0..) |a, i| {
+                        const raw = try self.lowerExpr(a);
+                        const is_view_param = switch (raw) {
+                            .copy, .move => |p| p.root == .local and p.projs.len == 0 and self.locals.items[p.root.local.index()].is_param and self.locals.items[p.root.local.index()].pass_mode != .owned,
+                            .constant => true,
+                        };
+                        if (is_view_param) {
+                            args[i] = raw;
+                        } else {
+                            const aty = self.typed.expr_types[a.index()];
+                            const atmp = try self.allocReturnTemp(aty, expr.span);
+                            try self.emit(.{
+                                .span = expr.span,
+                                .kind = .{ .assign = .{
+                                    .dest = ir.Place.local(atmp),
+                                    .rvalue = .{ .use = raw },
+                                    .ssa_origin = self.locals.items[atmp.index()].origin_var,
+                                } },
+                            });
+                            args[i] = self.operandForPlace(ir.Place.local(atmp), aty);
+                        }
+                    }
+                    try self.emitAllScopesExit(expr.span);
                     self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{
                         .callee = callee,
                         .type_args = self.typed.call_type_args.get(be) orelse &.{},
@@ -1119,8 +1258,17 @@ const FnLowerer = struct {
                     return .{ .constant = .unit };
                 }
                 const v = try self.lowerExpr(be);
-                try self.emitAllScopesExit(false, expr.span);
-                self.terminate(.{ .span = expr.span, .kind = .{ .return_val = v } });
+                const ret_tmp = try self.allocReturnTemp(self.fn_info.ret_type, expr.span);
+                try self.emit(.{
+                    .span = expr.span,
+                    .kind = .{ .assign = .{
+                        .dest = ir.Place.local(ret_tmp),
+                        .rvalue = .{ .use = v },
+                        .ssa_origin = self.locals.items[ret_tmp.index()].origin_var,
+                    } },
+                });
+                try self.emitAllScopesExit(expr.span);
+                self.terminate(.{ .span = expr.span, .kind = .{ .return_val = self.operandForPlace(ir.Place.local(ret_tmp), self.fn_info.ret_type) } });
                 return .{ .constant = .unit };
             },
             .ascribe => |asc| return try self.lowerExpr(asc.expr),
@@ -1151,18 +1299,75 @@ const FnLowerer = struct {
                     }
                 }
             },
-            .tuple => |elems| for (elems) |e| try self.lowerPatternBind(e, init_op, span),
-            .variant_tuple => |vt| for (vt.elems) |e| try self.lowerPatternBind(e, init_op, span),
-            .struct_pat => |sp| {
-                // Destructuring consumes the struct (e.g. `let IrqOff { saved } = t;` consumes linear `t`!)
+            .tuple => |elems| {
+                for (elems, 0..) |e, i| {
+                    const elem_op: ?ir.Operand = if (init_op) |op| switch (op) {
+                        .copy => |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
+                        .move => |p| .{ .move = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
+                        .constant => op,
+                    } else null;
+                    try self.lowerPatternBind(e, elem_op, span);
+                }
+            },
+            .variant_tuple => |vt| {
+                var src_place: ?ir.Place = null;
+                var src_ty: MonoTypeId = .unit;
                 if (init_op) |op| {
-                    // Ensure init_op is moved/consumed by referencing it in a temp assign if not already moved
-                    const tmp = try self.allocTemp(.unit, span);
-                    try self.emit(.{ .span = span, .kind = .{ .assign = .{ .dest = ir.Place.local(tmp), .rvalue = .{ .use = op } } } });
+                    src_ty = switch (op) {
+                        .copy => |p| if (p.root == .local) self.locals.items[p.root.local.index()].ty else .unit,
+                        .move => |p| if (p.root == .local) self.locals.items[p.root.local.index()].ty else .unit,
+                        .constant => .unit,
+                    };
+                    const tmp = try self.allocReturnTemp(src_ty, span);
+                    try self.emit(.{
+                        .span = span,
+                        .kind = .{ .assign = .{
+                            .dest = ir.Place.local(tmp),
+                            .rvalue = .{ .use = op },
+                            .ssa_origin = self.locals.items[tmp.index()].origin_var,
+                        } },
+                    });
+                    src_place = ir.Place.local(tmp);
+                }
+                for (vt.elems, 0..) |e, i| {
+                    const elem_op: ?ir.Operand = if (src_place) |sp_place|
+                        .{ .move = try self.dupPlace(sp_place.root, &.{.{ .field = @intCast(i) }}) }
+                    else
+                        null;
+                    try self.lowerPatternBind(e, elem_op, span);
+                }
+            },
+            .struct_pat => |sp| {
+                // Destructure struct fields by projecting from a staging temp so both view origins
+                // and runtime field values are preserved, while consuming the original struct!
+                var src_place: ?ir.Place = null;
+                var src_ty: MonoTypeId = .unit;
+                if (init_op) |op| {
+                    const op_ty: MonoTypeId = switch (op) {
+                        .copy => |p| if (p.root == .local) self.locals.items[p.root.local.index()].ty else .unit,
+                        .move => |p| if (p.root == .local) self.locals.items[p.root.local.index()].ty else .unit,
+                        .constant => .unit,
+                    };
+                    src_ty = op_ty;
+                    const tmp = try self.allocReturnTemp(op_ty, span);
+                    try self.emit(.{
+                        .span = span,
+                        .kind = .{ .assign = .{
+                            .dest = ir.Place.local(tmp),
+                            .rvalue = .{ .use = op },
+                            .ssa_origin = self.locals.items[tmp.index()].origin_var,
+                        } },
+                    });
+                    src_place = ir.Place.local(tmp);
                 }
                 for (sp.fields) |f| {
+                    const fidx = self.findFieldIndex(src_ty, f.name);
+                    const field_op: ir.Operand = if (src_place) |sp_place|
+                        .{ .copy = try self.dupPlace(sp_place.root, &.{.{ .field = fidx }}) }
+                    else
+                        .{ .constant = .{ .int = 0 } };
                     if (f.pattern) |sub| {
-                        try self.lowerPatternBind(sub, .{ .constant = .{ .int = 0 } }, span);
+                        try self.lowerPatternBind(sub, field_op, span);
                     } else if (self.resolved.fn_locals.get(self.fn_info.def_id)) |locals| {
                         for (locals) |rlid| {
                             const li = self.resolved.getLocal(rlid);
@@ -1173,7 +1378,11 @@ const FnLowerer = struct {
                                 try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, nlid);
                                 try self.emit(.{
                                     .span = span,
-                                    .kind = .{ .assign = .{ .dest = ir.Place.local(nlid), .rvalue = .{ .use = .{ .constant = .{ .int = 0 } } } } },
+                                    .kind = .{ .assign = .{
+                                        .dest = ir.Place.local(nlid),
+                                        .rvalue = .{ .use = field_op },
+                                        .ssa_origin = self.locals.items[nlid.index()].origin_var,
+                                    } },
                                 });
                             }
                         }
@@ -1202,8 +1411,6 @@ fn lowerFn(
         .is_pub = fn_info.is_pub,
         .is_unsafe = fn_info.is_unsafe,
         .is_extern = fn_info.is_extern,
-        .is_interrupt = fn_info.is_interrupt,
-        .interrupt_name = fn_info.interrupt_name,
         .has_body = fn_info.body != null,
         .generic_param_count = @intCast(fn_info.generic_params.len),
         .param_count = @intCast(fn_info.param_types.len),
@@ -1244,7 +1451,7 @@ fn lowerFn(
 
     // If entry/current block wasn't already terminated (e.g. by explicit return/abort/become), emit final return
     if (lowerer.blocks.items[lowerer.cur_block].terminator == null) {
-        const ret_tmp = try lowerer.allocTemp(fn_info.ret_type, fn_info.span);
+        const ret_tmp = try lowerer.allocReturnTemp(fn_info.ret_type, fn_info.span);
         lowerer.return_local = ret_tmp;
         try lowerer.emit(.{
             .span = fn_info.span,
@@ -1254,11 +1461,8 @@ fn lowerFn(
                 .ssa_origin = lowerer.locals.items[ret_tmp.index()].origin_var,
             } },
         });
-        // Emit parameter scope_ends (linear params must have been consumed!)
         try lowerer.popScope(fn_info.span);
-        for (0..fn_info.param_locals.len) |pi| {
-            try lowerer.emit(.{ .span = fn_info.span, .kind = .{ .scope_end = @fromBackingInt(@intCast(@as(u32, @intCast(pi)))) } });
-        }
+        try lowerer.emitParamExits(fn_info.span);
         lowerer.terminate(.{
             .span = fn_info.span,
             .kind = .{ .return_val = lowerer.operandForPlace(ir.Place.local(ret_tmp), fn_info.ret_type) },
@@ -1372,7 +1576,7 @@ fn lowerFn(
 test "lowerToNir produces RPO CFG CSR and sequential statement points" {
     const gpa = std.testing.allocator;
     const src =
-        \\longest(a: &str, b: &str) -> &str {
+        \\fn longest(a: &str, b: &str) -> &str {
         \\    if a.len() >= b.len() { a } else { b }
         \\}
     ;

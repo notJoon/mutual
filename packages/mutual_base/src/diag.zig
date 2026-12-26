@@ -19,8 +19,6 @@ pub const DiagCode = enum {
 
     // Stage 2 & 3: Sema / Typecheck
     type_mismatch,
-    skolem_escape,
-    subsumption_error,
     trait_not_implemented,
     orphan_impl,
     overlapping_impl,
@@ -28,6 +26,9 @@ pub const DiagCode = enum {
     unsafe_required,
     non_exhaustive_match,
     closure_capture_error,
+    invalid_named_argument,
+    private_field_in_from,
+    static_not_share,
 
     // Stage 5: Borrow & Assignment Checker
     use_of_moved_value,
@@ -37,23 +38,9 @@ pub const DiagCode = enum {
     borrow_conflict,
     dangling_return_view,
     origin_bound_violation,
-    global_interference,
-    late_static_uninit,
-
-    // Stage 6: Markers & API Lock
-    effect_marker_violation,
-    interrupt_effect_violation,
-    summary_upper_bound_violation,
-    api_breaking_change,
 
     // Stage 7: Monomorphization
     polymorphic_recursion_requires_dyn,
-
-    // Stage 9: Link-time Context Root Check
-    context_data_race,
-    static_not_share,
-    late_static_multiple_init,
-    late_static_uninit_at_irq_enable,
 };
 
 pub const Diagnostic = struct {

@@ -9,7 +9,6 @@ const MonoTypeId = types.MonoTypeId;
 const FnId = types.FnId;
 const StaticId = types.StaticId;
 const TypeDefId = types.TypeDefId;
-const EffectSet = types.EffectSet;
 const DeclaredBounds = types.DeclaredBounds;
 const PassMode = types.PassMode;
 const UsageGrade = types.UsageGrade;
@@ -125,7 +124,9 @@ pub const NirLocal = struct {
     has_drop: bool = false,
     /// Primary origin variable (for view-kind locals; `.none` for non-view locals)
     origin_var: OriginVarId = .none,
-    /// Content origin variable for `&mut V` where `V` is view-kind (p. 6 & 9)
+    /// Per-component origin variables for tuple locals holding views (`(&mut A, &mut B)`).
+    component_origins: []const OriginVarId = &.{},
+    /// Content origin variable for `&mut V` where `V` is view-kind
     content_origin_var: OriginVarId = .none,
     span: Span = Span.dummy,
 };
@@ -213,7 +214,7 @@ pub const Rvalue = union(enum) {
         is_view_struct: bool = false,
         is_closure: bool = false,
     },
-    /// Heap box allocation (triggers `alloc` effect; candidate for cell reuse in Stage 6!)
+    /// Heap box allocation (candidate for cell reuse in Stage 6!)
     box_new: struct {
         inner: Operand,
         type_def: TypeDefId = .none,
@@ -233,14 +234,9 @@ pub const CallCallee = union(enum) {
 };
 
 pub const IntrinsicKind = enum {
-    alloc,
-    dealloc,
     panic_abort,
-    block_yield,
-    irq_enable,
     vec_push,
     mmio_write,
-    thread_spawn,
 };
 
 pub const StmtKind = union(enum) {
@@ -261,7 +257,7 @@ pub const StmtKind = union(enum) {
         dest: Place,
         dest_origin: OriginVarId = .none,
     },
-    /// Explicit destructor call (lowered at scope exit / defer / errdefer)
+    /// Explicit destructor call (lowered at scope exit)
     drop: struct {
         local: NirLocalId,
     },
@@ -323,25 +319,11 @@ pub const NirStatic = struct {
     name: SymbolId,
     ty: MonoTypeId,
     is_pub: bool,
-    is_mut: bool,
-    is_late: bool,
     init_val: ConstVal = .{ .int = 0 },
     span: Span = Span.dummy,
 };
 
-pub const ContextRootKind = enum {
-    main_entry,
-    interrupt_handler,
-    thread_entry,
-};
-
-pub const ContextRoot = struct {
-    fn_id: FnId,
-    kind: ContextRootKind,
-    irq_name: ?SymbolId = null,
-};
-
-/// A single NIR function in RPO CFG CSR form (design doc p. 8).
+/// A single NIR function in RPO CFG CSR form.
 pub const NirFn = struct {
     id: FnId,
     name: SymbolId,
@@ -349,8 +331,6 @@ pub const NirFn = struct {
     is_pub: bool = false,
     is_unsafe: bool = false,
     is_extern: bool = false,
-    is_interrupt: bool = false,
-    interrupt_name: ?SymbolId = null,
     has_body: bool = false,
     field_paths: []const Place = &.{},
     generic_param_count: u16 = 0,
@@ -395,8 +375,7 @@ pub const NirModule = struct {
     trait_names: std.AutoHashMapUnmanaged(types.TraitDefId, base.SymbolId) = .empty,
     fns: std.ArrayList(NirFn) = .empty,
     statics: std.ArrayList(NirStatic) = .empty,
-    context_roots: std.ArrayList(ContextRoot) = .empty,
-    /// Module call graph as CSR: caller FnId -> callee FnId (design doc p. 11)
+    /// Module call graph as CSR: caller FnId -> callee FnId
     call_graph_csr: Csr(u32) = .{},
     /// Functions used as values may have callers absent from the direct call graph.
     fn_values: std.AutoHashMapUnmanaged(FnId, void) = .empty,
@@ -412,7 +391,6 @@ pub const NirModule = struct {
         self.fns.deinit(gpa);
         self.statics.deinit(gpa);
         self.trait_names.deinit(gpa);
-        self.context_roots.deinit(gpa);
         self.call_graph_csr.deinit(gpa);
         self.arena.deinit();
     }

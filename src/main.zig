@@ -2,7 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const mutual = @import("mutual");
 const nir = @import("mutual_nir");
-const check = @import("mutual_check");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -16,13 +15,12 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 3) {
         try stdout.print(
-            \\mutualc v0.1 — Mutual Language Compiler
+            \\mutualc v0.1.0 — Mutual Language Compiler
             \\Usage:
-            \\  mutualc check <file.mt> [--api-lock prior.mti]   Run full 9-stage verification pipeline
-            \\  mutualc emit-nir <file.mt>   Print RPO CSR NIR
-            \\  mutualc emit-mti <file.mt>   Print .mti module interface summaries
-            \\  mutualc emit-llvm <file.mt> [--standalone]  Emit LLVM IR (.ll), optionally with a printing native entry point
-            \\  mutualc run <file.mt>        Check & execute main() via NIR dynamic-aliasing interpreter
+            \\  mutualc check <file.mt>                      Run full 8-stage verification pipeline
+            \\  mutualc emit-nir <file.mt>                   Print RPO CSR NIR
+            \\  mutualc emit-llvm <file.mt> [--standalone]   Emit LLVM IR (.ll), optionally with a printing native entry point
+            \\  mutualc run <file.mt>                        Check & execute main() via NIR dynamic-aliasing interpreter
             \\
         , .{});
         try stdout.flush();
@@ -32,21 +30,16 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     const path = args[2];
     const standalone = args.len == 4 and std.mem.eql(u8, cmd, "emit-llvm") and std.mem.eql(u8, args[3], "--standalone");
-    if (args.len != 3 and !standalone and !(args.len == 5 and std.mem.eql(u8, args[3], "--api-lock"))) return error.InvalidArguments;
+    if (args.len != 3 and !standalone) return error.InvalidArguments;
     const source = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 * 1024 * 1024));
     defer gpa.free(source);
 
     var cu = try mutual.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
 
-    const output: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm") or std.mem.eql(u8, cmd, "check")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else .analysis;
-    try cu.compile(gpa, path, source, null, output);
+    const output: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else .analysis;
+    try cu.compile(gpa, path, source, output);
 
-    if (args.len == 5 and !cu.diags.hasErrors()) {
-        const lock = try Io.Dir.cwd().readFileAlloc(io, args[4], gpa, .limited(16 * 1024 * 1024));
-        defer gpa.free(lock);
-        try check.checkInterfaceLock(gpa, &cu.checked.?, &cu.interner, lock, &cu.diags);
-    }
     if (cu.diags.hasErrors()) {
         const rendered = try cu.diags.formatAll(gpa, &cu.source_map);
         defer gpa.free(rendered);
@@ -56,16 +49,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "check")) {
-        try stdout.print("OK: {s} passed all 9 stages ({d} functions checked)\n", .{
+        try stdout.print("OK: {s} passed all 8 stages ({d} functions checked)\n", .{
             path,
             cu.nir_mod.?.fns.items.len,
         });
     } else if (std.mem.eql(u8, cmd, "emit-nir")) {
         const txt = try nir.formatNirModule(gpa, &cu.nir_mod.?, &cu.interner);
-        defer gpa.free(txt);
-        try stdout.print("{s}", .{txt});
-    } else if (std.mem.eql(u8, cmd, "emit-mti")) {
-        const txt = try check.emitInterfaceFile(gpa, &cu.checked.?, &cu.interner);
         defer gpa.free(txt);
         try stdout.print("{s}", .{txt});
     } else if (std.mem.eql(u8, cmd, "emit-llvm")) {

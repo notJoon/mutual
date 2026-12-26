@@ -12,8 +12,6 @@ pub const FieldLayout = struct {
     name: base.SymbolId,
     ty: types.MonoTypeId,
     byte_offset: u32 = 0,
-    bit_offset: u16 = 0,
-    bit_width: u16 = 0,
 };
 
 pub const TypeLayout = struct {
@@ -21,8 +19,6 @@ pub const TypeLayout = struct {
     size_bytes: u32,
     align_bytes: u32,
     is_zst: bool,
-    is_packed: bool = false,
-    packed_backing_bits: u16 = 0,
     fields: []FieldLayout,
 
     pub fn deinit(self: *TypeLayout, gpa: std.mem.Allocator) void {
@@ -30,7 +26,7 @@ pub const TypeLayout = struct {
     }
 };
 
-/// Runtime witness table for `dyn for<T>` and `for<T> fn` (design doc p. 7 & 15):
+/// Runtime witness table for `dyn` trait objects:
 /// `(size, align, move_fn, drop_fn)`.
 pub const WitnessTable = struct {
     type_name: []const u8,
@@ -44,12 +40,9 @@ pub const MonoFn = struct {
     source_fn: types.FnId,
     mangled_name: []const u8,
     nir_fn: *const nir.NirFn,
-    /// Summary properties carried to backend for `noalias` and exact `memory(...)` attributes!
-    is_pure: bool, // fx, rd, wr all empty
-    is_readonly: bool, // wr empty and !fx.alloc
-    has_alloc: bool,
-    has_panic: bool,
-    has_block: bool,
+    /// Conservative purity / readonly flags for LLVM `memory(...)` attributes
+    is_pure: bool,
+    is_readonly: bool,
     /// Parameter ABI flags: true if parameter is exclusive view (`&mut`/`&out`) -> LLVM `noalias`!
     param_noalias: []bool,
     /// Parameter ZST flags: true if zero-sized capability token -> erased in codegen!
@@ -153,7 +146,7 @@ fn specializeCall(types_arena: *types.TypeArena, gpa: std.mem.Allocator, queue: 
     try queue.append(arena, .{ .source = source, .args = args, .parent = parent });
 }
 
-/// Stage 7: Monomorphize a `CheckedNirModule`, compute struct/extern/packed layouts,
+/// Stage 7: Monomorphize a `CheckedNirModule`, compute struct/extern layouts,
 /// erase ZST capability tokens, and generate `dyn` witness tables!
 pub fn monomorphize(
     gpa: std.mem.Allocator,
@@ -175,7 +168,7 @@ pub fn monomorphize(
         const layout = try layoutTypeDef(gpa, type_arena, &td);
         try out.layouts.append(gpa, layout);
 
-        // Emit witness table entry for every concrete user type (usable by `dyn for<T>`)
+        // Emit witness table entry for every concrete user type (usable by `dyn`)
         const tname = interner.resolve(td.name);
         const move_sym = try std.fmt.allocPrint(out.arena.allocator(), "__mutual_move_{s}", .{tname});
         const drop_sym = try std.fmt.allocPrint(out.arena.allocator(), "__mutual_drop_{s}", .{tname});
@@ -233,7 +226,6 @@ pub fn monomorphize(
             }
             if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try type_arena.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
         }
-        const sum = checked.summaryOf(f.id);
         const param_noalias = try gpa.alloc(bool, f.param_count);
         errdefer gpa.free(param_noalias);
         const param_is_zst = try gpa.alloc(bool, f.param_count);
@@ -241,7 +233,6 @@ pub fn monomorphize(
 
         for (0..f.param_count) |pi| {
             const pl = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
-            // All live exclusive view parameters get `noalias` (design doc p. 15)!
             param_noalias[pi] = (pl.pass_mode == .mut_view or pl.pass_mode == .out_view);
             param_is_zst[pi] = (computeSizeAlign(type_arena, pl.ty).size == 0);
         }
@@ -252,16 +243,14 @@ pub fn monomorphize(
             if (cr.fn_id == f.id) try reuse_pts.append(gpa, cr.box_new_point);
         }
 
+        const mem_info = inspectMemEffects(f);
         const mangled = if (item.args.len == 0) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index });
         try out.fns.append(gpa, .{
             .source_fn = item.source,
             .mangled_name = mangled,
             .nir_fn = f,
-            .is_pure = sum.isConstEvaluable(),
-            .is_readonly = sum.wr.items.len == 0 and !sum.fx.alloc and !sum.fx.block,
-            .has_alloc = sum.fx.alloc,
-            .has_panic = sum.fx.panic,
-            .has_block = sum.fx.block,
+            .is_pure = mem_info.is_pure,
+            .is_readonly = mem_info.is_readonly,
             .param_noalias = param_noalias,
             .param_is_zst = param_is_zst,
             .ret_is_zst = (computeSizeAlign(type_arena, f.ret_type).size == 0),
@@ -270,6 +259,34 @@ pub fn monomorphize(
     }
 
     return out;
+}
+
+fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: bool } {
+    if (!f.has_body) return .{ .is_pure = false, .is_readonly = false };
+    var has_write_or_call = false;
+    var has_read = false;
+    for (f.blocks) |blk| {
+        for (blk.stmts) |stmt| {
+            switch (stmt.kind) {
+                .call => has_write_or_call = true,
+                .assign => |a| {
+                    if (a.rvalue == .box_new) has_write_or_call = true;
+                    if (a.rvalue == .mmio_read) has_write_or_call = true;
+                    if (a.dest.root == .static_var) has_write_or_call = true;
+                    if (a.rvalue == .use) {
+                        const op = a.rvalue.use;
+                        if ((op == .copy and op.copy.root == .static_var) or (op == .move and op.move.root == .static_var)) has_read = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (blk.terminator.kind == .tail_call or blk.terminator.kind == .abort) has_write_or_call = true;
+    }
+    return .{
+        .is_pure = !has_write_or_call and !has_read,
+        .is_readonly = !has_write_or_call,
+    };
 }
 
 fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *const types.TypeDef) !TypeLayout {
@@ -285,25 +302,6 @@ fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *con
     }
 
     switch (td.layout) {
-        .packed_int => |backing| {
-            var bit_pos: u16 = 0;
-            for (flayouts) |*fl| {
-                const sa = computeSizeAlign(arena, fl.ty);
-                fl.bit_offset = bit_pos;
-                fl.bit_width = sa.bits;
-                bit_pos += sa.bits;
-            }
-            const backing_bytes: u32 = (@as(u32, backing.bits) + 7) / 8;
-            return .{
-                .def_id = td.id,
-                .size_bytes = backing_bytes,
-                .align_bytes = @max(1, @min(8, backing_bytes)),
-                .is_zst = backing.bits == 0,
-                .is_packed = true,
-                .packed_backing_bits = backing.bits,
-                .fields = flayouts,
-            };
-        },
         .@"extern" => {
             // C ABI: preserve source declaration order!
             var off: u32 = 0;
@@ -356,35 +354,10 @@ fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *con
     }
 }
 
-test "Layout engine supports reordered struct, C-ABI extern struct, packed struct(u8), and ZST tokens" {
+test "Layout engine supports reordered struct, C-ABI extern struct, and ZST tokens" {
     const gpa = std.testing.allocator;
     var arena = try types.TypeArena.init(gpa);
     defer arena.deinit(gpa);
-
-    const u3_ty = try arena.addMono(gpa, .{ .int_ty = .{ .signed = false, .bits = 3 } });
-    const u2_ty = try arena.addMono(gpa, .{ .int_ty = .{ .signed = false, .bits = 2 } });
-
-    // packed struct LineStatus(u8) { data_ready: bool, overrun: bool, _r0: u3, thr_empty: bool, _r1: u2 }
-    const packed_td = types.TypeDef{
-        .id = @fromBackingInt(@intCast(0)),
-        .name = .empty,
-        .kind = .struct_def,
-        .layout = .{ .packed_int = .{ .signed = false, .bits = 8 } },
-        .fields = &.{
-            .{ .name = .empty, .ty = .bool_ty },
-            .{ .name = .empty, .ty = .bool_ty },
-            .{ .name = .empty, .ty = u3_ty },
-            .{ .name = .empty, .ty = .bool_ty },
-            .{ .name = .empty, .ty = u2_ty },
-        },
-    };
-    var pl = try layoutTypeDef(gpa, &arena, &packed_td);
-    defer pl.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 1), pl.size_bytes);
-    try std.testing.expectEqual(@as(u16, 0), pl.fields[0].bit_offset);
-    try std.testing.expectEqual(@as(u16, 2), pl.fields[2].bit_offset);
-    try std.testing.expectEqual(@as(u16, 5), pl.fields[3].bit_offset);
-    try std.testing.expectEqual(@as(u16, 6), pl.fields[4].bit_offset);
 
     // Reordered default struct { u8, u64, u8 } -> 16 bytes vs extern struct -> 24 bytes!
     const flds = [_]types.FieldDef{
