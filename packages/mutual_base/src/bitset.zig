@@ -6,8 +6,7 @@ pub const BitSet = struct {
     words: []u64 = &.{},
 
     pub fn initEmpty(gpa: std.mem.Allocator, bit_len: usize) !BitSet {
-        const word_count = wordCount(bit_len);
-        const words = try gpa.alloc(u64, word_count);
+        const words = try gpa.alloc(u64, wordCount(bit_len));
         @memset(words, 0);
         return .{ .bit_len = bit_len, .words = words };
     }
@@ -16,11 +15,6 @@ pub const BitSet = struct {
         var bs = try initEmpty(gpa, bit_len);
         bs.setAll();
         return bs;
-    }
-
-    pub fn clone(self: BitSet, gpa: std.mem.Allocator) !BitSet {
-        const words = try gpa.dupe(u64, self.words);
-        return .{ .bit_len = self.bit_len, .words = words };
     }
 
     pub fn deinit(self: *BitSet, gpa: std.mem.Allocator) void {
@@ -34,7 +28,7 @@ pub const BitSet = struct {
 
     pub fn set(self: *BitSet, idx: usize) void {
         std.debug.assert(idx < self.bit_len);
-        self.words[idx >> 6] |= (@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+        self.words[idx >> 6] |= @as(u64, 1) << @as(u6, @intCast(idx & 63));
     }
 
     pub fn unset(self: *BitSet, idx: usize) void {
@@ -43,8 +37,7 @@ pub const BitSet = struct {
     }
 
     pub fn isSet(self: BitSet, idx: usize) bool {
-        if (idx >= self.bit_len) return false;
-        return (self.words[idx >> 6] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0;
+        return idx < self.bit_len and (self.words[idx >> 6] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0;
     }
 
     pub fn clearAll(self: *BitSet) void {
@@ -53,51 +46,29 @@ pub const BitSet = struct {
 
     pub fn setAll(self: *BitSet) void {
         @memset(self.words, ~@as(u64, 0));
-        self.maskTail();
-    }
-
-    pub fn maskTail(self: *BitSet) void {
         const rem = self.bit_len & 63;
-        if (rem != 0 and self.words.len > 0) {
-            const mask = (@as(u64, 1) << @as(u6, @intCast(rem))) - 1;
-            self.words[self.words.len - 1] &= mask;
-        }
+        if (rem != 0 and self.words.len > 0) self.words[self.words.len - 1] &= (@as(u64, 1) << @as(u6, @intCast(rem))) - 1;
     }
 
-    /// self |= other; returns true if self changed.
+    inline fn bitOp(self: *BitSet, other: BitSet, comptime is_or: bool) bool {
+        std.debug.assert(self.words.len == other.words.len);
+        var changed = false;
+        for (self.words, other.words) |*dst, src| {
+            const next = if (is_or) dst.* | src else dst.* & src;
+            if (next != dst.*) {
+                dst.* = next;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     pub fn unionWith(self: *BitSet, other: BitSet) bool {
-        std.debug.assert(self.words.len == other.words.len);
-        var changed = false;
-        for (self.words, other.words) |*dst, src| {
-            const next = dst.* | src;
-            if (next != dst.*) {
-                dst.* = next;
-                changed = true;
-            }
-        }
-        return changed;
+        return self.bitOp(other, true);
     }
 
-    /// self &= other; returns true if self changed.
     pub fn intersectWith(self: *BitSet, other: BitSet) bool {
-        std.debug.assert(self.words.len == other.words.len);
-        var changed = false;
-        for (self.words, other.words) |*dst, src| {
-            const next = dst.* & src;
-            if (next != dst.*) {
-                dst.* = next;
-                changed = true;
-            }
-        }
-        return changed;
-    }
-
-    pub fn intersects(self: BitSet, other: BitSet) bool {
-        std.debug.assert(self.words.len == other.words.len);
-        for (self.words, other.words) |a, b| {
-            if ((a & b) != 0) return true;
-        }
-        return false;
+        return self.bitOp(other, false);
     }
 
     pub fn eql(self: BitSet, other: BitSet) bool {
@@ -113,13 +84,6 @@ pub const BitSet = struct {
         var n: usize = 0;
         for (self.words) |w| n += @popCount(w);
         return n;
-    }
-
-    pub fn isEmpty(self: BitSet) bool {
-        for (self.words) |w| {
-            if (w != 0) return false;
-        }
-        return true;
     }
 
     pub const Iterator = struct {
@@ -145,7 +109,6 @@ pub const BitSet = struct {
 };
 
 /// Dense `rows x cols` bit matrix stored contiguously in row-major 64-bit words.
-/// Used for Block x ViewVar liveness, OriginVar x Loan O[v], and Block x MovePath init matrices.
 pub const DenseBitMatrix = struct {
     rows: usize = 0,
     cols: usize = 0,
@@ -156,19 +119,14 @@ pub const DenseBitMatrix = struct {
         const wpr = BitSet.wordCount(cols);
         const data = try gpa.alloc(u64, rows * wpr);
         @memset(data, 0);
-        return .{
-            .rows = rows,
-            .cols = cols,
-            .words_per_row = wpr,
-            .data = data,
-        };
+        return .{ .rows = rows, .cols = cols, .words_per_row = wpr, .data = data };
     }
 
     pub fn initFull(gpa: std.mem.Allocator, rows: usize, cols: usize) !DenseBitMatrix {
         var m = try initEmpty(gpa, rows, cols);
         for (0..rows) |r| {
-            var row_bs = m.rowMut(r);
-            row_bs.setAll();
+            var bs = m.rowMut(r);
+            bs.setAll();
         }
         return m;
     }
@@ -181,19 +139,11 @@ pub const DenseBitMatrix = struct {
     pub fn row(self: *const DenseBitMatrix, r: usize) BitSet {
         std.debug.assert(r < self.rows);
         const start = r * self.words_per_row;
-        return .{
-            .bit_len = self.cols,
-            .words = self.data[start .. start + self.words_per_row],
-        };
+        return .{ .bit_len = self.cols, .words = self.data[start .. start + self.words_per_row] };
     }
 
     pub fn rowMut(self: *DenseBitMatrix, r: usize) BitSet {
-        std.debug.assert(r < self.rows);
-        const start = r * self.words_per_row;
-        return .{
-            .bit_len = self.cols,
-            .words = self.data[start .. start + self.words_per_row],
-        };
+        return self.row(r);
     }
 
     pub fn set(self: *DenseBitMatrix, r: usize, c: usize) void {
@@ -201,27 +151,13 @@ pub const DenseBitMatrix = struct {
         bs.set(c);
     }
 
-    pub fn unset(self: *DenseBitMatrix, r: usize, c: usize) void {
-        var bs = self.rowMut(r);
-        bs.unset(c);
-    }
-
     pub fn isSet(self: *const DenseBitMatrix, r: usize, c: usize) bool {
         return self.row(r).isSet(c);
     }
 
-    /// row(dst) |= row(src); returns true if dst row changed.
     pub fn orRow(self: *DenseBitMatrix, dst: usize, src: usize) bool {
         var d = self.rowMut(dst);
-        const s = self.row(src);
-        return d.unionWith(s);
-    }
-
-    /// row(dst) &= row(src); returns true if dst row changed.
-    pub fn andRow(self: *DenseBitMatrix, dst: usize, src: usize) bool {
-        var d = self.rowMut(dst);
-        const s = self.row(src);
-        return d.intersectWith(s);
+        return d.unionWith(self.row(src));
     }
 };
 
@@ -229,17 +165,13 @@ test "BitSet and DenseBitMatrix operations" {
     const gpa = std.testing.allocator;
     var mat = try DenseBitMatrix.initEmpty(gpa, 3, 130);
     defer mat.deinit(gpa);
-
     mat.set(0, 1);
     mat.set(0, 129);
     mat.set(1, 64);
     try std.testing.expect(mat.orRow(1, 0));
     try std.testing.expect(!mat.orRow(1, 0));
-    try std.testing.expect(mat.isSet(1, 1));
-    try std.testing.expect(mat.isSet(1, 64));
-    try std.testing.expect(mat.isSet(1, 129));
+    try std.testing.expect(mat.isSet(1, 1) and mat.isSet(1, 64) and mat.isSet(1, 129));
     try std.testing.expectEqual(@as(usize, 3), mat.row(1).count());
-
     var it = mat.row(1).iterator();
     try std.testing.expectEqual(@as(?usize, 1), it.next());
     try std.testing.expectEqual(@as(?usize, 64), it.next());

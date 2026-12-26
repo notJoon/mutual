@@ -1,13 +1,10 @@
 const std = @import("std");
-const csr_mod = @import("csr.zig");
-const Csr = csr_mod.Csr;
+const Csr = @import("csr.zig").Csr;
+
+const Frame = struct { v: u32, ei: u32 = 0 };
 
 pub const SccResult = struct {
-    /// Component id for each node. Component IDs are assigned in bottom-up topological order
-    /// (if u -> v is an edge across components, comp_of[v] < comp_of[u]).
-    /// Thus iterating comp 0..comp_count processes callees/sinks first!
     comp_of: []u32,
-    /// CSR mapping component id -> member node ids.
     components: Csr(u32),
 
     pub fn compCount(self: SccResult) usize {
@@ -20,85 +17,68 @@ pub const SccResult = struct {
     }
 };
 
-/// Iterative Tarjan's Strongly Connected Components algorithm on a CSR graph.
-/// Produces SCCs in bottom-up topological order (sinks/callees first).
+/// Iterative Tarjan SCC in bottom-up topological order (sinks/callees first).
 pub fn tarjanScc(gpa: std.mem.Allocator, succ: Csr(u32)) !SccResult {
     const n = succ.nodeCount();
     const undef: u32 = std.math.maxInt(u32);
-
-    const index_arr = try gpa.alloc(u32, n);
-    defer gpa.free(index_arr);
-    @memset(index_arr, undef);
-
-    const lowlink = try gpa.alloc(u32, n);
-    defer gpa.free(lowlink);
-    @memset(lowlink, undef);
-
+    const idx = try gpa.alloc(u32, n);
+    defer gpa.free(idx);
+    @memset(idx, undef);
+    const low = try gpa.alloc(u32, n);
+    defer gpa.free(low);
     const on_stack = try gpa.alloc(bool, n);
     defer gpa.free(on_stack);
     @memset(on_stack, false);
-
     const comp_of = try gpa.alloc(u32, n);
     errdefer gpa.free(comp_of);
     @memset(comp_of, undef);
 
-    var tarjan_stack: std.ArrayList(u32) = .empty;
-    defer tarjan_stack.deinit(gpa);
-
-    const Frame = struct {
-        v: u32,
-        edge_idx: u32,
-    };
-    var call_stack: std.ArrayList(Frame) = .empty;
-    defer call_stack.deinit(gpa);
-
+    var tstack: std.ArrayList(u32) = .empty;
+    defer tstack.deinit(gpa);
+    var cstack: std.ArrayList(Frame) = .empty;
+    defer cstack.deinit(gpa);
     var comp_edges: std.ArrayList(Csr(u32).Edge) = .empty;
     defer comp_edges.deinit(gpa);
 
-    var next_index: u32 = 0;
+    var next_idx: u32 = 0;
     var next_comp: u32 = 0;
-
-    for (0..n) |root_usize| {
-        const root: u32 = @intCast(root_usize);
-        if (index_arr[root] != undef) continue;
-
-        index_arr[root] = next_index;
-        lowlink[root] = next_index;
-        next_index += 1;
-        try tarjan_stack.append(gpa, root);
+    for (0..n) |r| {
+        const root: u32 = @intCast(r);
+        if (idx[root] != undef) continue;
+        idx[root] = next_idx;
+        low[root] = next_idx;
+        next_idx += 1;
         on_stack[root] = true;
-        try call_stack.append(gpa, .{ .v = root, .edge_idx = 0 });
+        try tstack.append(gpa, root);
+        try cstack.append(gpa, .{ .v = root });
 
-        while (call_stack.items.len > 0) {
-            const top_idx = call_stack.items.len - 1;
-            const v = call_stack.items[top_idx].v;
-            const adj = succ.slice(v);
-            const ei = call_stack.items[top_idx].edge_idx;
-
-            if (ei < adj.len) {
-                call_stack.items[top_idx].edge_idx = ei + 1;
-                const w = adj[ei];
-                if (index_arr[w] == undef) {
-                    index_arr[w] = next_index;
-                    lowlink[w] = next_index;
-                    next_index += 1;
-                    try tarjan_stack.append(gpa, w);
+        while (cstack.items.len > 0) {
+            const top = &cstack.items[cstack.items.len - 1];
+            const adj = succ.slice(top.v);
+            if (top.ei < adj.len) {
+                const w = adj[top.ei];
+                top.ei += 1;
+                if (idx[w] == undef) {
+                    idx[w] = next_idx;
+                    low[w] = next_idx;
+                    next_idx += 1;
                     on_stack[w] = true;
-                    try call_stack.append(gpa, .{ .v = w, .edge_idx = 0 });
+                    try tstack.append(gpa, w);
+                    try cstack.append(gpa, .{ .v = w });
                 } else if (on_stack[w]) {
-                    lowlink[v] = @min(lowlink[v], index_arr[w]);
+                    low[top.v] = @min(low[top.v], idx[w]);
                 }
             } else {
-                _ = call_stack.pop();
-                if (call_stack.items.len > 0) {
-                    const parent = call_stack.items[call_stack.items.len - 1].v;
-                    lowlink[parent] = @min(lowlink[parent], lowlink[v]);
+                const v = cstack.pop().?.v;
+                if (cstack.items.len > 0) {
+                    const p = cstack.items[cstack.items.len - 1].v;
+                    low[p] = @min(low[p], low[v]);
                 }
-                if (lowlink[v] == index_arr[v]) {
+                if (low[v] == idx[v]) {
                     const cid = next_comp;
                     next_comp += 1;
                     while (true) {
-                        const w = tarjan_stack.pop().?;
+                        const w = tstack.pop().?;
                         on_stack[w] = false;
                         comp_of[w] = cid;
                         try comp_edges.append(gpa, .{ .from = cid, .to = w });
@@ -108,18 +88,11 @@ pub fn tarjanScc(gpa: std.mem.Allocator, succ: Csr(u32)) !SccResult {
             }
         }
     }
-
-    const components = try Csr(u32).buildFromEdges(gpa, next_comp, comp_edges.items);
-    return .{
-        .comp_of = comp_of,
-        .components = components,
-    };
+    return .{ .comp_of = comp_of, .components = try Csr(u32).buildFromEdges(gpa, next_comp, comp_edges.items) };
 }
 
 pub const RpoResult = struct {
-    /// Original block IDs in Reverse Post-Order.
     rpo_order: []u32,
-    /// Map from original block ID -> new RPO index (null if unreachable from entry).
     old_to_rpo: []?u32,
 
     pub fn deinit(self: *RpoResult, gpa: std.mem.Allocator) void {
@@ -128,100 +101,64 @@ pub const RpoResult = struct {
     }
 };
 
-/// Iterative DFS Reverse Post-Order computation from `entry`.
 pub fn computeRpo(gpa: std.mem.Allocator, entry: u32, succ: Csr(u32)) !RpoResult {
     const n = succ.nodeCount();
     const visited = try gpa.alloc(bool, n);
     defer gpa.free(visited);
     @memset(visited, false);
-
-    var postorder: std.ArrayList(u32) = .empty;
-    defer postorder.deinit(gpa);
-
-    const Frame = struct {
-        v: u32,
-        edge_idx: u32,
-    };
+    var post: std.ArrayList(u32) = .empty;
+    defer post.deinit(gpa);
     var stack: std.ArrayList(Frame) = .empty;
     defer stack.deinit(gpa);
 
-    if (n > 0 and entry < n) {
+    if (entry < n) {
         visited[entry] = true;
-        try stack.append(gpa, .{ .v = entry, .edge_idx = 0 });
+        try stack.append(gpa, .{ .v = entry });
         while (stack.items.len > 0) {
-            const top_idx = stack.items.len - 1;
-            const v = stack.items[top_idx].v;
-            const adj = succ.slice(v);
-            const ei = stack.items[top_idx].edge_idx;
-            if (ei < adj.len) {
-                stack.items[top_idx].edge_idx = ei + 1;
-                const w = adj[ei];
+            const top = &stack.items[stack.items.len - 1];
+            const adj = succ.slice(top.v);
+            if (top.ei < adj.len) {
+                const w = adj[top.ei];
+                top.ei += 1;
                 if (!visited[w]) {
                     visited[w] = true;
-                    try stack.append(gpa, .{ .v = w, .edge_idx = 0 });
+                    try stack.append(gpa, .{ .v = w });
                 }
             } else {
-                _ = stack.pop();
-                try postorder.append(gpa, v);
+                try post.append(gpa, stack.pop().?.v);
             }
         }
     }
 
-    const rpo_order = try gpa.alloc(u32, postorder.items.len);
+    const rpo_order = try gpa.alloc(u32, post.items.len);
     errdefer gpa.free(rpo_order);
     const old_to_rpo = try gpa.alloc(?u32, n);
     errdefer gpa.free(old_to_rpo);
     @memset(old_to_rpo, null);
-
-    for (postorder.items, 0..) |blk, i| {
-        const rpo_idx = postorder.items.len - 1 - i;
-        rpo_order[rpo_idx] = blk;
-        old_to_rpo[blk] = @intCast(rpo_idx);
+    for (post.items, 0..) |blk, i| {
+        const r = post.items.len - 1 - i;
+        rpo_order[r] = blk;
+        old_to_rpo[blk] = @intCast(r);
     }
-
-    return .{
-        .rpo_order = rpo_order,
-        .old_to_rpo = old_to_rpo,
-    };
+    return .{ .rpo_order = rpo_order, .old_to_rpo = old_to_rpo };
 }
 
 test "tarjanScc returns bottom-up topological order" {
     const gpa = std.testing.allocator;
-    // 0 -> 1 -> 2 -> 1 (cycle {1,2}), 2 -> 3 (sink)
-    const edges = [_]Csr(u32).Edge{
-        .{ .from = 0, .to = 1 },
-        .{ .from = 1, .to = 2 },
-        .{ .from = 2, .to = 1 },
-        .{ .from = 2, .to = 3 },
-    };
-    var csr = try Csr(u32).buildFromEdges(gpa, 4, &edges);
+    var csr = try Csr(u32).buildFromEdges(gpa, 4, &.{ .{ .from = 0, .to = 1 }, .{ .from = 1, .to = 2 }, .{ .from = 2, .to = 1 }, .{ .from = 2, .to = 3 } });
     defer csr.deinit(gpa);
-
     var scc = try tarjanScc(gpa, csr);
     defer scc.deinit(gpa);
-
     try std.testing.expectEqual(@as(usize, 3), scc.compCount());
-    // Sink 3 must come before cycle {1,2}, which must come before 0.
-    try std.testing.expect(scc.comp_of[3] < scc.comp_of[1]);
-    try std.testing.expectEqual(scc.comp_of[1], scc.comp_of[2]);
-    try std.testing.expect(scc.comp_of[1] < scc.comp_of[0]);
+    try std.testing.expect(scc.comp_of[3] < scc.comp_of[1] and scc.comp_of[1] == scc.comp_of[2] and scc.comp_of[1] < scc.comp_of[0]);
 }
 
 test "computeRpo orders diamond CFG properly" {
     const gpa = std.testing.allocator;
-    // 0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3, 4 (unreachable)
-    const edges = [_]Csr(u32).Edge{
-        .{ .from = 0, .to = 1 },
-        .{ .from = 0, .to = 2 },
-        .{ .from = 1, .to = 3 },
-        .{ .from = 2, .to = 3 },
-    };
-    var csr = try Csr(u32).buildFromEdges(gpa, 5, &edges);
+    var csr = try Csr(u32).buildFromEdges(gpa, 5, &.{ .{ .from = 0, .to = 1 }, .{ .from = 0, .to = 2 }, .{ .from = 1, .to = 3 }, .{ .from = 2, .to = 3 } });
     defer csr.deinit(gpa);
-
     var rpo = try computeRpo(gpa, 0, csr);
     defer rpo.deinit(gpa);
-
     try std.testing.expectEqual(@as(usize, 4), rpo.rpo_order.len);
     try std.testing.expectEqual(@as(u32, 0), rpo.rpo_order[0]);
     try std.testing.expectEqual(@as(u32, 3), rpo.rpo_order[3]);

@@ -3,7 +3,6 @@ const std = @import("std");
 pub const SymbolId = enum(u32) {
     empty = 0,
     _,
-
     pub fn index(self: SymbolId) usize {
         return @intFromEnum(self);
     }
@@ -16,9 +15,7 @@ pub const Interner = struct {
     pub fn init(gpa: std.mem.Allocator) !Interner {
         var self: Interner = .{};
         errdefer self.deinit(gpa);
-        const empty_dup = try gpa.dupe(u8, "");
-        try self.strings.append(gpa, empty_dup);
-        try self.map.put(gpa, empty_dup, .empty);
+        _ = try self.intern(gpa, "");
         return self;
     }
 
@@ -38,10 +35,6 @@ pub const Interner = struct {
         return id;
     }
 
-    pub fn lookup(self: *const Interner, text: []const u8) ?SymbolId {
-        return self.map.get(text);
-    }
-
     pub fn resolve(self: *const Interner, id: SymbolId) []const u8 {
         return self.strings.items[id.index()];
     }
@@ -51,12 +44,9 @@ test "Interner deduplicates symbols" {
     const gpa = std.testing.allocator;
     var interner = try Interner.init(gpa);
     defer interner.deinit(gpa);
-
     const a = try interner.intern(gpa, "longest");
-    const b = try interner.intern(gpa, "longest");
-    const c = try interner.intern(gpa, "head");
-    try std.testing.expectEqual(a, b);
-    try std.testing.expect(a != c);
+    try std.testing.expectEqual(a, try interner.intern(gpa, "longest"));
+    try std.testing.expect(a != try interner.intern(gpa, "head"));
     try std.testing.expectEqualStrings("longest", interner.resolve(a));
     try std.testing.expectEqualStrings("", interner.resolve(.empty));
 }
