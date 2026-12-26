@@ -4,13 +4,17 @@ const mutual = @import("mutual");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 3 and std.mem.eql(u8, args[args.len - 1], "--trace")) {
+        mutual.base.trace.enabled = true;
+        args = args[0 .. args.len - 1];
+    }
     var buf: [4096]u8 = undefined;
     var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
     const stdout = &fw.interface;
 
     if (args.len < 3) {
-        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\n");
+        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\nAppend --trace to log suspected soundness holes to stderr.\n");
         return stdout.flush();
     }
     const cmd = args[1];

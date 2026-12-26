@@ -4,6 +4,7 @@ pub const diag = @import("diag.zig");
 pub const bitset = @import("bitset.zig");
 pub const csr = @import("csr.zig");
 pub const graph = @import("graph.zig");
+pub const trace = @import("trace.zig");
 
 pub const FileId = span.FileId;
 pub const Span = span.Span;

@@ -116,10 +116,11 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         const lid: LoanId = @intCast(loans.items.len);
                         try loans.append(gpa, .{ .id = lid, .kind = .{ .concrete = .{ .place = br.place, .borrow_kind = br.kind, .creation_point = stmt.point, .two_phase_local = if (br.two_phase and a.dest.root == .local) a.dest.root.local else null } } });
                         if (dest_o != .none) try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = lid });
-                        if (br.place.root == .local and br.place.projs.len == 0) try linkContent(gpa, &edges, f, a.dest, f.getLocal(br.place.root.local).origin_var);
+                        for (br.place.projs, 0..) |pr, pi| if (pr == .deref and pi > 0) base.trace.log("check.borrow_through_nested_view", "plain borrow of a place that derefs a view at projection {d}: loan is rooted at the holder, not the referent", .{pi});
+                        if (br.place.root == .local and br.place.projs.len == 0) try linkContent(gpa, &edges, f, a.dest, f.getLocal(br.place.root.local).origin_var) else if (br.kind != .shared) base.trace.log("check.content_link_skipped", "exclusive borrow of a projected place: its contents are not linked to the holder's origin", .{});
                     },
                     .reborrow => |rb| {
-                        if (rb.place.projs.len == 1) try linkContent(gpa, &edges, f, a.dest, f.getLocal(rb.source_view).content_origin_var);
+                        if (rb.place.projs.len == 1) try linkContent(gpa, &edges, f, a.dest, f.getLocal(rb.source_view).content_origin_var) else base.trace.log("check.reborrow_through_projection", "reborrow path has {d} projection(s): loan stays rooted at the holder", .{rb.place.projs.len});
                         const src = active[rb.source_view.index()];
                         if (src != .none and dest_o != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = rb.place.projs[1..], .point = stmt.point, .kind = rb.kind });
                     },
@@ -141,7 +142,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                             if (!prop) if (so_opt) |so| for (dcs) |co| try addEdge(gpa, &edges, so, co);
                         } else if (a.dest.root == .local and a.dest.projs.len > 0 and a.dest.projs[0] == .deref) {
                             if (so_opt) |so| try addEdge(gpa, &edges, so, f.getLocal(a.dest.root.local).content_origin_var);
-                        }
+                        } else if (so_opt != null) base.trace.log("check.projected_dest_no_origin", "view stored into a projected place: no origin constraint recorded", .{});
                     },
                     .aggregate => |ag| {
                         const comps = destComps(f, a.dest);
@@ -183,10 +184,15 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         const dc = f.getLocal(dp.root.local).content_origin_var;
                         if (dc != .none) for (c.args, 0..) |sa, si| if (si != di) if (originOfOperand(f, active, sa)) |ao| try addEdge(gpa, &edges, ao, dc);
                     };
-                }
+                    base.trace.log("check.indirect_call_captures_untracked", "indirect call: callee captures and arg-to-capture flow not modeled", .{});
+                } else base.trace.log("check.call_no_origin_flow", "{s} call: no origin flow applied", .{@tagName(c.callee)});
             },
             else => {},
         };
+        if (blk.terminator.kind == .tail_call) {
+            const tc = blk.terminator.kind.tail_call;
+            if (tc.callee != .direct) base.trace.log("check.tail_call_flow_dropped", "non-direct tail call: no summary applied", .{}) else if (summaries[tc.callee.direct.index()].flow.items.len > 0) base.trace.log("check.tail_call_flow_dropped", "tail callee has {d} flow pair(s) that are not applied", .{summaries[tc.callee.direct.index()].flow.items.len});
+        }
         if (blk.terminator.kind == .tail_call and f.ret_is_view and blk.terminator.kind.tail_call.callee == .direct) {
             const tc = blk.terminator.kind.tail_call;
             for (summaries[tc.callee.direct.index()].ret.items) |re|
@@ -397,7 +403,10 @@ pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, loan: Loan) !?O
         .concrete => |c| if (c.place.root != .local) null else blk: {
             const l = f.getLocal(c.place.root.local);
             if (!l.is_param or !l.is_view or c.place.projs.len == 0) break :blk null;
-            if (c.place.projs[0] != .deref) break :blk .{ .param = l.param_index };
+            if (c.place.projs[0] != .deref) {
+                base.trace.log("check.view_param_own_field_slot", "loan on a by-value view parameter's own storage is given a returnable `param` slot", .{});
+                break :blk .{ .param = l.param_index };
+            }
             const suf = c.place.projs[1..];
             if (suf.len > 0 and suf[0] == .deref and l.content_origin_var != .none and c.borrow_kind == .shared) break :blk .{ .content = l.param_index };
             var n: usize = 0;

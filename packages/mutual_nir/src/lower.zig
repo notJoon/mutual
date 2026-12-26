@@ -231,6 +231,7 @@ const FnLowerer = struct {
                 try list.appendSlice(self.gpa, base_p.projs);
                 const bty = self.typed.expr_types[f.base.index()];
                 if (self.typed.type_arena.getMono(bty) == .ref_ty) try list.append(self.gpa, .deref);
+                if (self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty) base.trace.log("nir.box_field_no_deref", "field access on a Box lowers without a deref, so `b.f` and `(*b).f` are distinct places", .{});
                 const fidx = self.findFieldIndex(bty, f.name);
                 try list.append(self.gpa, .{ .field = fidx });
                 var cont = self.typed.type_arena.getMono(bty);
@@ -620,6 +621,7 @@ const FnLowerer = struct {
                     callee = .{ .direct = fid };
                     try self.addCallEdge(fid);
                 };
+                if (self.resolved.expr_res[c.callee.index()] != .def) base.trace.log("nir.become_indirect_as_self", "`become` through a non-function callee is lowered as a direct self call", .{});
                 const args = try self.gpa.alloc(ir.Operand, c.args.len);
                 defer self.gpa.free(args);
                 for (c.args, 0..) |a, i| {
@@ -747,6 +749,7 @@ const FnLowerer = struct {
             break :blk .{ .direct = fid };
         } else blk: {
             for (self.typed.fns.items) |fi| if (fi.is_method and fi.name == mc.method) {
+                base.trace.log("nir.method_by_name_first_match", "unresolved method `{s}` bound to the first method with that name", .{mname});
                 try self.addCallEdge(fi.id);
                 break :blk .{ .direct = fi.id };
             };
@@ -777,6 +780,10 @@ const FnLowerer = struct {
             .wildcard, .int_lit, .bool_lit, .path => {},
             .ident => |id| if (self.resolved.pat_res[pid.index()] == .local) try self.bindLocal(self.resolved.pat_res[pid.index()].local, id.name, id.is_mut, init_op, pat.span, span),
             .tuple => |elems| for (elems, 0..) |e, i| {
+                if (init_op) |op| if (op.place()) |p| {
+                    if (p.projs.len > 0) base.trace.log("nir.tuple_pattern_parent_proj_dropped", "nested tuple pattern drops {d} parent projection(s)", .{p.projs.len});
+                    if (op == .move and self.ast.patterns.items[e.index()].kind == .wildcard) base.trace.log("nir.pattern_unbound_component", "tuple component {d} is neither moved nor tracked", .{i});
+                };
                 const eop: ?ir.Operand = if (init_op) |op| switch (op) {
                     .copy => |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
                     .move => |p| .{ .move = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
@@ -786,10 +793,13 @@ const FnLowerer = struct {
             },
             .variant_tuple => |vt| {
                 const st = try self.stagePatternInput(init_op, span);
+                for (vt.elems, 0..) |e, i| if (self.ast.patterns.items[e.index()].kind == .wildcard) base.trace.log("nir.pattern_unbound_component", "variant payload {d} vanishes with the staged temp", .{i});
                 for (vt.elems, 0..) |e, i| try self.lowerPatternBind(e, if (st.place) |sp| .{ .move = try self.dupPlace(sp.root, &.{.{ .field = @intCast(i) }}) } else null, span);
             },
             .struct_pat => |sp| {
                 const st = try self.stagePatternInput(init_op, span);
+                if (init_op) |op| if (op.place()) |p| if (p.projs.len > 0) base.trace.log("nir.pattern_input_typed_by_root", "struct pattern on a projected place is typed by the root local", .{});
+                if (self.typed.type_arena.getMono(st.ty) == .named and sp.fields.len < self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(st.ty).named.def).fields.len) base.trace.log("nir.pattern_unbound_component", "struct pattern binds {d} field(s); the rest vanish with the staged temp", .{sp.fields.len});
                 for (sp.fields) |f| {
                     const fop: ir.Operand = if (st.place) |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = self.findFieldIndex(st.ty, f.name) }}) } else .{ .constant = .{ .int = 0 } };
                     if (f.pattern) |sub| try self.lowerPatternBind(sub, fop, span) else if (self.resolved.fn_locals.get(self.fn_info.def_id)) |locals| for (locals) |rlid| {

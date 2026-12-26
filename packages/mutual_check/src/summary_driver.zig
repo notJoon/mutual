@@ -46,6 +46,7 @@ fn initDeclaredContractSummary(gpa: std.mem.Allocator, f: *const nir.NirFn, sum:
         const dst = f.param(di);
         if (dst.pass_mode != .mut_view or dst.content_origin_var == .none) continue;
         const dst_slot = OriginSlot{ .content = @intCast(di) };
+        base.trace.log("check.pub_summary_no_self_flow", "declared summary omits flow from param {d} into its own contents", .{di});
         for (0..f.param_count) |si| if (si != di and f.param(si).is_view) {
             _ = try sum.addFlow(gpa, .{ .from = .{ .param = @intCast(si) }, .to = dst_slot });
             if (f.param(si).content_origin_var != .none) _ = try sum.addFlow(gpa, .{ .from = .{ .content = @intCast(si) }, .to = dst_slot });

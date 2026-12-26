@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("mutual_types");
+const trace = @import("mutual_base").trace;
 
 const MonoTypeId = types.MonoTypeId;
 const TypeVarId = types.TypeVarId;
@@ -90,7 +91,10 @@ pub const Unifier = struct {
         switch (ma) {
             .unit, .bool_ty, .char_ty, .str_ty => {},
             .int_ty => |ia| if (!ia.eql(mb.int_ty)) return error.TypeMismatch,
-            .type_param => |pa| if (pa.index != mb.type_param.index) return error.TypeMismatch,
+            .type_param => |pa| {
+                if (pa.index != mb.type_param.index) return error.TypeMismatch;
+                if (pa.name != mb.type_param.name) trace.log("sema.type_param_index_alias", "type params of different owners unified by index {d}", .{pa.index});
+            },
             .closure => |cid| if (cid != mb.closure) return error.TypeMismatch,
             .named => |na| {
                 if (na.def != mb.named.def) return error.TypeMismatch;

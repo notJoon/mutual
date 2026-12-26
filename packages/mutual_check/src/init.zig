@@ -225,6 +225,7 @@ fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, mu
 fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (op != .move) return;
     if (op.move.projs.len == 0 and op.move.root == .local and f.getLocal(op.move.root.local).usage == .copy) return;
+    for (op.move.projs) |pr| if (pr == .deref) base.trace.log("check.move_through_deref", "move out through a view: only the view's own path is un-initialised, not the referent", .{});
     updatePlace(paths, off, f.locals.len, op.move, cm, cy, false);
 }
 
@@ -282,7 +283,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             .assign => |a| {
                 try a.rvalue.forOperands(ctx, OpCtx.go);
                 switch (a.rvalue) {
-                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags),
+                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else if (br.place.root == .local and br.place.projs.len == 0 and cy.isSet(br.place.root.local.index())) base.trace.log("check.out_over_initialised", "`&out` of a place that may be initialised: old value neither dropped nor reported", .{}),
                     .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
                     .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
                     else => {},
