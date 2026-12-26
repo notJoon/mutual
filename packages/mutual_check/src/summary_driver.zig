@@ -32,25 +32,36 @@ pub const CheckedNirModule = struct {
     }
 };
 
-fn initDeclaredContractSummary(gpa: std.mem.Allocator, f: *const nir.NirFn, sum: *FnSummary) !void {
+/// The contract callers assume for a function whose body they do not look into (`pub` or bodyless).
+/// Default `flow`: any view argument, and what it reaches, may be stored into the contents of any *other*
+/// argument that can be written through (`&mut` of a view-kind type, or a by-value view such as a closure).
+/// A function never stores loans on an argument into that same argument; `checkPubFlow` holds bodies to this.
+fn initDeclaredContractSummary(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, sum: *FnSummary) !void {
     if (f.declared_bounds.has_from_clause) {
         for (f.declared_bounds.from_slots) |e| _ = try sum.addRetOrigin(gpa, e);
     } else if (f.ret_is_view) for (0..f.param_count) |pi| {
         const pl = f.param(pi);
         if (!pl.is_view) continue;
         _ = try sum.addRet(gpa, .{ .param = @intCast(pi) });
-        if (pl.content_origin_var != .none) _ = try sum.addRet(gpa, .{ .content = @intCast(pi) });
+        if (origin_mod.hasContent(mod, pl)) _ = try sum.addRet(gpa, .{ .content = @intCast(pi) });
         if (pl.pass_mode != .owned) _ = try sum.addRet(gpa, OriginSlot.pointee(@intCast(pi), &.{}));
     };
     for (0..f.param_count) |di| {
         const dst = f.param(di);
-        if (dst.pass_mode != .mut_view or dst.content_origin_var == .none) continue;
+        if (!origin_mod.hasContent(mod, dst) or (dst.pass_mode != .mut_view and dst.content_origin_var != .none)) continue;
         const dst_slot = OriginSlot{ .content = @intCast(di) };
-        base.trace.log("check.pub_summary_no_self_flow", "declared summary omits flow from param {d} into its own contents", .{di});
         for (0..f.param_count) |si| if (si != di and f.param(si).is_view) {
             _ = try sum.addFlow(gpa, .{ .from = .{ .param = @intCast(si) }, .to = dst_slot });
-            if (f.param(si).content_origin_var != .none) _ = try sum.addFlow(gpa, .{ .from = .{ .content = @intCast(si) }, .to = dst_slot });
+            if (origin_mod.hasContent(mod, f.param(si))) _ = try sum.addFlow(gpa, .{ .from = .{ .content = @intCast(si) }, .to = dst_slot });
         };
+    }
+}
+
+/// A `pub` body is not inferred, so it must stay within the contract its callers assume.
+fn checkPubFlow(gpa: std.mem.Allocator, f: *const nir.NirFn, sum: *const FnSummary, res: *const origin_mod.OriginResult, diags: *base.DiagnosticBag) !void {
+    for (res.inferred_flow.items) |p| {
+        if (p.from == .content and p.from.content == p.to.content) continue;
+        for (sum.flow.items) |d| if (d.to.eql(p.to) and d.from.contains(p.from)) break else {} else return diags.addError(gpa, .origin_bound_violation, f.span, "`pub` function stores a view into a parameter's contents that its signature does not allow", .{});
     }
 }
 
@@ -63,7 +74,7 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
     }
     for (mod.fns.items, 0..) |*f, i| {
         summaries[i] = .{ .is_pub = f.is_pub, .declared = f.declared_bounds };
-        if (!f.has_body or f.is_pub) try initDeclaredContractSummary(gpa, f, &summaries[i]);
+        if (!f.has_body or f.is_pub) try initDeclaredContractSummary(gpa, mod, f, &summaries[i]);
     }
 
     var scc = try base.tarjanScc(gpa, mod.call_graph_csr);
@@ -119,6 +130,7 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
         var live_res = try liveness_mod.analyzeLiveness(gpa, f);
         defer live_res.deinit(gpa);
         try conflict_mod.checkConflicts(gpa, mod, f, &origin_res, &live_res, summaries, interner, diags);
+        if (f.is_pub) try checkPubFlow(gpa, f, &summaries[fi], &origin_res, diags);
         var avail: ?struct { pt: nir.StmtPoint, local: nir.NirLocalId } = null;
         for (f.blocks) |blk| for (blk.stmts) |st| switch (st.kind) {
             .box_unbox => |bu| avail = .{ .pt = st.point, .local = bu.src },
