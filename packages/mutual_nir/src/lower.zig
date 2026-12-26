@@ -676,7 +676,16 @@ const FnLowerer = struct {
                 for (c.args, 0..) |a, i| {
                     const raw = try self.lowerExpr(a);
                     const is_vp = if (raw.place()) |p| p.root == .local and p.projs.len == 0 and self.locals.items[p.root.local.index()].is_param and self.locals.items[p.root.local.index()].pass_mode != .owned else true;
-                    args[i] = if (is_vp) raw else self.operandForPlace(ir.Place.local(try self.stageVal(raw, self.typed.expr_types[a.index()], false, expr.span)), self.typed.expr_types[a.index()]);
+                    if (is_vp) {
+                        args[i] = raw;
+                        continue;
+                    }
+                    const staged = try self.stageVal(raw, self.typed.expr_types[a.index()], false, expr.span);
+                    // The staged copy of an `&out` borrow still fills the borrowed place.
+                    if (raw.place()) |p| if (p.root == .local and p.projs.len == 0) {
+                        self.locals.items[staged.index()].out_target = self.locals.items[p.root.local.index()].out_target;
+                    };
+                    args[i] = self.operandForPlace(ir.Place.local(staged), self.typed.expr_types[a.index()]);
                 }
                 try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(be) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args) } } });

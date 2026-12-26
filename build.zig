@@ -185,6 +185,10 @@ pub fn build(b: *std.Build) void {
             \\extra/ow_q1_reassign_param extra/ri_bad3_param_no_refill
         },
         .{
+            "out_param_uninit",
+            \\extra/fc_become_out_forward_partial
+        },
+        .{
             "non_exhaustive_match",
             \\extra/rs_bad4_nested_nonexh extra/rs_bad5_tuple_nonexh
         },
@@ -210,7 +214,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
-        \\extra/become_indirect_ok extra/fc_pub_out_flow_ok extra/ow_q4_option_none extra/rb_ok1_read_after
+        \\extra/become_indirect_ok extra/fc_become_out_forward_ok extra/fc_pub_out_flow_ok extra/ow_q4_option_none extra/rb_ok1_read_after
         \\extra/rb_ok3_param_reborrow extra/rb_ok4_static extra/ri_ok1_param_refill extra/ri_ok2_sibling
         \\extra/ri_ok3_nested_tuple extra/ri_ok4_linear_all extra/ri_ok5_box_twice extra/ri_ok6_guard
         \\extra/rs_ok1_generic extra/rs_ok2_enum extra/rs_ok3_nested_match extra/rs_ok4_opt
