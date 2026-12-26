@@ -156,6 +156,66 @@ pub fn build(b: *std.Build) void {
         run_case.expectStdOutEqual(case[1]);
         test_step.dependOn(&run_case.step);
     }
+    // Counterexamples found by the design analyses and the fix reviews.
+    inline for (.{
+        .{
+            "borrow_conflict",
+            \\extra/bo_a_write_through_field_view extra/bo_q1b_id_content extra/bo_q1c_tuple_content
+            \\extra/bo_q1d_struct_content extra/bo_q1f_struct_rr extra/bo_q1h_struct3
+            \\extra/bo_q2a_owned_holder_flow extra/bo_q2f_with_leak extra/bo_q5b_arg_order
+            \\extra/bo_q5h_move_holder_local extra/ow_q1_index_move extra/ow_q2_out_twice
+            \\extra/ow_q6_box_shared_move extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain
+            \\extra/ow_q7_static_mutborrow extra/ow_q7_static_write extra/rb_bad1_three_level
+            \\extra/rb_bad2_nested_holder extra/rb_bad3_moved_twice extra/rb_bad4_holder_write
+            \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
+            \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash extra/ty_q2_guard_drop
+            \\extra/ty_q8_move_shared extra/ty_x_once_twice
+        },
+        .{
+            "escape_violation",
+            \\extra/ty_q1_static_arrow2 extra/ty_x_generic_type_bound
+        },
+        .{
+            "linear_not_consumed",
+            \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3
+        },
+        .{
+            "mut_ref_uninit_on_return",
+            \\extra/ow_q1_reassign_param extra/ri_bad3_param_no_refill
+        },
+        .{
+            "non_exhaustive_match",
+            \\extra/rs_bad4_nested_nonexh extra/rs_bad5_tuple_nonexh
+        },
+        .{
+            "syntax_error",
+            \\extra/rs_bad9_break_in_closure
+        },
+        .{
+            "trait_not_implemented",
+            \\extra/ty_q4_mods
+        },
+        .{
+            "type_mismatch",
+            \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
+            \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
+            \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f
+        },
+        .{
+            "use_of_moved_value",
+            \\extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
+            \\extra/ow_q6_box_refill extra/ri_bad5_double_move_field extra/ri_bad6_arg_move_then_use
+            \\extra/ty_x_once_arrow
+        },
+    }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
+    addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
+        \\extra/become_indirect_ok extra/ow_q4_option_none extra/rb_ok1_read_after
+        \\extra/rb_ok3_param_reborrow extra/rb_ok4_static extra/ri_ok1_param_refill extra/ri_ok2_sibling
+        \\extra/ri_ok3_nested_tuple extra/ri_ok4_linear_all extra/ri_ok5_box_twice extra/ri_ok6_guard
+        \\extra/rs_ok1_generic extra/rs_ok2_enum extra/rs_ok3_nested_match extra/rs_ok4_opt
+        \\extra/rs_ok5_loop extra/rs_ok6_u64 extra/rs_ok7_result extra/rs_ok8_two_generic
+        \\extra/rs_ok9_trait_inst
+    , null);
 
     // Audit reproducers the compiler still gets wrong. Every case here fails today, so this step is
     // deliberately not part of `test`. When a fix lands, move the case into `tests/soundness`.
@@ -171,6 +231,34 @@ pub fn build(b: *std.Build) void {
         \\sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
+    // Holes the design analyses found that are still open. The expected diagnostics are provisional.
+    inline for (.{
+        .{
+            "borrow_conflict",
+            \\extra/bo_q2e_capture_to_capture extra/bo_q5a_loop_same_point extra/bo_q5g_move_holder_into_call
+        },
+        .{
+            "escape_violation",
+            \\extra/ty_q4_deep
+        },
+        .{
+            "linear_not_consumed",
+            \\extra/ow_q4_static_linear extra/ty_q1_linear_erase2 extra/ty_q1_linear_param
+        },
+        .{
+            "origin_bound_violation",
+            \\extra/bo_q3h_shared_outer
+        },
+        .{
+            "type_mismatch",
+            \\extra/ow_q5_pinned_generic extra/ow_q5_pinned_move extra/ow_q5_pinned_mutmove
+            \\extra/ow_q5_pinned_ret extra/ty_q10_f extra/ty_q2_pinned_swap2
+        },
+        .{
+            "use_of_moved_value",
+            \\extra/ow_q7_static_box extra/ow_q7_static_move
+        },
+    }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
 
     for (imports) |imp| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = imp.module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
