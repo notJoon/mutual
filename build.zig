@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/scalar/wide.mt", "4294967338\n" },
         .{ "tests/scalar/signed.mt", "-128\n" },
         .{ "tests/scalar/borrow_call.mt", "42\n" },
+        .{ "tests/scalar/two_instances.mt", "7\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
         interp.addArgs(&.{"run"});

@@ -169,7 +169,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         const mem = inspectMemEffects(f);
         try out.fns.append(gpa, .{
             .source_fn = item.source,
-            .mangled_name = if (item.args.len == 0) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
+            .mangled_name = if (item.args.len == 0 and !sharesName(checked.nir_mod, f)) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
             .nir_fn = f,
             .is_pure = mem.is_pure,
             .is_readonly = mem.is_readonly,
@@ -180,6 +180,13 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         });
     }
     return out;
+}
+
+/// Instance methods of one trait (and same-named local functions) share a source name; only a name
+/// that is unique among bodied functions can be the symbol as is.
+fn sharesName(mod: *const nir.NirModule, f: *const nir.NirFn) bool {
+    for (mod.fns.items) |g| if (g.id != f.id and g.name == f.name and g.has_body) return true;
+    return false;
 }
 
 fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: bool } {
