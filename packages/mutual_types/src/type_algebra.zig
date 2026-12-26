@@ -151,7 +151,9 @@ pub const MonoType = union(enum) {
     int_ty: IntType,
     err_ty,
     type_var: TypeVarId,
-    type_param: struct { index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false },
+    /// Identity is (owner, index): `owner` names the declaring generic parameter list, so a type definition's
+    /// parameter never equals a function's parameter that happens to share its index.
+    type_param: struct { owner: u32, index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false },
     named: struct { def: TypeDefId, args: []const MonoTypeId },
     ref_ty: struct { kind: RefKind, inner: MonoTypeId },
     raw_ptr: struct { is_mut: bool, inner: MonoTypeId },
