@@ -19,8 +19,6 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
     var mod = ir.NirModule.init(gpa);
     errdefer mod.deinit(gpa);
     mod.type_arena = &typed.type_arena;
-    var traits = typed.def_to_trait.iterator();
-    while (traits.next()) |e| try mod.trait_names.put(gpa, e.value_ptr.*, resolved.getDef(e.key_ptr.*).name);
 
     for (typed.statics.items) |st| {
         const init_val: ir.ConstVal = if (st.init) |ie| switch (ast.exprs.items[ie.index()].kind) {
@@ -55,7 +53,6 @@ const FnLowerer = struct {
     cur_block: u32 = 0,
     scopes: std.ArrayList(ScopeFrame) = .empty,
     next_origin: u32 = 0,
-    return_local: ir.NirLocalId = .none,
     loop_stack: std.ArrayList(struct { break_bb: u32, cont_bb: u32, scope_depth: usize }) = .empty,
 
     fn deinit(self: *FnLowerer) void {
@@ -167,11 +164,7 @@ const FnLowerer = struct {
         switch (self.ast.exprs.items[eid.index()].kind) {
             .path => switch (self.resolved.expr_res[eid.index()]) {
                 .local => |lid| return if (self.resolve_to_nir.get(lid)) |n| ir.Place.local(n) else null,
-                .def => |did| {
-                    if (self.typed.def_to_static.get(did)) |sid| return ir.Place.staticVar(sid);
-                    if (self.typed.def_to_fn.get(did)) |fid| try self.mod.fn_values.put(self.mod.arena.allocator(), fid, {});
-                    return null;
-                },
+                .def => |did| return if (self.typed.def_to_static.get(did)) |sid| ir.Place.staticVar(sid) else null,
                 else => return null,
             },
             .field => |f| {
@@ -704,7 +697,7 @@ fn forTermTargets(term: *ir.Terminator, ctx: anytype, comptime cb: anytype) !voi
 
 fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner, mod: *ir.NirModule, fn_info: sema.TypedFnInfo, call_edges: *std.ArrayList(Csr(u32).Edge)) !ir.NirFn {
     var out: ir.NirFn = .{
-        .id = fn_info.id, .name = fn_info.name, .span = fn_info.span, .is_pub = fn_info.is_pub, .is_unsafe = fn_info.is_unsafe,
+        .id = fn_info.id, .name = fn_info.name, .span = fn_info.span, .is_pub = fn_info.is_pub,
         .is_extern = fn_info.is_extern, .has_body = fn_info.body != null, .generic_param_count = @intCast(fn_info.generic_params.len),
         .param_count = @intCast(fn_info.param_types.len), .ret_type = fn_info.ret_type, .ret_is_view = typed.type_arena.isViewKind(fn_info.ret_type),
         .declared_bounds = fn_info.declared_bounds,
@@ -722,7 +715,7 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     try l.pushScope();
     const res_op = try l.lowerExpr(body_eid);
     if (l.blocks.items[l.cur_block].terminator == null) {
-        l.return_local = try l.emitReturn(res_op, false, fn_info.span);
+        _ = try l.emitReturn(res_op, false, fn_info.span);
     } else while (l.scopes.items.len > 0) { var f = l.scopes.pop().?; f.locals.deinit(gpa); }
 
     var raw_edges: std.ArrayList(Csr(u32).Edge) = .empty;
@@ -771,7 +764,6 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     out.pred_csr = try Csr(u32).buildFromEdges(gpa, rpo.rpo_order.len, pred_e.items);
     out.origin_var_count = l.next_origin;
     out.point_count = next_pt;
-    out.return_local = l.return_local;
     return out;
 }
 

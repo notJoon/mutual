@@ -9,29 +9,16 @@ pub const MemAddr = struct {
     frame_id: u32,
     slot: u32,
     fields: []const u16 = &.{},
-
     pub fn overlaps(a: MemAddr, b: MemAddr) bool {
         const n = @min(a.fields.len, b.fields.len);
         return a.frame_id == b.frame_id and a.slot == b.slot and std.mem.eql(u16, a.fields[0..n], b.fields[0..n]);
     }
 };
 
-pub const BorrowTag = struct {
-    target: MemAddr,
-    kind: nir.BorrowKind,
-    expired_target: bool = false,
-    parent: ?u32 = null,
-    reserved: bool = false,
-    active: bool,
-    owner_frame: u32,
-    owner_local: u32,
-};
+pub const BorrowTag = struct { target: MemAddr, kind: nir.BorrowKind, expired_target: bool = false, parent: ?u32 = null, reserved: bool = false, active: bool, owner_frame: u32, owner_local: u32 };
 
 pub const Value = union(enum) {
-    uninit,
-    unit,
-    int: u64,
-    bool_val: bool,
+    uninit, unit, int: u64, bool_val: bool,
     ref_val: struct { target: MemAddr, kind: nir.BorrowKind, borrow_id: u32 },
     box_ptr: u32,
     aggregate: struct { variant: u16, fields: []Value },
@@ -74,6 +61,13 @@ pub const Interpreter = struct {
         self.val_arena.deinit();
     }
 
+    fn evalArgs(self: *Interpreter, fi: usize, f: *const nir.NirFn, ops: []const nir.Operand) InterpError![]Value {
+        const vals = try self.gpa.alloc(Value, ops.len);
+        errdefer self.gpa.free(vals);
+        for (ops, 0..) |op, i| vals[i] = try self.evalOp(fi, f, op);
+        return vals;
+    }
+
     pub fn runFunction(self: *Interpreter, fn_id: types.FnId, args: []const Value) InterpError!Value {
         const f = self.mod.getFn(fn_id);
         if (!f.has_body or f.blocks.len == 0) return .unit;
@@ -92,16 +86,10 @@ pub const Interpreter = struct {
             self.fuel -= 1;
             const blk = f.blocks[cur_bb];
             self.expireDeadViews(fn_id, fid, slots, blk.terminator.point);
-            for (blk.stmts) |stmt| {
-                try self.execStmt(fi, f, stmt);
-                self.expireDeadViews(fn_id, fid, slots, stmt.point);
-            }
+            for (blk.stmts) |stmt| { try self.execStmt(fi, f, stmt); self.expireDeadViews(fn_id, fid, slots, stmt.point); }
             switch (blk.terminator.kind) {
                 .goto => |bb| cur_bb = bb.index(),
-                .branch => |br| {
-                    const cond = switch (try self.evalOp(fi, f, br.cond)) { .bool_val => |b| b, .int => |n| n != 0, else => false };
-                    cur_bb = if (cond) br.then_bb.index() else br.else_bb.index();
-                },
+                .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) { .bool_val => |b| b, .int => |n| n != 0, else => false }) br.then_bb.index() else br.else_bb.index(),
                 .switch_int => |sw| {
                     const d_int: u64 = switch (try self.evalOp(fi, f, sw.discr)) { .int => |n| n, .aggregate => |ag| ag.variant, .bool_val => |v| @intFromBool(v), else => 0 };
                     cur_bb = sw.otherwise.index();
@@ -114,9 +102,8 @@ pub const Interpreter = struct {
                 },
                 .tail_call => |tc| {
                     if (tc.callee != .direct) return .unit;
-                    const targs = try self.gpa.alloc(Value, tc.args.len);
+                    const targs = try self.evalArgs(fi, f, tc.args);
                     defer self.gpa.free(targs);
-                    for (tc.args, 0..) |a, i| targs[i] = try self.evalOp(fi, f, a);
                     return self.runFunction(tc.callee.direct, targs);
                 },
                 .abort => return error.DynamicTrapAbort,
@@ -143,9 +130,8 @@ pub const Interpreter = struct {
                 b.active = true;
             },
             .call => |c| {
-                const avals = try self.gpa.alloc(Value, c.args.len);
+                const avals = try self.evalArgs(fi, f, c.args);
                 defer self.gpa.free(avals);
-                for (c.args, 0..) |op, i| avals[i] = try self.evalOp(fi, f, op);
                 const res: Value = switch (c.callee) {
                     .direct => |cid| try self.runFunction(cid, avals),
                     .intrinsic => |ik| if (ik == .panic_abort) return error.DynamicTrapAbort else .unit,
@@ -217,8 +203,7 @@ pub const Interpreter = struct {
                 const lv = try self.evalOp(fi, f, b.lhs);
                 const rval = try self.evalOp(fi, f, b.rhs);
                 if (lv == .bool_val and rval == .bool_val) {
-                    const l = @intFromBool(lv.bool_val);
-                    const r = @intFromBool(rval.bool_val);
+                    const l = @intFromBool(lv.bool_val); const r = @intFromBool(rval.bool_val);
                     break :blk .{ .bool_val = switch (b.op) { .eq => l == r, .ne => l != r, .lt => l < r, .le => l <= r, .gt => l > r, .ge => l >= r, else => return error.UnsupportedOperation } };
                 }
                 if (lv != .int or rval != .int) return error.UnsupportedOperation;
@@ -276,9 +261,7 @@ pub const Interpreter = struct {
             .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
         };
         for (p.projs) |proj| {
-            if (proj == .field) {
-                addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} });
-            } else if (proj == .deref) {
+            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} }) else if (proj == .deref) {
                 const v = (try self.resolveAddr(addr)).*;
                 if (v == .ref_val) {
                     if (self.borrows.items[v.ref_val.borrow_id].expired_target) return error.DynamicUseAfterFree;
@@ -342,29 +325,19 @@ test "NIR interpreter executes valid arithmetic and catches dynamic aliasing / l
     const gpa = std.testing.allocator;
     var mod = nir.NirModule.init(gpa);
     defer mod.deinit(gpa);
-    {
-        const locals = try gpa.dupe(nir.NirLocal, &.{
-            .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true },
-            .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true },
-            .{ .id = @enumFromInt(2), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false },
-        });
-        const stmts = try gpa.dupe(nir.Stmt, &.{.{ .point = 0, .kind = .{ .assign = .{ .dest = nir.Place.local(@enumFromInt(2)), .rvalue = .{ .binary = .{ .op = .add_wrap, .lhs = .{ .copy = nir.Place.local(@enumFromInt(0)) }, .rhs = .{ .copy = nir.Place.local(@enumFromInt(1)) } } } } } }});
-        const blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = stmts, .terminator = .{ .point = 1, .kind = .{ .return_val = .{ .copy = nir.Place.local(@enumFromInt(2)) } } } }});
-        try mod.fns.append(gpa, .{ .id = @enumFromInt(0), .name = .empty, .span = base.Span.dummy, .has_body = true, .param_count = 2, .locals = locals, .blocks = blocks, .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1) });
-    }
-    {
-        const locals = try gpa.dupe(nir.NirLocal, &.{
-            .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false },
-            .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true },
-        });
-        const stmts = try gpa.dupe(nir.Stmt, &.{
-            .{ .point = 0, .kind = .{ .assign = .{ .dest = nir.Place.local(@enumFromInt(0)), .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } },
-            .{ .point = 1, .kind = .{ .assign = .{ .dest = nir.Place.local(@enumFromInt(1)), .rvalue = .{ .borrow = .{ .kind = .shared, .place = nir.Place.local(@enumFromInt(0)) } } } } },
-            .{ .point = 2, .kind = .{ .assign = .{ .dest = nir.Place.local(@enumFromInt(0)), .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } },
-        });
-        const blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = stmts, .terminator = .{ .point = 3, .kind = .{ .return_val = null } } }});
-        try mod.fns.append(gpa, .{ .id = @enumFromInt(1), .name = .empty, .span = base.Span.dummy, .has_body = true, .locals = locals, .blocks = blocks, .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1) });
-    }
+    const l0 = nir.Place.local(@enumFromInt(0)); const l1 = nir.Place.local(@enumFromInt(1)); const l2 = nir.Place.local(@enumFromInt(2));
+    try mod.fns.append(gpa, .{
+        .id = @enumFromInt(0), .name = .empty, .span = base.Span.dummy, .has_body = true, .param_count = 2,
+        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false, .is_param = true }, .{ .id = @enumFromInt(2), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false } }),
+        .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{.{ .point = 0, .kind = .{ .assign = .{ .dest = l2, .rvalue = .{ .binary = .{ .op = .add_wrap, .lhs = .{ .copy = l0 }, .rhs = .{ .copy = l1 } } } } } }}), .terminator = .{ .point = 1, .kind = .{ .return_val = .{ .copy = l2 } } } }}),
+        .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1),
+    });
+    try mod.fns.append(gpa, .{
+        .id = @enumFromInt(1), .name = .empty, .span = base.Span.dummy, .has_body = true,
+        .locals = try gpa.dupe(nir.NirLocal, &.{ .{ .id = @enumFromInt(0), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = false }, .{ .id = @enumFromInt(1), .name = .empty, .ty = .u64_ty, .usage = .copy, .is_view = true } }),
+        .blocks = try gpa.dupe(nir.BasicBlock, &.{.{ .id = .entry, .stmts = try gpa.dupe(nir.Stmt, &.{ .{ .point = 0, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 1 } } } } } }, .{ .point = 1, .kind = .{ .assign = .{ .dest = l1, .rvalue = .{ .borrow = .{ .kind = .shared, .place = l0 } } } } }, .{ .point = 2, .kind = .{ .assign = .{ .dest = l0, .rvalue = .{ .use = .{ .constant = .{ .int = 2 } } } } } } }), .terminator = .{ .point = 3, .kind = .{ .return_val = null } } }}),
+        .succ_csr = try base.Csr(u32).empty(gpa, 1), .pred_csr = try base.Csr(u32).empty(gpa, 1),
+    });
     var interp = try Interpreter.init(gpa, &mod, 1000);
     defer interp.deinit();
     try std.testing.expectEqual(@as(u64, 42), (try interp.runFunction(@enumFromInt(0), &.{ .{ .int = 19 }, .{ .int = 23 } })).int);

@@ -6,24 +6,14 @@ const check = @import("mutual_check");
 
 pub const FieldLayout = struct { source_index: u16, name: base.SymbolId, ty: types.MonoTypeId, byte_offset: u32 = 0 };
 pub const TypeLayout = struct {
-    def_id: types.TypeDefId,
-    size_bytes: u32,
-    align_bytes: u32,
-    is_zst: bool,
-    fields: []FieldLayout,
+    def_id: types.TypeDefId, size_bytes: u32, align_bytes: u32, is_zst: bool, fields: []FieldLayout,
     pub fn deinit(self: *TypeLayout, gpa: std.mem.Allocator) void { if (self.fields.len > 0) gpa.free(self.fields); }
 };
-pub const WitnessTable = struct { type_name: []const u8, size_bytes: u32, align_bytes: u32, move_fn_symbol: []const u8, drop_fn_symbol: []const u8 };
+pub const WitnessTable = struct { type_name: []const u8, size_bytes: u32, align_bytes: u32 };
 
 pub const MonoFn = struct {
-    source_fn: types.FnId,
-    mangled_name: []const u8,
-    nir_fn: *const nir.NirFn,
-    is_pure: bool,
-    is_readonly: bool,
-    param_noalias: []bool,
-    param_is_zst: []bool,
-    ret_is_zst: bool,
+    source_fn: types.FnId, mangled_name: []const u8, nir_fn: *const nir.NirFn,
+    is_pure: bool, is_readonly: bool, param_noalias: []bool, param_is_zst: []bool, ret_is_zst: bool,
     cell_reuse_points: []nir.StmtPoint,
 };
 
@@ -67,8 +57,7 @@ pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) str
             if (td.builtin == .vec_ty) break :blk .{ .size = 24, .align_b = 8, .bits = 192 };
             if (td.builtin == .reg_ty and n.args.len >= 1) break :blk computeSizeAlign(arena, n.args[0]);
             if (td.fields.len == 0 and td.variants.len == 0) break :blk .{ .size = 0, .align_b = 1, .bits = 0 };
-            var total: u32 = 0;
-            var max_a: u32 = 1;
+            var total: u32 = 0; var max_a: u32 = 1;
             for (td.fields) |f| { const sa = computeSizeAlign(arena, f.ty); max_a = @max(max_a, sa.align_b); total = alignUp(total, sa.align_b) + sa.size; }
             break :blk .{ .size = alignUp(total, max_a), .align_b = max_a, .bits = 0 };
         },
@@ -80,16 +69,20 @@ fn alignUp(v: u32, a: u32) u32 { return if (a <= 1) v else (v + a - 1) & ~(a - 1
 
 const Instance = struct { source: types.FnId, args: []const types.MonoTypeId, parent: ?usize };
 
-fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype) !void {
-    if (call.callee != .direct) return;
+fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype, span: base.Span, diags: *base.DiagnosticBag) !bool {
+    if (call.callee != .direct) return true;
     const source = call.callee.direct;
     const args = try arena.alloc(types.MonoTypeId, call.type_args.len);
     for (call.type_args, args) |ty, *arg| arg.* = try ta.substitute(gpa, ty, subst, &.{});
-    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) { call.callee.direct = @fromBackingInt(@intCast(i)); return; };
+    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) { call.callee.direct = @fromBackingInt(@intCast(i)); return true; };
     var anc: ?usize = parent;
-    while (anc) |i| : (anc = queue.items[i].parent) if (queue.items[i].source == source) return error.PolymorphicRecursion;
+    while (anc) |i| : (anc = queue.items[i].parent) if (queue.items[i].source == source) {
+        try diags.addError(gpa, .polymorphic_recursion_requires_dyn, span, "polymorphic recursion requires dyn", .{});
+        return false;
+    };
     call.callee.direct = @fromBackingInt(@intCast(queue.items.len));
     try queue.append(arena, .{ .source = source, .args = args, .parent = parent });
+    return true;
 }
 
 pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModule, ta: *types.TypeArena, interner: *const base.Interner, diags: *base.DiagnosticBag) !MonoModule {
@@ -100,12 +93,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
     for (ta.type_defs.items) |td| if (td.builtin == .none) {
         const layout = try layoutTypeDef(gpa, ta, &td);
         try out.layouts.append(gpa, layout);
-        const tn = interner.resolve(td.name);
-        try out.witnesses.append(gpa, .{
-            .type_name = try arena.dupe(u8, tn), .size_bytes = layout.size_bytes, .align_bytes = layout.align_bytes,
-            .move_fn_symbol = try std.fmt.allocPrint(arena, "__mutual_move_{s}", .{tn}),
-            .drop_fn_symbol = try std.fmt.allocPrint(arena, "__mutual_drop_{s}", .{tn}),
-        });
+        try out.witnesses.append(gpa, .{ .type_name = try arena.dupe(u8, interner.resolve(td.name)), .size_bytes = layout.size_bytes, .align_bytes = layout.align_bytes });
     };
 
     var queue: std.ArrayList(Instance) = .empty;
@@ -126,10 +114,10 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         for (f.blocks) |*bb| {
             bb.stmts = try arena.dupe(nir.Stmt, bb.stmts);
             for (bb.stmts) |*st| {
-                if (st.kind == .call) specializeCall(ta, gpa, &queue, index, subst, arena, &st.kind.call) catch |e| if (e == error.PolymorphicRecursion) { try diags.addError(gpa, .polymorphic_recursion_requires_dyn, st.span, "polymorphic recursion requires dyn", .{}); return out; } else return e;
+                if (st.kind == .call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &st.kind.call, st.span, diags)) return out;
                 if (st.kind == .assign) switch (st.kind.assign.rvalue) { inline .binary, .unary => |*op| op.operand_ty = try ta.substitute(gpa, op.operand_ty, subst, &.{}), else => {} };
             }
-            if (bb.terminator.kind == .tail_call) specializeCall(ta, gpa, &queue, index, subst, arena, &bb.terminator.kind.tail_call) catch |e| if (e == error.PolymorphicRecursion) { try diags.addError(gpa, .polymorphic_recursion_requires_dyn, bb.terminator.span, "polymorphic recursion requires dyn", .{}); return out; } else return e;
+            if (bb.terminator.kind == .tail_call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &bb.terminator.kind.tail_call, bb.terminator.span, diags)) return out;
             if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try ta.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
         }
 
@@ -138,7 +126,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         const param_is_zst = try gpa.alloc(bool, f.param_count);
         errdefer gpa.free(param_is_zst);
         for (0..f.param_count) |pi| {
-            const pl = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
+            const pl = f.param(pi);
             param_noalias[pi] = pl.pass_mode == .mut_view or pl.pass_mode == .out_view;
             param_is_zst[pi] = computeSizeAlign(ta, pl.ty).size == 0;
         }
@@ -160,8 +148,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
 
 fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: bool } {
     if (!f.has_body) return .{ .is_pure = false, .is_readonly = false };
-    var write_or_call = false;
-    var read = false;
+    var write_or_call = false; var read = false;
     for (f.blocks) |blk| {
         for (blk.stmts) |st| switch (st.kind) {
             .call => write_or_call = true,
@@ -187,8 +174,7 @@ fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *con
         };
         std.mem.sort(FieldLayout, flayouts, Ctx{ .arena = arena }, Ctx.lessThan);
     }
-    var off: u32 = 0;
-    var max_a: u32 = 1;
+    var off: u32 = 0; var max_a: u32 = 1;
     for (flayouts) |*fl| {
         const sa = computeSizeAlign(arena, fl.ty);
         max_a = @max(max_a, sa.align_b);

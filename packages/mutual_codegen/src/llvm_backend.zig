@@ -43,9 +43,18 @@ const FnEmitter = struct {
     tmp: u32 = 0,
 
     fn nextTmp(self: *FnEmitter) u32 { const id = self.tmp; self.tmp += 1; return id; }
-
     fn trapIf(self: *FnEmitter, cond: u32) !void {
         try self.buf.print(self.gpa, "  br i1 %t{0d}, label %trap{0d}, label %ok{0d}\ntrap{0d}:\n  call void @llvm.trap()\n  unreachable\nok{0d}:\n", .{cond});
+    }
+    fn storeTo(self: *FnEmitter, ty: []const u8, val: []const u8, dest: nir.Place) !void {
+        const ptr = try self.emitPlacePtr(dest);
+        defer self.gpa.free(ptr);
+        try self.buf.print(self.gpa, "  store {s} {s}, ptr {s}\n", .{ ty, val, ptr });
+    }
+    fn storeTmp(self: *FnEmitter, ty: []const u8, r: u32, dest: nir.Place) !void {
+        const ptr = try self.emitPlacePtr(dest);
+        defer self.gpa.free(ptr);
+        try self.buf.print(self.gpa, "  store {s} %t{d}, ptr {s}\n", .{ ty, r, ptr });
     }
 
     fn emitBinary(self: *FnEmitter, op: nir.BinOp, it: types.IntType, ty: []const u8, lhs: []const u8, rhs: []const u8) !u32 {
@@ -54,22 +63,16 @@ const FnEmitter = struct {
         switch (op) {
             .add, .sub, .mul, .add_sat, .sub_sat => {
                 const wide: u32 = 2 * @as(u32, it.bits) + 1;
-                const a = self.nextTmp();
-                const b = self.nextTmp();
-                const full = self.nextTmp();
+                const a = self.nextTmp(); const b = self.nextTmp(); const full = self.nextTmp();
                 const inst: []const u8 = switch (op) { .add, .add_sat => "add", .sub, .sub_sat => "sub", else => "mul" };
                 try self.buf.print(self.gpa, "  %t{d} = {s} {s} {s} to i{d}\n  %t{d} = {s} {s} {s} to i{d}\n  %t{d} = {s} i{d} %t{d}, %t{d}\n", .{ a, ext, ty, lhs, wide, b, ext, ty, rhs, wide, full, inst, wide, a, b });
                 if (op == .add_sat or op == .sub_sat) {
                     const lim: i128 = @as(i128, 1) << @intCast(it.bits - @as(u16, @intFromBool(it.signed)));
                     const min: i128 = if (it.signed) -lim else 0;
-                    const lo = self.nextTmp();
-                    const hi = self.nextTmp();
-                    const low = self.nextTmp();
-                    const cl = self.nextTmp();
+                    const lo = self.nextTmp(); const hi = self.nextTmp(); const low = self.nextTmp(); const cl = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = icmp slt i{d} %t{d}, {d}\n  %t{d} = icmp sgt i{d} %t{d}, {d}\n  %t{d} = select i1 %t{d}, i{d} {d}, i{d} %t{d}\n  %t{d} = select i1 %t{d}, i{d} {d}, i{d} %t{d}\n  %t{d} = trunc i{d} %t{d} to {s}\n", .{ lo, wide, full, min, hi, wide, full, lim - 1, low, lo, wide, min, wide, full, cl, hi, wide, lim - 1, wide, low, r, wide, cl, ty });
                 } else {
-                    const rest = self.nextTmp();
-                    const ov = self.nextTmp();
+                    const rest = self.nextTmp(); const ov = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = trunc i{d} %t{d} to {s}\n  %t{d} = {s} {s} %t{d} to i{d}\n  %t{d} = icmp ne i{d} %t{d}, %t{d}\n", .{ r, wide, full, ty, rest, ext, ty, r, wide, ov, wide, full, rest });
                     try self.trapIf(ov);
                 }
@@ -80,9 +83,7 @@ const FnEmitter = struct {
                 try self.buf.print(self.gpa, "  %t{d} = icmp eq {s} {s}, 0\n", .{ z, ty, rhs });
                 try self.trapIf(z);
                 if (it.signed) {
-                    const mn = self.nextTmp();
-                    const neg1 = self.nextTmp();
-                    const ov = self.nextTmp();
+                    const mn = self.nextTmp(); const neg1 = self.nextTmp(); const ov = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = icmp eq {s} {s}, {d}\n  %t{d} = icmp eq {s} {s}, -1\n  %t{d} = and i1 %t{d}, %t{d}\n", .{ mn, ty, lhs, -(@as(i128, 1) << @intCast(it.bits - 1)), neg1, ty, rhs, ov, mn, neg1 });
                     try self.trapIf(ov);
                 }
@@ -95,8 +96,7 @@ const FnEmitter = struct {
             else => {},
         }
         const inst: []const u8 = switch (op) {
-            .add_wrap => "add", .sub_wrap => "sub", .mul_wrap => "mul",
-            .eq => "icmp eq", .ne => "icmp ne",
+            .add_wrap => "add", .sub_wrap => "sub", .mul_wrap => "mul", .eq => "icmp eq", .ne => "icmp ne",
             .lt => if (it.signed) "icmp slt" else "icmp ult", .le => if (it.signed) "icmp sle" else "icmp ule",
             .gt => if (it.signed) "icmp sgt" else "icmp ugt", .ge => if (it.signed) "icmp sge" else "icmp uge",
             .div => if (it.signed) "sdiv" else "udiv", .rem => if (it.signed) "srem" else "urem",
@@ -107,14 +107,13 @@ const FnEmitter = struct {
         return r;
     }
 
-    fn emitCallArgs(self: *FnEmitter, callee: *const mono.MonoFn, args: []const nir.Operand) ![]u8 {
+    fn emitCall(self: *FnEmitter, cmf: *const mono.MonoFn, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
         var abuf: std.ArrayList(u8) = .empty;
-        errdefer abuf.deinit(self.gpa);
+        defer abuf.deinit(self.gpa);
         var emitted: usize = 0;
         for (args, 0..) |op, i| {
-            if (i < callee.param_is_zst.len and callee.param_is_zst[i]) continue;
-            const pid = if (i < callee.nir_fn.param_count) callee.nir_fn.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(i))))).ty else types.MonoTypeId.u64_ty;
-            const pty = try llvmTypeStr(self.gpa, self.mmod.type_arena, pid);
+            if (i < cmf.param_is_zst.len and cmf.param_is_zst[i]) continue;
+            const pty = try llvmTypeStr(self.gpa, self.mmod.type_arena, if (i < cmf.nir_fn.param_count) cmf.nir_fn.param(i).ty else .u64_ty);
             defer self.gpa.free(pty);
             const v = try self.emitOperand(op, pty);
             defer self.gpa.free(v);
@@ -122,98 +121,65 @@ const FnEmitter = struct {
             emitted += 1;
             try abuf.print(self.gpa, "{s} {s}", .{ pty, v });
         }
-        return abuf.toOwnedSlice(self.gpa);
+        const prefix = if (is_tail) "musttail call" else "call";
+        if (cmf.ret_is_zst) {
+            try self.buf.print(self.gpa, "  {s} void @{s}({s})\n", .{ prefix, cmf.mangled_name, abuf.items });
+            if (is_tail) try self.buf.appendSlice(self.gpa, "  ret void\n");
+            return;
+        }
+        const rty = try llvmTypeStr(self.gpa, self.mmod.type_arena, cmf.nir_fn.ret_type);
+        defer self.gpa.free(rty);
+        const r = self.nextTmp();
+        try self.buf.print(self.gpa, "  %t{d} = {s} {s} @{s}({s})\n", .{ r, prefix, rty, cmf.mangled_name, abuf.items });
+        if (is_tail) try self.buf.print(self.gpa, "  ret {s} %t{d}\n", .{ rty, r }) else try self.storeTmp(rty, r, dest.?);
     }
 
     fn emitStmt(self: *FnEmitter, stmt: nir.Stmt) !void {
+        const mod = self.mmod.checked.nir_mod;
+        const ta = self.mmod.type_arena;
         switch (stmt.kind) {
             .assign => |a| {
-                const dty = placeType(self.mmod, self.f, a.dest);
-                if (mono.computeSizeAlign(self.mmod.type_arena, dty).size == 0) return;
-                const lty = try llvmTypeStr(self.gpa, self.mmod.type_arena, dty);
+                const dty = mod.placeType(ta, self.f, a.dest);
+                if (mono.computeSizeAlign(ta, dty).size == 0) return;
+                const lty = try llvmTypeStr(self.gpa, ta, dty);
                 defer self.gpa.free(lty);
                 switch (a.rvalue) {
-                    .use => |op| {
-                        const val = try self.emitOperand(op, lty);
-                        defer self.gpa.free(val);
-                        const ptr = try self.emitPlacePtr(a.dest);
-                        defer self.gpa.free(ptr);
-                        try self.buf.print(self.gpa, "  store {s} {s}, ptr {s}\n", .{ lty, val, ptr });
-                    },
+                    .use => |op| { const val = try self.emitOperand(op, lty); defer self.gpa.free(val); try self.storeTo(lty, val, a.dest); },
                     .binary => |b| {
-                        const olty = try llvmTypeStr(self.gpa, self.mmod.type_arena, b.operand_ty);
-                        defer self.gpa.free(olty);
-                        const lv = try self.emitOperand(b.lhs, olty);
-                        defer self.gpa.free(lv);
-                        const rv = try self.emitOperand(b.rhs, olty);
-                        defer self.gpa.free(rv);
-                        const m = self.mmod.type_arena.getMono(b.operand_ty);
-                        const r = try self.emitBinary(b.op, if (m == .int_ty) m.int_ty else .{ .signed = false, .bits = 1 }, olty, lv, rv);
-                        const ptr = try self.emitPlacePtr(a.dest);
-                        defer self.gpa.free(ptr);
-                        try self.buf.print(self.gpa, "  store {s} %t{d}, ptr {s}\n", .{ lty, r, ptr });
+                        const olty = try llvmTypeStr(self.gpa, ta, b.operand_ty); defer self.gpa.free(olty);
+                        const lv = try self.emitOperand(b.lhs, olty); defer self.gpa.free(lv);
+                        const rv = try self.emitOperand(b.rhs, olty); defer self.gpa.free(rv);
+                        const m = ta.getMono(b.operand_ty);
+                        try self.storeTmp(lty, try self.emitBinary(b.op, if (m == .int_ty) m.int_ty else .{ .signed = false, .bits = 1 }, olty, lv, rv), a.dest);
                     },
                     .unary => |u| {
-                        const val = try self.emitOperand(u.operand, lty);
-                        defer self.gpa.free(val);
+                        const val = try self.emitOperand(u.operand, lty); defer self.gpa.free(val);
                         const r = if (u.op == .not) blk: {
                             const id = self.nextTmp();
                             try self.buf.print(self.gpa, "  %t{d} = xor i1 {s}, true\n", .{ id, val });
                             break :blk id;
-                        } else try self.emitBinary(.sub, self.mmod.type_arena.getMono(u.operand_ty).int_ty, lty, "0", val);
-                        const ptr = try self.emitPlacePtr(a.dest);
-                        defer self.gpa.free(ptr);
-                        try self.buf.print(self.gpa, "  store {s} %t{d}, ptr {s}\n", .{ lty, r, ptr });
+                        } else try self.emitBinary(.sub, ta.getMono(u.operand_ty).int_ty, lty, "0", val);
+                        try self.storeTmp(lty, r, a.dest);
                     },
-                    inline .borrow, .reborrow => |br| {
-                        const sp = try self.emitPlacePtr(br.place);
-                        defer self.gpa.free(sp);
-                        const dp = try self.emitPlacePtr(a.dest);
-                        defer self.gpa.free(dp);
-                        try self.buf.print(self.gpa, "  store ptr {s}, ptr {s}\n", .{ sp, dp });
-                    },
+                    inline .borrow, .reborrow => |br| { const sp = try self.emitPlacePtr(br.place); defer self.gpa.free(sp); try self.storeTo("ptr", sp, a.dest); },
                     .mmio_read => |p| {
-                        const sp = try self.emitPlacePtr(p);
-                        defer self.gpa.free(sp);
-                        const dp = try self.emitPlacePtr(a.dest);
-                        defer self.gpa.free(dp);
+                        const sp = try self.emitPlacePtr(p); defer self.gpa.free(sp);
                         const r = self.nextTmp();
-                        try self.buf.print(self.gpa, "  %t{d} = load volatile {s}, ptr {s}\n  store {s} %t{d}, ptr {s}\n", .{ r, lty, sp, lty, r, dp });
+                        try self.buf.print(self.gpa, "  %t{d} = load volatile {s}, ptr {s}\n", .{ r, lty, sp });
+                        try self.storeTmp(lty, r, a.dest);
                     },
                     else => {},
                 }
             },
-            .call => |c| {
-                if (c.callee == .intrinsic and c.callee.intrinsic == .mmio_write and c.args.len == 2) {
-                    const recv = self.mmod.type_arena.getMono(if (c.args[0].place()) |p| placeType(self.mmod, self.f, p) else .err_ty);
-                    if (recv == .ref_ty) {
-                        const reg = self.mmod.type_arena.getMono(recv.ref_ty.inner);
-                        if (reg == .named and reg.named.args.len == 2) {
-                            const ty = try llvmTypeStr(self.gpa, self.mmod.type_arena, reg.named.args[0]);
-                            defer self.gpa.free(ty);
-                            const ptr = try self.emitOperand(c.args[0], "ptr");
-                            defer self.gpa.free(ptr);
-                            const val = try self.emitOperand(c.args[1], ty);
-                            defer self.gpa.free(val);
-                            try self.buf.print(self.gpa, "  store volatile {s} {s}, ptr {s}\n", .{ ty, val, ptr });
-                        }
-                    }
-                } else if (c.callee == .direct) {
-                    const cmf = &self.mmod.fns.items[c.callee.direct.index()];
-                    const rty = if (cmf.ret_is_zst) try self.gpa.dupe(u8, "void") else try llvmTypeStr(self.gpa, self.mmod.type_arena, cmf.nir_fn.ret_type);
-                    defer self.gpa.free(rty);
-                    const abuf = try self.emitCallArgs(cmf, c.args);
-                    defer self.gpa.free(abuf);
-                    if (cmf.ret_is_zst) {
-                        try self.buf.print(self.gpa, "  call void @{s}({s})\n", .{ cmf.mangled_name, abuf });
-                    } else {
-                        const r = self.nextTmp();
-                        const dp = try self.emitPlacePtr(c.dest);
-                        defer self.gpa.free(dp);
-                        try self.buf.print(self.gpa, "  %t{d} = call {s} @{s}({s})\n  store {s} %t{d}, ptr {s}\n", .{ r, rty, cmf.mangled_name, abuf, rty, r, dp });
-                    }
-                }
-            },
+            .call => |c| if (c.callee == .intrinsic and c.callee.intrinsic == .mmio_write and c.args.len == 2) {
+                const recv = ta.getMono(if (c.args[0].place()) |p| mod.placeType(ta, self.f, p) else .err_ty);
+                if (recv == .ref_ty) if (ta.getMono(recv.ref_ty.inner) == .named and ta.getMono(recv.ref_ty.inner).named.args.len == 2) {
+                    const ty = try llvmTypeStr(self.gpa, ta, ta.getMono(recv.ref_ty.inner).named.args[0]); defer self.gpa.free(ty);
+                    const ptr = try self.emitOperand(c.args[0], "ptr"); defer self.gpa.free(ptr);
+                    const val = try self.emitOperand(c.args[1], ty); defer self.gpa.free(val);
+                    try self.buf.print(self.gpa, "  store volatile {s} {s}, ptr {s}\n", .{ ty, val, ptr });
+                };
+            } else if (c.callee == .direct) try self.emitCall(&self.mmod.fns.items[c.callee.direct.index()], c.args, c.dest, false),
             else => {},
         }
     }
@@ -222,62 +188,46 @@ const FnEmitter = struct {
         switch (term.kind) {
             .goto => |t| try self.buf.print(self.gpa, "  br label %bb{d}\n", .{t.index()}),
             .branch => |br| {
-                const cv = try self.emitOperand(br.cond, "i1");
-                defer self.gpa.free(cv);
+                const cv = try self.emitOperand(br.cond, "i1"); defer self.gpa.free(cv);
                 try self.buf.print(self.gpa, "  br i1 {s}, label %bb{d}, label %bb{d}\n", .{ cv, br.then_bb.index(), br.else_bb.index() });
             },
             .switch_int => |sw| {
-                const ty = try llvmTypeStr(self.gpa, self.mmod.type_arena, sw.discr_ty);
-                defer self.gpa.free(ty);
-                const val = try self.emitOperand(sw.discr, ty);
-                defer self.gpa.free(val);
+                const ty = try llvmTypeStr(self.gpa, self.mmod.type_arena, sw.discr_ty); defer self.gpa.free(ty);
+                const val = try self.emitOperand(sw.discr, ty); defer self.gpa.free(val);
                 try self.buf.print(self.gpa, "  switch {s} {s}, label %bb{d} [\n", .{ ty, val, sw.otherwise.index() });
                 for (sw.values, sw.targets) |n, t| try self.buf.print(self.gpa, "    {s} {d}, label %bb{d}\n", .{ ty, n, t.index() });
                 try self.buf.appendSlice(self.gpa, "  ]\n");
             },
             .return_val => |rv| {
                 if (self.mf.ret_is_zst or rv == null) return self.buf.appendSlice(self.gpa, "  ret void\n");
-                const rty = try llvmTypeStr(self.gpa, self.mmod.type_arena, self.f.ret_type);
-                defer self.gpa.free(rty);
-                const v = try self.emitOperand(rv.?, rty);
-                defer self.gpa.free(v);
+                const rty = try llvmTypeStr(self.gpa, self.mmod.type_arena, self.f.ret_type); defer self.gpa.free(rty);
+                const v = try self.emitOperand(rv.?, rty); defer self.gpa.free(v);
                 try self.buf.print(self.gpa, "  ret {s} {s}\n", .{ rty, v });
             },
-            .tail_call => |tc| {
-                if (tc.callee != .direct) return self.buf.appendSlice(self.gpa, "  ret void\n");
-                const cmf = &self.mmod.fns.items[tc.callee.direct.index()];
-                const rty = if (cmf.ret_is_zst) try self.gpa.dupe(u8, "void") else try llvmTypeStr(self.gpa, self.mmod.type_arena, cmf.nir_fn.ret_type);
-                defer self.gpa.free(rty);
-                const abuf = try self.emitCallArgs(cmf, tc.args);
-                defer self.gpa.free(abuf);
-                if (cmf.ret_is_zst) {
-                    try self.buf.print(self.gpa, "  musttail call void @{s}({s})\n  ret void\n", .{ cmf.mangled_name, abuf });
-                } else {
-                    const r = self.nextTmp();
-                    try self.buf.print(self.gpa, "  %t{d} = musttail call {s} @{s}({s})\n  ret {s} %t{d}\n", .{ r, rty, cmf.mangled_name, abuf, rty, r });
-                }
-            },
+            .tail_call => |tc| if (tc.callee == .direct) try self.emitCall(&self.mmod.fns.items[tc.callee.direct.index()], tc.args, null, true) else try self.buf.appendSlice(self.gpa, "  ret void\n"),
             .abort => try self.buf.appendSlice(self.gpa, "  call void @llvm.trap()\n  unreachable\n"),
         }
     }
 
     fn emitPlacePtr(self: *FnEmitter, p: nir.Place) ![]u8 {
+        const mod = self.mmod.checked.nir_mod;
+        const ta = self.mmod.type_arena;
         var ptr = switch (p.root) {
             .local => |lid| try std.fmt.allocPrint(self.gpa, "%slot_{d}", .{lid.index()}),
-            .static_var => |sid| try std.fmt.allocPrint(self.gpa, "@{s}", .{self.interner.resolve(self.mmod.checked.nir_mod.statics.items[sid.index()].name)}),
+            .static_var => |sid| try std.fmt.allocPrint(self.gpa, "@{s}", .{self.interner.resolve(mod.statics.items[sid.index()].name)}),
         };
         errdefer self.gpa.free(ptr);
-        var ty = rootType(self.mmod, self.f, p);
+        var cur = nir.ir.ResolvedPlace{ .ty = mod.rootType(self.f, p) };
         for (p.projs) |proj| {
-            if (proj == .deref or (proj == .field and self.mmod.type_arena.getMono(ty) == .ref_ty)) {
+            if (proj == .deref or (proj == .field and ta.getMono(cur.ty) == .ref_ty)) {
                 const id = self.nextTmp();
                 try self.buf.print(self.gpa, "  %t{d} = load ptr, ptr {s}\n", .{ id, ptr });
                 const next = try std.fmt.allocPrint(self.gpa, "%t{d}", .{id});
                 self.gpa.free(ptr);
                 ptr = next;
-                ty = derefType(self.mmod, ty);
+                cur = .{ .ty = nir.ir.derefType(ta, cur.ty) orelse cur.ty };
             }
-            if (proj == .field and self.mmod.type_arena.getMono(ty) == .named) if (self.mmod.layoutOf(self.mmod.type_arena.getMono(ty).named.def)) |layout| {
+            if (proj == .field and ta.getMono(cur.ty) == .named) if (self.mmod.layoutOf(ta.getMono(cur.ty).named.def)) |layout| {
                 for (layout.fields) |fld| if (fld.source_index == proj.field) {
                     const id = self.nextTmp();
                     try self.buf.print(self.gpa, "  %t{d} = getelementptr i8, ptr {s}, i64 {d}\n", .{ id, ptr, fld.byte_offset });
@@ -287,7 +237,7 @@ const FnEmitter = struct {
                     break;
                 };
             };
-            if (proj != .deref) ty = projectedType(self.mmod, ty, proj);
+            if (proj != .deref) cur = nir.ir.stepProjection(ta, cur, proj) orelse cur;
         }
         return ptr;
     }
@@ -301,8 +251,7 @@ const FnEmitter = struct {
                 .unit, .str_val => self.gpa.dupe(u8, "0"),
             },
             .copy, .move => |p| {
-                const ptr = try self.emitPlacePtr(p);
-                defer self.gpa.free(ptr);
+                const ptr = try self.emitPlacePtr(p); defer self.gpa.free(ptr);
                 const r = self.nextTmp();
                 try self.buf.print(self.gpa, "  %t{d} = load {s}, ptr {s}\n", .{ r, expected_ty, ptr });
                 return std.fmt.allocPrint(self.gpa, "%t{d}", .{r});
@@ -321,12 +270,10 @@ fn emitFunction(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const
         if (mf.param_is_zst[pi]) continue;
         if (emitted > 0) try buf.appendSlice(gpa, ", ");
         emitted += 1;
-        const pty = try llvmTypeStr(gpa, mmod.type_arena, f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi))))).ty);
-        defer gpa.free(pty);
+        const pty = try llvmTypeStr(gpa, mmod.type_arena, f.param(pi).ty); defer gpa.free(pty);
         try buf.print(gpa, "{s} {s}%p{d}", .{ pty, if (mf.param_noalias[pi]) "noalias " else "", pi });
     }
-    var reads_arg = false;
-    var writes_arg = false;
+    var reads_arg = false; var writes_arg = false;
     for (f.locals[0..f.param_count]) |l| switch (l.pass_mode) { .shared_view => reads_arg = true, .mut_view, .out_view => writes_arg = true, .owned => {} };
     const mem_attr: []const u8 = if (writes_arg) "" else if (mf.is_pure and reads_arg) " memory(argmem: read)" else if (mf.is_pure) " memory(none)" else if (mf.is_readonly) " memory(read)" else "";
     if (!f.has_body) return buf.print(gpa, ") nounwind{s}\n\n", .{mem_attr});
@@ -335,8 +282,7 @@ fn emitFunction(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const
         try buf.appendSlice(gpa, "entry_allocas:\n");
         for (f.locals, 0..) |l, li| {
             if (mono.computeSizeAlign(mmod.type_arena, l.ty).size == 0) continue;
-            const lty = try llvmTypeStr(gpa, mmod.type_arena, l.ty);
-            defer gpa.free(lty);
+            const lty = try llvmTypeStr(gpa, mmod.type_arena, l.ty); defer gpa.free(lty);
             try buf.print(gpa, "  %slot_{d} = alloca {s}\n", .{ li, lty });
             if (l.is_param and !mf.param_is_zst[l.param_index]) try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ lty, l.param_index, li });
         }
@@ -352,30 +298,6 @@ fn emitFunction(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const
         try em.emitTerminator(blk.terminator);
     }
     try buf.appendSlice(gpa, "}\n\n");
-}
-
-fn rootType(mmod: *const mono.MonoModule, f: *const nir.NirFn, p: nir.Place) types.MonoTypeId {
-    return switch (p.root) { .local => |l| f.getLocal(l).ty, .static_var => |s| mmod.checked.nir_mod.statics.items[s.index()].ty };
-}
-fn derefType(mmod: *const mono.MonoModule, ty: types.MonoTypeId) types.MonoTypeId {
-    return switch (mmod.type_arena.getMono(ty)) { .ref_ty => |r| r.inner, .raw_ptr => |p| p.inner, .named => |n| if (n.args.len > 0) n.args[0] else ty, else => ty };
-}
-fn projectedType(mmod: *const mono.MonoModule, ty: types.MonoTypeId, proj: nir.Projection) types.MonoTypeId {
-    return switch (proj) {
-        .deref => derefType(mmod, ty),
-        .field => |i| switch (mmod.type_arena.getMono(ty)) {
-            .ref_ty => |r| projectedType(mmod, r.inner, proj),
-            .named => |n| if (i < mmod.type_arena.getTypeDef(n.def).fields.len) mmod.type_arena.getTypeDef(n.def).fields[i].ty else ty,
-            .tuple => |es| if (i < es.len) es[i] else ty,
-            else => ty,
-        },
-        .index => switch (mmod.type_arena.getMono(ty)) { .array => |ar| ar.elem, .slice => |e| e, else => ty },
-    };
-}
-fn placeType(mmod: *const mono.MonoModule, f: *const nir.NirFn, p: nir.Place) types.MonoTypeId {
-    var ty = rootType(mmod, f, p);
-    for (p.projs) |proj| ty = projectedType(mmod, ty, proj);
-    return ty;
 }
 
 pub fn llvmTypeStr(gpa: std.mem.Allocator, arena: *const types.TypeArena, ty: types.MonoTypeId) ![]u8 {

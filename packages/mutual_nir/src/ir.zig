@@ -143,7 +143,6 @@ pub const NirFn = struct {
     name: SymbolId,
     span: Span,
     is_pub: bool = false,
-    is_unsafe: bool = false,
     is_extern: bool = false,
     has_body: bool = false,
     field_paths: []const Place = &.{},
@@ -158,7 +157,6 @@ pub const NirFn = struct {
     pred_csr: Csr(u32) = .{},
     origin_var_count: u32 = 0,
     point_count: u32 = 0,
-    return_local: NirLocalId = .none,
 
     pub fn deinit(self: *NirFn, gpa: std.mem.Allocator) void {
         if (self.locals.len > 0) gpa.free(self.locals);
@@ -224,11 +222,9 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
 
 pub const NirModule = struct {
     type_arena: ?*const types.TypeArena = null,
-    trait_names: std.AutoHashMapUnmanaged(types.TraitDefId, SymbolId) = .empty,
     fns: std.ArrayList(NirFn) = .empty,
     statics: std.ArrayList(NirStatic) = .empty,
     call_graph_csr: Csr(u32) = .{},
-    fn_values: std.AutoHashMapUnmanaged(FnId, void) = .empty,
     arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator) NirModule { return .{ .arena = std.heap.ArenaAllocator.init(gpa) }; }
@@ -237,13 +233,11 @@ pub const NirModule = struct {
         for (self.fns.items) |*f| f.deinit(gpa);
         self.fns.deinit(gpa);
         self.statics.deinit(gpa);
-        self.trait_names.deinit(gpa);
         self.call_graph_csr.deinit(gpa);
         self.arena.deinit();
     }
 
     pub fn getFn(self: *const NirModule, id: FnId) *const NirFn { return &self.fns.items[id.index()]; }
-    pub fn getFnMut(self: *NirModule, id: FnId) *NirFn { return &self.fns.items[id.index()]; }
     pub fn rootType(self: *const NirModule, f: *const NirFn, p: Place) MonoTypeId {
         return switch (p.root) { .local => |l| f.getLocal(l).ty, .static_var => |s| self.statics.items[s.index()].ty };
     }
