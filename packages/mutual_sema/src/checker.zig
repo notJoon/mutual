@@ -62,6 +62,19 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
     for (out.statics.items) |st| try c.checkTypeArgs(st.ty, st.span);
     for (out.local_types, resolved.locals.items) |ty, li| try c.checkTypeArgs(ty, li.span);
     for (out.expr_types, ast.exprs.items) |ty, e| try c.checkTypeArgs(ty, e.span);
+    // Every type must be fully inferred: later stages decide moves, drops and layout from it.
+    var reported: std.ArrayList(Span) = .empty;
+    defer reported.deinit(gpa);
+    for (out.local_types, resolved.locals.items) |ty, li| if (c.hasTypeVar(ty)) {
+        try reported.append(gpa, li.span);
+        try diags.addError(gpa, .type_mismatch, li.span, "cannot infer the type of `{s}`; add a type annotation", .{interner.resolve(li.name)});
+    };
+    exprs: for (out.expr_types, ast.exprs.items) |ty, e| if (e.kind != .path and c.hasTypeVar(ty)) {
+        // One report per place: skip an expression that overlaps something already reported.
+        for (reported.items) |r| if (e.span.start <= r.end and r.start <= e.span.end) continue :exprs;
+        try reported.append(gpa, e.span);
+        try diags.addError(gpa, .type_mismatch, e.span, "cannot infer the type of this expression; add a type annotation", .{});
+    };
     return out;
 }
 
@@ -79,6 +92,7 @@ const Checker = struct {
     cur_fn_ret: MonoTypeId = .unit,
     cur_fn_def: DefId = .none,
     alias_depth: u8 = 0,
+    opaque_types: u32 = 0,
     /// Expected type of the constructor or call being inferred; lets `w: W<u64> = W(v: 3)` type the literal as `u64`.
     result_hint: ?MonoTypeId = null,
     /// Set by a caller whose declared parameter or field type is not `&T`: the next `checkMono` must not insert an implicit borrow.
@@ -292,6 +306,34 @@ const Checker = struct {
                 return false;
             },
             .array => |a| return self.tyContainsByValue(a.elem, target, seen),
+            else => return false,
+        }
+    }
+
+    /// Whether a resolved type still mentions an inference variable.
+    fn hasTypeVar(self: *const Checker, ty: MonoTypeId) bool {
+        switch (self.out.type_arena.getMono(ty)) {
+            .type_var => return true,
+            .named => |n| {
+                for (n.args) |a| if (self.hasTypeVar(a)) return true;
+                return false;
+            },
+            inline .ref_ty, .raw_ptr => |r| return self.hasTypeVar(r.inner),
+            .slice => |e| return self.hasTypeVar(e),
+            .array => |a| return self.hasTypeVar(a.elem),
+            .tuple => |es| {
+                for (es) |e| if (self.hasTypeVar(e)) return true;
+                return false;
+            },
+            .fn_mono => |f| {
+                for (f.params) |p| if (self.hasTypeVar(p)) return true;
+                return self.hasTypeVar(f.ret);
+            },
+            .closure => |id| {
+                const ci = self.out.type_arena.getClosure(id);
+                for (ci.param_types) |p| if (self.hasTypeVar(self.unifier.resolveMono(p))) return true;
+                return self.hasTypeVar(self.unifier.resolveMono(ci.ret_type));
+            },
             else => return false,
         }
     }
@@ -524,7 +566,7 @@ const Checker = struct {
                 try self.err(.overlapping_impl, im.span, "conflicting trait implementation for same type", .{});
                 break;
             };
-            try self.out.trait_impls.append(self.gpa, .{ .trait = tname, .target = target, .impl_def = d.id, .span = im.span });
+            try self.out.trait_impls.append(self.gpa, .{ .trait = tname, .target = target, .generics = try self.lowerGenericParams(im.generic_params), .impl_def = d.id, .span = im.span });
             if (self.traitByName(tname)) |td| try self.checkInstanceAgainstTrait(d.id, im, td, target, ref.named.args);
         };
         // Default method bodies are checked once, against the trait's own signature.
@@ -646,7 +688,11 @@ const Checker = struct {
     }
 
     /// Whether `ty` implements the trait named `trait`. Unknown and error types pass; they are reported elsewhere.
-    fn satisfies(self: *Checker, ty_in: MonoTypeId, trait: SymbolId) bool {
+    fn satisfies(self: *Checker, ty_in: MonoTypeId, trait: SymbolId) anyerror!bool {
+        // ponytail: depth cap instead of cycle detection; a blanket instance bounded by its own trait recurses forever.
+        if (self.alias_depth >= 16) return false;
+        self.alias_depth += 1;
+        defer self.alias_depth -= 1;
         const ty = self.unifier.resolveMono(ty_in);
         const m = self.out.type_arena.getMono(ty);
         switch (m) {
@@ -657,8 +703,28 @@ const Checker = struct {
         // ponytail: `Ord` is the comparison operators' bound and those are only defined on scalars,
         // so a user `instance Ord<T>` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
-        for (self.out.trait_impls.items) |im| if (im.trait == trait and self.typesOverlap(im.target, ty, false)) return true;
+        for (self.out.trait_impls.items) |im| if (im.trait == trait and self.typesOverlap(im.target, ty, false)) {
+            if (im.generics.len == 0) return true;
+            // A generic instance applies only where its own parameters' bounds hold. `ty` is fully resolved
+            // here, so unifying binds nothing but the instance's fresh variables.
+            const subst = try self.gpa.alloc(unify_mod.SubstEntry, im.generics.len);
+            defer self.gpa.free(subst);
+            for (subst, 0..) |*s, i| s.* = .{ .idx = @intCast(i), .repl = try self.unifier.freshVar() };
+            self.unifier.unifyMono(try self.unifier.substMono(im.target, subst), ty) catch continue;
+            for (im.generics, subst) |gp, s| {
+                if (!try self.boundsHold(gp, self.unifier.resolveMono(s.repl))) break;
+            } else return true;
+        };
         return false;
+    }
+
+    fn boundsHold(self: *Checker, param: types.GenericParamDef, arg: MonoTypeId) anyerror!bool {
+        const m = self.out.type_arena.getMono(arg);
+        if (m == .err_ty or m == .type_var) return true;
+        const p = self.out.type_arena.propsOf(arg);
+        if ((param.require_discard and !p.discard) or (param.require_escape and !p.escape) or (param.require_copy and !p.copy) or (param.require_send and !p.send) or (param.require_share and !p.share)) return false;
+        for (param.trait_bounds) |t| if (!try self.satisfies(arg, t)) return false;
+        return true;
     }
 
     /// Checks one type argument against the bounds its parameter declares.
@@ -668,7 +734,7 @@ const Checker = struct {
         const p = self.out.type_arena.propsOf(arg);
         if ((param.require_discard and !p.discard) or (param.require_escape and !p.escape)) try self.err(.trait_not_implemented, span, "type argument violates its Discard or Escape bound", .{});
         if ((param.require_copy and !p.copy) or (param.require_send and !p.send) or (param.require_share and !p.share)) try self.err(.trait_not_implemented, span, "type argument violates its Copy, Send or Share bound", .{});
-        for (param.trait_bounds) |t| if (!self.satisfies(arg, t)) try self.err(.trait_not_implemented, span, "type argument does not implement `{s}`", .{self.interner.resolve(t)});
+        for (param.trait_bounds) |t| if (!try self.satisfies(arg, t)) try self.err(.trait_not_implemented, span, "type argument does not implement `{s}`", .{self.interner.resolve(t)});
     }
 
     /// Checks a type argument against a parameter's function bound: it must be callable, at least as
@@ -784,8 +850,11 @@ const Checker = struct {
 
     fn lowerCallableBoundsMono(self: *Checker, bounds: []const ast_mod.TypeBound, callable: types.CallableKind) anyerror!MonoTypeId {
         for (bounds) |b| if (try self.lowerCallableBound(b)) |cb| return self.addMono(.{ .fn_mono = .{ .kind = cb.kind, .callable = callable, .params = cb.params, .ret = cb.ret } });
-        base.trace.log("sema.fallback", "dyn/arrow type without callable bound -> fresh var", .{});
-        return self.unifier.freshVar();
+        // ponytail: a non-callable `dyn Trait` has no representation and nothing coerces to it, so each
+        // occurrence is a distinct opaque, non-Escape type: it can be named in a signature but no value
+        // has it. Replace with a real trait-object type when `dyn` is designed.
+        self.opaque_types += 1;
+        return self.addMono(.{ .type_param = .{ .owner = builtin_owner - 2, .index = self.opaque_types, .name = if (bounds.len > 0 and bounds[0].path.len > 0) bounds[0].path[0] else .empty, .allow_non_escape = true } });
     }
 
     fn lowerTypeList(self: *Checker, tids: []const ast_mod.TypeExprId) anyerror![]const MonoTypeId {
