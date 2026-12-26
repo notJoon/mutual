@@ -168,14 +168,20 @@ fn checkParamContentEscape(gpa: std.mem.Allocator, f: *const nir.NirFn, origin_r
     for (f.locals) |l| {
         if (!l.is_param or l.content_origin_var == .none) continue;
         var it = origin_res.origin_mat.row(l.content_origin_var.index()).iterator();
-        while (it.next()) |lid| if (origin_res.loans[lid].slot == null)
+        while (it.next()) |lid| if (origin_res.loans[lid].slot == null and !outlivesFrame(origin_res.loans[lid]))
             return diags.addError(gpa, .dangling_return_view, span, "view written through `&mut`/`&out` parameter originates from local stack place and would dangle", .{});
     }
+}
+
+/// A loan on a `static` never dangles and needs no caller-visible origin: statics live forever and hold only Escape types.
+fn outlivesFrame(loan: origin_mod.Loan) bool {
+    return loan.kind == .concrete and loan.kind.concrete.place.root == .static_var;
 }
 
 fn checkOriginVarReturnBounds(gpa: std.mem.Allocator, f: *const nir.NirFn, ro: nir.OriginVarId, origin_res: *const origin_mod.OriginResult, span: base.Span, diags: *DiagnosticBag) !void {
     var it = origin_res.origin_mat.row(ro.index()).iterator();
     while (it.next()) |lid| {
+        if (outlivesFrame(origin_res.loans[lid])) continue;
         const slot = origin_res.loans[lid].slot orelse return diags.addError(gpa, .dangling_return_view, span, "returned view originates from local stack place and would dangle", .{});
         if (f.declared_bounds.has_from_clause) {
             for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else return diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
