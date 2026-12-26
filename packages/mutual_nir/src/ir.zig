@@ -11,7 +11,12 @@ const StaticId = types.StaticId;
 const TypeDefId = types.TypeDefId;
 
 pub const BlockId = enum(u32) { entry = 0, _, pub fn index(self: BlockId) usize { return @backingInt(self); } };
-pub const NirLocalId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: NirLocalId) usize { return @backingInt(self); } };
+pub const NirLocalId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: NirLocalId) usize { return @backingInt(self); }
+    pub fn from(i: usize) NirLocalId { return @fromBackingInt(@intCast(@as(u32, @intCast(i)))); }
+};
 pub const OriginVarId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: OriginVarId) usize { return @backingInt(self); } };
 pub const StmtPoint = u32;
 
@@ -43,8 +48,8 @@ pub const Place = struct {
 
     pub fn overlaps(a: Place, b: Place) bool {
         if (!a.root.eql(b.root)) return false;
-        for (a.projs[0..@min(a.projs.len, b.projs.len)], b.projs[0..@min(a.projs.len, b.projs.len)]) |pa, pb|
-            if (!pa.eql(pb)) return false;
+        const n = @min(a.projs.len, b.projs.len);
+        for (a.projs[0..n], b.projs[0..n]) |pa, pb| if (!pa.eql(pb)) return false;
         return true;
     }
 };
@@ -74,10 +79,7 @@ pub const Operand = union(enum) {
     constant: ConstVal,
     copy: Place,
     move: Place,
-
-    pub fn place(self: Operand) ?Place {
-        return switch (self) { .copy, .move => |p| p, .constant => null };
-    }
+    pub fn place(self: Operand) ?Place { return switch (self) { .copy, .move => |p| p, .constant => null }; }
 };
 
 pub const BinOp = enum { add, add_wrap, add_sat, sub, sub_wrap, sub_sat, mul, mul_wrap, div, rem, eq, ne, lt, le, gt, ge, bit_and, bit_or, bit_xor, shl, shr };
@@ -94,6 +96,18 @@ pub const Rvalue = union(enum) {
     box_new: struct { inner: Operand, type_def: TypeDefId = .none },
     mmio_read: Place,
     len_of: Place,
+
+    pub fn forOperands(self: Rvalue, ctx: anytype, comptime cb: anytype) @typeInfo(@TypeOf(cb)).@"fn".return_type.? {
+        const is_err = @typeInfo(@typeInfo(@TypeOf(cb)).@"fn".return_type.?) == .error_union;
+        switch (self) {
+            .use => |op| if (is_err) try cb(ctx, op) else cb(ctx, op),
+            .binary => |b| if (is_err) { try cb(ctx, b.lhs); try cb(ctx, b.rhs); } else { cb(ctx, b.lhs); cb(ctx, b.rhs); },
+            .unary => |u| if (is_err) try cb(ctx, u.operand) else cb(ctx, u.operand),
+            .aggregate => |ag| for (ag.fields) |op| if (is_err) try cb(ctx, op) else cb(ctx, op),
+            .box_new => |bn| if (is_err) try cb(ctx, bn.inner) else cb(ctx, bn.inner),
+            else => {},
+        }
+    }
 };
 
 pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write };
@@ -155,7 +169,58 @@ pub const NirFn = struct {
     }
 
     pub fn getLocal(self: *const NirFn, id: NirLocalId) *const NirLocal { return &self.locals[id.index()]; }
+    pub fn param(self: *const NirFn, i: usize) *const NirLocal { return &self.locals[i]; }
 };
+
+pub const ResolvedPlace = struct { ty: MonoTypeId, type_args: []const MonoTypeId = &.{} };
+
+pub fn derefType(arena: *const types.TypeArena, ty: MonoTypeId) ?MonoTypeId {
+    return switch (arena.getMono(ty)) {
+        .ref_ty => |r| r.inner,
+        .raw_ptr => |p| p.inner,
+        .named => |n| blk: {
+            const bk = arena.getTypeDef(n.def).builtin;
+            break :blk if ((bk == .box_ty or bk == .mmio_ty or bk == .reg_ty) and n.args.len >= 1) n.args[0] else null;
+        },
+        else => null,
+    };
+}
+
+pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: Projection) ?ResolvedPlace {
+    var ty = cur.ty;
+    var args = cur.type_args;
+    return switch (proj) {
+        .deref => .{ .ty = derefType(arena, ty) orelse return null },
+        .field => |fi| blk: {
+            while (true) switch (arena.getMono(ty)) {
+                .ref_ty => |r| ty = r.inner,
+                .named => |n| {
+                    const bk = arena.getTypeDef(n.def).builtin;
+                    if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) { ty = n.args[0]; args = &.{}; } else break;
+                },
+                else => break,
+            };
+            switch (arena.getMono(ty)) {
+                .tuple => |es| break :blk if (fi < es.len) .{ .ty = es[fi], .type_args = args } else null,
+                .named => |n| {
+                    const td = arena.getTypeDef(n.def);
+                    if (fi >= td.fields.len) break :blk null;
+                    var ft = td.fields[fi].ty;
+                    var fa = n.args;
+                    if (arena.getMono(ft) == .type_param and arena.getMono(ft).type_param.index < fa.len) { ft = fa[arena.getMono(ft).type_param.index]; fa = &.{}; }
+                    break :blk .{ .ty = ft, .type_args = fa };
+                },
+                else => break :blk null,
+            }
+        },
+        .index => switch (arena.getMono(ty)) {
+            .slice => |e| .{ .ty = e, .type_args = args },
+            .array => |a| .{ .ty = a.elem, .type_args = args },
+            .named => |n| if (arena.getTypeDef(n.def).builtin == .vec_ty and n.args.len >= 1) .{ .ty = n.args[0] } else null,
+            else => null,
+        },
+    };
+}
 
 pub const NirModule = struct {
     type_arena: ?*const types.TypeArena = null,
@@ -179,13 +244,26 @@ pub const NirModule = struct {
 
     pub fn getFn(self: *const NirModule, id: FnId) *const NirFn { return &self.fns.items[id.index()]; }
     pub fn getFnMut(self: *NirModule, id: FnId) *NirFn { return &self.fns.items[id.index()]; }
+    pub fn rootType(self: *const NirModule, f: *const NirFn, p: Place) MonoTypeId {
+        return switch (p.root) { .local => |l| f.getLocal(l).ty, .static_var => |s| self.statics.items[s.index()].ty };
+    }
+    pub fn resolvePlace(self: *const NirModule, arena: *const types.TypeArena, f: *const NirFn, p: Place) ?ResolvedPlace {
+        var cur = ResolvedPlace{ .ty = self.rootType(f, p) };
+        for (p.projs) |proj| cur = stepProjection(arena, cur, proj) orelse return null;
+        return cur;
+    }
+    pub fn placeType(self: *const NirModule, arena: *const types.TypeArena, f: *const NirFn, p: Place) MonoTypeId {
+        var cur = ResolvedPlace{ .ty = self.rootType(f, p) };
+        for (p.projs) |proj| cur = stepProjection(arena, cur, proj) orelse cur;
+        return cur.ty;
+    }
 };
 
 test "Place prefix overlap semantics match design doc" {
-    const x = Place.local(@fromBackingInt(@intCast(0)));
-    const xa = Place{ .root = .{ .local = @fromBackingInt(@intCast(0)) }, .projs = &.{.{ .field = 0 }} };
-    const xb = Place{ .root = .{ .local = @fromBackingInt(@intCast(0)) }, .projs = &.{.{ .field = 1 }} };
-    const xi = Place{ .root = .{ .local = @fromBackingInt(@intCast(0)) }, .projs = &.{.index} };
-    const y = Place.local(@fromBackingInt(@intCast(1)));
+    const x = Place.local(NirLocalId.from(0));
+    const xa = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 0 }} };
+    const xb = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 1 }} };
+    const xi = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.index} };
+    const y = Place.local(NirLocalId.from(1));
     try std.testing.expect(x.overlaps(xa) and xa.overlaps(x) and !xa.overlaps(xb) and x.overlaps(xi) and xi.overlaps(xi) and !x.overlaps(y));
 }

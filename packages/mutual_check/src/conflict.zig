@@ -20,6 +20,17 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
     var reserved = try BitSet.initEmpty(gpa, f.locals.len);
     defer reserved.deinit(gpa);
 
+    const OpCtx = struct {
+        gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn,
+        live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet,
+        span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag,
+        fn go(c: @This(), op: nir.Operand) !void {
+            const p = op.place() orelse return;
+            const ak: AccessKind = if (op == .move and !(p.root == .local and c.f.getLocal(p.root.local).is_view)) .move_or_drop else .read;
+            try checkAccess(c.gpa, c.mod, c.f, p, ak, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
+        }
+    };
+
     for (f.blocks, 0..) |blk, bi| {
         if (vc > 0) live_views.copyFrom(live_res.live_out.row(bi));
         reserved.clearAll();
@@ -44,6 +55,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             i -= 1;
             const stmt = blk.stmts[i];
             computeLiveLoans(f, origin_res, live_res, live_views, &live_loans);
+            const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = stmt.span, .interner = interner, .diags = diags };
             switch (stmt.kind) {
                 .activate_two_phase => |lid| {
                     for (origin_res.loans) |loan| if (loan.kind == .concrete and loan.kind.concrete.two_phase_local == lid)
@@ -52,21 +64,15 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 },
                 .assign => |a| {
                     if (a.dest.root == .local) try checkAccess(gpa, mod, f, a.dest, .write, live_loans, origin_res, reserved, null, stmt.span, interner, diags);
+                    try a.rvalue.forOperands(ctx, OpCtx.go);
                     switch (a.rvalue) {
-                        .use => |op| try checkOpAccess(gpa, mod, f, op, live_loans, origin_res, reserved, stmt.span, interner, diags),
-                        .binary => |b| {
-                            try checkOpAccess(gpa, mod, f, b.lhs, live_loans, origin_res, reserved, stmt.span, interner, diags);
-                            try checkOpAccess(gpa, mod, f, b.rhs, live_loans, origin_res, reserved, stmt.span, interner, diags);
-                        },
-                        .unary => |u| try checkOpAccess(gpa, mod, f, u.operand, live_loans, origin_res, reserved, stmt.span, interner, diags),
-                        .aggregate => |ag| for (ag.fields) |op| try checkOpAccess(gpa, mod, f, op, live_loans, origin_res, reserved, stmt.span, interner, diags),
-                        .box_new => |bn| try checkOpAccess(gpa, mod, f, bn.inner, live_loans, origin_res, reserved, stmt.span, interner, diags),
                         .borrow => |br| if (br.two_phase and a.dest.root == .local) reserved.unset(a.dest.root.local.index()) else try checkAccess(gpa, mod, f, br.place, if (br.kind == .shared) .shared_borrow else .exclusive_borrow, live_loans, origin_res, reserved, stmt.point, stmt.span, interner, diags),
                         .reborrow => |rb| try checkAccess(gpa, mod, f, rb.place, if (rb.kind == .shared) .shared_borrow else .exclusive_borrow, live_loans, origin_res, reserved, stmt.point, stmt.span, interner, diags),
                         .mmio_read, .len_of => |p| try checkAccess(gpa, mod, f, p, .read, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
+                        else => {},
                     }
                 },
-                .call => |c| for (c.args) |op| try checkOpAccess(gpa, mod, f, op, live_loans, origin_res, reserved, stmt.span, interner, diags),
+                .call => |c| for (c.args) |op| try OpCtx.go(ctx, op),
                 .drop => |dr| try checkAccess(gpa, mod, f, nir.Place.local(dr.local), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
                 .scope_end => |lid| if (!(f.getLocal(lid).is_param and f.getLocal(lid).is_view))
                     try checkAccess(gpa, mod, f, nir.Place.local(lid), .scope_end, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
@@ -87,12 +93,6 @@ fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginRes
         if (l.origin_var != .none) _ = out.unionWith(origin_res.origin_mat.row(l.origin_var.index()));
         for (l.component_origins) |co| if (co != .none) { _ = out.unionWith(origin_res.origin_mat.row(co.index())); };
     }
-}
-
-fn checkOpAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
-    const p = op.place() orelse return;
-    const ak: AccessKind = if (op == .move and !(p.root == .local and f.getLocal(p.root.local).is_view)) .move_or_drop else .read;
-    try checkAccess(gpa, mod, f, p, ak, live_loans, origin_res, reserved, null, span, interner, diags);
 }
 
 fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place, access: AccessKind, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, ignore_pt: ?nir.StmtPoint, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
@@ -153,25 +153,18 @@ fn checkParamContentEscape(gpa: std.mem.Allocator, f: *const nir.NirFn, origin_r
     for (f.locals) |l| {
         if (!l.is_param or l.content_origin_var == .none) continue;
         var it = origin_res.origin_mat.row(l.content_origin_var.index()).iterator();
-        while (it.next()) |lid| if (origin_res.loans[lid].slot == null) {
-            try diags.addError(gpa, .dangling_return_view, span, "view written through `&mut`/`&out` parameter originates from local stack place and would dangle", .{});
-            return;
-        };
+        while (it.next()) |lid| if (origin_res.loans[lid].slot == null)
+            return diags.addError(gpa, .dangling_return_view, span, "view written through `&mut`/`&out` parameter originates from local stack place and would dangle", .{});
     }
 }
 
 fn checkOriginVarReturnBounds(gpa: std.mem.Allocator, f: *const nir.NirFn, ro: nir.OriginVarId, origin_res: *const origin_mod.OriginResult, span: base.Span, diags: *DiagnosticBag) !void {
     var it = origin_res.origin_mat.row(ro.index()).iterator();
     while (it.next()) |lid| {
-        const slot = origin_res.loans[lid].slot orelse {
-            try diags.addError(gpa, .dangling_return_view, span, "returned view originates from local stack place and would dangle", .{});
-            return;
-        };
+        const slot = origin_res.loans[lid].slot orelse return diags.addError(gpa, .dangling_return_view, span, "returned view originates from local stack place and would dangle", .{});
         if (f.declared_bounds.has_from_clause) {
-            for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else {
-                try diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
-                return;
-            }
+            for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else
+                return diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
         }
     }
 }

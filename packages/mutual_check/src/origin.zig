@@ -56,6 +56,10 @@ fn addEdge(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), from: n
     if (from != .none and to != .none) try edges.append(gpa, .{ .from = @backingInt(from), .to = @backingInt(to) });
 }
 
+fn destComps(f: *const nir.NirFn, p: nir.Place) []const nir.OriginVarId {
+    return if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).component_origins else &.{};
+}
+
 pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary) !OriginResult {
     _ = mod;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -86,7 +90,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
         const ldp: LoanId = @intCast(loans.items.len);
         try loans.append(gpa, .{ .id = ldp, .kind = .{ .pseudo = .{ .content = @intCast(pi) } } });
         param_deref_pseudo[pi] = ldp;
-        const l = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
+        const l = f.param(pi);
         if (l.origin_var != .none) try seeds.append(gpa, .{ .origin = @backingInt(l.origin_var), .loan = lp });
         for (l.component_origins) |co| if (co != .none) try seeds.append(gpa, .{ .origin = @backingInt(co), .loan = lp });
         if (l.content_origin_var != .none) try seeds.append(gpa, .{ .origin = @backingInt(l.content_origin_var), .loan = ldp });
@@ -117,27 +121,24 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         if (src != .none and dest_o != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = rb.place.projs[1..], .point = stmt.point, .kind = rb.kind });
                     },
                     .use => |op| {
-                        if (originOfOperand(f, active, op)) |so| try addEdge(gpa, &edges, so, dest_o);
+                        const so_opt = originOfOperand(f, active, op);
+                        if (so_opt) |so| try addEdge(gpa, &edges, so, dest_o);
                         if (a.dest.root == .local and a.dest.projs.len == 0) {
-                            const dl = f.getLocal(a.dest.root.local);
+                            const dcs = destComps(f, a.dest);
                             var prop = false;
                             if (op.place()) |sp| if (sp.root == .local and sp.projs.len == 0) {
                                 const sl = f.getLocal(sp.root.local);
-                                const n = @min(dl.component_origins.len, sl.component_origins.len);
-                                if (n > 0) {
-                                    prop = true;
-                                    for (0..n) |ci| try addEdge(gpa, &edges, sl.component_origins[ci], dl.component_origins[ci]);
-                                }
+                                const n = @min(dcs.len, sl.component_origins.len);
+                                if (n > 0) { prop = true; for (0..n) |ci| try addEdge(gpa, &edges, sl.component_origins[ci], dcs[ci]); }
                                 try linkContent(gpa, &edges, f, a.dest, sl.content_origin_var);
                             };
-                            if (!prop and dl.component_origins.len > 0) if (originOfOperand(f, active, op)) |so| for (dl.component_origins) |co| try addEdge(gpa, &edges, so, co);
-                        }
-                        if (a.dest.root == .local and a.dest.projs.len > 0 and a.dest.projs[0] == .deref) {
-                            if (originOfOperand(f, active, op)) |so| try addEdge(gpa, &edges, so, f.getLocal(a.dest.root.local).content_origin_var);
+                            if (!prop) if (so_opt) |so| for (dcs) |co| try addEdge(gpa, &edges, so, co);
+                        } else if (a.dest.root == .local and a.dest.projs.len > 0 and a.dest.projs[0] == .deref) {
+                            if (so_opt) |so| try addEdge(gpa, &edges, so, f.getLocal(a.dest.root.local).content_origin_var);
                         }
                     },
                     .aggregate => |ag| {
-                        const comps: []const nir.OriginVarId = if (a.dest.root == .local and a.dest.projs.len == 0) f.getLocal(a.dest.root.local).component_origins else &.{};
+                        const comps = destComps(f, a.dest);
                         for (ag.fields, 0..) |fld, fi| if (originOfOperand(f, active, fld)) |fo| {
                             try addEdge(gpa, &edges, fo, dest_o);
                             if (fi < comps.len) try addEdge(gpa, &edges, fo, comps[fi]);
@@ -148,7 +149,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
             },
             .call => |c| {
                 const dest_o = resolveDestOrigin(f, c.dest, c.dest_origin);
-                const comps: []const nir.OriginVarId = if (c.dest.root == .local and c.dest.projs.len == 0) f.getLocal(c.dest.root.local).component_origins else &.{};
+                const comps = destComps(f, c.dest);
                 if (c.callee == .direct) {
                     const csum = &summaries[c.callee.direct.index()];
                     if (dest_o != .none) for (csum.ret.items) |re| {
@@ -182,9 +183,8 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
         };
         if (blk.terminator.kind == .tail_call and f.ret_is_view and blk.terminator.kind.tail_call.callee == .direct) {
             const tc = blk.terminator.kind.tail_call;
-            const ret_o: nir.OriginVarId = @fromBackingInt(f.origin_var_count);
             for (summaries[tc.callee.direct.index()].ret.items) |re|
-                try emitRetOriginFlow(gpa, alloc, f, active, tc.args, re.slot, ret_o, blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
+                try emitRetOriginFlow(gpa, alloc, f, active, tc.args, re.slot, @fromBackingInt(f.origin_var_count), blk.terminator.point, if (re.disjoint) @as(?u16, 0) else null, &edges, &projects);
         }
     }
 
@@ -266,25 +266,34 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
 
     for (f.blocks) |blk| {
         if (!f.ret_is_view) continue;
-        if (blk.terminator.kind == .return_val) if (blk.terminator.kind.return_val) |rv| if (rv.place()) |rp| if (rp.root == .local and rp.projs.len == 0 and f.getLocal(rp.root.local).component_origins.len > 0) {
-            for (f.getLocal(rp.root.local).component_origins, 0..) |co, ci| if (co != .none) {
-                var it = origin_mat.row(co.index()).iterator();
-                while (it.next()) |lid| if (loans.items[lid].slot) |slot| try appendUniqueRet(gpa, &inferred_ret, .{ .slot = slot, .component = @intCast(ci), .disjoint = loans.items[lid].disjoint_tag != null });
-            };
+        if (blk.terminator.kind == .return_val) if (blk.terminator.kind.return_val) |rv| if (rv.place()) |rp| if (destComps(f, rp).len > 0) {
+            for (destComps(f, rp), 0..) |co, ci| if (co != .none) try addRetFromRow(gpa, &origin_mat, loans.items, co.index(), @intCast(ci), &inferred_ret);
             continue;
         };
-        const ro = returnOrigin(f, blk.terminator) orelse continue;
-        var it = origin_mat.row(ro.index()).iterator();
-        while (it.next()) |lid| if (loans.items[lid].slot) |slot| try appendUniqueRet(gpa, &inferred_ret, .{ .slot = slot, .disjoint = loans.items[lid].disjoint_tag != null });
+        if (returnOrigin(f, blk.terminator)) |ro| try addRetFromRow(gpa, &origin_mat, loans.items, ro.index(), null, &inferred_ret);
     }
     for (0..f.param_count) |pi| {
-        const pl = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
+        const pl = f.param(pi);
         if (pl.content_origin_var == .none) continue;
         var it = origin_mat.row(pl.content_origin_var.index()).iterator();
-        while (it.next()) |lid| if (lid != param_deref_pseudo[pi]) if (loans.items[lid].slot) |from_slot|
-            try appendUniqueFlow(gpa, &inferred_flow, .{ .from = from_slot, .to = .{ .content = @intCast(pi) } });
+        while (it.next()) |lid| if (lid != param_deref_pseudo[pi]) if (loans.items[lid].slot) |from_slot| {
+            const pair = FlowPair{ .from = from_slot, .to = .{ .content = @intCast(pi) } };
+            for (inferred_flow.items) |p| if (p.eql(pair)) break else {} else {
+                const owned_from = try pair.from.owned(gpa);
+                errdefer owned_from.deinit(gpa);
+                try inferred_flow.append(gpa, .{ .from = owned_from, .to = try pair.to.owned(gpa) });
+            }
+        };
     }
     return .{ .arena = arena, .loans = try loans.toOwnedSlice(gpa), .origin_mat = origin_mat, .constraint_csr = constraint_csr, .local_loan_csr = local_loan_csr, .param_pseudo = param_pseudo, .param_deref_pseudo = param_deref_pseudo, .inferred_ret = inferred_ret, .inferred_flow = inferred_flow };
+}
+
+fn addRetFromRow(gpa: std.mem.Allocator, mat: *const DenseBitMatrix, loans: []const Loan, row: usize, comp: ?u16, out: *std.ArrayList(RetOrigin)) !void {
+    var it = mat.row(row).iterator();
+    while (it.next()) |lid| if (loans[lid].slot) |slot| {
+        const entry = RetOrigin{ .slot = slot, .component = comp, .disjoint = loans[lid].disjoint_tag != null };
+        for (out.items) |r| if (r.eql(entry)) break else {} else try out.append(gpa, try entry.owned(gpa));
+    };
 }
 
 fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const nir.NirFn, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot, dest_o: nir.OriginVarId, point: nir.StmtPoint, dcomp: ?u16, edges: *std.ArrayList(Csr(u32).Edge), projects: anytype) !void {
@@ -309,27 +318,21 @@ fn linkContent(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: 
 
 pub fn returnOrigin(f: *const nir.NirFn, term: nir.Terminator) ?nir.OriginVarId {
     if (!f.ret_is_view) return null;
-    return switch (term.kind) {
-        .return_val => |rv| originOfOperand(f, null, rv orelse return null),
-        .tail_call => @fromBackingInt(f.origin_var_count),
-        else => null,
-    };
+    return switch (term.kind) { .return_val => |rv| originOfOperand(f, null, rv orelse return null), .tail_call => @fromBackingInt(f.origin_var_count), else => null };
 }
 
 fn resolveDestOrigin(f: *const nir.NirFn, dest: nir.Place, ssa: nir.OriginVarId) nir.OriginVarId {
-    if (ssa != .none) return ssa;
-    return if (dest.root == .local and dest.projs.len == 0) f.getLocal(dest.root.local).origin_var else .none;
+    return if (ssa != .none) ssa else if (dest.root == .local and dest.projs.len == 0) f.getLocal(dest.root.local).origin_var else .none;
 }
 
 pub fn originOfOperand(f: *const nir.NirFn, active: ?[]const nir.OriginVarId, op: nir.Operand) ?nir.OriginVarId {
     const place = op.place() orelse return null;
     if (place.root != .local) return null;
-    const lid = place.root.local;
-    const l = f.getLocal(lid);
+    const l = f.getLocal(place.root.local);
     if (place.projs.len == 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
         return l.component_origins[place.projs[0].field];
     if (place.projs.len > 0 and place.projs[0] == .deref and l.content_origin_var != .none) return l.content_origin_var;
-    if (active) |ao| if (ao[lid.index()] != .none) return ao[lid.index()];
+    if (active) |ao| if (ao[place.root.local.index()] != .none) return ao[place.root.local.index()];
     return if (l.origin_var != .none) l.origin_var else null;
 }
 
@@ -381,22 +384,10 @@ pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, loan: Loan) !?O
     };
 }
 
-fn appendUniqueRet(gpa: std.mem.Allocator, list: *std.ArrayList(RetOrigin), entry: RetOrigin) !void {
-    for (list.items) |r| if (r.eql(entry)) return;
-    try list.append(gpa, try entry.owned(gpa));
-}
-
-fn appendUniqueFlow(gpa: std.mem.Allocator, list: *std.ArrayList(FlowPair), pair: FlowPair) !void {
-    for (list.items) |p| if (p.eql(pair)) return;
-    const from = try pair.from.owned(gpa);
-    errdefer from.deinit(gpa);
-    try list.append(gpa, .{ .from = from, .to = try pair.to.owned(gpa) });
-}
-
 test "substitute a returned field through a parameter reborrow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const header = try projectPlace(arena.allocator(), .{ .id = 0, .kind = .{ .pseudo = .{ .param = 1 } } }, &.{.{ .field = 2 }});
     const title = try projectPlace(arena.allocator(), .{ .id = 1, .kind = .{ .concrete = .{ .place = header, .borrow_kind = .shared, .creation_point = 1 } } }, &.{.{ .field = 3 }});
-    try std.testing.expect(title.eql(.{ .root = .{ .local = @fromBackingInt(@intCast(1)) }, .projs = &.{ .deref, .{ .field = 2 }, .{ .field = 3 } } }));
+    try std.testing.expect(title.eql(.{ .root = .{ .local = nir.NirLocalId.from(1) }, .projs = &.{ .deref, .{ .field = 2 }, .{ .field = 3 } } }));
 }

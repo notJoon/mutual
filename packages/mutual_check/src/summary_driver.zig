@@ -34,21 +34,19 @@ fn initDeclaredContractSummary(gpa: std.mem.Allocator, f: *const nir.NirFn, sum:
     if (f.declared_bounds.has_from_clause) {
         for (f.declared_bounds.from_slots) |e| _ = try sum.addRetOrigin(gpa, e);
     } else if (f.ret_is_view) for (0..f.param_count) |pi| {
-        const pl = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
+        const pl = f.param(pi);
         if (!pl.is_view) continue;
         _ = try sum.addRet(gpa, .{ .param = @intCast(pi) });
         if (pl.content_origin_var != .none) _ = try sum.addRet(gpa, .{ .content = @intCast(pi) });
         if (pl.pass_mode != .owned) _ = try sum.addRet(gpa, OriginSlot.pointee(@intCast(pi), &.{}));
     };
     for (0..f.param_count) |di| {
-        const dst = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(di)))));
+        const dst = f.param(di);
         if (dst.pass_mode != .mut_view or dst.content_origin_var == .none) continue;
         const dst_slot = OriginSlot{ .content = @intCast(di) };
-        for (0..f.param_count) |si| if (si != di) {
-            const src = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(si)))));
-            if (!src.is_view) continue;
+        for (0..f.param_count) |si| if (si != di and f.param(si).is_view) {
             _ = try sum.addFlow(gpa, .{ .from = .{ .param = @intCast(si) }, .to = dst_slot });
-            if (src.content_origin_var != .none) _ = try sum.addFlow(gpa, .{ .from = .{ .content = @intCast(si) }, .to = dst_slot });
+            if (f.param(si).content_origin_var != .none) _ = try sum.addFlow(gpa, .{ .from = .{ .content = @intCast(si) }, .to = dst_slot });
         };
     }
 }
@@ -74,7 +72,7 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
         for (members) |fi| {
             const f = &mod.fns.items[fi];
             if (f.has_body) { summaries[fi].init_is_top = true; summaries[fi].init.clearRetainingCapacity(); } else for (0..f.param_count) |pi| {
-                if (f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi))))).pass_mode == .out_view) _ = try summaries[fi].addInit(gpa, .{ .out_param = @intCast(pi) });
+                if (f.param(pi).pass_mode == .out_view) _ = try summaries[fi].addInit(gpa, .{ .out_param = @intCast(pi) });
             }
         }
         for (0..64) |_| {
@@ -134,8 +132,7 @@ fn updateMustSummary(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     if (res.ret_init_is_top) return false;
     var next: std.ArrayList(types.InitTarget) = .empty;
     defer next.deinit(gpa);
-    for (0..f.param_count) |pi| if (f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi))))).pass_mode == .out_view and res.ret_must_init.isSet(pi))
-        try next.append(gpa, .{ .out_param = @intCast(pi) });
+    for (0..f.param_count) |pi| if (f.param(pi).pass_mode == .out_view and res.ret_must_init.isSet(pi)) try next.append(gpa, .{ .out_param = @intCast(pi) });
     const same = !target.init_is_top and target.init.items.len == next.items.len and blk: {
         for (target.init.items) |o| { for (next.items) |n| if (o.eql(n)) break else {} else break :blk false; }
         break :blk true;

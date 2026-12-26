@@ -27,26 +27,22 @@ pub const InitResult = struct {
     }
 };
 
-fn collectMove(gpa: std.mem.Allocator, paths: *std.ArrayList(nir.Place), op: nir.Operand) !void {
-    if (op != .move or op.move.projs.len == 0) return;
-    for (paths.items) |p| if (p.eql(op.move)) return;
-    try paths.append(gpa, op.move);
-}
-
 fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(nir.Place) {
     var paths: std.ArrayList(nir.Place) = .empty;
     errdefer paths.deinit(gpa);
     try paths.appendSlice(gpa, f.field_paths);
+    const Ctx = struct {
+        gpa: std.mem.Allocator, paths: *std.ArrayList(nir.Place),
+        fn add(c: @This(), op: nir.Operand) !void {
+            if (op != .move or op.move.projs.len == 0) return;
+            for (c.paths.items) |p| if (p.eql(op.move)) return;
+            try c.paths.append(c.gpa, op.move);
+        }
+    };
+    const ctx = Ctx{ .gpa = gpa, .paths = &paths };
     for (f.blocks) |bb| for (bb.stmts) |stmt| switch (stmt.kind) {
-        .assign => |a| switch (a.rvalue) {
-            .use => |op| try collectMove(gpa, &paths, op),
-            .aggregate => |ag| for (ag.fields) |op| try collectMove(gpa, &paths, op),
-            .box_new => |bn| try collectMove(gpa, &paths, bn.inner),
-            .binary => |b| { try collectMove(gpa, &paths, b.lhs); try collectMove(gpa, &paths, b.rhs); },
-            .unary => |u| try collectMove(gpa, &paths, u.operand),
-            else => {},
-        },
-        .call => |c| for (c.args) |op| try collectMove(gpa, &paths, op),
+        .assign => |a| try a.rvalue.forOperands(ctx, Ctx.add),
+        .call => |c| for (c.args) |op| try Ctx.add(ctx, op),
         else => {},
     };
     var i: usize = 0;
@@ -97,24 +93,17 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
     while (changed) {
         changed = false;
         for (0..bc) |bi| {
-            if (bi > 0) {
-                const preds = f.pred_csr.slice(bi);
-                if (preds.len > 0) {
-                    var mi = must_in.rowMut(bi);
-                    mi.setAll();
-                    var yi = may_in.rowMut(bi);
-                    yi.clearAll();
-                    for (preds) |p| { _ = mi.intersectWith(must_out.row(p)); _ = yi.unionWith(may_out.row(p)); }
-                }
+            if (bi > 0 and f.pred_csr.slice(bi).len > 0) {
+                var mi = must_in.rowMut(bi); mi.setAll();
+                var yi = may_in.rowMut(bi); yi.clearAll();
+                for (f.pred_csr.slice(bi)) |p| { _ = mi.intersectWith(must_out.row(p)); _ = yi.unionWith(may_out.row(p)); }
             }
             cm.copyFrom(must_in.row(bi));
             cy.copyFrom(may_in.row(bi));
             try transferBlock(gpa, paths, mod, f, bi, summaries, &cm, &cy, lc, null, null, null);
             if (!must_out.row(bi).eql(cm) or !may_out.row(bi).eql(cy)) {
-                var mo = must_out.rowMut(bi);
-                mo.copyFrom(cm);
-                var yo = may_out.rowMut(bi);
-                yo.copyFrom(cy);
+                var mo = must_out.rowMut(bi); mo.copyFrom(cm);
+                var yo = may_out.rowMut(bi); yo.copyFrom(cy);
                 changed = true;
             }
         }
@@ -131,15 +120,12 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
         switch (term.kind) {
             .branch => |br| try checkOp(gpa, paths, mod, f, br.cond, cm, lc, term.span, interner, diags),
             .switch_int => |sw| try checkOp(gpa, paths, mod, f, sw.discr, cm, lc, term.span, interner, diags),
-            .tail_call => |tc| {
-                for (tc.args) |a| { try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags); applyMove(paths, lc + sc, f, a, &cm, &cy); }
-                applyCallOutInit(paths, lc + sc, lc, f, summaries, tc.callee, tc.args, &cm, &cy);
-                has_ret = true;
-                _ = ret_must.intersectWith(cm);
-                if (diags) |db| try checkRetParams(gpa, paths, f, cm, lc, sc, term.span, interner, db);
-            },
-            .return_val => |rv| {
-                if (rv) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
+            .tail_call, .return_val => {
+                if (term.kind == .tail_call) {
+                    const tc = term.kind.tail_call;
+                    for (tc.args) |a| { try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags); applyMove(paths, lc + sc, f, a, &cm, &cy); }
+                    applyCallOutInit(paths, lc + sc, lc, f, summaries, tc.callee, tc.args, &cm, &cy);
+                } else if (term.kind.return_val) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
                 has_ret = true;
                 _ = ret_must.intersectWith(cm);
                 if (diags) |db| try checkRetParams(gpa, paths, f, cm, lc, sc, term.span, interner, db);
@@ -172,9 +158,7 @@ fn checkRetParams(gpa: std.mem.Allocator, paths: []const nir.Place, f: *const ni
     }
 }
 
-fn rootIdx(p: nir.Place, lc: usize) usize {
-    return switch (p.root) { .local => |l| l.index(), .static_var => |s| lc + s.index() };
-}
+fn rootIdx(p: nir.Place, lc: usize) usize { return switch (p.root) { .local => |l| l.index(), .static_var => |s| lc + s.index() }; }
 
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
@@ -191,9 +175,7 @@ fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.Nir
 
 fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
     const root = rootIdx(p, lc);
-    var any = false;
-    var all_m = true;
-    var any_y = false;
+    var any = false; var all_m = true; var any_y = false;
     for (paths, 0..) |leaf, i| {
         if (!p.root.eql(leaf.root)) continue;
         any = true;
@@ -209,9 +191,8 @@ fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, mu
 
 fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (op != .move) return;
-    const p = op.move;
-    if (p.projs.len == 0 and p.root == .local and f.getLocal(p.root.local).usage == .copy) return;
-    updatePlace(paths, off, f.locals.len, p, cm, cy, false);
+    if (op.move.projs.len == 0 and op.move.root == .local and f.getLocal(op.move.root.local).usage == .copy) return;
+    updatePlace(paths, off, f.locals.len, op.move, cm, cy, false);
 }
 
 fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: []const types.MonoTypeId, depth: u8) bool {
@@ -230,110 +211,68 @@ fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: 
     };
 }
 
-fn placeMayBeLinear(mod: *const nir.NirModule, root_ty: types.MonoTypeId, projs: []const nir.Projection) bool {
-    const arena = mod.type_arena orelse return false;
-    var cur = root_ty;
-    var cur_args: []const types.MonoTypeId = &.{};
-    for (projs) |proj| switch (proj) {
-        .deref => switch (arena.getMono(cur)) {
-            .ref_ty => |r| cur = r.inner,
-            .raw_ptr => |r| cur = r.inner,
-            .named => |n| {
-                const bk = arena.getTypeDef(n.def).builtin;
-                if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) { cur = n.args[0]; cur_args = &.{}; } else return false;
-            },
-            else => return false,
-        },
-        .field => |fi| {
-            while (true) switch (arena.getMono(cur)) {
-                .ref_ty => |r| cur = r.inner,
-                .named => |n| {
-                    const bk = arena.getTypeDef(n.def).builtin;
-                    if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) { cur = n.args[0]; cur_args = &.{}; } else break;
-                },
-                else => break,
-            };
-            switch (arena.getMono(cur)) {
-                .tuple => |es| if (fi < es.len) { cur = es[fi]; } else return false,
-                .named => |n| {
-                    const td = arena.getTypeDef(n.def);
-                    if (fi >= td.fields.len) return false;
-                    cur = td.fields[fi].ty;
-                    cur_args = n.args;
-                    if (arena.getMono(cur) == .type_param and arena.getMono(cur).type_param.index < cur_args.len) { cur = cur_args[arena.getMono(cur).type_param.index]; cur_args = &.{}; }
-                },
-                else => return false,
-            }
-        },
-        .index => switch (arena.getMono(cur)) {
-            .slice => |e| cur = e,
-            .array => |a| cur = a.elem,
-            .named => |n| if (arena.getTypeDef(n.def).builtin == .vec_ty and n.args.len >= 1) { cur = n.args[0]; cur_args = &.{}; } else return false,
-            else => return false,
-        },
-    };
-    return isLinearWithArgs(arena, cur, cur_args, 0);
-}
-
 fn placeMayInit(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, cy: BitSet) bool {
-    var matched = false;
-    var any = false;
+    var matched = false; var any = false;
     for (paths, 0..) |leaf, i| if (p.overlaps(leaf)) { matched = true; if (cy.isSet(off + i)) any = true; };
     return if (matched) any else cy.isSet(rootIdx(p, lc));
 }
 
-fn checkAndMove(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet, lc: usize, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
-    try checkOp(gpa, paths, mod, f, op, cm.*, lc, span, intr, diags);
-    applyMove(paths, lc + mod.statics.items.len, f, op, cm, cy);
-}
-
 fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, bi: usize, summaries: []const FnSummary, cm: *BitSet, cy: *BitSet, lc: usize, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag, drops: ?*std.ArrayList(DropDecision)) !void {
     const off = lc + mod.statics.items.len;
-    for (f.blocks[bi].stmts) |stmt| switch (stmt.kind) {
-        .assign => |a| {
-            switch (a.rvalue) {
-                .use => |op| try checkAndMove(gpa, paths, mod, f, op, cm, cy, lc, stmt.span, intr, diags),
-                .binary => |b| { try checkAndMove(gpa, paths, mod, f, b.lhs, cm, cy, lc, stmt.span, intr, diags); try checkAndMove(gpa, paths, mod, f, b.rhs, cm, cy, lc, stmt.span, intr, diags); },
-                .unary => |u| try checkAndMove(gpa, paths, mod, f, u.operand, cm, cy, lc, stmt.span, intr, diags),
-                .aggregate => |ag| for (ag.fields) |op| try checkAndMove(gpa, paths, mod, f, op, cm, cy, lc, stmt.span, intr, diags),
-                .box_new => |bn| try checkAndMove(gpa, paths, mod, f, bn.inner, cm, cy, lc, stmt.span, intr, diags),
-                .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags),
-                .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
-                .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
-            }
-            if (diags) |db| if (a.dest.root == .local) {
-                const dl = f.getLocal(a.dest.root.local);
-                if (a.dest.projs.len == 0) {
-                    if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
-                        try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
-                } else if (placeMayBeLinear(mod, dl.ty, a.dest.projs) and placeMayInit(paths, off, lc, a.dest, cy.*) and !(dl.is_param and dl.pass_mode == .out_view)) {
-                    try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
-                }
-            };
-            updatePlace(paths, off, lc, a.dest, cm, cy, true);
-        },
-        .box_unbox => |bu| {
-            try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
-            cm.unset(bu.src.index()); cy.unset(bu.src.index());
-            cm.set(bu.dest.index()); cy.set(bu.dest.index());
-        },
-        .call => |c| {
-            for (c.args) |a| try checkAndMove(gpa, paths, mod, f, a, cm, cy, lc, stmt.span, intr, diags);
-            applyCallOutInit(paths, off, lc, f, summaries, c.callee, c.args, cm, cy);
-            updatePlace(paths, off, lc, c.dest, cm, cy, true);
-        },
-        .drop => |dr| if (f.getLocal(dr.local).usage == .affine) {
-            const strat: DropStrategy = if (cm.isSet(dr.local.index())) .static_drop else if (!cy.isSet(dr.local.index())) .noop else .drop_flag;
-            if (drops) |dd| try dd.append(gpa, .{ .point = stmt.point, .local = dr.local, .strategy = strat });
-            cm.unset(dr.local.index()); cy.unset(dr.local.index());
-        },
-        .scope_end => |lid| {
-            const l = f.getLocal(lid);
-            if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and cy.isSet(lid.index())) if (diags) |db|
-                try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
-            if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
-                updatePlace(paths, off, lc, nir.Place.local(lid), cm, cy, false);
-        },
-        .activate_two_phase, .nop => {},
+    const OpCtx = struct {
+        gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn,
+        cm: *BitSet, cy: *BitSet, lc: usize, off: usize, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag,
+        fn go(c: @This(), op: nir.Operand) !void {
+            try checkOp(c.gpa, c.paths, c.mod, c.f, op, c.cm.*, c.lc, c.span, c.intr, c.diags);
+            applyMove(c.paths, c.off, c.f, op, c.cm, c.cy);
+        }
     };
+    for (f.blocks[bi].stmts) |stmt| {
+        const ctx = OpCtx{ .gpa = gpa, .paths = paths, .mod = mod, .f = f, .cm = cm, .cy = cy, .lc = lc, .off = off, .span = stmt.span, .intr = intr, .diags = diags };
+        switch (stmt.kind) {
+            .assign => |a| {
+                try a.rvalue.forOperands(ctx, OpCtx.go);
+                switch (a.rvalue) {
+                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags),
+                    .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
+                    .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
+                    else => {},
+                }
+                if (diags) |db| if (a.dest.root == .local) {
+                    const dl = f.getLocal(a.dest.root.local);
+                    if (a.dest.projs.len == 0) {
+                        if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
+                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
+                    } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, a.dest)) |rp| {
+                        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, lc, a.dest, cy.*) and !(dl.is_param and dl.pass_mode == .out_view))
+                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
+                    };
+                };
+                updatePlace(paths, off, lc, a.dest, cm, cy, true);
+            },
+            .box_unbox => |bu| {
+                try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
+                cm.unset(bu.src.index()); cy.unset(bu.src.index());
+                cm.set(bu.dest.index()); cy.set(bu.dest.index());
+            },
+            .call => |c| {
+                for (c.args) |a| try OpCtx.go(ctx, a);
+                applyCallOutInit(paths, off, lc, f, summaries, c.callee, c.args, cm, cy);
+                updatePlace(paths, off, lc, c.dest, cm, cy, true);
+            },
+            .drop => |dr| if (f.getLocal(dr.local).usage == .affine) {
+                const strat: DropStrategy = if (cm.isSet(dr.local.index())) .static_drop else if (!cy.isSet(dr.local.index())) .noop else .drop_flag;
+                if (drops) |dd| try dd.append(gpa, .{ .point = stmt.point, .local = dr.local, .strategy = strat });
+                cm.unset(dr.local.index()); cy.unset(dr.local.index());
+            },
+            .scope_end => |lid| {
+                const l = f.getLocal(lid);
+                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and cy.isSet(lid.index())) if (diags) |db|
+                    try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
+                if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
+                    updatePlace(paths, off, lc, nir.Place.local(lid), cm, cy, false);
+            },
+            .activate_two_phase, .nop => {},
+        }
+    }
 }
