@@ -176,6 +176,8 @@ pub fn build(b: *std.Build) void {
         .{ "uninit_out_fill", "3\n" },
         .{ "uninit_store", "7\n" },
         .{ "uninit_array", "3\n" },
+        .{ "mut_mut_arg", "9\n" },
+        .{ "mut_mut_field_arg", "9\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -257,7 +259,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
             \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
-            \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct
+            \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct extra/fc_rule3_bare_view_arg
         },
         .{
             "use_of_moved_value",

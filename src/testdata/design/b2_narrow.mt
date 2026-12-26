@@ -8,7 +8,7 @@ fn normalize(b: &mut Body) { b.n := 0 }
 fn example(d: &mut Document) -> u32 {
     body = &mut d.body
     t = text(&d.header)
-    normalize(body)
+    normalize(&mut body)
     show(t)
 }
 fn main() -> u32 {

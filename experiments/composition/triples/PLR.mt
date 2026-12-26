@@ -12,7 +12,7 @@ fn run(j: Job) -> u32 {
         mut p = Pairs(a: left, b: done)
         rd = &mut p.b
         inc(&mut p.a, 0)
-        inc(rd, p.a)
+        inc(&mut rd, p.a)
         become run(Job(left: p.a - 1, done: p.b))
     }
 }

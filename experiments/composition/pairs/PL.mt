@@ -12,6 +12,6 @@ fn main() -> u32 {
     mut p = P(a: 20, b: 20)
     ra = &mut p.a
     bump(&mut p.b)
-    bump(ra)
+    bump(&mut ra)
     close(p)
 }

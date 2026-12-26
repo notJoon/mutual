@@ -4,7 +4,7 @@ fn main() -> u32 {
     mut x: u32 = 1
     mut v = &x
     m = &mut v
-    r = read(m)
+    r = read(&mut m)
     x := 9
     *r
 }

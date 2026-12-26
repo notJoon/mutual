@@ -6,7 +6,7 @@ fn go(p: &mut P, n: u32) {
         ra = &mut p.a
         p.b := p.b + 2
         *ra := *ra + p.b
-        become go(p, n - 1)
+        become go(&mut p, n - 1)
     }
 }
 fn main() -> u32 {

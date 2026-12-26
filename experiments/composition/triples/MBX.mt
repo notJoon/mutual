@@ -8,8 +8,8 @@ fn add(x: &mut u32, k: u32) {
 fn main() -> u32 {
     mut b = box(Node(hits: 0, val: 40))
     r = val_of(&mut *b)
-    add(r, 2)
-    add(r, 4)
+    add(&mut r, 2)
+    add(&mut r, 4)
     b.hits := b.hits + 1
     b.val + b.hits
 }

@@ -12,9 +12,9 @@ fn go(st: (u32, u32)) -> u32 {
         s.acc
     } else {
         ra = &mut s.acc
-        add(ra, s.n)
+        add(&mut ra, s.n)
         rn = &mut s.acc
-        add(ra, 1)
+        add(&mut ra, 1)
         *rn := *rn - 1
         become go((s.n, s.acc))
     }

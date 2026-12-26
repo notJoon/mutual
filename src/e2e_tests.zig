@@ -900,7 +900,7 @@ test "regression #5: indirect and extern calls conservatively flow view args int
         \\extern fn ext_store(dst: &mut &u32, src: &u32)
         \\fn bad(dst: &mut &u32) {
         \\    x: u32 = 1
-        \\    unsafe { ext_store(dst, &x) }
+        \\    unsafe { ext_store(&mut dst, &x) }
         \\}
     , .dangling_return_view);
 
@@ -1079,8 +1079,8 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     try expectDiagnostic(
         \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint *s
         \\fn ok_nested(s: &mut [u32]) {
-        \\    (a, b) = unsafe { split(s) }
-        \\    (a1, a2) = unsafe { split(a) }
+        \\    (a, b) = unsafe { split(&mut s) }
+        \\    (a1, a2) = unsafe { split(&mut a) }
         \\    a1[0] := 1
         \\    a2[0] := 2
         \\    b[0] := 3
@@ -1090,8 +1090,8 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     try expectDiagnostic(
         \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint *s
         \\fn bad_nested(s: &mut [u32]) {
-        \\    (a, b) = unsafe { split(s) }
-        \\    (a1, a2) = unsafe { split(a) }
+        \\    (a, b) = unsafe { split(&mut s) }
+        \\    (a1, a2) = unsafe { split(&mut a) }
         \\    a[0] := 9
         \\    a1[0] := 1
         \\    a2[0] := 2

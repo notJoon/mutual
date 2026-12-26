@@ -5,6 +5,6 @@ fn main() -> u32 {
     mut x = D(a: 1, b: 2)
     d = &mut x
     t = &d.a
-    set(d)
+    set(&mut d)
     d.a
 }

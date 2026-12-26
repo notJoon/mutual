@@ -14,6 +14,6 @@ fn main() -> u32 {
     mut a = Acct(bal: 40, fee: 2)
     r = bal_of(&mut a)
     n = close(a)
-    add(r, 3)
+    add(&mut r, 3)
     n
 }

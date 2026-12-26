@@ -14,6 +14,6 @@ fn main() -> u32 {
     mut b = box(C(n: 0))
     c = &mut *b
     b := box(C(n: 0))
-    drive(c)
+    drive(&mut c)
     b.n
 }

@@ -94,6 +94,8 @@ const Checker = struct {
     opaque_types: u32 = 0,
     /// Expected type of the constructor or call being inferred; lets `w: W<u64> = W(v: 3)` type the literal as `u64`.
     result_hint: ?MonoTypeId = null,
+    /// A `&mut p` checked against `&mut &mut T`: it borrows the view `p` itself instead of reborrowing `*p`.
+    direct_mut_borrow: ?ast_mod.ExprId = null,
     /// Types of unannotated bindings initialised only from integer literals (`v = 0`): later uses
     /// decide them (grammar rule 26); whatever is still open when the function ends becomes `u32`.
     lit_vars: std.ArrayList(struct { ty: MonoTypeId, init: ast_mod.ExprId }) = .empty,
@@ -975,6 +977,10 @@ const Checker = struct {
         const expected = self.unifier.resolveMono(expected_in);
         const exp_ty = self.out.type_arena.getMono(expected);
         if (exp_ty == .int_ty) self.contextualizeLiterals(eid, expected);
+        if (expr.kind == .unary and expr.kind.unary.op == .ref_mut and exp_ty == .ref_ty and exp_ty.ref_ty.kind == .exclusive) {
+            const ei = self.out.type_arena.getMono(self.unifier.resolveMono(exp_ty.ref_ty.inner));
+            if (ei == .ref_ty and ei.ref_ty.kind == .exclusive) self.direct_mut_borrow = eid;
+        }
         // Element literals take the expected element type: `v: [usize; 2] = [0, 0]`.
         if (expr.kind == .array_lit and exp_ty == .array) for (expr.kind.array_lit) |e| {
             if (self.out.type_arena.getMono(exp_ty.array.elem) == .int_ty) self.contextualizeLiterals(e, exp_ty.array.elem);
@@ -1240,7 +1246,7 @@ const Checker = struct {
                 if (self.negativeLiteral(eid) and self.out.expr_types[u.operand.index()] == .unit) self.out.expr_types[u.operand.index()] = .i32_ty;
                 const inner = self.unifier.resolveMono(try self.inferMono(u.operand));
                 const im = self.out.type_arena.getMono(inner);
-                if (u.op == .ref_mut and im == .ref_ty and im.ref_ty.kind == .exclusive) {
+                if (u.op == .ref_mut and im == .ref_ty and im.ref_ty.kind == .exclusive and self.direct_mut_borrow != eid) {
                     try self.out.mut_reborrow_exprs.put(self.gpa, eid, {});
                     break :blk inner;
                 }
@@ -1567,6 +1573,11 @@ const Checker = struct {
                 continue;
             };
             self.no_implicit_borrow = decl != .ref_ty;
+            // Rule 3: a `&mut` parameter takes a written `&mut` argument, even when the argument is already a view.
+            if (decl == .ref_ty and decl.ref_ty.kind == .exclusive) {
+                const ak = self.ast.exprs.items[a.index()].kind;
+                if (!(ak == .unary and ak.unary.op == .ref_mut)) try self.err(.type_mismatch, self.ast.exprs.items[a.index()].span, "a `&mut` parameter needs a written `&mut` argument (rule 3); for a view `p` write `&mut p`, which reborrows `*p`", .{});
+            }
             try self.checkMono(a, try self.unifier.substMono(f.param_types[i + offset], subst));
         } else {
             _ = try self.inferMono(a);

@@ -13,7 +13,7 @@ fn main() -> u32 {
     mut p = Pair(a: 2, b: 20)
     ra = &mut p.a
     bump(&mut p.b)
-    swap(ra, &mut p.b)
-    bump(ra)
+    swap(&mut ra, &mut p.b)
+    bump(&mut ra)
     p.a + p.b - 1 + 0
 }

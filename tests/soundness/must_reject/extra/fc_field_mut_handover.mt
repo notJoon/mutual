@@ -4,6 +4,6 @@ fn main() -> u32 {
     mut x: u32 = 1
     h = H(r: &mut x)
     q = &*h.r
-    w(h.r)
+    w(&mut h.r)
     *q
 }

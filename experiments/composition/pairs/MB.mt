@@ -7,6 +7,6 @@ fn main() -> u32 {
     mut b = box(40)
     bump(&mut *b)
     r = &mut *b
-    bump(r)
+    bump(&mut r)
     *b
 }
