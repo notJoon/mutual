@@ -358,6 +358,20 @@ fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f
     return !any and cy.isSet(lid.index());
 }
 
+/// Storing into `dest` (by `:=` or by handing it out as `&out`) must not bury a linear value it may still hold.
+fn checkLinearOverwrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, dest: nir.Place, cy: BitSet, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
+    const db = diags orelse return;
+    if (dest.root != .local) return;
+    const dl = f.getLocal(dest.root.local);
+    if (dest.projs.len == 0) {
+        if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
+            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
+    } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, dest)) |rp| {
+        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, f.locals.len, dest, cy))
+            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
+    };
+}
+
 fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, bi: usize, summaries: []const FnSummary, cm: *BitSet, cy: *BitSet, lc: usize, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag, drops: ?*std.ArrayList(DropDecision)) !void {
     const off = lc + mod.statics.items.len;
     const OpCtx = struct {
@@ -385,7 +399,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             .assign => |a| {
                 try a.rvalue.forOperands(ctx, OpCtx.go);
                 switch (a.rvalue) {
-                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else if (br.place.root == .local and br.place.projs.len == 0 and cy.isSet(br.place.root.local.index())) base.trace.log("check.out_over_initialised", "`&out` of a place that may be initialised: old value neither dropped nor reported", .{}),
+                    // `&out p` hands the callee an empty slot, so it overwrites whatever `p` still holds.
+                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else try checkLinearOverwrite(gpa, paths, off, mod, f, br.place, cy.*, stmt.span, intr, diags),
                     .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
                     .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
                     else => {},
@@ -394,14 +409,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                     const dl = f.getLocal(a.dest.root.local);
                     if (isPointeeLeaf(f, a.dest) and !cm.isSet(dl.id.index()) and dl.name != .empty)
                         try db.addError(gpa, .use_of_moved_value, stmt.span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(dl.name)});
-                    if (a.dest.projs.len == 0) {
-                        if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
-                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
-                    } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, a.dest)) |rp| {
-                        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, lc, a.dest, cy.*) and !(dl.is_param and dl.pass_mode == .out_view))
-                            try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
-                    };
                 };
+                try checkLinearOverwrite(gpa, paths, off, mod, f, a.dest, cy.*, stmt.span, intr, diags);
                 updatePlace(paths, off, f, a.dest, cm, cy, true);
             },
             .box_unbox => |bu| {
@@ -413,6 +422,13 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
+                // Forwarding an `&out` parameter to a callee `&out` slot overwrites its target too.
+                if (c.callee == .direct) for (c.args, 0..) |a, ai| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
+                    const al = f.getLocal(ap.root.local);
+                    const cf = mod.getFn(c.callee.direct);
+                    if (al.is_param and al.pass_mode == .out_view and ai < cf.param_count and cf.param(ai).pass_mode == .out_view)
+                        try checkLinearOverwrite(gpa, paths, off, mod, f, .{ .root = ap.root, .projs = &.{.deref} }, cy.*, stmt.span, intr, diags);
+                };
                 applyCallOutInit(paths, off, mod, f, summaries, c.callee, c.args, cm, cy);
                 updatePlace(paths, off, f, c.dest, cm, cy, true);
             },
