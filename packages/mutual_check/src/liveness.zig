@@ -6,13 +6,9 @@ const BitSet = base.BitSet;
 const DenseBitMatrix = base.DenseBitMatrix;
 
 pub const LivenessResult = struct {
-    /// Block x ViewVar dense bit matrix at block entry (design doc p. 8)
     live_in: DenseBitMatrix,
-    /// Block x ViewVar dense bit matrix at block exit
     live_out: DenseBitMatrix,
-    /// Map local_id -> compact view var index (or null if not a view local)
     local_to_view: []?u32,
-    /// Map view var index -> NirLocalId
     view_to_local: []nir.NirLocalId,
 
     pub fn deinit(self: *LivenessResult, gpa: std.mem.Allocator) void {
@@ -22,192 +18,104 @@ pub const LivenessResult = struct {
         gpa.free(self.view_to_local);
     }
 
-    pub fn viewCount(self: *const LivenessResult) usize {
-        return self.view_to_local.len;
-    }
+    pub fn viewCount(self: *const LivenessResult) usize { return self.view_to_local.len; }
 };
 
-/// Backward View Liveness Analysis (design doc p. 9).
-/// Reverse RPO worklist over `Block x ViewVar` dense bit matrix.
-/// View locals with destructors (`has_drop`, e.g. lock guards) treat drop/scope_end as a use!
 pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessResult {
     const local_to_view = try gpa.alloc(?u32, f.locals.len);
     errdefer gpa.free(local_to_view);
     @memset(local_to_view, null);
-
-    var view_locals: std.ArrayList(nir.NirLocalId) = .empty;
-    errdefer view_locals.deinit(gpa);
-
-    for (f.locals, 0..) |l, i| {
-        if (l.is_view) {
-            local_to_view[i] = @intCast(view_locals.items.len);
-            try view_locals.append(gpa, l.id);
-        }
-    }
-
-    const view_count = view_locals.items.len;
-    const block_count = f.blocks.len;
-
-    var live_in = try DenseBitMatrix.initEmpty(gpa, block_count, view_count);
+    var views: std.ArrayList(nir.NirLocalId) = .empty;
+    errdefer views.deinit(gpa);
+    for (f.locals, 0..) |l, i| if (l.is_view) {
+        local_to_view[i] = @intCast(views.items.len);
+        try views.append(gpa, l.id);
+    };
+    const vc = views.items.len;
+    const bc = f.blocks.len;
+    var live_in = try DenseBitMatrix.initEmpty(gpa, bc, vc);
     errdefer live_in.deinit(gpa);
-    var live_out = try DenseBitMatrix.initEmpty(gpa, block_count, view_count);
+    var live_out = try DenseBitMatrix.initEmpty(gpa, bc, vc);
     errdefer live_out.deinit(gpa);
+    if (bc == 0 or vc == 0) return .{ .live_in = live_in, .live_out = live_out, .local_to_view = local_to_view, .view_to_local = try views.toOwnedSlice(gpa) };
 
-    if (block_count == 0 or view_count == 0) {
-        return .{
-            .live_in = live_in,
-            .live_out = live_out,
-            .local_to_view = local_to_view,
-            .view_to_local = try view_locals.toOwnedSlice(gpa),
-        };
-    }
-
-    // Reverse RPO worklist convergence
-    var in_worklist = try gpa.alloc(bool, block_count);
-    defer gpa.free(in_worklist);
-    @memset(in_worklist, true);
-
-    var worklist: std.ArrayList(usize) = .empty;
-    defer worklist.deinit(gpa);
-    // Push in RPO order so pop() yields Reverse RPO (last block first!)
-    for (0..block_count) |bi| try worklist.append(gpa, bi);
-
-    var cur = try BitSet.initEmpty(gpa, view_count);
+    const in_wl = try gpa.alloc(bool, bc);
+    defer gpa.free(in_wl);
+    @memset(in_wl, true);
+    var wl: std.ArrayList(usize) = .empty;
+    defer wl.deinit(gpa);
+    for (0..bc) |bi| try wl.append(gpa, bi);
+    var cur = try BitSet.initEmpty(gpa, vc);
     defer cur.deinit(gpa);
-    var old_in = try BitSet.initEmpty(gpa, view_count);
-    defer old_in.deinit(gpa);
 
-    while (worklist.items.len > 0) {
-        const bi = worklist.pop().?;
-        in_worklist[bi] = false;
-
-        // live_out[bi] = Union_{s in succ(bi)} live_in[s]
+    while (wl.items.len > 0) {
+        const bi = wl.pop().?;
+        in_wl[bi] = false;
         var lo = live_out.rowMut(bi);
         lo.clearAll();
-        for (f.succ_csr.slice(bi)) |succ| {
-            _ = lo.unionWith(live_in.row(succ));
-        }
-
+        for (f.succ_csr.slice(bi)) |s| _ = lo.unionWith(live_in.row(s));
         cur.copyFrom(lo);
         stepBlockBackward(f, bi, local_to_view, &cur, null);
-
-        old_in.copyFrom(live_in.row(bi));
-        if (!old_in.eql(cur)) {
+        if (!live_in.row(bi).eql(cur)) {
             var li = live_in.rowMut(bi);
             li.copyFrom(cur);
-            for (f.pred_csr.slice(bi)) |pred| {
-                if (!in_worklist[pred]) {
-                    in_worklist[pred] = true;
-                    try worklist.append(gpa, pred);
-                }
-            }
+            for (f.pred_csr.slice(bi)) |p| if (!in_wl[p]) { in_wl[p] = true; try wl.append(gpa, p); };
         }
     }
-
-    return .{
-        .live_in = live_in,
-        .live_out = live_out,
-        .local_to_view = local_to_view,
-        .view_to_local = try view_locals.toOwnedSlice(gpa),
-    };
+    return .{ .live_in = live_in, .live_out = live_out, .local_to_view = local_to_view, .view_to_local = try views.toOwnedSlice(gpa) };
 }
 
-pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, local_to_view: []const ?u32, live: *BitSet, after: ?*DenseBitMatrix) void {
+pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live: *BitSet, after: ?*DenseBitMatrix) void {
     const blk = f.blocks[bi];
-    // Terminator uses
     switch (blk.terminator.kind) {
-        .branch => |br| markOperandUse(local_to_view, br.cond, live),
-        .switch_int => |sw| markOperandUse(local_to_view, sw.discr, live),
-        .return_val => |rv| if (rv) |op| markOperandUse(local_to_view, op, live),
-        .tail_call => |tc| {
-            for (tc.args) |a| markOperandUse(local_to_view, a, live);
-        },
+        .branch => |br| markOp(l2v, br.cond, live),
+        .switch_int => |sw| markOp(l2v, sw.discr, live),
+        .return_val => |rv| if (rv) |op| markOp(l2v, op, live),
+        .tail_call => |tc| for (tc.args) |a| markOp(l2v, a, live),
         .goto, .abort => {},
     }
-
-    // Statements backward
     var i = blk.stmts.len;
     while (i > 0) {
         i -= 1;
-        if (after) |matrix| {
-            for (local_to_view, 0..) |view, lid| {
-                if (view != null and live.isSet(view.?)) matrix.set(blk.stmts[i].point, lid);
-            }
-        }
-        stepStmtBackward(f, blk.stmts[i], local_to_view, live);
+        if (after) |matrix| for (l2v, 0..) |v, lid| if (v != null and live.isSet(v.?)) matrix.set(blk.stmts[i].point, lid);
+        stepStmtBackward(f, blk.stmts[i], l2v, live);
     }
 }
 
-pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, local_to_view: []const ?u32, live: *BitSet) void {
+pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, live: *BitSet) void {
     switch (stmt.kind) {
         .assign => |a| {
-            // Def kills target view local if direct assignment `v = ...`
             if (a.dest.root == .local and a.dest.projs.len == 0) {
-                if (local_to_view[a.dest.root.local.index()]) |vi| live.unset(vi);
-            } else {
-                // Writing through `*v = ...` USES `v`!
-                markPlaceUse(local_to_view, a.dest, live);
-            }
-            // Rvalue uses
+                if (l2v[a.dest.root.local.index()]) |vi| live.unset(vi);
+            } else markPlace(l2v, a.dest, live);
             switch (a.rvalue) {
-                .use => |op| markOperandUse(local_to_view, op, live),
-                .binary => |b| {
-                    markOperandUse(local_to_view, b.lhs, live);
-                    markOperandUse(local_to_view, b.rhs, live);
-                },
-                .unary => |u| markOperandUse(local_to_view, u.operand, live),
-                .borrow => |br| markPlaceUse(local_to_view, br.place, live),
-                .reborrow => |rb| {
-                    if (local_to_view[rb.source_view.index()]) |vi| live.set(vi);
-                    markPlaceUse(local_to_view, rb.place, live);
-                },
-                .aggregate => |ag| for (ag.fields) |op| markOperandUse(local_to_view, op, live),
-                .box_new => |bn| markOperandUse(local_to_view, bn.inner, live),
-                .mmio_read, .len_of => |p| markPlaceUse(local_to_view, p, live),
+                .use => |op| markOp(l2v, op, live),
+                .binary => |b| { markOp(l2v, b.lhs, live); markOp(l2v, b.rhs, live); },
+                .unary => |u| markOp(l2v, u.operand, live),
+                .borrow => |br| markPlace(l2v, br.place, live),
+                .reborrow => |rb| { if (l2v[rb.source_view.index()]) |vi| live.set(vi); markPlace(l2v, rb.place, live); },
+                .aggregate => |ag| for (ag.fields) |op| markOp(l2v, op, live),
+                .box_new => |bn| markOp(l2v, bn.inner, live),
+                .mmio_read, .len_of => |p| markPlace(l2v, p, live),
             }
         },
-        .activate_two_phase => |lid| {
-            if (local_to_view[lid.index()]) |vi| live.set(vi);
-        },
+        .activate_two_phase => |lid| if (l2v[lid.index()]) |vi| live.set(vi),
         .call => |c| {
-            if (c.dest.root == .local and c.dest.projs.len == 0) {
-                if (local_to_view[c.dest.root.local.index()]) |vi| live.unset(vi);
-            }
-            if (c.callee == .indirect_local) {
-                if (local_to_view[c.callee.indirect_local.index()]) |vi| live.set(vi);
-            }
-            for (c.args) |a| markOperandUse(local_to_view, a, live);
+            if (c.dest.root == .local and c.dest.projs.len == 0) if (l2v[c.dest.root.local.index()]) |vi| live.unset(vi);
+            if (c.callee == .indirect_local) if (l2v[c.callee.indirect_local.index()]) |vi| live.set(vi);
+            for (c.args) |a| markOp(l2v, a, live);
         },
-        .drop => |dr| {
-            // View type with destructor (lock guard): drop is a USE (design doc p. 9)!
-            const l = f.getLocal(dr.local);
-            if (l.is_view and l.has_drop) {
-                if (local_to_view[dr.local.index()]) |vi| live.set(vi);
-            }
-        },
-        .scope_end => |lid| {
-            const l = f.getLocal(lid);
-            if (l.is_view and l.has_drop) {
-                if (local_to_view[lid.index()]) |vi| live.set(vi);
-            }
-        },
-        .box_unbox => |bu| {
-            if (local_to_view[bu.dest.index()]) |vi| live.unset(vi);
-            if (local_to_view[bu.src.index()]) |vi| live.set(vi);
-        },
+        .drop => |dr| if (f.getLocal(dr.local).is_view and f.getLocal(dr.local).has_drop) if (l2v[dr.local.index()]) |vi| live.set(vi),
+        .scope_end => |lid| if (f.getLocal(lid).is_view and f.getLocal(lid).has_drop) if (l2v[lid.index()]) |vi| live.set(vi),
+        .box_unbox => |bu| { if (l2v[bu.dest.index()]) |vi| live.unset(vi); if (l2v[bu.src.index()]) |vi| live.set(vi); },
         .nop => {},
     }
 }
 
-fn markPlaceUse(local_to_view: []const ?u32, place: nir.Place, live: *BitSet) void {
-    if (place.root == .local) {
-        if (local_to_view[place.root.local.index()]) |vi| live.set(vi);
-    }
+fn markPlace(l2v: []const ?u32, place: nir.Place, live: *BitSet) void {
+    if (place.root == .local) if (l2v[place.root.local.index()]) |vi| live.set(vi);
 }
 
-fn markOperandUse(local_to_view: []const ?u32, op: nir.Operand, live: *BitSet) void {
-    switch (op) {
-        .constant => {},
-        .copy, .move => |p| markPlaceUse(local_to_view, p, live),
-    }
+pub fn markOp(l2v: []const ?u32, op: nir.Operand, live: *BitSet) void {
+    if (op.place()) |p| markPlace(l2v, p, live);
 }
