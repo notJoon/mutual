@@ -142,6 +142,7 @@ pub fn build(b: *std.Build) void {
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
+        \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
         \\sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn
@@ -150,6 +151,8 @@ pub fn build(b: *std.Build) void {
         .{ "b06_nested_tuple", "2\n" },
         .{ "c11_struct_pat_field", "3\n" },
         .{ "box_field_index", "42\n" },
+        .{ "out_fieldwise", "42\n" },
+        .{ "copy_aggregate", "3\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -172,6 +175,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
             \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
+            \\extra/fc_field_mut_handover extra/fc_field_mut_handover_param extra/fc_nested_view_handover
         },
         .{
             "dangling_return_view",

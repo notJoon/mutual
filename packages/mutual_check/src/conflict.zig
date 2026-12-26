@@ -83,10 +83,21 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         diags: *DiagnosticBag,
         fn go(c: @This(), op: nir.Operand) !void {
             const p = op.place() orelse return;
-            const moved_view = op == .move and p.root == .local and p.projs.len == 0 and c.f.getLocal(p.root.local).is_view;
-            const ak: AccessKind = if (op == .move and !(p.root == .local and c.f.getLocal(p.root.local).is_view)) .move_or_drop else .read;
+            const moved_view = op == .move and p.root == .local and c.f.getLocal(p.root.local).is_view and movesView(c.mod, c.f, p);
+            // Moving a whole view is a read of the local; moving a view out of a field of one (`h.r`)
+            // takes it out of that field, so borrows of `*h.r` must be dead.
+            const ak: AccessKind = if (op == .move and (!(p.root == .local and c.f.getLocal(p.root.local).is_view) or (moved_view and p.projs.len > 0))) .move_or_drop else .read;
             try checkAccess(c.gpa, c.mod, c.f, p, ak, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
-            if (moved_view) try checkMovedViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
+            // Handing over a `&mut` kept in a field (`w(h.r)`) is the same exclusive use as `w(&mut *h.r)`.
+            const field_mut_ref = moved_view and p.projs.len > 0 and isMutRef(c.mod, c.f, p);
+            if (field_mut_ref) {
+                const projs = try c.gpa.alloc(nir.Projection, p.projs.len + 1);
+                defer c.gpa.free(projs);
+                @memcpy(projs[0..p.projs.len], p.projs);
+                projs[p.projs.len] = .deref;
+                try checkAccess(c.gpa, c.mod, c.f, .{ .root = p.root, .projs = projs }, .write, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
+            }
+            if (moved_view and !field_mut_ref) try checkMovedViewContents(c.gpa, c.mod, c.f, p.root.local, p.projs.len > 0, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
         }
     };
 
@@ -206,10 +217,30 @@ fn checkAccess(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.
 /// Handing over a view that holds exclusive loans in its contents (a `view type` value with a `&mut`
 /// field) lets the receiver write through them, so it is an exclusive use of each of those loans:
 /// borrows derived from them must be dead. A plain `&mut` argument is already an explicit reborrow.
-fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
+/// The moved place is the whole view local, or a projection of it that is itself a view
+/// (`h.r` with `r: &mut T`, or a nested `view type` field).
+fn movesView(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) bool {
+    if (p.projs.len == 0) return true;
+    const arena = mod.type_arena orelse return false;
+    const rp = mod.resolvePlace(arena, f, p) orelse return false;
+    return arena.isViewKind(rp.ty);
+}
+
+fn isMutRef(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) bool {
+    const arena = mod.type_arena orelse return false;
+    const rp = mod.resolvePlace(arena, f, p) orelse return false;
+    return switch (arena.getMono(rp.ty)) {
+        .ref_ty => |r| r.kind == .exclusive,
+        else => false,
+    };
+}
+
+/// ponytail: for a projected field the check uses every exclusive loan the root holds, because a
+/// local's held loans are not tracked per field; a holder with two `&mut` fields can be over-rejected.
+fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, projected: bool, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
     const vl = f.getLocal(local);
     // An argument temporary was filled by moving a named view, which this already checked.
-    if (vl.name == .empty) return;
+    if (vl.name == .empty and !projected) return;
     var held = try BitSet.initEmpty(gpa, origin_res.loans.len);
     defer held.deinit(gpa);
     for ([_]nir.OriginVarId{ vl.origin_var, origin_res.content_vars[local.index()] }) |ov| if (ov != .none) {
@@ -225,6 +256,9 @@ fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: 
         const loan = origin_res.loans[id];
         if (loan.kind != .concrete or loan.kind.concrete.borrow_kind == .shared) continue;
         try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &anc);
+        // Loans the view itself holds (e.g. one derived from `loan` by `r := step(r)`) go with it.
+        var hit = held.iterator();
+        while (hit.next()) |hid| try anc.put(gpa, @intCast(hid), {});
         if (try conflictingLoan(gpa, loan.kind.concrete.place, .write, live_loans, origin_res, reserved, null, &anc, loan.id, loan.disjoint_tag)) |kind| {
             const name = switch (loan.kind.concrete.place.root) {
                 .local => |l| interner.resolve(f.getLocal(l).name),
