@@ -30,7 +30,8 @@ pub const TypedFnInfo = struct {
 };
 
 pub const TypedStaticInfo = struct { id: StaticId, def_id: DefId, name: base.SymbolId, span: base.Span, is_pub: bool = false, ty: MonoTypeId = .unit, init: ?ExprId = null };
-pub const TraitImplInfo = struct { trait_id: types.TraitDefId, target_def: TypeDefId, span: base.Span };
+/// One `instance Trait<Target>`; `target` may mention the instance's own type parameters.
+pub const TraitImplInfo = struct { trait: base.SymbolId, target: types.MonoTypeId, impl_def: DefId, span: base.Span };
 pub const CaptureEntry = struct { local: LocalId, ty: MonoTypeId, mutated: bool, moved: bool };
 
 pub const TypedModule = struct {

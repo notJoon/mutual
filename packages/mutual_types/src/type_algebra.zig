@@ -111,7 +111,8 @@ pub const TypeProps = packed struct {
 };
 
 pub const CallableBound = struct { kind: FnTraitKind, params: []const MonoTypeId, ret: MonoTypeId };
-pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, callable_bound: ?CallableBound = null };
+/// `trait_bounds` names the traits (user traits and `Ord`) an argument must implement.
+pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, require_copy: bool = false, require_send: bool = false, require_share: bool = false, callable_bound: ?CallableBound = null, trait_bounds: []const SymbolId = &.{} };
 pub const FieldDef = struct { is_pub: bool = true, name: SymbolId, ty: MonoTypeId };
 pub const VariantDef = struct { name: SymbolId, fields: []const FieldDef };
 
@@ -153,7 +154,8 @@ pub const MonoType = union(enum) {
     type_var: TypeVarId,
     /// Identity is (owner, index): `owner` names the declaring generic parameter list, so a type definition's
     /// parameter never equals a function's parameter that happens to share its index.
-    type_param: struct { owner: u32, index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false },
+    /// `copy`/`send`/`share` are set only by a declared bound; an unbounded parameter promises none of them.
+    type_param: struct { owner: u32, index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false, copy: bool = false, send: bool = false, share: bool = false },
     named: struct { def: TypeDefId, args: []const MonoTypeId },
     ref_ty: struct { kind: RefKind, inner: MonoTypeId },
     raw_ptr: struct { is_mut: bool, inner: MonoTypeId },
@@ -323,7 +325,7 @@ pub const TypeArena = struct {
                 break :blk p;
             },
             .fn_mono => |f| .{ .copy = f.callable == .fn_ptr },
-            .type_param => |tp| .{ .discard = !tp.allow_linear, .escape = !tp.allow_non_escape },
+            .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape, .send = tp.send, .share = tp.share },
             .type_var => .{},
             .closure => |cid| blk: {
                 const c = self.getClosure(cid);

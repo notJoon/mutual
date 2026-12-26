@@ -63,7 +63,7 @@ pub const Res = union(enum) {
     def: DefId,
     /// `owner` identifies the generic parameter list that declared it; `index` is unique within one signature
     /// (instance and trait parameters come first, then the method's own).
-    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, owner: u32, index: u32, name: SymbolId },
+    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, copy: bool = false, send: bool = false, share: bool = false, owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
     self_type,
     primitive_int: SymbolId,
     primitive_bool,
@@ -293,11 +293,14 @@ const Resolver = struct {
         const owner = self.next_generic_owner;
         self.next_generic_owner += 1;
         for (params, 0..) |gp, i| {
-            var res = Res{ .type_param = .{ .owner = owner, .index = index_base + @as(u32, @intCast(i)), .name = gp.name } };
-            for (gp.bounds) |b| if (b.relaxed and b.path.len > 0) {
+            var res = Res{ .type_param = .{ .owner = owner, .index = index_base + @as(u32, @intCast(i)), .name = gp.name, .bounds = gp.bounds } };
+            for (gp.bounds) |b| if (b.path.len > 0) {
                 const n = self.interner.resolve(b.path[0]);
-                if (std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
-                if (std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
+                if (b.relaxed and std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
+                if (b.relaxed and std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Copy")) res.type_param.copy = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Send")) res.type_param.send = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Share")) res.type_param.share = true;
             };
             try self.define("types", gp.name, res, gp.span, true);
             for (gp.bounds) |b| try self.resolveTypeBound(b);
