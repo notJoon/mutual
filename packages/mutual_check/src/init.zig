@@ -27,7 +27,23 @@ pub const InitResult = struct {
     }
 };
 
-fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(nir.Place) {
+/// Number of sibling components addressable by `.field` on a value of type `ty` (0 if unknown).
+fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId) usize {
+    var cur = ty;
+    for (0..8) |_| switch (arena.getMono(cur)) {
+        .ref_ty => |r| cur = r.inner,
+        .tuple => |es| return es.len,
+        .named => |n| {
+            const td = arena.getTypeDef(n.def);
+            if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
+        },
+        else => return 0,
+    };
+    return 0;
+}
+
+/// Leaf move paths. `scratch` owns the projection slices of sibling paths added here.
+fn projectedMoves(gpa: std.mem.Allocator, scratch: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn) !std.ArrayList(nir.Place) {
     var paths: std.ArrayList(nir.Place) = .empty;
     errdefer paths.deinit(gpa);
     try paths.appendSlice(gpa, f.field_paths);
@@ -46,6 +62,23 @@ fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(ni
         .call => |c| for (c.args) |op| try Ctx.add(ctx, op),
         else => {},
     };
+    // A moved component makes its siblings leaves too: an untouched sibling must keep the
+    // aggregate (partly) initialised instead of vanishing with the derived root bit.
+    if (mod.type_arena) |arena| {
+        var pi: usize = 0;
+        while (pi < paths.items.len) : (pi += 1) {
+            const mp = paths.items[pi];
+            if (mp.projs.len == 0 or mp.projs[mp.projs.len - 1] != .field) continue;
+            const parent = nir.Place{ .root = mp.root, .projs = mp.projs[0 .. mp.projs.len - 1] };
+            const rp = mod.resolvePlace(arena, f, parent) orelse continue;
+            for (0..fieldCount(arena, rp.ty)) |fi| {
+                const projs = try scratch.dupe(nir.Projection, mp.projs);
+                projs[projs.len - 1] = .{ .field = @intCast(fi) };
+                const cand = nir.Place{ .root = mp.root, .projs = projs };
+                for (paths.items) |k| if (k.eql(cand)) break else {} else try paths.append(gpa, cand);
+            }
+        }
+    }
     var i: usize = 0;
     while (i < paths.items.len) {
         for (paths.items) |child| if (child.projs.len > paths.items[i].projs.len and child.overlaps(paths.items[i])) {
@@ -59,7 +92,9 @@ fn projectedMoves(gpa: std.mem.Allocator, f: *const nir.NirFn) !std.ArrayList(ni
 pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary, interner: *const base.Interner, diags: ?*base.DiagnosticBag) !InitResult {
     const lc = f.locals.len;
     const sc = mod.statics.items.len;
-    var moves = try projectedMoves(gpa, f);
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var moves = try projectedMoves(gpa, scratch.allocator(), mod, f);
     defer moves.deinit(gpa);
     const paths = moves.items;
     const pc = lc + sc + paths.len;
