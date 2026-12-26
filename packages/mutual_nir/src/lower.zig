@@ -711,24 +711,29 @@ const FnLowerer = struct {
 
     fn lowerMethodCall(self: *FnLowerer, eid: ast_mod.ExprId, mc: anytype, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
         const mname = self.interner.resolve(mc.method);
+        // The name-based intrinsics apply only when sema resolved no user method for this call.
+        const target = self.typed.method_targets.get(eid);
+        const m_len = target == null and std.mem.eql(u8, mname, "len");
+        const m_read = target == null and std.mem.eql(u8, mname, "read");
+        const m_push = target == null and std.mem.eql(u8, mname, "push");
+        const m_write = target == null and std.mem.eql(u8, mname, "write");
         var recv_place = try self.lowerPlace(mc.receiver);
-        if (recv_place != null and (std.mem.eql(u8, mname, "read") or std.mem.eql(u8, mname, "write")) and self.typed.type_arena.getMono(self.typed.expr_types[mc.receiver.index()]) == .ref_ty)
+        if (recv_place != null and (m_read or m_write) and self.typed.type_arena.getMono(self.typed.expr_types[mc.receiver.index()]) == .ref_ty)
             recv_place = try self.appendProj(recv_place.?, .deref);
-        if (std.mem.eql(u8, mname, "len") or std.mem.eql(u8, mname, "read")) {
+        if (m_len or m_read) {
             const p = recv_place orelse return .{ .constant = .{ .int = 0 } };
-            const dest = try self.allocTemp(if (std.mem.eql(u8, mname, "len")) MonoTypeId.usize_ty else ty, span);
-            try self.emitAssign(ir.Place.local(dest), if (std.mem.eql(u8, mname, "len")) .{ .len_of = p } else .{ .mmio_read = p }, .none, span);
+            const dest = try self.allocTemp(if (m_len) MonoTypeId.usize_ty else ty, span);
+            try self.emitAssign(ir.Place.local(dest), if (m_len) .{ .len_of = p } else .{ .mmio_read = p }, .none, span);
             return .{ .copy = ir.Place.local(dest) };
         }
         var reserved: ?ir.NirLocalId = null;
         var args: std.ArrayList(ir.Operand) = .empty;
         defer args.deinit(self.gpa);
-        const target = self.typed.method_targets.get(eid);
         const tmode: ?types.PassMode = if (target) |fid| (if (self.typed.getFn(fid).param_types.len > 0) self.typed.type_arena.passModeOf(self.typed.getFn(fid).param_types[0]) else null) else null;
         if (recv_place) |rp| {
             const rty = self.typed.expr_types[mc.receiver.index()];
             const rmode = self.typed.type_arena.passModeOf(rty);
-            if (std.mem.eql(u8, mname, "push") or std.mem.eql(u8, mname, "write") or tmode == .mut_view) {
+            if (m_push or m_write or tmode == .mut_view) {
                 if (rmode == .mut_view and tmode == .mut_view and rp.projs.len == 0) {
                     try args.append(self.gpa, try self.lowerBorrow(try self.dupPlace(rp.root, &.{.deref}), rty, .exclusive, span));
                 } else {
@@ -744,7 +749,7 @@ const FnLowerer = struct {
         for (mc.args) |a| try args.append(self.gpa, try self.lowerExpr(a));
         if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
 
-        const callee: ir.CallCallee = if (std.mem.eql(u8, mname, "push")) .{ .intrinsic = .vec_push } else if (std.mem.eql(u8, mname, "write")) .{ .intrinsic = .mmio_write } else if (target) |fid| blk: {
+        const callee: ir.CallCallee = if (m_push) .{ .intrinsic = .vec_push } else if (m_write) .{ .intrinsic = .mmio_write } else if (target) |fid| blk: {
             try self.addCallEdge(fid);
             break :blk .{ .direct = fid };
         } else blk: {
