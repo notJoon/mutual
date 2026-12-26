@@ -170,6 +170,27 @@ const Parser = struct {
     fn parseBoundOpt(self: *Parser) ParseError!?ast_mod.TypeBound {
         return try self.parseTypeBound();
     }
+    /// Decodes `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` into `out`; returns the length.
+    fn unescape(src: []const u8, out: []u8) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < src.len and n < out.len) : (i += 1) {
+            var c = src[i];
+            if (c == '\\' and i + 1 < src.len) {
+                i += 1;
+                c = switch (src[i]) {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '0' => 0,
+                    else => src[i],
+                };
+            }
+            out[n] = c;
+            n += 1;
+        }
+        return n;
+    }
     fn parseArgOpt(self: *Parser) ParseError!?ast_mod.ExprId {
         return try self.parseArg();
     }
@@ -804,12 +825,17 @@ const Parser = struct {
             },
             .string_lit => {
                 self.advance();
-                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .string_lit = try self.interner.intern(self.gpa, self.text(t)) } });
+                const raw = self.text(t);
+                const buf = try self.ast.arena.allocator().alloc(u8, raw.len);
+                const n = unescape(raw[1 .. raw.len - 1], buf);
+                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .string_lit = try self.interner.intern(self.gpa, buf[0..n]) } });
             },
             .char_lit => {
                 self.advance();
                 const s = self.text(t);
-                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .char_lit = if (s.len >= 3) s[1] else 0 } });
+                var buf: [4]u8 = undefined;
+                const n = if (s.len >= 3 and s.len - 2 <= buf.len) unescape(s[1 .. s.len - 1], &buf) else 0;
+                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .char_lit = if (n > 0) buf[0] else 0 } });
             },
             .l_brace => return self.parseBlockExpr(),
             .kw_unsafe => {

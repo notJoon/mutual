@@ -100,7 +100,8 @@ pub const CompileUnit = struct {
         for (ast.exprs.items) |e| if (e.kind == .call) callees.set(e.kind.call.callee.index());
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
-                .try_op, .for_expr, .closure, .string_lit => false,
+                .try_op, .for_expr, .closure => false,
+                .string_lit => !native,
                 .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => !native,
                 .method_call => |mc| !native and (typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len")),
                 .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => !native,
@@ -115,7 +116,7 @@ pub const CompileUnit = struct {
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
-                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and (cr.builtin == .box_new_fn or cr.builtin == .unbox_fn or cr.builtin == .some_ctor or cr.builtin == .ok_ctor or cr.builtin == .err_ctor or cr.builtin == .widen_fn or cr.builtin == .narrow_fn or cr.builtin == .wrap_fn));
+                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and (cr.builtin == .box_new_fn or cr.builtin == .unbox_fn or cr.builtin == .bytes_fn or cr.builtin == .some_ctor or cr.builtin == .ok_ctor or cr.builtin == .err_ctor or cr.builtin == .widen_fn or cr.builtin == .narrow_fn or cr.builtin == .wrap_fn));
                     if (cr != .def) break :blk false;
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
                     break :blk typed.getFn(fid).body != null;

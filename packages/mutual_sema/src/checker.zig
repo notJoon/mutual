@@ -1736,6 +1736,16 @@ const Checker = struct {
                     if (!self.out.type_arena.propsOf(inner).escape) try self.err(.escape_violation, span, "Box element must satisfy Escape", .{});
                     return self.addNamed(self.bdef(.box_ty), &.{inner});
                 },
+                .bytes_fn => {
+                    try self.rejectNamedArgs(c.args);
+                    if (c.args.len != 1) {
+                        for (c.args) |a| _ = try self.inferMono(a);
+                        try self.err(.type_mismatch, span, "`bytes` expects exactly one `&str` argument", .{});
+                        return .err_ty;
+                    }
+                    try self.checkMono(c.args[0], try self.addRef(.shared, .str_ty));
+                    return self.addRef(.shared, try self.addMono(.{ .slice = .u8_ty }));
+                },
                 .widen_fn, .narrow_fn, .wrap_fn => {
                     try self.rejectNamedArgs(c.args);
                     if (c.args.len != 1) {

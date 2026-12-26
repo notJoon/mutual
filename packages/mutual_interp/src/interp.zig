@@ -212,6 +212,19 @@ pub const Interpreter = struct {
         return v.anyLive();
     }
 
+    /// A string literal: a shared view of a heap cell holding its bytes, never freed or written.
+    /// ponytail: a fresh cell per evaluation; intern per literal if a long loop makes the heap grow.
+    fn stringValue(self: *Interpreter, s: []const u8) InterpError!Value {
+        const bytes = try self.val_arena.allocator().alloc(Value, s.len);
+        for (bytes, s) |*b, ch| b.* = .{ .int = ch };
+        const slot: u32 = @intCast(self.heap.items.len);
+        try self.heap.append(self.gpa, .{ .aggregate = .{ .variant = 0, .fields = bytes } });
+        const addr: MemAddr = .{ .frame_id = MemAddr.heap_frame, .slot = slot };
+        const bid: u32 = @intCast(self.borrows.items.len);
+        try self.borrows.append(self.gpa, .{ .target = addr, .kind = .shared, .owner_frame = std.math.maxInt(u32), .owner_local = 0 });
+        return .{ .ref_val = .{ .target = addr, .kind = .shared, .borrow_id = bid } };
+    }
+
     /// `widen`/`narrow`/`wrap`: reinterpret the source bits by the source type, then fit them to the target.
     fn convertInt(self: *Interpreter, f: *const nir.NirFn, ik: nir.IntrinsicKind, arg: nir.Operand, dest: nir.Place, v: Value) InterpError!Value {
         const arena = self.mod.type_arena orelse return error.UnsupportedOperation;
@@ -355,7 +368,7 @@ pub const Interpreter = struct {
 
     fn evalOp(self: *Interpreter, fi: usize, f: *const nir.NirFn, op: nir.Operand) InterpError!Value {
         return switch (op) {
-            .constant => |c| constToValue(c),
+            .constant => |c| if (c == .str_val) try self.stringValue(c.str_val) else constToValue(c),
             .copy => |p| blk: {
                 const val = try self.readPlace(fi, p);
                 break :blk if (val.hasHole()) error.DynamicUninitializedRead else try self.dupe(val);
@@ -525,7 +538,7 @@ fn constToValue(c: nir.ConstVal) Value {
         .int => |n| .{ .int = n },
         .bool_val => |b| .{ .bool_val = b },
         .char_val => |ch| .{ .int = ch },
-        .str_val => .{ .int = 0 },
+        .str_val => unreachable, // `stringValue`
     };
 }
 

@@ -383,7 +383,7 @@ const FnLowerer = struct {
             .int_lit => |v| return .{ .constant = .{ .int = v } },
             .bool_lit => |b| return .{ .constant = .{ .bool_val = b } },
             .char_lit => |c| return .{ .constant = .{ .char_val = c } },
-            .string_lit => |s| return .{ .constant = .{ .str_val = s } },
+            .string_lit => |s| return .{ .constant = .{ .str_val = try self.mod.arena.allocator().dupe(u8, self.interner.resolve(s)) } },
             .unit_lit => return .{ .constant = .unit },
             .path, .field, .index => {
                 if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
@@ -771,6 +771,12 @@ const FnLowerer = struct {
                     else => .int_wrap,
                 };
                 return .{ .move = ir.Place.local(try self.emitCallStmt(eid, .{ .intrinsic = ik }, &.{src}, ty, span)) };
+            },
+            // `bytes(s)`: the same pointer, read as `&[u8]`; a plain use, so the view's origin carries over.
+            .bytes_fn => if (c.args.len == 1) {
+                const dest = try self.allocTemp(ty, span);
+                try self.emitAssign(ir.Place.local(dest), .{ .use = try self.lowerExpr(c.args[0]) }, .none, span);
+                return .{ .copy = ir.Place.local(dest) };
             },
             .some_ctor, .ok_ctor, .err_ctor => {
                 const fields = try self.gpa.alloc(ir.Operand, c.args.len);

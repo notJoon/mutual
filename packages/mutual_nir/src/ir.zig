@@ -101,7 +101,7 @@ pub const NirLocal = struct {
     span: Span = Span.dummy,
 };
 
-pub const ConstVal = union(enum) { unit, int: u64, bool_val: bool, char_val: u8, str_val: SymbolId };
+pub const ConstVal = union(enum) { unit, int: u64, bool_val: bool, char_val: u8, str_val: []const u8 };
 
 pub const Operand = union(enum) {
     constant: ConstVal,

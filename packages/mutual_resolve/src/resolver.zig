@@ -54,6 +54,7 @@ pub const BuiltinKind = enum {
     widen_fn,
     narrow_fn,
     wrap_fn,
+    bytes_fn,
 };
 
 pub const DefKind = enum { fn_def, method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
@@ -208,7 +209,7 @@ const Resolver = struct {
         }) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
         for ([_]struct { []const u8, BuiltinKind }{
             .{ "Some", .some_ctor }, .{ "None", .none_ctor }, .{ "Ok", .ok_ctor },     .{ "Err", .err_ctor },
-            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "widen", .widen_fn }, .{ "narrow", .narrow_fn }, .{ "wrap", .wrap_fn }, .{ "panic", .panic_fn },
+            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "widen", .widen_fn }, .{ "narrow", .narrow_fn }, .{ "wrap", .wrap_fn }, .{ "bytes", .bytes_fn }, .{ "panic", .panic_fn },
         }) |e| try self.curScope().values.put(self.gpa, try self.interner.intern(self.gpa, e[0]), .{ .builtin = e[1] });
     }
 
