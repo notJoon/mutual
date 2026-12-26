@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\check/fc_loop_loan_before_issue sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.
