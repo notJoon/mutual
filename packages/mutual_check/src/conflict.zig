@@ -10,6 +10,53 @@ const DiagnosticBag = base.DiagnosticBag;
 
 pub const AccessKind = enum { read, shared_borrow, write, exclusive_borrow, move_or_drop, scope_end };
 
+/// Origins are not point-sensitive, and a loan is keyed by its creation point rather than by run-time
+/// instance. A loan can therefore only be live at a point its creation may precede: later in the same
+/// block, or in a block reachable from it (around a loop back edge, that includes its own point).
+const Scope = struct {
+    block_of: []u32,
+    reach: base.DenseBitMatrix,
+
+    fn init(gpa: std.mem.Allocator, f: *const nir.NirFn) !Scope {
+        var n: usize = 0;
+        for (f.blocks) |blk| n += blk.stmts.len + 1;
+        const block_of = try gpa.alloc(u32, n);
+        errdefer gpa.free(block_of);
+        for (f.blocks, 0..) |blk, bi| {
+            for (blk.stmts) |st| block_of[st.point] = @intCast(bi);
+            block_of[blk.terminator.point] = @intCast(bi);
+        }
+        var reach = try base.DenseBitMatrix.initEmpty(gpa, f.blocks.len, f.blocks.len);
+        errdefer reach.deinit(gpa);
+        var stack: std.ArrayList(u32) = .empty;
+        defer stack.deinit(gpa);
+        for (0..f.blocks.len) |b| {
+            try stack.appendSlice(gpa, f.succ_csr.slice(b));
+            while (stack.pop()) |x| if (!reach.isSet(b, x)) {
+                reach.set(b, x);
+                try stack.appendSlice(gpa, f.succ_csr.slice(x));
+            };
+        }
+        return .{ .block_of = block_of, .reach = reach };
+    }
+
+    fn deinit(self: *Scope, gpa: std.mem.Allocator) void {
+        gpa.free(self.block_of);
+        self.reach.deinit(gpa);
+    }
+
+    /// Keep only the loans whose creation may have happened before point `q`.
+    fn filter(self: *const Scope, origin_res: *const origin_mod.OriginResult, q: nir.StmtPoint, loans: *BitSet) void {
+        for (origin_res.loans, 0..) |loan, id| {
+            if (loan.kind != .concrete or !loans.isSet(id)) continue;
+            const c = loan.kind.concrete.creation_point;
+            const a = self.block_of[c];
+            const b = self.block_of[q];
+            if (!((a == b and c < q) or self.reach.isSet(a, b))) loans.unset(id);
+        }
+    }
+};
+
 pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, live_res: *const liveness_mod.LivenessResult, summaries: []const types.FnSummary, interner: *const base.Interner, diags: *DiagnosticBag) !void {
     _ = summaries;
     const vc = live_res.viewCount();
@@ -19,6 +66,10 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
     defer live_loans.deinit(gpa);
     var reserved = try BitSet.initEmpty(gpa, f.locals.len);
     defer reserved.deinit(gpa);
+    var borrow_loans = try BitSet.initEmpty(gpa, origin_res.loans.len);
+    defer borrow_loans.deinit(gpa);
+    var scope = try Scope.init(gpa, f);
+    defer scope.deinit(gpa);
 
     const OpCtx = struct {
         gpa: std.mem.Allocator,
@@ -61,7 +112,8 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         while (i > 0) {
             i -= 1;
             const stmt = blk.stmts[i];
-            computeLiveLoans(f, origin_res, live_res, live_views, &live_loans);
+            computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
+            scope.filter(origin_res, stmt.point, &live_loans);
             const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = stmt.span, .interner = interner, .diags = diags };
             switch (stmt.kind) {
                 .activate_two_phase => |lid| {
@@ -72,9 +124,17 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 .assign => |a| {
                     if (a.dest.root == .local) try checkAccess(gpa, mod, f, a.dest, .write, live_loans, origin_res, reserved, null, stmt.span, interner, diags);
                     try a.rvalue.forOperands(ctx, OpCtx.go);
+                    // Making a borrow is checked before it exists: the destination it overwrites is dead,
+                    // and a loan from this same point is live only if another view still holds the
+                    // instance made on an earlier loop iteration.
+                    if (a.rvalue == .borrow or a.rvalue == .reborrow) {
+                        const dest_local: ?nir.NirLocalId = if (a.dest.root == .local and a.dest.projs.len == 0) a.dest.root.local else null;
+                        computeLiveLoans(f, origin_res, live_res, live_views, dest_local, &borrow_loans);
+                        scope.filter(origin_res, stmt.point, &borrow_loans);
+                    }
                     switch (a.rvalue) {
-                        .borrow => |br| if (br.two_phase and a.dest.root == .local) reserved.unset(a.dest.root.local.index()) else try checkAccess(gpa, mod, f, br.place, if (br.kind == .shared) .shared_borrow else .exclusive_borrow, live_loans, origin_res, reserved, stmt.point, stmt.span, interner, diags),
-                        .reborrow => |rb| try checkAccess(gpa, mod, f, rb.place, if (rb.kind == .shared) .shared_borrow else .exclusive_borrow, live_loans, origin_res, reserved, stmt.point, stmt.span, interner, diags),
+                        .borrow => |br| if (br.two_phase and a.dest.root == .local) reserved.unset(a.dest.root.local.index()) else try checkAccess(gpa, mod, f, br.place, if (br.kind == .shared) .shared_borrow else .exclusive_borrow, borrow_loans, origin_res, reserved, null, stmt.span, interner, diags),
+                        .reborrow => |rb| try checkAccess(gpa, mod, f, rb.place, if (rb.kind == .shared) .shared_borrow else .exclusive_borrow, borrow_loans, origin_res, reserved, null, stmt.span, interner, diags),
                         .mmio_read, .len_of => |p| try checkAccess(gpa, mod, f, p, .read, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
                         else => {},
                     }
@@ -91,11 +151,12 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
     }
 }
 
-fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, live_res: *const liveness_mod.LivenessResult, live_views: BitSet, out: *BitSet) void {
+fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, live_res: *const liveness_mod.LivenessResult, live_views: BitSet, exclude: ?nir.NirLocalId, out: *BitSet) void {
     out.clearAll();
     if (origin_res.loans.len == 0) return;
     var it = live_views.iterator();
     while (it.next()) |vi| {
+        if (exclude != null and live_res.view_to_local[vi] == exclude.?) continue;
         const l = f.getLocal(live_res.view_to_local[vi]);
         if (l.origin_var != .none) _ = out.unionWith(origin_res.origin_mat.row(l.origin_var.index()));
         for (l.component_origins) |co| if (co != .none) {

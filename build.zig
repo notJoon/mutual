@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
-        \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref
+        \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
         \\sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn
@@ -161,16 +161,20 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\extra/bo_a_write_through_field_view extra/bo_q1b_id_content extra/bo_q1c_tuple_content
+            \\extra/bo_a_write_through_field_view extra/bo_q5a_loop_same_point extra/bo_q1b_id_content extra/bo_q1c_tuple_content
             \\extra/bo_q1d_struct_content extra/bo_q1f_struct_rr extra/bo_q1h_struct3
             \\extra/bo_q2a_owned_holder_flow extra/bo_q2f_with_leak extra/bo_q5b_arg_order
             \\extra/bo_q5h_move_holder_local extra/ow_q1_index_move extra/ow_q2_out_twice
-            \\extra/ow_q6_box_shared_move extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain
+            \\extra/ow_q6_box_shared_move
             \\extra/ow_q7_static_mutborrow extra/ow_q7_static_write extra/rb_bad1_three_level
             \\extra/rb_bad2_nested_holder extra/rb_bad3_moved_twice extra/rb_bad4_holder_write
             \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
-            \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash extra/ty_q2_guard_drop
+            \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
+        },
+        .{
+            "dangling_return_view",
+            \\extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain extra/ty_q2_guard_drop
         },
         .{
             "escape_violation",
@@ -233,14 +237,14 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\check/fc_loop_loan_before_issue sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\sema/a30_pat_unsupported sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.
     inline for (.{
         .{
             "borrow_conflict",
-            \\extra/bo_q2e_capture_to_capture extra/bo_q5a_loop_same_point extra/bo_q5g_move_holder_into_call
+            \\extra/bo_q2e_capture_to_capture extra/bo_q5g_move_holder_into_call
         },
         .{
             "escape_violation",
