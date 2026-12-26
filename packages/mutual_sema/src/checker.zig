@@ -998,6 +998,7 @@ const Checker = struct {
                             if (ls.ty != null) try self.checkMono(ie, bty) else bty = try self.inferMono(ie);
                         }
                         try self.bindPatternType(ls.pattern, self.unifier.resolveMono(bty));
+                        try self.checkIrrefutable(ls.pattern, bty);
                     },
                     .expr_stmt => |es| _ = try self.inferMono(es.expr),
                     .item_stmt => {},
@@ -1024,7 +1025,6 @@ const Checker = struct {
             },
             .match_expr => |me| blk: {
                 const scr = self.unifier.resolveMono(try self.inferMono(me.scrutinee));
-                try self.checkMatchExhaustiveness(expr.span, scr, me.arms);
                 var res = try self.unifier.freshVar();
                 for (me.arms) |arm| {
                     try self.bindPatternType(arm.pattern, scr);
@@ -1035,6 +1035,7 @@ const Checker = struct {
                         res = self.unifier.resolveMono(res);
                     }
                 }
+                try self.checkMatchExhaustiveness(expr.span, scr, me.arms);
                 break :blk res;
             },
             .while_expr => |we| blk: {
@@ -1053,7 +1054,9 @@ const Checker = struct {
             },
             .for_expr => |fe| blk: {
                 const ity = self.stripRefAndMmio(try self.inferMono(fe.iter));
-                try self.bindPatternType(fe.pattern, if (self.elemTypeOf(ity)) |el| el else try self.notA(ity, expr.span, "`for` requires an array, slice or `Vec`"));
+                const elem = if (self.elemTypeOf(ity)) |el| el else try self.notA(ity, expr.span, "`for` requires an array, slice or `Vec`");
+                try self.bindPatternType(fe.pattern, elem);
+                try self.checkIrrefutable(fe.pattern, elem);
                 try self.loops.append(self.gpa, .{ .break_ty = null });
                 defer _ = self.loops.pop();
                 _ = try self.inferMono(fe.body);
@@ -1464,38 +1467,106 @@ const Checker = struct {
     }
 
     fn checkMatchExhaustiveness(self: *Checker, span: Span, scr_ty: MonoTypeId, arms: []const ast_mod.MatchArm) !void {
-        for (arms) |arm| if (arm.guard == null and (self.ast.patterns.items[arm.pattern.index()].kind == .wildcard or self.ast.patterns.items[arm.pattern.index()].kind == .ident)) return;
-        switch (self.out.type_arena.getMono(self.unifier.resolveMono(scr_ty))) {
-            .bool_ty => {
-                var t = false;
-                var f = false;
-                for (arms) |arm| if (arm.guard == null and self.ast.patterns.items[arm.pattern.index()].kind == .bool_lit) {
-                    if (self.ast.patterns.items[arm.pattern.index()].kind.bool_lit) t = true else f = true;
-                };
-                if (!t or !f) try self.err(.non_exhaustive_match, span, "non-exhaustive `match` on `bool`", .{});
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        var rows: std.ArrayList(PatRow) = .empty;
+        // A guarded arm may fall through, so it covers nothing.
+        for (arms) |arm| if (arm.guard == null) try rows.append(arena.allocator(), try arena.allocator().dupe(?ast_mod.PatternId, &.{arm.pattern}));
+        if (!try self.patternsExhaustive(arena.allocator(), rows.items, &.{scr_ty})) try self.err(.non_exhaustive_match, span, "non-exhaustive `match`: some value of the scrutinee is not covered", .{});
+    }
+
+    /// A binding pattern (`let`, `for`) must match every value of its type.
+    fn checkIrrefutable(self: *Checker, pid: ast_mod.PatternId, ty: MonoTypeId) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const row = try arena.allocator().dupe(?ast_mod.PatternId, &.{pid});
+        if (!try self.patternsExhaustive(arena.allocator(), &.{row}, &.{ty})) try self.err(.non_exhaustive_match, self.ast.patterns.items[pid.index()].span, "refutable pattern in a binding; use `match`", .{});
+    }
+
+    /// One pattern per column; null is a wildcard.
+    const PatRow = []const ?ast_mod.PatternId;
+    const PatHead = union(enum) { wild, bool_lit: bool, int_lit, ctor: ?u32, tuple };
+
+    fn patHead(self: *const Checker, p: ?ast_mod.PatternId) PatHead {
+        const pid = p orelse return .wild;
+        return switch (self.ast.patterns.items[pid.index()].kind) {
+            .wildcard, .ident, .literal, .borrow, .alternatives => .wild,
+            .bool_lit => |v| .{ .bool_lit = v },
+            .int_lit => .int_lit,
+            .tuple => .tuple,
+            .path, .variant_tuple, .struct_pat => if (self.ctorOfPattern(pid)) |pc| .{ .ctor = pc.variant } else .wild,
+        };
+    }
+
+    /// Sub-patterns of a constructor pattern laid out against the constructor's `flds` (`n` columns);
+    /// a field the pattern does not mention is a wildcard.
+    fn subPatterns(self: *const Checker, a: std.mem.Allocator, pid: ast_mod.PatternId, flds: []const types.FieldDef, n: usize) !PatRow {
+        const out = try a.alloc(?ast_mod.PatternId, n);
+        @memset(out, null);
+        switch (self.ast.patterns.items[pid.index()].kind) {
+            .tuple => |es| for (es, 0..) |e, i| if (i < n) {
+                out[i] = e;
             },
+            .variant_tuple => |vt| for (vt.elems, 0..) |e, i| if (i < n) {
+                out[i] = e;
+            },
+            .struct_pat => |sp| for (sp.fields) |f| for (flds, 0..) |df, i| if (df.name == f.name and i < n) {
+                out[i] = f.pattern;
+            },
+            else => {},
+        }
+        return out;
+    }
+
+    /// Usefulness check (Maranget): true iff every value vector of types `tys` is matched by some row.
+    fn patternsExhaustive(self: *Checker, a: std.mem.Allocator, rows: []const PatRow, tys: []const MonoTypeId) anyerror!bool {
+        if (tys.len == 0) return rows.len > 0;
+        const m = self.out.type_arena.getMono(self.unifier.resolveMono(tys[0]));
+        var any_head = false;
+        for (rows) |r| if (self.patHead(r[0]) != .wild) {
+            any_head = true;
+        };
+        // The constructors of the first column's type; null when it has no finite set (integers, opaque types).
+        const Ctor = struct { head: PatHead, flds: []const types.FieldDef = &.{}, tys: []const MonoTypeId = &.{} };
+        var ctors: ?[]const Ctor = null;
+        if (any_head) switch (m) {
+            .bool_ty => ctors = try a.dupe(Ctor, &.{ .{ .head = .{ .bool_lit = true } }, .{ .head = .{ .bool_lit = false } } }),
+            .tuple => |es| ctors = try a.dupe(Ctor, &.{.{ .head = .tuple, .tys = es }}),
             .named => |n| {
                 const td = self.out.type_arena.getTypeDef(n.def);
-                if (td.kind == .enum_def and td.variants.len > 0) {
-                    const cov = try self.gpa.alloc(bool, td.variants.len);
-                    defer self.gpa.free(cov);
-                    @memset(cov, false);
-                    for (arms) |arm| if (arm.guard == null and self.resolved.pat_res[arm.pattern.index()] == .def) {
-                        const di = self.resolved.getDef(self.resolved.pat_res[arm.pattern.index()].def);
-                        if (di.kind == .variant_def and di.sub_index < cov.len) cov[di.sub_index] = true;
-                        if (di.kind == .variant_def and self.out.def_to_typedef.get(di.parent_def) != n.def) base.trace.log("sema.exhaust_foreign_variant", "arm variant counted by index but belongs to another enum", .{});
-                        const pk = self.ast.patterns.items[arm.pattern.index()].kind;
-                        if (pk == .variant_tuple) for (pk.variant_tuple.elems) |se| {
-                            const sk = self.ast.patterns.items[se.index()].kind;
-                            if (sk != .wildcard and sk != .ident) base.trace.log("sema.exhaust_subpattern_ignored", "variant counted as covered despite a refutable sub-pattern", .{});
-                        };
-                    };
-                    for (cov, 0..) |ok, vi| if (!ok) try self.err(.non_exhaustive_match, span, "non-exhaustive `match`: missing variant `{s}`", .{self.interner.resolve(td.variants[vi].name)});
-                } else base.trace.log("sema.exhaust_skipped", "no exhaustiveness check for struct or builtin Option/Result scrutinee", .{});
+                const list = try a.alloc(Ctor, if (td.kind == .enum_def) td.variants.len else 1);
+                for (list, 0..) |*c, i| {
+                    const flds = if (td.kind == .enum_def) td.variants[i].fields else td.fields;
+                    const ftys = try a.alloc(MonoTypeId, flds.len);
+                    for (flds, ftys) |f, *ft| ft.* = try self.instFieldTy(n.args, f.ty);
+                    c.* = .{ .head = .{ .ctor = if (td.kind == .enum_def) @intCast(i) else null }, .flds = flds, .tys = ftys };
+                }
+                // An enum without variants (an opaque builtin) has no constructor to enumerate.
+                if (list.len > 0 and (td.kind != .enum_def or td.variants.len > 0)) ctors = list;
             },
-            .int_ty => try self.err(.non_exhaustive_match, span, "non-exhaustive `match` on integer type (missing `_` arm)", .{}),
-            else => base.trace.log("sema.exhaust_skipped", "no exhaustiveness check for this scrutinee type", .{}),
+            else => {},
+        };
+        if (ctors) |cs| {
+            for (cs) |c| {
+                var spec: std.ArrayList(PatRow) = .empty;
+                for (rows) |r| {
+                    const h = self.patHead(r[0]);
+                    if (h != .wild and !std.meta.eql(h, c.head)) continue;
+                    const sub = if (h == .wild) blk: {
+                        const w = try a.alloc(?ast_mod.PatternId, c.tys.len);
+                        @memset(w, null);
+                        break :blk w;
+                    } else try self.subPatterns(a, r[0].?, c.flds, c.tys.len);
+                    try spec.append(a, try std.mem.concat(a, ?ast_mod.PatternId, &.{ sub, r[1..] }));
+                }
+                if (!try self.patternsExhaustive(a, spec.items, try std.mem.concat(a, MonoTypeId, &.{ c.tys, tys[1..] }))) return false;
+            }
+            return true;
         }
+        // No finite constructor set (or no row inspects this column): only rows that ignore the column cover it.
+        var def: std.ArrayList(PatRow) = .empty;
+        for (rows) |r| if (self.patHead(r[0]) == .wild) try def.append(a, r[1..]);
+        return self.patternsExhaustive(a, def.items, tys[1..]);
     }
 };
 
