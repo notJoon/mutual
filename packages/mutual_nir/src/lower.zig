@@ -225,7 +225,7 @@ const FnLowerer = struct {
                 else => return null,
             },
             .field => |f| {
-                const base_p = (try self.lowerPlace(f.base)) orelse return null;
+                const base_p = try self.lowerPlaceOrStage(f.base);
                 var list: std.ArrayList(ir.Projection) = .empty;
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
@@ -246,7 +246,7 @@ const FnLowerer = struct {
             },
             .index => |ix| {
                 _ = try self.lowerExpr(ix.idx);
-                var base_p = (try self.lowerPlace(ix.base)) orelse return null;
+                var base_p = try self.lowerPlaceOrStage(ix.base);
                 if (self.typed.type_arena.getMono(self.typed.expr_types[ix.base.index()]) == .ref_ty) base_p = try self.appendProj(base_p, .deref);
                 return try self.appendProj(base_p, .index);
             },
@@ -257,6 +257,13 @@ const FnLowerer = struct {
             },
             else => return null,
         }
+    }
+
+    /// A non-place base (e.g. a call result) is evaluated once into a tracked temp, so the
+    /// expression is not dropped and a linear temporary is still owed at scope end.
+    fn lowerPlaceOrStage(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Place {
+        if (try self.lowerPlace(eid)) |p| return p;
+        return ir.Place.local(try self.stageVal(try self.lowerExpr(eid), self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span));
     }
 
     fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, fname: SymbolId) u16 {
@@ -485,8 +492,7 @@ const FnLowerer = struct {
                 const err_bb = try self.newBlock();
                 self.branchBb(val, ok_bb, err_bb, expr.span);
                 self.cur_block = err_bb;
-                try self.emitAllScopesExit(expr.span);
-                self.terminate(.{ .span = expr.span, .kind = .{ .return_val = val } });
+                _ = try self.emitReturn(val, true, expr.span);
                 self.cur_block = ok_bb;
                 return self.operandForPlace(ir.Place.local(try self.stageVal(val, ty, true, expr.span)), ty);
             },
@@ -652,7 +658,8 @@ const FnLowerer = struct {
             },
             .unbox_fn => if (c.args.len == 1) {
                 const p_opt = try self.lowerPlace(c.args[0]);
-                const src = if (p_opt != null and p_opt.?.root == .local and p_opt.?.projs.len == 0) p_opt.?.root.local else try self.stageVal(try self.lowerExpr(c.args[0]), self.typed.expr_types[c.args[0].index()], true, span);
+                const aty = self.typed.expr_types[c.args[0].index()];
+                const src = if (p_opt != null and p_opt.?.root == .local and p_opt.?.projs.len == 0) p_opt.?.root.local else try self.stageVal(if (p_opt) |p| self.operandForPlace(p, aty) else try self.lowerExpr(c.args[0]), aty, true, span);
                 const dest = try self.allocTemp(ty, span);
                 try self.emit(.{ .span = span, .kind = .{ .box_unbox = .{ .src = src, .dest = dest } } });
                 return self.operandForPlace(ir.Place.local(dest), ty);
@@ -780,13 +787,9 @@ const FnLowerer = struct {
             .wildcard, .int_lit, .bool_lit, .path => {},
             .ident => |id| if (self.resolved.pat_res[pid.index()] == .local) try self.bindLocal(self.resolved.pat_res[pid.index()].local, id.name, id.is_mut, init_op, pat.span, span),
             .tuple => |elems| for (elems, 0..) |e, i| {
-                if (init_op) |op| if (op.place()) |p| {
-                    if (p.projs.len > 0) base.trace.log("nir.tuple_pattern_parent_proj_dropped", "nested tuple pattern drops {d} parent projection(s)", .{p.projs.len});
-                    if (op == .move and self.ast.patterns.items[e.index()].kind == .wildcard) base.trace.log("nir.pattern_unbound_component", "tuple component {d} is neither moved nor tracked", .{i});
-                };
                 const eop: ?ir.Operand = if (init_op) |op| switch (op) {
-                    .copy => |p| .{ .copy = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
-                    .move => |p| .{ .move = try self.dupPlace(p.root, &.{.{ .field = @intCast(i) }}) },
+                    .copy => |p| .{ .copy = try self.appendProj(p, .{ .field = @intCast(i) }) },
+                    .move => |p| .{ .move = try self.appendProj(p, .{ .field = @intCast(i) }) },
                     .constant => op,
                 } else null;
                 try self.lowerPatternBind(e, eop, span);
