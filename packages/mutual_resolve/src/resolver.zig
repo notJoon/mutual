@@ -115,6 +115,7 @@ pub const Res = union(enum) {
 };
 
 pub const OriginTarget = struct {
+    fields: []const SymbolId,
     is_deref: bool,
     param_index: u16,
 };
@@ -592,7 +593,7 @@ const Resolver = struct {
                     }
                 }
                 if (found) |pidx| {
-                    try targets.append(self.gpa, .{ .is_deref = oe.is_deref, .param_index = pidx });
+                    try targets.append(self.gpa, .{ .fields = oe.fields, .is_deref = oe.is_deref, .param_index = pidx });
                 } else {
                     try self.diags.addError(self.gpa, .unresolved_name, oe.span, "unknown parameter `{s}` in `from(...)` clause", .{self.interner.resolve(oe.name)});
                 }

@@ -89,7 +89,7 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
         }
 
         cur.copyFrom(lo);
-        stepBlockBackward(f, bi, local_to_view, &cur);
+        stepBlockBackward(f, bi, local_to_view, &cur, null);
 
         old_in.copyFrom(live_in.row(bi));
         if (!old_in.eql(cur)) {
@@ -112,7 +112,7 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
     };
 }
 
-pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, local_to_view: []const ?u32, live: *BitSet) void {
+pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, local_to_view: []const ?u32, live: *BitSet, after: ?*DenseBitMatrix) void {
     const blk = f.blocks[bi];
     // Terminator uses
     switch (blk.terminator.kind) {
@@ -129,6 +129,11 @@ pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, local_to_view: []const 
     var i = blk.stmts.len;
     while (i > 0) {
         i -= 1;
+        if (after) |matrix| {
+            for (local_to_view, 0..) |view, lid| {
+                if (view != null and live.isSet(view.?)) matrix.set(blk.stmts[i].point, lid);
+            }
+        }
         stepStmtBackward(f, blk.stmts[i], local_to_view, live);
     }
 }

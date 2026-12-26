@@ -84,16 +84,27 @@ pub fn checkModule(
         if (!f.has_body) {
             // Bodyless declaration (extern / trait method): summary = declared upper bound (p. 12)!
             // Default: ret/flow = all slots, fx = all (unless constrained), rd/wr = uses(...) or empty
-            if (f.declared_bounds.has_from_clause) {
-                for (f.declared_bounds.from_slots) |s| _ = try summaries[i].addRet(gpa, s);
-            } else {
-                for (0..f.param_count) |pi| {
-                    _ = try summaries[i].addRet(gpa, .{ .param = @intCast(pi) });
-                    _ = try summaries[i].addRet(gpa, .{ .param_deref = @intCast(pi) });
+            const bounds = f.declared_bounds;
+            const count = if (bounds.has_from_clause) bounds.from_slots.len else f.param_count;
+            for (0..count) |j| {
+                const bound = if (bounds.has_from_clause) bounds.from_slots[j] else OriginSlot{ .param = @intCast(j) };
+                if (bound == .param and bound.param < f.locals.len and f.locals[bound.param].pass_mode == .owned) {
+                    _ = try summaries[i].addRet(gpa, bound);
+                    continue;
                 }
+                var slot = if (bound == .param) OriginSlot.pointee(bound.param, &.{}) else bound;
+                // A declaration bounds the result to a subtree, not necessarily its root.
+                if (slot == .param_deref) {
+                    slot.param_deref.widened = true;
+                    const pi = slot.param_deref.param;
+                    if (pi < f.locals.len and f.locals[pi].content_origin_var != .none)
+                        _ = try summaries[i].addRet(gpa, .{ .content = pi });
+                }
+                _ = try summaries[i].addRet(gpa, slot);
             }
             if (f.declared_bounds.has_uses_clause) {
                 for (f.declared_bounds.uses_statics) |sid| {
+                    if (mod.statics.items[sid.index()].is_late) try summaries[i].requires_init.append(gpa, sid);
                     _ = try summaries[i].addRd(gpa, sid);
                     _ = try summaries[i].addWr(gpa, sid);
                 }
@@ -389,6 +400,23 @@ fn updateMaySummary(
                 else => {},
             }
         }
+        const term_op: ?nir.Operand = switch (blk.terminator.kind) {
+            .return_val => |rv| rv,
+            .branch => |br| br.cond,
+            .switch_int => |sw| sw.discr,
+            else => null,
+        };
+        if (term_op) |op| {
+            if (try collectOperandGlobalRead(gpa, op, target)) changed = true;
+        }
+        if (blk.terminator.kind == .tail_call) {
+            const tc = blk.terminator.kind.tail_call;
+            if (tc.callee == .direct) {
+                for (all_summaries[tc.callee.direct.index()].rd.items) |sid| {
+                    if (try target.addRd(gpa, sid)) changed = true;
+                }
+            }
+        }
         if (blk.terminator.kind == .abort) {
             if (target.addFx(.{ .panic = true })) changed = true;
         }
@@ -425,8 +453,16 @@ fn updateMustSummary(
     var init_res = try init_mod.analyzeInit(gpa, mod, f, all_summaries, interner, null);
     defer init_res.deinit(gpa);
 
+    // Recompute after the block fixpoint, since callee guarantees may change across SCC iterations.
+    var required: std.ArrayList(types.StaticId) = .empty;
+    defer required.deinit(gpa);
+    var it = init_res.requires_init.iterator();
+    while (it.next()) |si| try required.append(gpa, mod.statics.items[si].id);
+    const changed = !std.mem.eql(types.StaticId, required.items, target.requires_init.items);
+    if (changed) std.mem.swap(std.ArrayList(types.StaticId), &required, &target.requires_init);
+
     if (init_res.ret_init_is_top) {
-        return false; // remains TOP (non-terminating function vacuously satisfies must-init!)
+        return changed; // remains TOP (non-terminating function vacuously satisfies must-init!)
     }
 
     var new_init: std.ArrayList(types.InitTarget) = .empty;
@@ -469,7 +505,7 @@ fn updateMustSummary(
             return true;
         }
     }
-    return false;
+    return changed;
 }
 
 /// Stage 6: Detect unique Box destructure (`box_unbox`) followed by `box_new` for static cell reuse (p. 2-3 & 15)!

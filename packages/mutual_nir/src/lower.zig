@@ -153,19 +153,11 @@ const FnLowerer = struct {
         const props = self.typed.type_arena.propsOf(ty);
         const is_view = props.isViewKind();
         const origin_var = if (is_view) self.allocOrigin() else ir.OriginVarId.none;
-        // Allocate content origin var for `&mut V` where V is view-kind
-        var content_origin = ir.OriginVarId.none;
-        switch (self.typed.type_arena.getMono(ty)) {
-            .ref_ty => |r| {
-                if (r.kind == .exclusive and self.typed.type_arena.isViewKind(r.inner)) {
-                    content_origin = self.allocOrigin();
-                } else if (is_param) {
-                    // Parameters always have a content slot `*p` available for `from(*p)`!
-                    content_origin = self.allocOrigin();
-                }
-            },
-            else => {},
-        }
+        const mono = self.typed.type_arena.getMono(ty);
+        const content_origin = if (mono == .ref_ty and self.typed.type_arena.isViewKind(mono.ref_ty.inner))
+            self.allocOrigin()
+        else
+            ir.OriginVarId.none;
         var has_drop = false;
         switch (self.typed.type_arena.getMono(ty)) {
             .named => |n| has_drop = self.typed.type_arena.getTypeDef(n.def).has_drop,
@@ -275,6 +267,7 @@ const FnLowerer = struct {
                     },
                     .def => |did| {
                         if (self.typed.def_to_static.get(did)) |sid| return ir.Place.staticVar(sid);
+                        if (self.typed.def_to_fn.get(did)) |fid| try self.mod.fn_values.put(self.mod.arena.allocator(), fid, {});
                     },
                     else => {},
                 }
@@ -287,6 +280,7 @@ const FnLowerer = struct {
                 try list.appendSlice(self.gpa, base_p.projs);
                 // Resolve field index by name
                 const base_ty = self.typed.expr_types[f.base.index()];
+                if (self.typed.type_arena.getMono(base_ty) == .ref_ty) try list.append(self.gpa, .deref);
                 const fidx = self.findFieldIndex(base_ty, f.name);
                 try list.append(self.gpa, .{ .field = fidx });
                 // When a record is split, track every sibling so that rebuilding the whole record is decidable.
@@ -313,6 +307,7 @@ const FnLowerer = struct {
                 var list: std.ArrayList(ir.Projection) = .empty;
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
+                if (self.typed.type_arena.getMono(self.typed.expr_types[ix.base.index()]) == .ref_ty) try list.append(self.gpa, .deref);
                 try list.append(self.gpa, .index); // fold all indices to `[*]`
                 return try self.dupPlace(base_p.root, list.items);
             },
@@ -377,6 +372,25 @@ const FnLowerer = struct {
         return .{ .copy = ir.Place.local(tmp) };
     }
 
+    fn lowerBorrow(self: *FnLowerer, place: ir.Place, ty: MonoTypeId, kind: ir.BorrowKind, span: Span) !ir.Operand {
+        const dest = try self.allocTemp(ty, span);
+        const local = &self.locals.items[dest.index()];
+        if (kind == .out) local.out_target = place;
+        var value: ir.Rvalue = .{ .borrow = .{ .kind = kind, .place = place } };
+        if (place.root == .local and place.projs.len > 0 and place.projs[0] == .deref) {
+            const src = self.locals.items[place.root.local.index()];
+            if (src.is_view) {
+                value = .{ .reborrow = .{ .kind = kind, .source_view = src.id, .place = place } };
+            }
+        }
+        try self.emit(.{ .span = span, .kind = .{ .assign = .{
+            .dest = ir.Place.local(dest),
+            .rvalue = value,
+            .ssa_origin = local.origin_var,
+        } } });
+        return self.operandForPlace(ir.Place.local(dest), ty);
+    }
+
     fn lowerExpr(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
         const expr = self.ast.exprs.items[eid.index()];
         const ty = self.typed.expr_types[eid.index()];
@@ -422,33 +436,7 @@ const FnLowerer = struct {
                             const target_l = &self.locals.items[place.root.local.index()];
                             if (target_l.is_view) target_l.address_taken = true;
                         }
-                        const dest = try self.allocTemp(ty, expr.span);
-                        if (bkind == .out) self.locals.items[dest.index()].out_target = place;
-                        const ssa_o = self.locals.items[dest.index()].origin_var;
-                        // Check if this is a reborrow `&(*w).f`
-                        if (place.projs.len > 0 and place.projs[0] == .deref and place.root == .local) {
-                            const src_l = self.locals.items[place.root.local.index()];
-                            if (src_l.is_view) {
-                                try self.emit(.{
-                                    .span = expr.span,
-                                    .kind = .{ .assign = .{
-                                        .dest = ir.Place.local(dest),
-                                        .rvalue = .{ .reborrow = .{ .kind = bkind, .source_view = src_l.id, .place = place } },
-                                        .ssa_origin = ssa_o,
-                                    } },
-                                });
-                                return self.operandForPlace(ir.Place.local(dest), ty);
-                            }
-                        }
-                        try self.emit(.{
-                            .span = expr.span,
-                            .kind = .{ .assign = .{
-                                .dest = ir.Place.local(dest),
-                                .rvalue = .{ .borrow = .{ .kind = bkind, .place = place } },
-                                .ssa_origin = ssa_o,
-                            } },
-                        });
-                        return self.operandForPlace(ir.Place.local(dest), ty);
+                        return self.lowerBorrow(place, ty, bkind, expr.span);
                     },
                     .deref => {
                         // Special case: dereferencing Box<T> in match `*t` -> emit box_unbox for cell reuse!
@@ -683,7 +671,20 @@ const FnLowerer = struct {
                 }
                 var arg_ops = try self.gpa.alloc(ir.Operand, c.args.len);
                 defer self.gpa.free(arg_ops);
-                for (c.args, 0..) |a, i| arg_ops[i] = try self.snapshotScalar(a);
+                for (c.args, 0..) |a, i| {
+                    const arg = self.ast.exprs.items[a.index()];
+                    const arg_ty = self.typed.expr_types[a.index()];
+                    if (callee == .direct and arg.kind == .path and
+                        self.typed.type_arena.passModeOf(arg_ty) == .mut_view and
+                        self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view)
+                    {
+                        if (try self.lowerPlace(a)) |p| {
+                            arg_ops[i] = try self.lowerBorrow(.{ .root = p.root, .projs = &.{.deref} }, arg_ty, .exclusive, arg.span);
+                            continue;
+                        }
+                    }
+                    arg_ops[i] = try self.snapshotScalar(a);
+                }
                 const dest = try self.allocTemp(ty, expr.span);
                 const dest_o = self.locals.items[dest.index()].origin_var;
                 try self.emit(.{
@@ -818,7 +819,7 @@ const FnLowerer = struct {
             .struct_lit => |sl| {
                 var fields = try self.gpa.alloc(ir.Operand, sl.fields.len);
                 defer self.gpa.free(fields);
-                for (sl.fields, 0..) |f, i| fields[i] = try self.lowerExpr(f.value);
+                for (sl.fields) |f| fields[self.findFieldIndex(ty, f.name)] = try self.snapshotScalar(f.value);
                 const dest = try self.allocTemp(ty, expr.span);
                 const is_view = self.typed.type_arena.isViewKind(ty);
                 const td_id: types.TypeDefId = switch (self.typed.type_arena.getMono(ty)) {

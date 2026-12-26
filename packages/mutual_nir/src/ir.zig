@@ -398,6 +398,8 @@ pub const NirModule = struct {
     context_roots: std.ArrayList(ContextRoot) = .empty,
     /// Module call graph as CSR: caller FnId -> callee FnId (design doc p. 11)
     call_graph_csr: Csr(u32) = .{},
+    /// Functions used as values may have callers absent from the direct call graph.
+    fn_values: std.AutoHashMapUnmanaged(FnId, void) = .empty,
     /// Arena for statement operand/projection slices
     arena: std.heap.ArenaAllocator,
 

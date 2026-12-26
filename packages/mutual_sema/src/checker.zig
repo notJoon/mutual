@@ -346,12 +346,32 @@ const Checker = struct {
         var bounds: types.DeclaredBounds = .{};
         if (self.resolved.fn_from_targets.get(def_id)) |targets| {
             bounds.has_from_clause = true;
-            var slots = try self.gpa.alloc(types.OriginSlot, targets.len);
-            defer self.gpa.free(slots);
-            for (targets, 0..) |t, i| {
-                slots[i] = if (t.is_deref) .{ .param_deref = t.param_index } else .{ .param = t.param_index };
+            const slots = try self.out.arena.allocator().alloc(types.OriginSlot, targets.len);
+            const arena = &self.out.type_arena;
+            for (targets, slots) |t, *slot| {
+                slot.* = if (t.is_deref) types.OriginSlot.pointee(t.param_index, &.{}) else .{ .param = t.param_index };
+                if (t.fields.len == 0) continue;
+                const fields = try self.out.arena.allocator().alloc(u16, t.fields.len);
+                var ty = arena.getMono(param_monos[t.param_index]);
+                if (ty != .ref_ty) {
+                    try self.diags.addError(self.gpa, .type_mismatch, f.span, "field origin requires a view parameter", .{});
+                    continue;
+                }
+                ty = arena.getMono(ty.ref_ty.inner);
+                for (t.fields, fields) |name, *idx| {
+                    const members: []const types.FieldDef = if (ty == .named) arena.getTypeDef(ty.named.def).fields else &.{};
+                    for (members, 0..) |field, j| {
+                        if (field.name != name) continue;
+                        idx.* = @intCast(j);
+                        ty = arena.getMono(field.ty);
+                        break;
+                    } else {
+                        try self.diags.addError(self.gpa, .unresolved_name, f.span, "unknown field `{s}` in from clause", .{self.interner.resolve(name)});
+                        break;
+                    }
+                } else slot.* = types.OriginSlot.pointee(t.param_index, fields);
             }
-            bounds.from_slots = try self.out.arena.allocator().dupe(types.OriginSlot, slots);
+            bounds.from_slots = slots;
         }
         if (self.resolved.fn_uses_targets.get(def_id)) |statics| {
             bounds.has_uses_clause = true;
@@ -1041,6 +1061,14 @@ const Checker = struct {
                 const res = self.resolved.expr_res[eid.index()];
                 if (res == .def) {
                     if (self.out.def_to_typedef.get(res.def)) |td_id| {
+                        const fields = self.out.type_arena.getTypeDef(td_id).fields;
+                        if (fields.len != sl.fields.len)
+                            try self.diags.addError(self.gpa, .type_mismatch, expr.span, "wrong constructor field count", .{});
+                        for (fields) |field| {
+                            for (sl.fields) |init| {
+                                if (init.name == field.name) break;
+                            } else try self.diags.addError(self.gpa, .type_mismatch, expr.span, "missing field `{s}`", .{self.interner.resolve(field.name)});
+                        }
                         break :blk try self.out.type_arena.addMono(self.gpa, .{ .named = .{ .def = td_id, .args = &.{} } });
                     }
                 }

@@ -71,6 +71,7 @@ pub const GenericParam = struct {
 };
 
 pub const OriginExpr = struct {
+    fields: []const SymbolId = &.{},
     is_deref: bool, // `*self` vs `v`
     name: SymbolId,
     span: Span,

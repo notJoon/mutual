@@ -193,6 +193,21 @@ pub const CompileUnit = struct {
         const fid = main_id orelse return error.MissingMain;
         var vm = try interp.Interpreter.init(gpa, mod, fuel);
         defer vm.deinit();
+        const after = try vm.val_arena.allocator().alloc(base.DenseBitMatrix, mod.fns.items.len);
+        for (mod.fns.items, after) |*f, *matrix| {
+            matrix.* = try base.DenseBitMatrix.initEmpty(vm.val_arena.allocator(), f.point_count, f.locals.len);
+            var live = try check.liveness.analyzeLiveness(gpa, f);
+            defer live.deinit(gpa);
+            if (live.viewCount() == 0) continue;
+            for (0..f.blocks.len) |bi| {
+                var views = live.live_out.rowMut(bi);
+                check.liveness.stepBlockBackward(f, bi, live.local_to_view, &views, matrix);
+                // The terminator row stores entry liveness for the chosen successor.
+                var it = views.iterator();
+                while (it.next()) |vi| matrix.set(f.blocks[bi].terminator.point, live.view_to_local[vi].index());
+            }
+        }
+        vm.live_after = after;
         return try vm.runFunction(fid, &.{});
     }
 };

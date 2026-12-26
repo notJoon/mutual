@@ -8,6 +8,7 @@ const Members = []const []const u8;
 const Contract = struct {
     ret: Members,
     flow: Members,
+    requires_init: Members = &.{},
     rd: Members,
     wr: Members,
     calls: Members,
@@ -27,7 +28,13 @@ const Encoder = struct {
     fn slot(e: Encoder, x: types.OriginSlot) ![]const u8 {
         return switch (x) {
             .param => |i| std.fmt.allocPrint(e.arena, "p{d}", .{i}),
-            .param_deref => |i| std.fmt.allocPrint(e.arena, "*p{d}", .{i}),
+            .content => |i| std.fmt.allocPrint(e.arena, "content(p{d})", .{i}),
+            .param_deref => |p| blk: {
+                var path: std.ArrayList(u8) = .empty;
+                try path.print(e.arena, "*p{d}", .{p.param});
+                for (p.fields) |i| try path.print(e.arena, ".{d}", .{i});
+                break :blk path.items;
+            },
             .static_place => |id| std.fmt.allocPrint(e.arena, "@{s}", .{e.staticName(id)}),
         };
     }
@@ -53,7 +60,7 @@ const Encoder = struct {
             .late_static => |id| try std.fmt.allocPrint(e.arena, "@{s}", .{e.staticName(id)}),
             .out_param => |i| try std.fmt.allocPrint(e.arena, "*p{d}", .{i}),
         };
-        return .{ .ret = ret, .flow = flow, .rd = try e.globals(s.rd.items), .wr = try e.globals(s.wr.items), .calls = calls, .init = init, .init_top = s.init_is_top };
+        return .{ .ret = ret, .flow = flow, .requires_init = try e.globals(s.requires_init.items), .rd = try e.globals(s.rd.items), .wr = try e.globals(s.wr.items), .calls = calls, .init = init, .init_top = s.init_is_top };
     }
 };
 
@@ -102,7 +109,14 @@ pub fn checkInterfaceLock(gpa: std.mem.Allocator, checked: *const Checked, inter
             const new = try encoder.contract(s);
             const old = parsed.value;
             var compatible = s.fx.isSubsetOf(.{ .alloc = fx[4] == 'A', .panic = fx[5] == 'P', .block = fx[6] == 'B' });
-            inline for (.{ "ret", "flow", "rd", "wr", "calls" }) |field| compatible = compatible and subset(@field(new, field), @field(old, field));
+            for (new.ret) |slot| {
+                for (old.ret) |bound| {
+                    const path = if (std.mem.startsWith(u8, bound, "p") and std.mem.startsWith(u8, slot, "*p")) slot[1..] else slot;
+                    if (std.mem.startsWith(u8, path, bound) and (path.len == bound.len or path[bound.len] == '.')) break;
+                } else compatible = false;
+            }
+            inline for (.{ "flow", "rd", "wr", "calls" }) |field| compatible = compatible and subset(@field(new, field), @field(old, field));
+            compatible = compatible and subset(new.requires_init, old.requires_init);
             compatible = compatible and (new.init_top or (!old.init_top and subset(old.init, new.init)));
             if (!compatible) try diags.addError(gpa, .api_breaking_change, f.span, "public function {s} changed its locked contract", .{name});
             break;

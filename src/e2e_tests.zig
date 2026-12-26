@@ -373,14 +373,15 @@ fn expectDesignExample(comptime file: []const u8) !void {
         }
         return error.ExpectedRejection;
     }
-    try std.testing.expect(std.mem.startsWith(u8, header, "-- returns "));
-    const expected = try std.fmt.parseInt(u64, header["-- returns ".len..], 10);
     if (cu.diags.hasErrors()) {
         const message = try cu.diags.formatAll(gpa, &cu.source_map);
         defer gpa.free(message);
         std.debug.print("{s}", .{message});
         return error.ExpectedSuccessfulCompilation;
     }
+    if (std.mem.eql(u8, header, "-- accepts")) return;
+    try std.testing.expect(std.mem.startsWith(u8, header, "-- returns "));
+    const expected = try std.fmt.parseInt(u64, header["-- returns ".len..], 10);
     const actual = try cu.runMainInterp(gpa, 10000);
     try std.testing.expect(actual == .int);
     try std.testing.expectEqual(expected, actual.int);
@@ -463,4 +464,338 @@ test "execution targets diagnose unsupported syntax before lowering" {
         try std.testing.expect(cu.diags.hasCode(.unsupported_feature));
         try std.testing.expect(cu.nir_mod == null);
     }
+}
+
+test "design: a1 direct" {
+    try expectDesignExample("a1_direct.mt");
+}
+
+test "design: a2 direct" {
+    try expectDesignExample("a2_direct.mt");
+}
+
+test "design: a3 direct" {
+    try expectDesignExample("a3_direct.mt");
+}
+
+test "design: b1 direct" {
+    try expectDesignExample("b1_direct.mt");
+}
+
+test "design: a1 extracted" {
+    try expectDesignExample("a1_extracted.mt");
+}
+
+test "design: a2 extracted" {
+    try expectDesignExample("a2_extracted.mt");
+}
+
+test "design: a3 extracted" {
+    try expectDesignExample("a3_extracted.mt");
+}
+
+test "design: b1 extracted" {
+    try expectDesignExample("b1_extracted.mt");
+}
+
+test "design: a1 composed" {
+    try expectDesignExample("a1_composed.mt");
+}
+
+test "design: a2 composed" {
+    try expectDesignExample("a2_composed.mt");
+}
+
+test "design: a3 composed" {
+    try expectDesignExample("a3_composed.mt");
+}
+
+test "design: b2 narrow" {
+    try expectDesignExample("b2_narrow.mt");
+}
+
+test "design: c1 sibling direct" {
+    try expectDesignExample("c1_sibling_direct.mt");
+}
+
+test "design: c1 whole direct" {
+    try expectDesignExample("c1_whole_direct.mt");
+}
+
+test "design: c2 reinit direct" {
+    try expectDesignExample("c2_reinit_direct.mt");
+}
+
+test "design: e1 direct a" {
+    try expectDesignExample("e1_direct_a.mt");
+}
+
+test "design: e1 direct b" {
+    try expectDesignExample("e1_direct_b.mt");
+}
+
+test "design: c1 sibling extracted" {
+    try expectDesignExample("c1_sibling_extracted.mt");
+}
+
+test "design: c1 whole extracted" {
+    try expectDesignExample("c1_whole_extracted.mt");
+}
+
+test "design: c2 reinit extracted" {
+    try expectDesignExample("c2_reinit_extracted.mt");
+}
+
+test "design: e1 extracted a" {
+    try expectDesignExample("e1_extracted_a.mt");
+}
+
+test "design: e1 extracted b" {
+    try expectDesignExample("e1_extracted_b.mt");
+}
+
+test "design: d1 direct" {
+    try expectDesignExample("d1_direct.mt");
+}
+
+test "design: d1 pick" {
+    try expectDesignExample("d1_pick.mt");
+}
+
+test "design: d2 direct" {
+    try expectDesignExample("d2_direct.mt");
+}
+
+test "design: d1 out" {
+    try expectDesignExample("d1_out.mt");
+}
+
+test "design: d2 out" {
+    try expectDesignExample("d2_out.mt");
+}
+
+test "field return lock round trips, permits narrowing and rejects widening" {
+    const gpa = std.testing.allocator;
+    const defs =
+        \\type Header(sub: u32, title: u32)
+        \\type Document(body: u32, header: Header)
+        \\header(d: &Document) -> &Header { &d.header }
+        \\text(h: &Header) -> &u32 from *h.title { &h.title }
+        \\pub title(d: &Document) ->
+    ;
+    var narrow = try pipeline.CompileUnit.init(gpa);
+    defer narrow.deinit(gpa);
+    try narrow.compileAll(gpa, "narrow.mt", defs ++ "&u32 from d.header { text(header(d)) }", null);
+    try std.testing.expect(!narrow.diags.hasErrors());
+    const lock = try check.emitInterfaceFile(gpa, &narrow.checked.?, &narrow.interner);
+    defer gpa.free(lock);
+    try std.testing.expect(std.mem.indexOf(u8, lock, "\"ret\":[\"*p0.1.1\"]") != null);
+    try check.checkInterfaceLock(gpa, &narrow.checked.?, &narrow.interner, lock, &narrow.diags);
+    var wide = try pipeline.CompileUnit.init(gpa);
+    defer wide.deinit(gpa);
+    try wide.compileAll(gpa, "wide.mt", defs ++ "&Header { &d.header }", null);
+    try std.testing.expect(!wide.diags.hasErrors());
+    const old = try check.emitInterfaceFile(gpa, &wide.checked.?, &wide.interner);
+    defer gpa.free(old);
+    try check.checkInterfaceLock(gpa, &narrow.checked.?, &narrow.interner, old, &narrow.diags);
+    try std.testing.expect(!narrow.diags.hasErrors());
+    try check.checkInterfaceLock(gpa, &wide.checked.?, &wide.interner, lock, &wide.diags);
+    try std.testing.expect(wide.diags.hasCode(.api_breaking_change));
+}
+
+test "from paths constrain implementations and bodyless calls" {
+    const defs = "type H(a:u32,b:u32); ";
+    try expectDiagnostic(defs ++ "get(h:&H)->&u32 from h.b { &h.a }", .origin_bound_violation);
+    try expectDiagnostic(defs ++ "get(h:&H)->&u32 from h.x { &h.a }", .unresolved_name);
+    const external = defs ++ "extern get(h:&H)->&u32 from h.b; f(h:&mut H)->u32 { v=unsafe { get(&*h) }; ";
+    try expectDesignExample("from_bodyless.mt");
+    try expectDiagnostic(external ++ "h.b:=0; *v }", .borrow_conflict);
+}
+
+test "a local view reborrow retains only the returned field" {
+    const defs = "type H(a:u32,b:u32); get(h:&H)->&u32{&h.b}; f(x:H)->u32 { mut h=x; r=&mut h; v=get(&*r); ";
+    try expectDiagnostic(defs ++ "r.a:=0; *v }", null);
+    try expectDiagnostic(defs ++ "r.b:=0; *v }", .borrow_conflict);
+    try expectDiagnostic(defs ++ "h.b:=0; *v }", .borrow_conflict);
+}
+
+test "late static requirements propagate to callers and stop at a dominating init" {
+    const defs = "late static mut SLOT:u32; read()->u32{SLOT}; nested()->u32{read()}; ";
+    try expectDiagnostic(defs ++ "main()->u32{nested()}", .late_static_uninit);
+    try expectDiagnostic(defs ++ "main()->u32{op=read; op()}", .late_static_uninit);
+    try expectDiagnostic(defs ++ "main()->u32{SLOT:=5; nested()}", null);
+    try expectDiagnostic(defs ++ "main()->u32{SLOT:=5; r=&mut SLOT; n=nested(); *r:=0; n}", .global_interference);
+}
+
+test "an index widens the origin even across another field accessor" {
+    const defs = "type H(a:u32,b:u32); type Doc(items:Vec[H],n:u32); first(d:&Doc)->&H{&d.items[0]}; field(h:&H)->&u32{&h.b}; f(d:&mut Doc)->u32{v=field(first(&*d)); ";
+    try expectDiagnostic(defs ++ "d.n:=3; *v}", null);
+    try expectDiagnostic(defs ++ "d.items[0].b:=3; *v}", .borrow_conflict);
+}
+
+test "reborrows across 32 branch joins share derived loans" {
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "pub f(x:&u32,b:bool)->&u32 { r0=x;\n");
+    for (0..32) |i| {
+        try source.print(gpa, "r{d}=if b {{ &*r{d} }} else {{ &*r{d} }};\n", .{ i + 1, i, i });
+    }
+    try source.appendSlice(gpa, "r32 }");
+    try expectDiagnostic(source.items, null);
+}
+
+test "design: view content reject" {
+    try expectDesignExample("view_content_reject.mt");
+}
+
+test "design: view content ok" {
+    try expectDesignExample("view_content_ok.mt");
+}
+
+test "design: view local reject" {
+    try expectDesignExample("view_local_reject.mt");
+}
+
+test "design: view local ok" {
+    try expectDesignExample("view_local_ok.mt");
+}
+
+test "design: view local direct reject" {
+    try expectDesignExample("view_local_direct_reject.mt");
+}
+
+test "design: view local direct ok" {
+    try expectDesignExample("view_local_direct_ok.mt");
+}
+
+test "design: view parent reject" {
+    try expectDesignExample("view_parent_reject.mt");
+}
+
+test "design: view parent ok" {
+    try expectDesignExample("view_parent_ok.mt");
+}
+
+test "design: view reassign reject" {
+    try expectDesignExample("view_reassign_reject.mt");
+}
+
+test "design: view reassign ok" {
+    try expectDesignExample("view_reassign_ok.mt");
+}
+
+test "design: constructor named" {
+    try expectDesignExample("constructor_named.mt");
+}
+
+test "design: constructor order" {
+    try expectDesignExample("constructor_order.mt");
+}
+
+test "design: view content through a local" {
+    try expectDesignExample("view_content_local_reject.mt");
+}
+
+test "named constructor fields must match the declaration" {
+    const defs = "type D(a:u32,b:u32); main()->u32{x=";
+    try expectDiagnostic(defs ++ "D(a:1,a:2); x.a}", .type_mismatch);
+    try expectDiagnostic(defs ++ "D(b:2); x.a}", .type_mismatch);
+}
+
+test "design: hold local reject" {
+    try expectDesignExample("hold_local_reject.mt");
+}
+
+test "design: hold write reject" {
+    try expectDesignExample("hold_write_reject.mt");
+}
+
+test "design: hold ok" {
+    try expectDesignExample("hold_ok.mt");
+}
+
+test "design: holder field reject" {
+    try expectDesignExample("holder_field_reject.mt");
+}
+
+test "design: holder bound reject" {
+    try expectDesignExample("holder_bound_reject.mt");
+}
+
+test "design: holder bound ok" {
+    try expectDesignExample("holder_bound_ok.mt");
+}
+
+test "design: holder content reject" {
+    try expectDesignExample("holder_content_reject.mt");
+}
+
+test "design: shared content reject" {
+    try expectDesignExample("shared_content_reject.mt");
+}
+
+test "design: static result reject" {
+    try expectDesignExample("static_result_reject.mt");
+}
+
+test "design: static result ok" {
+    try expectDesignExample("static_result_ok.mt");
+}
+
+test "design: extern implicit reject" {
+    try expectDesignExample("extern_implicit_reject.mt");
+}
+
+test "design: extern wide reject" {
+    try expectDesignExample("extern_wide_reject.mt");
+}
+
+test "design: extern field reject" {
+    try expectDesignExample("extern_field_reject.mt");
+}
+
+test "design: extern field ok" {
+    try expectDesignExample("extern_field_ok.mt");
+}
+
+test "design: tail result reject" {
+    try expectDesignExample("tail_result_reject.mt");
+}
+
+test "design: tail result ok" {
+    try expectDesignExample("tail_result_ok.mt");
+}
+
+test "design: branch dead" {
+    try expectDesignExample("branch_dead.mt");
+}
+
+test "design: branch live" {
+    try expectDesignExample("branch_live.mt");
+}
+
+test "design: old field lock" {
+    try expectDesignExample("old_field_lock.mt");
+}
+
+test "legacy p0 contract covers a returned pointee field" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "get.mt", @embedFile("testdata/design/old_field_lock.mt"), null);
+    const lock =
+        \\# mutual module interface v0.2 (.mti)
+        \\pub fn get | fx=(---) | {"ret":["p0"],"flow":[],"rd":[],"wr":[],"calls":[],"init":[],"init_top":false}
+    ;
+    try check.checkInterfaceLock(gpa, &cu.checked.?, &cu.interner, lock, &cu.diags);
+    try std.testing.expect(!cu.diags.hasErrors());
+}
+
+test "design: content composed" {
+    try expectDesignExample("content_composed.mt");
+}
+
+test "design: static result mut" {
+    try expectDesignExample("static_result_mut.mt");
 }

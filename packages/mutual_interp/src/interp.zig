@@ -17,9 +17,11 @@ pub const InterpError = error{
 pub const MemAddr = struct {
     frame_id: u32, // 0 = global static, >0 = stack frame or heap alloc
     slot: u32,
+    fields: []const u16 = &.{},
 
-    pub fn eql(a: MemAddr, b: MemAddr) bool {
-        return a.frame_id == b.frame_id and a.slot == b.slot;
+    pub fn overlaps(a: MemAddr, b: MemAddr) bool {
+        const n = @min(a.fields.len, b.fields.len);
+        return a.frame_id == b.frame_id and a.slot == b.slot and std.mem.eql(u16, a.fields[0..n], b.fields[0..n]);
     }
 };
 
@@ -27,6 +29,8 @@ pub const BorrowTag = struct {
     target: MemAddr,
     kind: nir.BorrowKind,
     expired_target: bool = false,
+    parent: ?u32 = null,
+    reserved: bool = false,
     active: bool, // false while two-phase reserved
     owner_frame: u32,
     owner_local: u32,
@@ -47,6 +51,14 @@ pub const Value = union(enum) {
         variant: u16,
         fields: []Value,
     },
+
+    fn holdsBorrow(self: Value, id: usize) bool {
+        if (self == .ref_val) return self.ref_val.borrow_id == id;
+        if (self == .aggregate) {
+            for (self.aggregate.fields) |field| if (field.holdsBorrow(id)) return true;
+        }
+        return false;
+    }
 };
 
 const Frame = struct {
@@ -68,6 +80,7 @@ pub const Interpreter = struct {
     heap: std.ArrayList(Value) = .empty,
     borrows: std.ArrayList(BorrowTag) = .empty,
     next_frame_id: u32 = 1,
+    live_after: []const base.DenseBitMatrix = &.{},
     val_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, mod: *const nir.NirModule, fuel: u64) !Interpreter {
@@ -121,8 +134,10 @@ pub const Interpreter = struct {
             self.fuel -= 1;
 
             const blk = f.blocks[cur_bb];
+            self.expireDeadViews(fn_id, fid, slots, blk.terminator.point);
             for (blk.stmts) |stmt| {
                 try self.execStmt(frame_idx, f, stmt);
+                self.expireDeadViews(fn_id, fid, slots, stmt.point);
             }
 
             switch (blk.terminator.kind) {
@@ -175,6 +190,19 @@ pub const Interpreter = struct {
         }
     }
 
+    fn expireDeadViews(self: *Interpreter, fn_id: types.FnId, fid: u32, slots: []const Value, point: nir.StmtPoint) void {
+        if (self.live_after.len != 0) {
+            const live = self.live_after[fn_id.index()].row(point);
+            for (self.borrows.items, 0..) |*tag, id| {
+                if (tag.owner_frame != fid or !tag.active) continue;
+                var it = live.iterator();
+                while (it.next()) |lid| {
+                    if (slots[lid].holdsBorrow(id)) break;
+                } else tag.active = false;
+            }
+        }
+    }
+
     fn execStmt(self: *Interpreter, frame_idx: usize, f: *const nir.NirFn, stmt: nir.Stmt) InterpError!void {
         const fid = self.frames.items[frame_idx].id;
         switch (stmt.kind) {
@@ -184,8 +212,9 @@ pub const Interpreter = struct {
             },
             .activate_two_phase => |lid| {
                 for (self.borrows.items) |*b| {
-                    if (!b.expired_target and b.owner_frame == fid and b.owner_local == lid.index() and !b.active) {
-                        try self.checkDynamicBorrow(b.target, .exclusive, b);
+                    if (!b.expired_target and b.owner_frame == fid and b.owner_local == lid.index() and b.reserved) {
+                        try self.checkDynamicWrite(b.target, b.parent);
+                        b.reserved = false;
                         b.active = true;
                     }
                 }
@@ -203,6 +232,14 @@ pub const Interpreter = struct {
                     },
                     else => .unit,
                 };
+                if (res == .ref_val and c.dest.root == .local) {
+                    const tag = &self.borrows.items[res.ref_val.borrow_id];
+                    if (!tag.active) {
+                        tag.owner_frame = fid;
+                        tag.owner_local = @backingInt(c.dest.root.local);
+                        tag.active = true;
+                    }
+                }
                 try self.writePlace(frame_idx, c.dest, res);
             },
             .drop => |dr| {
@@ -222,7 +259,7 @@ pub const Interpreter = struct {
                 }
                 const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
                 // A dead temporary can still hold a reference. Poison its tag before the slot can be reused.
-                for (self.borrows.items) |*borrow| if (borrow.target.eql(addr)) {
+                for (self.borrows.items) |*borrow| if (borrow.target.overlaps(addr)) {
                     borrow.expired_target = true;
                     borrow.active = false;
                 };
@@ -309,38 +346,27 @@ pub const Interpreter = struct {
                     .neg => if (v == .int) self.integerBinary(.sub, u.operand_ty, 0, v.int) else error.UnsupportedOperation,
                 };
             },
-            .borrow => |br| blk: {
-                const addr = try self.addrOfPlace(frame_idx, br.place, null);
-                if (!br.two_phase) {
-                    try self.checkDynamicBorrow(addr, br.kind, null);
+            inline .borrow, .reborrow => |br, tag| blk: {
+                var parent: ?u32 = null;
+                const addr = try self.addrOfPlace(frame_idx, br.place, &parent);
+                const reserved = tag == .borrow and br.two_phase;
+                if (parent) |id| {
+                    if (br.kind != .shared and self.borrows.items[id].kind == .shared) return error.DynamicAliasViolation;
                 }
-                const owner_l: u32 = if (dest.root == .local) @backingInt(dest.root.local) else 0;
+                if (!reserved) {
+                    if (br.kind == .shared) try self.checkDynamicRead(addr, parent) else try self.checkDynamicWrite(addr, parent);
+                }
                 const bid: u32 = @intCast(self.borrows.items.len);
                 try self.borrows.append(self.gpa, .{
                     .target = addr,
                     .kind = br.kind,
-                    .active = !br.two_phase,
+                    .parent = parent,
+                    .reserved = reserved,
+                    .active = !reserved,
                     .owner_frame = fid,
-                    .owner_local = owner_l,
+                    .owner_local = if (dest.root == .local) @backingInt(dest.root.local) else 0,
                 });
                 break :blk .{ .ref_val = .{ .target = addr, .kind = br.kind, .borrow_id = bid } };
-            },
-            .reborrow => |rb| blk: {
-                const src_v = try self.readPlace(frame_idx, nir.Place.local(rb.source_view));
-                if (src_v == .ref_val) {
-                    try self.checkDynamicBorrow(src_v.ref_val.target, rb.kind, null);
-                    const owner_l: u32 = if (dest.root == .local) @backingInt(dest.root.local) else 0;
-                    const bid: u32 = @intCast(self.borrows.items.len);
-                    try self.borrows.append(self.gpa, .{
-                        .target = src_v.ref_val.target,
-                        .kind = rb.kind,
-                        .active = true,
-                        .owner_frame = fid,
-                        .owner_local = owner_l,
-                    });
-                    break :blk .{ .ref_val = .{ .target = src_v.ref_val.target, .kind = rb.kind, .borrow_id = bid } };
-                }
-                break :blk src_v;
             },
             .aggregate => |ag| blk: {
                 const fvals = try self.val_arena.allocator().alloc(Value, ag.fields.len);
@@ -382,7 +408,9 @@ pub const Interpreter = struct {
             .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
         };
         for (p.projs) |proj| {
-            if (proj == .deref) {
+            if (proj == .field) {
+                addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} });
+            } else if (proj == .deref) {
                 const v = try self.loadAddr(addr);
                 if (v == .ref_val) {
                     if (self.borrows.items[v.ref_val.borrow_id].expired_target) return error.DynamicUseAfterFree;
@@ -394,32 +422,25 @@ pub const Interpreter = struct {
         return addr;
     }
 
-    fn loadAddr(self: *Interpreter, addr: MemAddr) InterpError!Value {
-        if (addr.frame_id == 0) {
-            return self.statics[addr.slot];
-        }
-        for (self.frames.items) |fr| {
-            if (fr.id == addr.frame_id) {
+    fn resolveAddr(self: *Interpreter, addr: MemAddr) InterpError!*Value {
+        var value = if (addr.frame_id == 0) &self.statics[addr.slot] else blk: {
+            for (self.frames.items) |fr| {
+                if (fr.id != addr.frame_id) continue;
                 if (!fr.alive) return error.DynamicUseAfterFree;
-                return fr.slots[addr.slot];
+                break :blk &fr.slots[addr.slot];
             }
+            return error.DynamicUseAfterFree;
+        };
+        for (addr.fields) |i| {
+            if (value.* == .uninit) return error.DynamicUninitializedRead;
+            if (value.* != .aggregate or i >= value.aggregate.fields.len) return error.UnsupportedOperation;
+            value = &value.aggregate.fields[i];
         }
-        return error.DynamicUseAfterFree;
+        return value;
     }
 
-    fn storeAddr(self: *Interpreter, addr: MemAddr, val: Value) InterpError!void {
-        if (addr.frame_id == 0) {
-            self.statics[addr.slot] = val;
-            return;
-        }
-        for (self.frames.items) |*fr| {
-            if (fr.id == addr.frame_id) {
-                if (!fr.alive) return error.DynamicUseAfterFree;
-                fr.slots[addr.slot] = val;
-                return;
-            }
-        }
-        return error.DynamicUseAfterFree;
+    fn loadAddr(self: *Interpreter, addr: MemAddr) InterpError!Value {
+        return (try self.resolveAddr(addr)).*;
     }
 
     fn readPlace(self: *Interpreter, frame_idx: usize, p: nir.Place) InterpError!Value {
@@ -437,13 +458,13 @@ pub const Interpreter = struct {
         const addr = try self.addrOfPlace(frame_idx, p, &through);
         if (through) |id| if (self.borrows.items[id].kind == .shared) return error.DynamicAliasViolation;
         try self.checkDynamicWrite(addr, through);
-        try self.storeAddr(addr, val);
+        (try self.resolveAddr(addr)).* = val;
     }
 
     fn checkDynamicRead(self: *const Interpreter, addr: MemAddr, through: ?u32) InterpError!void {
         for (self.borrows.items, 0..) |b, i| {
-            if (through) |id| if (id == i) continue;
-            if (b.active and b.kind != .shared and b.target.eql(addr)) {
+            if (self.authorizedBy(through, i)) continue;
+            if (b.active and b.kind != .shared and b.target.overlaps(addr)) {
                 return error.DynamicAliasViolation;
             }
         }
@@ -451,21 +472,19 @@ pub const Interpreter = struct {
 
     fn checkDynamicWrite(self: *const Interpreter, addr: MemAddr, through: ?u32) InterpError!void {
         for (self.borrows.items, 0..) |b, i| {
-            if (through) |id| if (id == i) continue;
-            if (b.active and b.target.eql(addr)) {
+            if (self.authorizedBy(through, i)) continue;
+            if (b.active and b.target.overlaps(addr)) {
                 return error.DynamicAliasViolation;
             }
         }
     }
 
-    fn checkDynamicBorrow(self: *const Interpreter, addr: MemAddr, kind: nir.BorrowKind, ignore: ?*const BorrowTag) InterpError!void {
-        for (self.borrows.items) |*b| {
-            if (ignore != null and b == ignore.?) continue;
-            if (!b.active or !b.target.eql(addr)) continue;
-            if (kind != .shared or b.kind != .shared) {
-                return error.DynamicAliasViolation;
-            }
+    fn authorizedBy(self: *const Interpreter, through: ?u32, ancestor: usize) bool {
+        var tag = through;
+        while (tag) |id| : (tag = self.borrows.items[id].parent) {
+            if (id == ancestor) return true;
         }
+        return false;
     }
 
     fn expireBorrowsForOwner(self: *Interpreter, frame_id: u32, owner_local: usize) void {

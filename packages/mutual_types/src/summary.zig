@@ -8,31 +8,56 @@ const TraitDefId = ta.TraitDefId;
 const EffectSet = ta.EffectSet;
 const EffectMarkers = ta.EffectMarkers;
 
-/// Origin slot (design doc p. 6 & 10):
-/// Each parameter has at most two slots: `p` (view itself) and `*p` (content of view behind &mut),
-/// plus `static mut` places.
 pub const OriginSlot = union(enum) {
     param: u16,
-    param_deref: u16,
+    content: u16, // Loans held by the view stored in the pointee.
+    param_deref: struct {
+        param: u16,
+        fields: []const u16 = &.{},
+        // Once an index or another dereference was folded away, composition must stop here.
+        widened: bool = false,
+    },
     static_place: StaticId,
 
-    pub fn eql(a: OriginSlot, b: OriginSlot) bool {
-        return switch (a) {
-            .param => |pa| switch (b) {
-                .param => |pb| pa == pb,
-                else => false,
-            },
-            .param_deref => |pa| switch (b) {
-                .param_deref => |pb| pa == pb,
-                else => false,
-            },
-            .static_place => |sa| switch (b) {
-                .static_place => |sb| sa == sb,
-                else => false,
-            },
+    pub fn pointee(param: u16, fields: []const u16) OriginSlot {
+        return .{ .param_deref = .{ .param = param, .fields = fields } };
+    }
+
+    pub fn contains(bound: OriginSlot, slot: OriginSlot) bool {
+        return switch (bound) {
+            .param => |i| (slot == .param and slot.param == i) or (slot == .param_deref and slot.param_deref.param == i),
+            .content => |i| slot == .content and slot.content == i,
+            .static_place => |id| slot == .static_place and slot.static_place == id,
+            .param_deref => |p| slot == .param_deref and p.param == slot.param_deref.param and
+                std.mem.startsWith(u16, slot.param_deref.fields, p.fields),
         };
     }
+
+    pub fn eql(a: OriginSlot, b: OriginSlot) bool {
+        return a.contains(b) and b.contains(a) and
+            (a != .param_deref or a.param_deref.widened == b.param_deref.widened);
+    }
+
+    fn owned(self: OriginSlot, gpa: std.mem.Allocator) !OriginSlot {
+        if (self != .param_deref) return self;
+        var result = self;
+        result.param_deref.fields = try gpa.dupe(u16, self.param_deref.fields);
+        return result;
+    }
+
+    fn deinit(self: OriginSlot, gpa: std.mem.Allocator) void {
+        if (self == .param_deref) gpa.free(self.param_deref.fields);
+    }
 };
+
+test "origin bounds contain only descendants of the same pointee" {
+    const header = OriginSlot.pointee(0, &.{1});
+    const title = OriginSlot.pointee(0, &.{ 1, 2 });
+    try std.testing.expect(header.contains(title));
+    try std.testing.expect(!title.contains(header));
+    try std.testing.expect(!header.contains(OriginSlot.pointee(1, &.{1})));
+    try std.testing.expect(!header.eql(title));
+}
 
 pub const FlowPair = struct {
     from: OriginSlot,
@@ -98,6 +123,7 @@ pub const FnSummary = struct {
     is_pub: bool = false,
     ret: std.ArrayList(OriginSlot) = .empty,
     flow: std.ArrayList(FlowPair) = .empty,
+    requires_init: std.ArrayList(StaticId) = .empty,
     rd: std.ArrayList(StaticId) = .empty,
     wr: std.ArrayList(StaticId) = .empty,
     fx: EffectSet = EffectSet.empty,
@@ -109,8 +135,14 @@ pub const FnSummary = struct {
     declared: DeclaredBounds = .{},
 
     pub fn deinit(self: *FnSummary, gpa: std.mem.Allocator) void {
+        for (self.ret.items) |s| s.deinit(gpa);
+        for (self.flow.items) |pair| {
+            pair.from.deinit(gpa);
+            pair.to.deinit(gpa);
+        }
         self.ret.deinit(gpa);
         self.flow.deinit(gpa);
+        self.requires_init.deinit(gpa);
         self.rd.deinit(gpa);
         self.wr.deinit(gpa);
         self.calls.deinit(gpa);
@@ -125,8 +157,9 @@ pub const FnSummary = struct {
             .declared = self.declared,
         };
         errdefer out.deinit(gpa);
-        try out.ret.appendSlice(gpa, self.ret.items);
-        try out.flow.appendSlice(gpa, self.flow.items);
+        for (self.ret.items) |s| _ = try out.addRet(gpa, s);
+        for (self.flow.items) |pair| _ = try out.addFlow(gpa, pair);
+        try out.requires_init.appendSlice(gpa, self.requires_init.items);
         try out.rd.appendSlice(gpa, self.rd.items);
         try out.wr.appendSlice(gpa, self.wr.items);
         try out.calls.appendSlice(gpa, self.calls.items);
@@ -138,7 +171,8 @@ pub const FnSummary = struct {
         for (self.ret.items) |s| {
             if (s.eql(slot)) return false;
         }
-        try self.ret.append(gpa, slot);
+        try self.ret.ensureUnusedCapacity(gpa, 1);
+        self.ret.appendAssumeCapacity(try slot.owned(gpa));
         return true;
     }
 
@@ -146,7 +180,10 @@ pub const FnSummary = struct {
         for (self.flow.items) |p| {
             if (p.eql(pair)) return false;
         }
-        try self.flow.append(gpa, pair);
+        try self.flow.ensureUnusedCapacity(gpa, 1);
+        const from = try pair.from.owned(gpa);
+        errdefer from.deinit(gpa);
+        self.flow.appendAssumeCapacity(.{ .from = from, .to = try pair.to.owned(gpa) });
         return true;
     }
 
@@ -231,6 +268,7 @@ pub const FnSummary = struct {
         if (a.init_is_top != b.init_is_top) return false;
         if (a.ret.items.len != b.ret.items.len) return false;
         if (a.flow.items.len != b.flow.items.len) return false;
+        if (!std.mem.eql(StaticId, a.requires_init.items, b.requires_init.items)) return false;
         if (a.rd.items.len != b.rd.items.len) return false;
         if (a.wr.items.len != b.wr.items.len) return false;
         if (a.calls.items.len != b.calls.items.len) return false;
@@ -258,11 +296,14 @@ pub fn checkApiLock(locked: *const FnSummary, current: *const FnSummary) ApiComp
     // May components must satisfy current <= locked
     if (!current.fx.isSubsetOf(locked.fx)) return .may_expanded;
     for (current.ret.items) |s| {
-        if (!locked.containsRet(s)) return .may_expanded;
+        for (locked.ret.items) |bound| {
+            if (bound.contains(s)) break;
+        } else return .may_expanded;
     }
     for (current.flow.items) |p| {
         if (!locked.containsFlow(p)) return .may_expanded;
     }
+    for (current.requires_init.items) |sid| if (std.mem.indexOfScalar(StaticId, locked.requires_init.items, sid) == null) return .may_expanded;
     for (current.rd.items) |r| {
         if (!locked.containsRd(r)) return .may_expanded;
     }

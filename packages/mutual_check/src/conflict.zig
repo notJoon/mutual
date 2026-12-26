@@ -48,15 +48,8 @@ pub fn checkConflicts(
         if (view_count > 0) live_views.copyFrom(live_res.live_out.row(bi));
         reserved_two_phase.clearAll();
 
-        // Check terminator (especially return origin bounds!)
-        switch (blk.terminator.kind) {
-            .return_val => |rv| {
-                if (rv) |op| {
-                    try checkReturnOrigin(gpa, f, op, origin_res, blk.terminator.span, diags);
-                }
-            },
-            else => {},
-        }
+        if (origin_mod.returnOrigin(f, blk.terminator)) |ro|
+            try checkReturnOrigin(gpa, f, ro, origin_res, blk.terminator.span, diags);
 
         // Update live views for terminator uses
         switch (blk.terminator.kind) {
@@ -92,7 +85,7 @@ pub fn checkConflicts(
                                 live_loans,
                                 origin_res,
                                 reserved_two_phase,
-                                loan.id,
+                                loan.kind.concrete.creation_point,
                                 stmt.span,
                                 interner,
                                 diags,
@@ -124,15 +117,12 @@ pub fn checkConflicts(
                                 reserved_two_phase.unset(a.dest.root.local.index());
                             } else {
                                 const ak: AccessKind = if (br.kind == .shared) .shared_borrow else .exclusive_borrow;
-                                // Exclude the newly created loan at this exact point itself
-                                const self_loan = findLoanAtPoint(origin_res.loans, stmt.point);
-                                try checkAccessAgainstLive(gpa, mod, f, br.place, ak, live_loans, origin_res, reserved_two_phase, self_loan, stmt.span, interner, diags);
+                                try checkAccessAgainstLive(gpa, mod, f, br.place, ak, live_loans, origin_res, reserved_two_phase, stmt.point, stmt.span, interner, diags);
                             }
                         },
                         .reborrow => |rb| {
                             const ak: AccessKind = if (rb.kind == .shared) .shared_borrow else .exclusive_borrow;
-                            const self_loan = findLoanAtPoint(origin_res.loans, stmt.point);
-                            try checkAccessAgainstLive(gpa, mod, f, rb.place, ak, live_loans, origin_res, reserved_two_phase, self_loan, stmt.span, interner, diags);
+                            try checkAccessAgainstLive(gpa, mod, f, rb.place, ak, live_loans, origin_res, reserved_two_phase, stmt.point, stmt.span, interner, diags);
                         },
                         .mmio_read, .len_of => |p| {
                             try checkAccessAgainstLive(gpa, mod, f, p, .read, live_loans, origin_res, reserved_two_phase, null, stmt.span, interner, diags);
@@ -149,10 +139,10 @@ pub fn checkConflicts(
                     if (c.callee == .direct) {
                         const callee_sum = &summaries[c.callee.direct.index()];
                         for (callee_sum.wr.items) |sid| {
-                            try checkGlobalInterference(gpa, mod, sid, true, live_loans, origin_res, stmt.span, interner, diags);
+                            try checkGlobalInterference(gpa, mod, sid, true, live_loans, origin_res, stmt, interner, diags);
                         }
                         for (callee_sum.rd.items) |sid| {
-                            try checkGlobalInterference(gpa, mod, sid, false, live_loans, origin_res, stmt.span, interner, diags);
+                            try checkGlobalInterference(gpa, mod, sid, false, live_loans, origin_res, stmt, interner, diags);
                         }
                     }
                 },
@@ -190,13 +180,6 @@ fn markOp(local_to_view: []const ?u32, op: nir.Operand, live: *BitSet) void {
             }
         },
     }
-}
-
-fn findLoanAtPoint(loans: []const origin_mod.Loan, point: nir.StmtPoint) ?origin_mod.LoanId {
-    for (loans) |l| {
-        if (l.kind == .concrete and l.kind.concrete.creation_point == point) return l.id;
-    }
-    return null;
 }
 
 fn computeLiveLoans(
@@ -251,23 +234,68 @@ fn checkAccessAgainstLive(
     live_loans: BitSet,
     origin_res: *const origin_mod.OriginResult,
     reserved_two_phase: BitSet,
-    ignore_loan: ?origin_mod.LoanId,
+    ignore_point: ?nir.StmtPoint,
     span: base.Span,
     interner: *const Interner,
     diags: *DiagnosticBag,
 ) !void {
+    var conflict = conflictingLoan(place, access, live_loans, origin_res, reserved_two_phase, ignore_point, null);
+    // A write through a local view must also be checked at the original borrowed place.
+    if (conflict == null and place.root == .local and place.projs.len > 0 and place.projs[0] == .deref) {
+        const src = f.getLocal(place.root.local).origin_var;
+        if (src != .none) {
+            var ancestors: origin_mod.Ancestors = .empty;
+            defer ancestors.deinit(gpa);
+            var it = origin_res.origin_mat.row(src.index()).iterator();
+            while (it.next()) |id| {
+                const loan = origin_res.loans[id];
+                if (loan.kind != .concrete) continue;
+                const target = try origin_mod.projectPlace(gpa, loan, place.projs[1..]);
+                defer if (place.projs.len > 1) gpa.free(target.projs);
+                try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &ancestors);
+                conflict = conflictingLoan(target, access, live_loans, origin_res, reserved_two_phase, ignore_point, &ancestors);
+                if (conflict != null) break;
+            }
+        }
+    }
+    if (conflict) |kind| {
+        const name: []const u8 = switch (place.root) {
+            .local => |lid| interner.resolve(f.getLocal(lid).name),
+            .static_var => |sid| interner.resolve(mod.statics.items[sid.index()].name),
+        };
+        const loan_desc: []const u8 = if (kind == .shared) "shared" else "exclusive";
+        try diags.addError(
+            gpa,
+            .borrow_conflict,
+            span,
+            "cannot perform `{s}` on `{s}` while a live {s} borrow overlaps it",
+            .{ @tagName(access), name, loan_desc },
+        );
+    }
+}
+
+fn conflictingLoan(
+    place: nir.Place,
+    access: AccessKind,
+    live_loans: BitSet,
+    origin_res: *const origin_mod.OriginResult,
+    reserved_two_phase: BitSet,
+    ignore_point: ?nir.StmtPoint,
+    through: ?*const origin_mod.Ancestors,
+) ?nir.BorrowKind {
     const candidate_loans: []const origin_mod.LoanId = switch (place.root) {
         .local => |lid| origin_res.local_loan_csr.slice(lid.index()),
         .static_var => |sid| origin_res.static_loan_csr.slice(sid.index()),
     };
 
     for (candidate_loans) |loan_id| {
-        if (ignore_loan != null and ignore_loan.? == loan_id) continue;
+        if (through) |ancestors| if (ancestors.contains(loan_id)) continue;
         if (!live_loans.isSet(loan_id)) continue;
 
         const loan = origin_res.loans[loan_id];
         if (loan.kind != .concrete) continue;
         const c = loan.kind.concrete;
+        if (ignore_point == c.creation_point) continue;
         if (!c.place.overlaps(place)) continue;
 
         // Two-phase borrow reservation rule (p. 10):
@@ -285,22 +313,9 @@ fn checkAccessAgainstLive(
             },
         };
 
-        if (conflict) {
-            const name: []const u8 = switch (place.root) {
-                .local => |lid| interner.resolve(f.getLocal(lid).name),
-                .static_var => |sid| interner.resolve(mod.statics.items[sid.index()].name),
-            };
-            const loan_desc: []const u8 = if (c.borrow_kind == .shared) "shared" else "exclusive";
-            try diags.addError(
-                gpa,
-                .borrow_conflict,
-                span,
-                "cannot perform `{s}` on `{s}` while a live {s} borrow overlaps it",
-                .{ @tagName(access), name, loan_desc },
-            );
-            return;
-        }
+        if (conflict) return c.borrow_kind;
     }
+    return null;
 }
 
 fn checkGlobalInterference(
@@ -310,7 +325,7 @@ fn checkGlobalInterference(
     is_write: bool,
     live_loans: BitSet,
     origin_res: *const origin_mod.OriginResult,
-    span: base.Span,
+    stmt: nir.Stmt,
     interner: *const Interner,
     diags: *DiagnosticBag,
 ) !void {
@@ -319,6 +334,7 @@ fn checkGlobalInterference(
         if (!live_loans.isSet(loan_id)) continue;
         const loan = origin_res.loans[loan_id];
         if (loan.kind != .concrete) continue;
+        if (loan.kind.concrete.creation_point == stmt.point) continue;
         const is_excl = loan.kind.concrete.borrow_kind != .shared;
         if (is_write or is_excl) {
             const name = interner.resolve(mod.statics.items[sid.index()].name);
@@ -326,7 +342,7 @@ fn checkGlobalInterference(
             try diags.addError(
                 gpa,
                 .global_interference,
-                span,
+                stmt.span,
                 "call {s} `static mut {s}` while a conflicting borrow is live",
                 .{ rw, name },
             );
@@ -341,17 +357,15 @@ fn checkGlobalInterference(
 fn checkReturnOrigin(
     gpa: std.mem.Allocator,
     f: *const nir.NirFn,
-    ret_op: nir.Operand,
+    ro: nir.OriginVarId,
     origin_res: *const origin_mod.OriginResult,
     span: base.Span,
     diags: *DiagnosticBag,
 ) !void {
-    if (!f.ret_is_view) return;
-    const ro = origin_mod.originOfOperand(f, null, ret_op) orelse return;
     var it = origin_res.origin_mat.row(ro.index()).iterator();
     while (it.next()) |lid| {
         const loan = origin_res.loans[lid];
-        const slot_opt = origin_mod.slotOfLoan(f, loan);
+        const slot_opt = loan.slot;
         if (slot_opt == null) {
             try diags.addError(
                 gpa,
@@ -366,7 +380,7 @@ fn checkReturnOrigin(
         if (f.declared_bounds.has_from_clause) {
             var allowed = false;
             for (f.declared_bounds.from_slots) |bound_slot| {
-                if (bound_slot.eql(slot)) {
+                if (bound_slot.contains(slot) or (slot == .content and (bound_slot.contains(.{ .param = slot.content }) or bound_slot.contains(types.OriginSlot.pointee(slot.content, &.{}))))) {
                     allowed = true;
                     break;
                 }

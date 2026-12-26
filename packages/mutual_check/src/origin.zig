@@ -26,10 +26,26 @@ pub const LoanKind = union(enum) {
 
 pub const Loan = struct {
     id: LoanId,
+    parents: std.ArrayList(LoanId) = .empty,
+    widened: bool = false,
+    slot: ?OriginSlot = null,
     kind: LoanKind,
 };
 
+pub const Ancestors = std.array_hash_map.Auto(LoanId, void);
+
+/// The insertion order doubles as a worklist, so a diamond visits each loan once.
+pub fn collectAncestors(gpa: std.mem.Allocator, loans: []const Loan, start: LoanId, seen: *Ancestors) !void {
+    seen.clearRetainingCapacity();
+    try seen.put(gpa, start, {});
+    var i: usize = 0;
+    while (i < seen.count()) : (i += 1) {
+        for (loans[seen.keys()[i]].parents.items) |id| try seen.put(gpa, id, {});
+    }
+}
+
 pub const OriginResult = struct {
+    arena: std.heap.ArenaAllocator,
     loans: []Loan,
     /// OriginVar x Loan dense bit matrix `O[v]` (design doc p. 8)
     origin_mat: DenseBitMatrix,
@@ -48,6 +64,7 @@ pub const OriginResult = struct {
     inferred_flow: std.ArrayList(FlowPair) = .empty,
 
     pub fn deinit(self: *OriginResult, gpa: std.mem.Allocator) void {
+        self.arena.deinit();
         gpa.free(self.loans);
         self.origin_mat.deinit(gpa);
         self.constraint_csr.deinit(gpa);
@@ -61,14 +78,18 @@ pub const OriginResult = struct {
 };
 
 /// Flow-Insensitive Origin Construction (design doc p. 9).
-/// Builds constraint CSR, condenses SCCs via Tarjan, and propagates `O[v]` bitset ORs
-/// in topological order in one pass!
 pub fn analyzeOrigin(
     gpa: std.mem.Allocator,
     mod: *const nir.NirModule,
     f: *const nir.NirFn,
     summaries: []const FnSummary,
 ) !OriginResult {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+    const Project = struct { src: u32, dest: u32, path: []const nir.Projection, point: nir.StmtPoint, kind: ?nir.BorrowKind = null, widened: bool = false };
+    var projects: std.ArrayList(Project) = .empty;
+    defer projects.deinit(gpa);
     var loans: std.ArrayList(Loan) = .empty;
     errdefer loans.deinit(gpa);
 
@@ -98,26 +119,39 @@ pub fn analyzeOrigin(
         param_pseudo[pi] = lid_p;
 
         const lid_dp: LoanId = @intCast(loans.items.len);
-        try loans.append(gpa, .{ .id = lid_dp, .kind = .{ .pseudo = .{ .param_deref = @intCast(pi) } } });
+        try loans.append(gpa, .{ .id = lid_dp, .kind = .{ .pseudo = .{ .content = @intCast(pi) } } });
         param_deref_pseudo[pi] = lid_dp;
 
-        const l = f.getLocal(@enumFromInt(@as(u32, @intCast(pi))));
+        const l = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
         if (l.origin_var != .none) {
-            try seeds.append(gpa, .{ .origin = @intFromEnum(l.origin_var), .loan = lid_p });
+            try seeds.append(gpa, .{ .origin = @backingInt(l.origin_var), .loan = lid_p });
         }
         if (l.content_origin_var != .none) {
-            try seeds.append(gpa, .{ .origin = @intFromEnum(l.content_origin_var), .loan = lid_dp });
+            try seeds.append(gpa, .{ .origin = @backingInt(l.content_origin_var), .loan = lid_dp });
         }
     }
 
     // Track latest SSA origin for each local (simple mapping for single/multi defs)
     const active_origin = try gpa.alloc(nir.OriginVarId, f.locals.len);
     defer gpa.free(active_origin);
-    for (f.locals, 0..) |l, i| active_origin[i] = l.origin_var;
 
     // Collect loans & inclusion constraints across all blocks and statements
     for (f.blocks) |blk| {
-        for (blk.stmts) |stmt| {
+        // SSA overrides are block-local. At joins the canonical origin includes every incoming definition.
+        for (f.locals, 0..) |l, i| active_origin[i] = l.origin_var;
+        // View tail calls write directly to the function's shared return origin.
+        const tail = f.ret_is_view and blk.terminator.kind == .tail_call;
+        for (0..blk.stmts.len + @as(usize, @intFromBool(tail))) |si| {
+            const stmt = if (si < blk.stmts.len) blk.stmts[si] else nir.Stmt{
+                .point = blk.terminator.point,
+                .span = blk.terminator.span,
+                .kind = .{ .call = .{
+                    .callee = blk.terminator.kind.tail_call.callee,
+                    .args = blk.terminator.kind.tail_call.args,
+                    .dest = nir.Place.local(.none),
+                    .dest_origin = @fromBackingInt(f.origin_var_count),
+                } },
+            };
             switch (stmt.kind) {
                 .assign => |a| {
                     const dest_o = resolveDestOrigin(f, a.dest, a.ssa_origin);
@@ -126,7 +160,7 @@ pub fn analyzeOrigin(
                         const dst_l = f.getLocal(a.dest.root.local);
                         if (dst_l.origin_var != .none and a.ssa_origin != dst_l.origin_var) {
                             // Also connect SSA def into local's canonical origin for flow-insensitive merges
-                            try edges.append(gpa, .{ .from = @intFromEnum(a.ssa_origin), .to = @intFromEnum(dst_l.origin_var) });
+                            try edges.append(gpa, .{ .from = @backingInt(a.ssa_origin), .to = @backingInt(dst_l.origin_var) });
                         }
                         active_origin[a.dest.root.local.index()] = a.ssa_origin;
                     }
@@ -144,60 +178,41 @@ pub fn analyzeOrigin(
                                     .two_phase_local = tp_local,
                                 } },
                             });
-                            switch (br.place.root) {
-                                .local => |rl| try local_loan_edges.append(gpa, .{ .from = @intFromEnum(rl), .to = lid }),
-                                .static_var => |rs| try static_loan_edges.append(gpa, .{ .from = @intFromEnum(rs), .to = lid }),
-                            }
                             if (dest_o != .none) {
-                                try seeds.append(gpa, .{ .origin = @intFromEnum(dest_o), .loan = lid });
+                                try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = lid });
                             }
-                            // Rule: `m = &mut x` where x is view-kind -> unify content(m) and O[x] (p. 6 & 9)!
-                            if (br.kind == .exclusive and br.place.root == .local and br.place.projs.len == 0) {
-                                const xl = f.getLocal(br.place.root.local);
-                                if (xl.is_view and xl.origin_var != .none and a.dest.root == .local) {
-                                    const ml = f.getLocal(a.dest.root.local);
-                                    if (ml.content_origin_var != .none) {
-                                        try edges.append(gpa, .{ .from = @intFromEnum(xl.origin_var), .to = @intFromEnum(ml.content_origin_var) });
-                                        try edges.append(gpa, .{ .from = @intFromEnum(ml.content_origin_var), .to = @intFromEnum(xl.origin_var) });
-                                    }
-                                }
-                            }
+                            if (br.place.root == .local and br.place.projs.len == 0)
+                                try linkContent(gpa, &edges, f, a.dest, f.getLocal(br.place.root.local).origin_var);
                         },
                         .reborrow => |rb| {
-                            // `v = &(*w).f`: new loan ℓ on *w AND {ℓ} ∪ O[w] ⊆ O[v]
-                            const lid: LoanId = @intCast(loans.items.len);
-                            try loans.append(gpa, .{
-                                .id = lid,
-                                .kind = .{ .concrete = .{
-                                    .place = rb.place,
-                                    .borrow_kind = rb.kind,
-                                    .creation_point = stmt.point,
-                                } },
+                            if (rb.place.projs.len == 1)
+                                try linkContent(gpa, &edges, f, a.dest, f.getLocal(rb.source_view).content_origin_var);
+                            const src = active_origin[rb.source_view.index()];
+                            if (src != .none and dest_o != .none) try projects.append(gpa, .{
+                                .src = @backingInt(src),
+                                .dest = @backingInt(dest_o),
+                                .path = rb.place.projs[1..],
+                                .point = stmt.point,
+                                .kind = rb.kind,
                             });
-                            switch (rb.place.root) {
-                                .local => |rl| try local_loan_edges.append(gpa, .{ .from = @intFromEnum(rl), .to = lid }),
-                                .static_var => |rs| try static_loan_edges.append(gpa, .{ .from = @intFromEnum(rs), .to = lid }),
-                            }
-                            if (dest_o != .none) {
-                                try seeds.append(gpa, .{ .origin = @intFromEnum(dest_o), .loan = lid });
-                                const src_o = active_origin[rb.source_view.index()];
-                                if (src_o != .none) {
-                                    try edges.append(gpa, .{ .from = @intFromEnum(src_o), .to = @intFromEnum(dest_o) });
-                                }
-                            }
                         },
                         .use => |op| {
                             if (dest_o != .none) {
                                 if (originOfOperand(f, active_origin, op)) |src_o| {
-                                    try edges.append(gpa, .{ .from = @intFromEnum(src_o), .to = @intFromEnum(dest_o) });
+                                    try edges.append(gpa, .{ .from = @backingInt(src_o), .to = @backingInt(dest_o) });
                                 }
+                            }
+                            switch (op) {
+                                .copy, .move => |p| if (p.root == .local and p.projs.len == 0)
+                                    try linkContent(gpa, &edges, f, a.dest, f.getLocal(p.root.local).content_origin_var),
+                                .constant => {},
                             }
                             // Rule: `*m = w` (m is `&mut` to view-kind) -> `O[w] ⊆ content(m)` (p. 9)!
                             if (a.dest.root == .local and a.dest.projs.len > 0 and a.dest.projs[0] == .deref) {
                                 const ml = f.getLocal(a.dest.root.local);
                                 if (ml.content_origin_var != .none) {
                                     if (originOfOperand(f, active_origin, op)) |src_o| {
-                                        try edges.append(gpa, .{ .from = @intFromEnum(src_o), .to = @intFromEnum(ml.content_origin_var) });
+                                        try edges.append(gpa, .{ .from = @backingInt(src_o), .to = @backingInt(ml.content_origin_var) });
                                     }
                                 }
                             }
@@ -207,7 +222,7 @@ pub fn analyzeOrigin(
                             if (dest_o != .none) {
                                 for (ag.fields) |fld| {
                                     if (originOfOperand(f, active_origin, fld)) |fo| {
-                                        try edges.append(gpa, .{ .from = @intFromEnum(fo), .to = @intFromEnum(dest_o) });
+                                        try edges.append(gpa, .{ .from = @backingInt(fo), .to = @backingInt(dest_o) });
                                     }
                                 }
                             }
@@ -219,11 +234,28 @@ pub fn analyzeOrigin(
                     const dest_o = resolveDestOrigin(f, c.dest, c.dest_origin);
                     if (c.callee == .direct) {
                         const callee_sum = &summaries[c.callee.direct.index()];
-                        // Apply `ret(f)`: for each slot s in ret(f), O[arg(s)] ⊆ O[r]
+                        // Pointee slots project the argument loan, without retaining its wider parent.
                         if (dest_o != .none) {
                             for (callee_sum.ret.items) |slot| {
-                                if (originOfArgSlot(f, active_origin, c.args, slot)) |ao| {
-                                    try edges.append(gpa, .{ .from = @intFromEnum(ao), .to = @intFromEnum(dest_o) });
+                                if (slot == .param_deref) {
+                                    const d = slot.param_deref;
+                                    if (d.param >= c.args.len) continue;
+                                    const src = originOfOperand(f, active_origin, c.args[d.param]) orelse continue;
+                                    const path = try alloc.alloc(nir.Projection, d.fields.len);
+                                    for (path, d.fields) |*proj, field| proj.* = .{ .field = field };
+                                    try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = path, .point = stmt.point, .widened = d.widened });
+                                } else if (slot == .static_place) {
+                                    const id: LoanId = @intCast(loans.items.len);
+                                    const result = mod.getFn(c.callee.direct).ret_type;
+                                    const exclusive = if (mod.type_arena) |ta| ta.passModeOf(result) == .mut_view else false;
+                                    try loans.append(gpa, .{ .id = id, .widened = true, .kind = .{ .concrete = .{
+                                        .place = nir.Place.staticVar(slot.static_place),
+                                        .borrow_kind = if (exclusive) .exclusive else .shared,
+                                        .creation_point = stmt.point,
+                                    } } });
+                                    try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = id });
+                                } else if (originOfArgSlot(f, active_origin, c.args, slot)) |ao| {
+                                    try edges.append(gpa, .{ .from = @backingInt(ao), .to = @backingInt(dest_o) });
                                 }
                             }
                         }
@@ -232,7 +264,7 @@ pub fn analyzeOrigin(
                             const from_o = originOfArgSlot(f, active_origin, c.args, pair.from);
                             const to_o = contentOriginOfArgSlot(f, c.args, pair.to);
                             if (from_o != null and to_o != null) {
-                                try edges.append(gpa, .{ .from = @intFromEnum(from_o.?), .to = @intFromEnum(to_o.?) });
+                                try edges.append(gpa, .{ .from = @backingInt(from_o.?), .to = @backingInt(to_o.?) });
                             }
                         }
                     } else if (c.callee == .indirect_param or c.callee == .indirect_local) {
@@ -240,7 +272,7 @@ pub fn analyzeOrigin(
                         if (dest_o != .none) {
                             for (c.args) |arg| {
                                 if (originOfOperand(f, active_origin, arg)) |ao| {
-                                    try edges.append(gpa, .{ .from = @intFromEnum(ao), .to = @intFromEnum(dest_o) });
+                                    try edges.append(gpa, .{ .from = @backingInt(ao), .to = @backingInt(dest_o) });
                                 }
                             }
                         }
@@ -251,26 +283,23 @@ pub fn analyzeOrigin(
         }
     }
 
-    const origin_count = f.origin_var_count;
-    const loan_count = loans.items.len;
-
-    var origin_mat = try DenseBitMatrix.initEmpty(gpa, origin_count, loan_count);
-    errdefer origin_mat.deinit(gpa);
-    for (seeds.items) |sd| {
-        if (sd.origin < origin_count and sd.loan < loan_count) {
-            origin_mat.set(sd.origin, sd.loan);
-        }
-    }
-
+    const origin_count = f.origin_var_count + @as(u32, @intFromBool(f.ret_is_view));
     var constraint_csr = try Csr(u32).buildFromEdges(gpa, origin_count, edges.items);
     errdefer constraint_csr.deinit(gpa);
 
-    // Solve `O[v]` by condensing constraint graph to SCCs and propagating bitset OR in topological order!
-    // Note: tarjanScc produces sinks first (if u -> v, comp[v] < comp[u]).
-    // So iterating components in REVERSE order (comp_count-1 down to 0) visits sources BEFORE destinations!
-    if (origin_count > 0 and loan_count > 0) {
-        var scc = try base.tarjanScc(gpa, constraint_csr);
-        defer scc.deinit(gpa);
+    var scc = try base.tarjanScc(gpa, constraint_csr);
+    defer scc.deinit(gpa);
+    // Inclusion edges preserve loan identity. Only newly derived loans need substitution in the next round.
+    var by_point: std.AutoHashMapUnmanaged(nir.StmtPoint, std.ArrayList(LoanId)) = .empty;
+    var ancestors: Ancestors = .empty;
+    defer ancestors.deinit(gpa);
+    var first: usize = 0;
+    var origin_mat: DenseBitMatrix = undefined;
+    while (true) {
+        const end = loans.items.len;
+        origin_mat = try DenseBitMatrix.initEmpty(gpa, origin_count, end);
+        errdefer origin_mat.deinit(gpa);
+        for (seeds.items) |sd| origin_mat.set(sd.origin, sd.loan);
 
         var c_idx = scc.compCount();
         while (c_idx > 0) {
@@ -289,8 +318,64 @@ pub fn analyzeOrigin(
                 }
             }
         }
-    }
 
+        var next_first = end;
+        for (projects.items) |pr| {
+            var it = origin_mat.row(pr.src).iterator();
+            parents: while (it.next()) |lid| {
+                if (lid < first) continue;
+                const parent = loans.items[lid];
+                const entry = try by_point.getOrPut(alloc, pr.point);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                const at_point = entry.value_ptr;
+                if (at_point.items.len != 0) {
+                    // An earlier visit to this point already covers the deeper path.
+                    try collectAncestors(gpa, loans.items, parent.id, &ancestors);
+                    for (at_point.items) |id| if (ancestors.contains(id)) continue :parents;
+                }
+                const place = try projectPlace(alloc, parent, if (parent.widened) &.{} else pr.path);
+                const kind = pr.kind orelse switch (parent.kind) {
+                    .concrete => |c| c.borrow_kind,
+                    .pseudo => if (place.root == .local and f.getLocal(place.root.local).pass_mode == .mut_view) nir.BorrowKind.exclusive else .shared,
+                };
+                const widened = parent.widened or pr.widened;
+                for (at_point.items) |id| {
+                    const loan = &loans.items[id];
+                    const c = loan.kind.concrete;
+                    if (c.borrow_kind != kind or !c.place.eql(place)) continue;
+                    if (std.mem.indexOfScalar(LoanId, loan.parents.items, parent.id) == null)
+                        try loan.parents.append(alloc, parent.id);
+                    if (widened and !loan.widened) {
+                        loan.widened = true;
+                        next_first = @min(next_first, id);
+                    }
+                    continue :parents;
+                }
+                const id: LoanId = @intCast(loans.items.len);
+                try at_point.append(alloc, id);
+                try loans.append(gpa, .{ .id = id, .widened = widened, .kind = .{ .concrete = .{
+                    .place = place,
+                    .creation_point = pr.point,
+                    .borrow_kind = kind,
+                } } });
+                try loans.items[id].parents.append(alloc, parent.id);
+                try seeds.append(gpa, .{ .origin = pr.dest, .loan = id });
+            }
+        }
+        if (loans.items.len == next_first) break;
+        first = next_first;
+        origin_mat.deinit(gpa);
+    }
+    errdefer origin_mat.deinit(gpa);
+
+    for (loans.items) |*loan| {
+        loan.slot = try slotOfLoan(alloc, f, loan.*);
+        if (loan.kind != .concrete) continue;
+        switch (loan.kind.concrete.place.root) {
+            .local => |rl| try local_loan_edges.append(gpa, .{ .from = @backingInt(rl), .to = loan.id }),
+            .static_var => |rs| try static_loan_edges.append(gpa, .{ .from = @backingInt(rs), .to = loan.id }),
+        }
+    }
     var local_loan_csr = try Csr(LoanId).buildFromEdges(gpa, f.locals.len, local_loan_edges.items);
     errdefer local_loan_csr.deinit(gpa);
     var static_loan_csr = try Csr(LoanId).buildFromEdges(gpa, mod.statics.items.len, static_loan_edges.items);
@@ -302,31 +387,23 @@ pub fn analyzeOrigin(
     var inferred_flow: std.ArrayList(FlowPair) = .empty;
     errdefer inferred_flow.deinit(gpa);
 
-    // Return origin: union of all `return_val` operands' origins
     for (f.blocks) |blk| {
-        if (blk.terminator.kind == .return_val) {
-            if (blk.terminator.kind.return_val) |rv| {
-                if (originOfOperand(f, active_origin, rv)) |ro| {
-                    var it = origin_mat.row(ro.index()).iterator();
-                    while (it.next()) |lid| {
-                        if (slotOfLoan(f, loans.items[lid])) |slot| {
-                            try appendUniqueSlot(gpa, &inferred_ret, slot);
-                        }
-                    }
-                }
-            }
+        const ro = returnOrigin(f, blk.terminator) orelse continue;
+        var it = origin_mat.row(ro.index()).iterator();
+        while (it.next()) |lid| {
+            if (loans.items[lid].slot) |slot| try appendUniqueSlot(gpa, &inferred_ret, slot);
         }
     }
 
     // Flow pairs: for each `&mut` param `p`, any slot flowing into `content(p)` other than its own `π(*p)`
     for (0..f.param_count) |pi| {
-        const pl = f.getLocal(@enumFromInt(@as(u32, @intCast(pi))));
+        const pl = f.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(pi)))));
         if (pl.content_origin_var == .none) continue;
-        const self_deref = OriginSlot{ .param_deref = @intCast(pi) };
+        const self_deref = OriginSlot.pointee(@intCast(pi), &.{});
         var it = origin_mat.row(pl.content_origin_var.index()).iterator();
         while (it.next()) |lid| {
-            if (slotOfLoan(f, loans.items[lid])) |from_slot| {
-                if (!from_slot.eql(self_deref)) {
+            if (loans.items[lid].slot) |from_slot| {
+                if (lid != param_deref_pseudo[pi]) {
                     const pair = FlowPair{ .from = from_slot, .to = self_deref };
                     try appendUniqueFlow(gpa, &inferred_flow, pair);
                 }
@@ -335,6 +412,7 @@ pub fn analyzeOrigin(
     }
 
     return .{
+        .arena = arena,
         .loans = try loans.toOwnedSlice(gpa),
         .origin_mat = origin_mat,
         .constraint_csr = constraint_csr,
@@ -344,6 +422,24 @@ pub fn analyzeOrigin(
         .param_deref_pseudo = param_deref_pseudo,
         .inferred_ret = inferred_ret,
         .inferred_flow = inferred_flow,
+    };
+}
+
+// Moving or reborrowing a mutable view preserves the same writable content slot.
+fn linkContent(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, dest: nir.Place, src: nir.OriginVarId) !void {
+    if (src == .none or dest.root != .local or dest.projs.len != 0) return;
+    const content = f.getLocal(dest.root.local).content_origin_var;
+    if (content == .none) return;
+    try edges.append(gpa, .{ .from = @backingInt(src), .to = @backingInt(content) });
+    try edges.append(gpa, .{ .from = @backingInt(content), .to = @backingInt(src) });
+}
+
+pub fn returnOrigin(f: *const nir.NirFn, term: nir.Terminator) ?nir.OriginVarId {
+    if (!f.ret_is_view) return null;
+    return switch (term.kind) {
+        .return_val => |rv| originOfOperand(f, null, rv orelse return null),
+        .tail_call => @fromBackingInt(f.origin_var_count),
+        else => null,
     };
 }
 
@@ -378,28 +474,16 @@ pub fn originOfOperand(f: *const nir.NirFn, active_origin: ?[]const nir.OriginVa
 fn originOfArgSlot(f: *const nir.NirFn, active_origin: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
     return switch (slot) {
         .param => |pi| if (pi < args.len) originOfOperand(f, active_origin, args[pi]) else null,
-        .param_deref => |pi| blk: {
-            if (pi >= args.len) break :blk null;
-            const p: nir.Place = switch (args[pi]) {
-                .copy => |pl| pl,
-                .move => |pl| pl,
-                .constant => break :blk null,
-            };
-            if (p.root == .local) {
-                const l = f.getLocal(p.root.local);
-                if (l.content_origin_var != .none) break :blk l.content_origin_var;
-                if (l.origin_var != .none) break :blk l.origin_var;
-            }
-            break :blk null;
-        },
+        .content => contentOriginOfArgSlot(f, args, slot),
+        .param_deref => |d| if (d.param < args.len) originOfOperand(f, active_origin, args[d.param]) else null,
         .static_place => null,
     };
 }
 
 fn contentOriginOfArgSlot(f: *const nir.NirFn, args: []const nir.Operand, slot: OriginSlot) ?nir.OriginVarId {
     const pi: u16 = switch (slot) {
-        .param => |i| i,
-        .param_deref => |i| i,
+        .param, .content => |i| i,
+        .param_deref => |d| d.param,
         .static_place => return null,
     };
     if (pi >= args.len) return null;
@@ -415,25 +499,49 @@ fn contentOriginOfArgSlot(f: *const nir.NirFn, args: []const nir.Operand, slot: 
     return null;
 }
 
+pub fn projectPlace(alloc: std.mem.Allocator, loan: Loan, path: []const nir.Projection) !nir.Place {
+    var place: nir.Place = switch (loan.kind) {
+        .concrete => |c| c.place,
+        .pseudo => |s| switch (s) {
+            .static_place => |id| nir.Place.staticVar(id),
+            .param => |i| .{ .root = .{ .local = @fromBackingInt(i) }, .projs = &.{.deref} },
+            .content => |i| .{ .root = .{ .local = @fromBackingInt(i) }, .projs = &.{ .deref, .deref } },
+            .param_deref => unreachable,
+        },
+    };
+    if (path.len != 0) place.projs = try std.mem.concat(alloc, nir.Projection, &.{ place.projs, path });
+    return place;
+}
+
+test "substitute a returned field through a parameter reborrow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const header = try projectPlace(arena.allocator(), .{ .id = 0, .kind = .{ .pseudo = .{ .param = 1 } } }, &.{.{ .field = 2 }});
+    const title = try projectPlace(arena.allocator(), .{ .id = 1, .kind = .{ .concrete = .{ .place = header, .borrow_kind = .shared, .creation_point = 1 } } }, &.{.{ .field = 3 }});
+    try std.testing.expect(title.eql(.{ .root = .{ .local = @fromBackingInt(@intCast(1)) }, .projs = &.{ .deref, .{ .field = 2 }, .{ .field = 3 } } }));
+}
+
 /// Maps a loan to its OriginSlot if it is valid to escape via return / flow.
 /// Returns `null` if the loan borrows a local stack variable (dangling!).
-pub fn slotOfLoan(f: *const nir.NirFn, loan: Loan) ?OriginSlot {
+pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, loan: Loan) !?OriginSlot {
     return switch (loan.kind) {
         .pseudo => |s| s,
         .concrete => |c| switch (c.place.root) {
             .static_var => |sid| .{ .static_place = sid },
             .local => |lid| blk: {
                 const l = f.getLocal(lid);
-                // Borrowing a parameter's dereferenced/indexed/field content (e.g. `&v[0]` or `&(*self).s`)
-                // is rooted at the parameter!
-                if (l.is_param and l.is_view) {
-                    if (c.place.projs.len > 0) {
-                        if (c.place.projs[0] == .deref) break :blk .{ .param_deref = l.param_index };
-                        break :blk .{ .param = l.param_index };
-                    }
-                }
-                // Borrowing a local stack variable directly -> CANNOT escape!
-                break :blk null;
+                if (!l.is_param or !l.is_view or c.place.projs.len == 0) break :blk null;
+                if (c.place.projs[0] != .deref) break :blk .{ .param = l.param_index };
+                const suffix = c.place.projs[1..];
+                if (suffix.len > 0 and suffix[0] == .deref and l.content_origin_var != .none)
+                    break :blk .{ .content = l.param_index };
+                var n: usize = 0;
+                while (n < suffix.len and suffix[n] == .field) n += 1;
+                const fields = try alloc.alloc(u16, n);
+                for (fields, suffix[0..n]) |*field, proj| field.* = proj.field;
+                var slot = OriginSlot.pointee(l.param_index, fields);
+                slot.param_deref.widened = loan.widened or n < suffix.len;
+                break :blk slot;
             },
         },
     };

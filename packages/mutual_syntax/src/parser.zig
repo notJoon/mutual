@@ -317,7 +317,11 @@ const Parser = struct {
             const sp = self.peek().span;
             const is_deref = self.eat(.star);
             const name = (try self.parseIdent()) orelse break;
+            var fields: std.ArrayList(SymbolId) = .empty;
+            defer fields.deinit(self.gpa);
+            while (self.eat(.dot)) try fields.append(self.gpa, (try self.parseIdent()) orelse break);
             try list.append(self.gpa, .{
+                .fields = try self.ast.dupe(SymbolId, fields.items),
                 .is_deref = is_deref,
                 .name = name,
                 .span = Span.merge(sp, self.peek().span),
