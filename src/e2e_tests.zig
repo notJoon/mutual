@@ -1116,3 +1116,136 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
         \\}
     , null);
 }
+
+test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence, exhaustiveness" {
+    // Mutually recursive private functions converge in SCC fixpoint and propagate origin
+    try expectDiagnostic(
+        \\fn f(a: &u32, b: &u32, n: u32) -> &u32 {
+        \\    if n == 0 { a } else { g(a, b, n - 1) }
+        \\}
+        \\fn g(a: &u32, b: &u32, n: u32) -> &u32 {
+        \\    if n == 0 { b } else { f(a, b, n - 1) }
+        \\}
+        \\fn caller(a: &u32) -> &u32 {
+        \\    local: u32 = 9
+        \\    f(a, &local, 1)
+        \\}
+    , .dangling_return_view);
+
+    // Polymorphic recursion rejected in Stage 7 mono
+    try expectDiagnostic(
+        \\fn poly_rec<t>(x: t) -> u32 { poly_rec(box(x)) }
+        \\fn main() -> u32 { poly_rec(1) }
+    , .polymorphic_recursion_requires_dyn);
+
+    // Overlapping trait instance rejected
+    try expectDiagnostic(
+        \\trait Show { fn show(self: &Self) -> u32 }
+        \\type Foo(x: u32)
+        \\instance Show<Foo> { fn show(self: &Foo) -> u32 { self.x } }
+        \\instance Show<Foo> { fn show(self: &Foo) -> u32 { 0 } }
+    , .overlapping_impl);
+
+    // Match exhaustiveness on enum and bool
+    try expectDiagnostic(
+        \\type Color = Red | Green | Blue
+        \\fn bad(c: Color) -> u32 { match c { Red -> 1; Green -> 2 } }
+    , .non_exhaustive_match);
+    try expectDiagnostic(
+        \\fn bad_bool(b: bool) -> u32 { match b { true -> 1 } }
+    , .non_exhaustive_match);
+
+    // Nested fn cannot capture outer locals
+    try expectDiagnostic(
+        \\fn outer() -> u32 {
+        \\    x: u32 = 1
+        \\    fn inner() -> u32 { x }
+        \\    inner()
+        \\}
+    , .closure_capture_error);
+}
+
+test "invariants: wrapping/saturating ops, loops, early return, drop strategies, NIR print, LLVM attrs" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\linear type ZstTok()
+        \\fn consume_zst(t: ZstTok) { ZstTok() = t }
+        \\pub fn with_mut_and_zst(p: &mut u32, t: ZstTok) -> u32 {
+        \\    consume_zst(t)
+        \\    *p += 1
+        \\    *p
+        \\}
+        \\pub fn sat_wrap(a: u8, b: u8) -> u8 {
+        \\    (a +| b) -% (a -| b)
+        \\}
+        \\fn sum_loop(n: u32) -> u32 {
+        \\    mut i: u32 = 0
+        \\    mut acc: u32 = 0
+        \\    while i < n {
+        \\        i += 1
+        \\        if i == 3 { continue }
+        \\        if i == 7 { break }
+        \\        acc += i
+        \\    }
+        \\    acc
+        \\}
+        \\fn early_ret(x: u32) -> u32 {
+        \\    if x > 10 { return 99 }
+        \\    x + 1
+        \\}
+        \\fn tail_sum(n: u32, acc: u32) -> u32 {
+        \\    if n == 0 { acc } else { become tail_sum(n - 1, acc + n) }
+        \\}
+        \\fn drop_cases(cond: bool) {
+        \\    a = box(1)
+        \\    b = box(2)
+        \\    c = box(3)
+        \\    _ = unbox(a)
+        \\    if cond { _ = unbox(b) }
+        \\    _ = &c
+        \\}
+        \\fn main() -> u32 {
+        \\    -- sum_loop(10) = 1+2+4+5+6 = 18; early_ret(20) = 99; tail_sum(5, 0) = 15 -> 132
+        \\    sum_loop(10) + early_ret(20) + tail_sum(5, 0)
+        \\}
+    ;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "invariants.mt", src);
+    if (cu.diags.hasErrors()) {
+        const msg = try cu.diags.formatAll(gpa, &cu.source_map);
+        defer gpa.free(msg);
+        std.debug.print("invariants.mt errors:\n{s}\n", .{msg});
+    }
+    try std.testing.expect(!cu.diags.hasErrors());
+
+    // 1. Interpreter semantics
+    try std.testing.expectEqual(@as(u64, 132), (try cu.runMainInterp(gpa, 10000)).int);
+
+    // 2. NIR printer succeeds
+    const nir_txt = try pipeline.nir.formatNirModule(gpa, &cu.nir_mod.?, &cu.interner);
+    defer gpa.free(nir_txt);
+    try std.testing.expect(std.mem.indexOf(u8, nir_txt, "fn @tail_sum") != null);
+
+    // 3. Drop strategy elaboration covers noop, drop_flag, static_drop
+    var saw_noop = false;
+    var saw_flag = false;
+    var saw_static = false;
+    for (cu.checked.?.drop_plans) |plan| {
+        for (plan) |dd| {
+            switch (dd.strategy) {
+                .noop => saw_noop = true,
+                .drop_flag => saw_flag = true,
+                .static_drop => saw_static = true,
+            }
+        }
+    }
+    try std.testing.expect(saw_noop and saw_flag and saw_static);
+
+    // 4. LLVM IR attributes: noalias, nounwind, ZST param erasure, saturating clamp, musttail
+    const ir = cu.llvm_art.?.ir_text;
+    try std.testing.expect(std.mem.indexOf(u8, ir, "define i32 @with_mut_and_zst(ptr noalias %p0) nounwind") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "define i8 @sat_wrap(i8 %p0, i8 %p1) nounwind") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "trunc i17") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "musttail call") != null);
+}
