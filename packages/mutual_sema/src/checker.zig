@@ -71,6 +71,8 @@ const Checker = struct {
     cur_fn_ret: MonoTypeId = .unit,
     cur_fn_def: DefId = .none,
     alias_depth: u8 = 0,
+    /// Expected type of the constructor or call being inferred; lets `w: W<u64> = W(v: 3)` type the literal as `u64`.
+    result_hint: ?MonoTypeId = null,
 
     fn err(self: *Checker, code: base.DiagCode, span: Span, comptime fmt: []const u8, args: anytype) !void {
         try self.diags.addError(self.gpa, code, span, fmt, args);
@@ -537,6 +539,7 @@ const Checker = struct {
             self.out.expr_types[eid.index()] = expected;
             return;
         }
+        if (expr.kind == .struct_lit or expr.kind == .call) self.result_hint = if (exp_ty == .ref_ty) exp_ty.ref_ty.inner else expected;
         const actual = try self.inferMono(eid);
         if (actual == .err_ty or expected == .err_ty or actual == .never) return;
         if (exp_ty == .ref_ty and exp_ty.ref_ty.kind == .shared) {
@@ -679,6 +682,8 @@ const Checker = struct {
 
     fn inferMonoInner(self: *Checker, eid: ast_mod.ExprId) anyerror!MonoTypeId {
         const expr = self.ast.exprs.items[eid.index()];
+        const hint = self.result_hint;
+        self.result_hint = null;
         return switch (expr.kind) {
             .multi_index, .range_expr, .float_lit => blk: {
                 try self.err(.unsupported_feature, expr.span, "type checking for {s} is not implemented", .{@tagName(expr.kind)});
@@ -803,7 +808,7 @@ const Checker = struct {
                 if (ity != .err_ty and self.out.type_arena.getMono(ity) != .int_ty) try self.err(.type_mismatch, expr.span, "index must be an integer", .{});
                 break :blk if (self.elemTypeOf(bty)) |el| el else try self.notA(bty, expr.span, "cannot index a value that is not an array, slice or `Vec`");
             },
-            .call => |c| try self.inferCall(eid, c),
+            .call => |c| try self.inferCall(eid, c, hint),
             .method_call => |mc| try self.inferMethodCall(eid, mc),
             .struct_lit => |sl| blk: {
                 if (self.resolved.expr_res[eid.index()] == .def) if (self.out.def_to_typedef.get(self.resolved.expr_res[eid.index()].def)) |td_id| {
@@ -816,6 +821,7 @@ const Checker = struct {
                         v.* = f.value;
                     }
                     const nt = try self.freshNamed(td_id, sl.type_args);
+                    if (hint) |h| self.unifier.unifyMono(nt, h) catch {};
                     try self.checkCtorArgs(nt, self.out.type_arena.getTypeDef(td_id).fields, names, vals, expr.span);
                     break :blk nt;
                 };
@@ -921,7 +927,7 @@ const Checker = struct {
         for (args) |a| if (self.ast.exprs.items[a.index()].argument_label != null) try self.err(.invalid_named_argument, self.ast.exprs.items[a.index()].span, "named arguments are only allowed in struct or variant constructors", .{});
     }
 
-    fn checkDirectCall(self: *Checker, eid: ast_mod.ExprId, fid: FnId, explicit: []const ast_mod.TypeExprId, args: []const ast_mod.ExprId, recv_opt: ?struct { expr: ast_mod.ExprId, ty: MonoTypeId, stripped: MonoTypeId }, span: Span) anyerror!MonoTypeId {
+    fn checkDirectCall(self: *Checker, eid: ast_mod.ExprId, fid: FnId, explicit: []const ast_mod.TypeExprId, args: []const ast_mod.ExprId, recv_opt: ?struct { expr: ast_mod.ExprId, ty: MonoTypeId, stripped: MonoTypeId }, hint: ?MonoTypeId, span: Span) anyerror!MonoTypeId {
         const f = self.out.getFn(fid);
         if (f.is_extern and !self.in_unsafe) try self.err(.unsafe_required, span, "calling unsafe or extern function `{s}` requires `unsafe` block", .{self.interner.resolve(f.name)});
         const subst = try self.gpa.alloc(unify_mod.SubstEntry, f.generic_params.len);
@@ -933,6 +939,12 @@ const Checker = struct {
             for (subst, ta) |s, *a| a.* = s.repl;
             try self.out.call_type_args.put(self.gpa, eid, ta);
         }
+        // A known result type fixes type arguments before the arguments are checked (`a: u64 = id(40)`).
+        // Not through a view: whether an argument is implicitly borrowed must not depend on the expected result.
+        if (hint) |h| if (subst.len != 0 and self.out.type_arena.getMono(self.unifier.resolveMono(h)) != .ref_ty) {
+            const rt = try self.unifier.substMono(f.ret_type, subst);
+            if (self.out.type_arena.getMono(rt) != .ref_ty) self.unifier.unifyMono(rt, h) catch {};
+        };
         const offset: usize = @intFromBool(recv_opt != null);
         if (args.len + offset != f.param_types.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
         if (recv_opt) |rv| {
@@ -1003,14 +1015,14 @@ const Checker = struct {
         };
         if (matched) |fid| {
             try self.out.method_targets.put(self.gpa, eid, fid);
-            return self.checkDirectCall(eid, fid, mc.type_args, mc.args, .{ .expr = mc.receiver, .ty = recv_ty, .stripped = stripped }, span);
+            return self.checkDirectCall(eid, fid, mc.type_args, mc.args, .{ .expr = mc.receiver, .ty = recv_ty, .stripped = stripped }, null, span);
         }
         for (mc.args) |a| _ = try self.inferMono(a);
         if (recv_ty != .err_ty) try self.err(if (self.out.type_arena.getMono(stripped) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
         return .err_ty;
     }
 
-    fn inferCall(self: *Checker, eid: ast_mod.ExprId, c: anytype) anyerror!MonoTypeId {
+    fn inferCall(self: *Checker, eid: ast_mod.ExprId, c: anytype, hint: ?MonoTypeId) anyerror!MonoTypeId {
         const span = self.ast.exprs.items[eid.index()].span;
         switch (self.resolved.expr_res[c.callee.index()]) {
             .builtin => |bk| switch (bk) {
@@ -1051,7 +1063,7 @@ const Checker = struct {
             .def => |did| {
                 if (self.out.def_to_fn.get(did)) |fid| {
                     try self.rejectNamedArgs(c.args);
-                    return self.checkDirectCall(eid, fid, c.type_args, c.args, null, span);
+                    return self.checkDirectCall(eid, fid, c.type_args, c.args, null, hint, span);
                 }
                 const di = self.resolved.getDef(did);
                 if (di.kind == .struct_def or (di.kind == .variant_def and di.parent_def != .none)) {
@@ -1061,6 +1073,7 @@ const Checker = struct {
                         defer self.gpa.free(names);
                         for (c.args, names) |a, *n| n.* = self.ast.exprs.items[a.index()].argument_label;
                         const nt = try self.freshNamed(td_id, c.type_args);
+                        if (hint) |h| self.unifier.unifyMono(nt, h) catch {};
                         try self.checkCtorArgs(nt, if (di.kind == .struct_def) td.fields else td.variants[di.sub_index].fields, names, c.args, span);
                         return nt;
                     }
