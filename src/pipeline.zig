@@ -12,8 +12,6 @@ pub const codegen = @import("mutual_codegen");
 
 pub const Output = enum { analysis, interpreter, llvm, standalone };
 
-/// End-to-end compilation state holding each strictly-typed layer artifact in sequence:
-///   Source -> Ast -> ResolvedModule -> TypedModule -> NirModule -> CheckedNirModule -> MonoModule -> LlvmArtifact
 pub const CompileUnit = struct {
     source_map: base.SourceMap = .{},
     interner: base.Interner,
@@ -26,11 +24,7 @@ pub const CompileUnit = struct {
     mono_mod: ?mono.MonoModule = null,
     llvm_art: ?codegen.LlvmArtifact = null,
 
-    pub fn init(gpa: std.mem.Allocator) !CompileUnit {
-        return .{
-            .interner = try base.Interner.init(gpa),
-        };
-    }
+    pub fn init(gpa: std.mem.Allocator) !CompileUnit { return .{ .interner = try base.Interner.init(gpa) }; }
 
     pub fn deinit(self: *CompileUnit, gpa: std.mem.Allocator) void {
         if (self.llvm_art) |*x| x.deinit(gpa);
@@ -45,54 +39,29 @@ pub const CompileUnit = struct {
         self.source_map.deinit(gpa);
     }
 
-    /// Run Stages 1 through 8 with strict type-level layer transitions.
-    pub fn compileAll(
-        self: *CompileUnit,
-        gpa: std.mem.Allocator,
-        path: []const u8,
-        source: []const u8,
-    ) !void {
+    pub fn compileAll(self: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, source: []const u8) !void {
         return self.compile(gpa, path, source, .analysis);
     }
 
     pub fn compile(self: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, source: []const u8, output: Output) !void {
         const fid = try self.source_map.addFile(gpa, path, source);
-
-        // Stage 1a: Lex & Parse -> Ast
         self.ast = try syntax.parseSource(gpa, fid, source, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
-
-        // Stage 1b: Name Resolution -> ResolvedModule
         self.resolved = try resolve.resolveModule(gpa, &self.ast.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
-
-        // Stage 2 & 3: Rank-1 Bidirectional Typecheck, Traits, Captures, Exhaustiveness -> TypedModule
         self.typed = try sema.typecheckModule(gpa, &self.ast.?, &self.resolved.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
-
         if (output != .analysis) {
             try self.checkExecutable(gpa, fid, output);
             if (self.diags.hasErrors()) return;
         }
-
-        // Stage 4: Lower TIR -> RPO CSR NirModule
         self.nir_mod = try nir.lowerToNir(gpa, &self.ast.?, &self.resolved.?, &self.typed.?, &self.interner);
-
-        // Stage 5 & 6: SCC Fixpoint Summaries, 4-Phase Borrow Checker, Drop Elab, Cell Reuse -> CheckedNirModule
         self.checked = try check.checkModule(gpa, &self.nir_mod.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
-
-        // Stage 7: Monomorphization, Layouts, ZST Erasure & dyn Witnesses -> MonoModule
         self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
-        if (self.diags.hasErrors()) return;
-
-        // Stage 8: LLVM IR Codegen -> LlvmArtifact
-        if (output == .interpreter) return;
+        if (self.diags.hasErrors() or output == .interpreter) return;
         if (output == .standalone) {
-            for (self.nir_mod.?.statics.items) |*st| {
-                if (std.mem.eql(u8, self.interner.resolve(st.name), "printf"))
-                    st.name = try self.interner.intern(gpa, ".mutual.printf");
-            }
+            for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) { st.name = try self.interner.intern(gpa, ".mutual.printf"); };
             for (self.mono_mod.?.fns.items) |*f| {
                 if (std.mem.eql(u8, f.mangled_name, "main")) f.mangled_name = ".mutual.main";
                 if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
@@ -106,78 +75,53 @@ pub const CompileUnit = struct {
         const resolved = &self.resolved.?;
         const typed = &self.typed.?;
         const native = output != .interpreter;
-        const Entry = enum { absent, valid, invalid };
-        var entry: Entry = .absent;
-        for (typed.fns.items) |f| {
-            if (!std.mem.eql(u8, self.interner.resolve(f.name), "main")) continue;
+        var valid_main = false;
+        for (typed.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) {
             const ret = typed.type_arena.getMono(f.ret_type);
-            entry = if (f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and
-                (ret == .int_ty or ret == .bool_ty or ret == .unit)) .valid else .invalid;
-        }
-        if ((output == .interpreter or output == .standalone) and entry != .valid)
-            try self.diags.addError(gpa, .unsupported_feature, .{ .file = file, .start = 0, .end = 0 }, "execution requires a defined main() returning an integer, bool or unit", .{});
-
-        for (ast.items.items) |item| switch (item.kind) {
-            .static_decl => |st| if (st.init) |value| switch (ast.exprs.items[value.index()].kind) {
-                .int_lit, .bool_lit => {},
-                else => try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
-            },
-            else => {},
+            valid_main = f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and (ret == .int_ty or ret == .bool_ty or ret == .unit);
+        };
+        if ((output == .interpreter or output == .standalone) and !valid_main)
+            try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
+        for (ast.items.items) |item| if (item.kind == .static_decl) if (item.kind.static_decl.init) |v| switch (ast.exprs.items[v.index()].kind) {
+            .int_lit, .bool_lit => {},
+            else => try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
         };
         var callees = try std.DynamicBitSetUnmanaged.initEmpty(gpa, ast.exprs.items.len);
         defer callees.deinit(gpa);
-        for (ast.exprs.items) |expr| {
-            if (expr.kind == .call) callees.set(expr.kind.call.callee.index());
-        }
-        for (ast.exprs.items, 0..) |expr, i| {
-            const supported = switch (expr.kind) {
+        for (ast.exprs.items) |e| if (e.kind == .call) callees.set(e.kind.call.callee.index());
+        for (ast.exprs.items, 0..) |e, i| {
+            const ok = switch (e.kind) {
                 .try_op, .for_expr, .closure, .index, .string_lit, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => false,
                 .method_call => !native and typed.method_targets.contains(@enumFromInt(i)),
                 .tuple_lit, .array_lit, .struct_lit, .field => !native,
                 .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
-                    else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
-                        .int_ty, .bool_ty => true,
-                        else => false,
-                    },
+                    else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) { .int_ty, .bool_ty => true, else => false },
                 },
                 .call => |c| blk: {
-                    const callee = resolved.expr_res[c.callee.index()];
-                    if (callee == .builtin) break :blk callee.builtin == .panic_fn or (!native and callee.builtin == .box_new_fn);
-                    if (callee != .def) break :blk false;
-                    const fid = typed.def_to_fn.get(callee.def) orelse break :blk !native;
+                    const cr = resolved.expr_res[c.callee.index()];
+                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or (!native and cr.builtin == .box_new_fn);
+                    if (cr != .def) break :blk false;
+                    const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
                     break :blk typed.getFn(fid).body != null;
                 },
-                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) {
-                    .int_ty, .bool_ty => true,
-                    else => !native,
-                },
+                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) { .int_ty, .bool_ty => true, else => !native },
                 else => true,
             };
-            if (!supported) try self.diags.addError(gpa, .unsupported_feature, expr.span, "{s} is not implemented for this execution target", .{@tagName(expr.kind)});
+            if (!ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
         }
-        for (ast.stmts.items) |stmt| {
-            if (stmt.kind == .item_stmt) try self.diags.addError(gpa, .unsupported_feature, stmt.span, "executing nested function declarations is not implemented", .{});
-        }
+        for (ast.stmts.items) |st| if (st.kind == .item_stmt) try self.diags.addError(gpa, .unsupported_feature, st.span, "executing nested function declarations is not implemented", .{});
     }
 
     pub fn mainType(self: *const CompileUnit) types.MonoType {
-        for (self.typed.?.fns.items) |f|
-            if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) return self.typed.?.type_arena.getMono(f.ret_type);
+        for (self.typed.?.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) return self.typed.?.type_arena.getMono(f.ret_type);
         unreachable;
     }
 
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {
         const mod = &(self.nir_mod orelse return error.MissingNir);
-        var main_id: ?types.FnId = null;
-        for (mod.fns.items) |*f| {
-            if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) {
-                main_id = f.id;
-                break;
-            }
-        }
-        const fid = main_id orelse return error.MissingMain;
+        const fid: types.FnId = for (mod.fns.items) |*f| { if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) break f.id; } else return error.MissingMain;
         var vm = try interp.Interpreter.init(gpa, mod, fuel);
         defer vm.deinit();
         const after = try vm.val_arena.allocator().alloc(base.DenseBitMatrix, mod.fns.items.len);
@@ -194,6 +138,6 @@ pub const CompileUnit = struct {
             }
         }
         vm.live_after = after;
-        return try vm.runFunction(fid, &.{});
+        return vm.runFunction(fid, &.{});
     }
 };

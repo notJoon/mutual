@@ -1,64 +1,46 @@
 const std = @import("std");
 const Io = std.Io;
 const mutual = @import("mutual");
-const nir = @import("mutual_nir");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-    const io = init.io;
-
-    var stdout_buf: [4096]u8 = undefined;
-    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
-    const stdout = &stdout_fw.interface;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var buf: [4096]u8 = undefined;
+    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    const stdout = &fw.interface;
 
     if (args.len < 3) {
-        try stdout.print(
-            \\mutualc v0.1.0 — Mutual Language Compiler
-            \\Usage:
-            \\  mutualc check <file.mt>                      Run full 8-stage verification pipeline
-            \\  mutualc emit-nir <file.mt>                   Print RPO CSR NIR
-            \\  mutualc emit-llvm <file.mt> [--standalone]   Emit LLVM IR (.ll), optionally with a printing native entry point
-            \\  mutualc run <file.mt>                        Check & execute main() via NIR dynamic-aliasing interpreter
-            \\
-        , .{});
-        try stdout.flush();
-        return;
+        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\n");
+        return stdout.flush();
     }
-
     const cmd = args[1];
     const path = args[2];
     const standalone = args.len == 4 and std.mem.eql(u8, cmd, "emit-llvm") and std.mem.eql(u8, args[3], "--standalone");
     if (args.len != 3 and !standalone) return error.InvalidArguments;
-    const source = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 * 1024 * 1024));
+    const source = try Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(16 * 1024 * 1024));
     defer gpa.free(source);
 
     var cu = try mutual.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
-
-    const output: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else .analysis;
-    try cu.compile(gpa, path, source, output);
+    const out_mode: mutual.pipeline.Output = if (standalone) .standalone else if (std.mem.eql(u8, cmd, "emit-llvm")) .llvm else if (std.mem.eql(u8, cmd, "run")) .interpreter else .analysis;
+    try cu.compile(gpa, path, source, out_mode);
 
     if (cu.diags.hasErrors()) {
-        const rendered = try cu.diags.formatAll(gpa, &cu.source_map);
-        defer gpa.free(rendered);
-        try stdout.print("{s}", .{rendered});
+        const msg = try cu.diags.formatAll(gpa, &cu.source_map);
+        defer gpa.free(msg);
+        try stdout.writeAll(msg);
         try stdout.flush();
         std.process.exit(1);
     }
 
     if (std.mem.eql(u8, cmd, "check")) {
-        try stdout.print("OK: {s} passed all 8 stages ({d} functions checked)\n", .{
-            path,
-            cu.nir_mod.?.fns.items.len,
-        });
+        try stdout.print("OK: {s} passed all 8 stages ({d} functions checked)\n", .{ path, cu.nir_mod.?.fns.items.len });
     } else if (std.mem.eql(u8, cmd, "emit-nir")) {
-        const txt = try nir.formatNirModule(gpa, &cu.nir_mod.?, &cu.interner);
+        const txt = try mutual.nir.formatNirModule(gpa, &cu.nir_mod.?, &cu.interner);
         defer gpa.free(txt);
-        try stdout.print("{s}", .{txt});
+        try stdout.writeAll(txt);
     } else if (std.mem.eql(u8, cmd, "emit-llvm")) {
-        try stdout.print("{s}", .{cu.llvm_art.?.ir_text});
+        try stdout.writeAll(cu.llvm_art.?.ir_text);
         if (standalone) try writeNativeEntry(stdout, cu.mainType());
     } else if (std.mem.eql(u8, cmd, "run")) {
         const val = cu.runMainInterp(gpa, 1_000_000) catch |err| {
@@ -69,11 +51,11 @@ pub fn main(init: std.process.Init) !void {
         switch (val) {
             .int => |n| {
                 const it = cu.mainType().int_ty;
-                const shift: u6 = @intCast(64 - it.bits);
-                if (it.signed) try stdout.print("{d}\n", .{@as(i64, @bitCast(n << shift)) >> shift}) else try stdout.print("{d}\n", .{n});
+                const sh: u6 = @intCast(64 - it.bits);
+                if (it.signed) try stdout.print("{d}\n", .{@as(i64, @bitCast(n << sh)) >> sh}) else try stdout.print("{d}\n", .{n});
             },
             .bool_val => |b| try stdout.print("{}\n", .{b}),
-            .unit => try stdout.print("()\n", .{}),
+            .unit => try stdout.writeAll("()\n"),
             else => try stdout.print("{s}\n", .{@tagName(val)}),
         }
     } else {
@@ -81,17 +63,11 @@ pub fn main(init: std.process.Init) !void {
         try stdout.flush();
         std.process.exit(1);
     }
-
     try stdout.flush();
 }
 
 fn writeNativeEntry(out: *Io.Writer, ret: mutual.types.MonoType) !void {
-    const fmt: []const u8 = switch (ret) {
-        .int_ty => |it| if (it.signed) "%lld" else "%llu",
-        .bool_ty => "%s",
-        .unit => "()",
-        else => unreachable,
-    };
+    const fmt: []const u8 = switch (ret) { .int_ty => |it| if (it.signed) "%lld" else "%llu", .bool_ty => "%s", .unit => "()", else => unreachable };
     try out.print("\n@.mutual.fmt = private constant [{d} x i8] c\"{s}\\0A\\00\"\ndeclare i32 @printf(ptr, ...)\n", .{ fmt.len + 2, fmt });
     if (ret == .bool_ty) try out.writeAll("@.mutual.true = private constant [5 x i8] c\"true\\00\"\n@.mutual.false = private constant [6 x i8] c\"false\\00\"\n");
     try out.writeAll("define i32 @main() {\n");
