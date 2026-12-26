@@ -61,7 +61,9 @@ pub const Res = union(enum) {
     unresolved,
     local: LocalId,
     def: DefId,
-    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, index: u32, name: SymbolId },
+    /// `owner` identifies the generic parameter list that declared it; `index` is unique within one signature
+    /// (instance and trait parameters come first, then the method's own).
+    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, copy: bool = false, send: bool = false, share: bool = false, owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
     self_type,
     primitive_int: SymbolId,
     primitive_bool,
@@ -141,6 +143,8 @@ const Resolver = struct {
     scopes: std.ArrayList(Scope) = .empty,
     cur_fn_def: DefId = .none,
     cur_fn_locals: std.ArrayList(LocalId) = .empty,
+    next_generic_owner: u32 = 0,
+    generic_base: u32 = 0,
 
     fn deinit(self: *Resolver) void {
         for (self.scopes.items) |*s| s.deinit(self.gpa);
@@ -247,7 +251,10 @@ const Resolver = struct {
             inline .struct_decl, .enum_decl, .trait_decl, .impl_decl, .type_alias => |decl, tag| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(decl.generic_params);
+                try self.bindGenerics(decl.generic_params, 0);
+                const prev_base = self.generic_base;
+                defer self.generic_base = prev_base;
+                if (tag == .trait_decl or tag == .impl_decl) self.generic_base = @intCast(decl.generic_params.len);
                 switch (tag) {
                     .struct_decl => for (decl.fields) |f| try self.resolveTypeExpr(f.ty),
                     .enum_decl => for (decl.variants) |v| {
@@ -282,13 +289,18 @@ const Resolver = struct {
         }
     }
 
-    fn bindGenerics(self: *Resolver, params: []const ast_mod.GenericParam) !void {
+    fn bindGenerics(self: *Resolver, params: []const ast_mod.GenericParam, index_base: u32) !void {
+        const owner = self.next_generic_owner;
+        self.next_generic_owner += 1;
         for (params, 0..) |gp, i| {
-            var res = Res{ .type_param = .{ .index = @intCast(i), .name = gp.name } };
-            for (gp.bounds) |b| if (b.relaxed and b.path.len > 0) {
+            var res = Res{ .type_param = .{ .owner = owner, .index = index_base + @as(u32, @intCast(i)), .name = gp.name, .bounds = gp.bounds } };
+            for (gp.bounds) |b| if (b.path.len > 0) {
                 const n = self.interner.resolve(b.path[0]);
-                if (std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
-                if (std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
+                if (b.relaxed and std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
+                if (b.relaxed and std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Copy")) res.type_param.copy = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Send")) res.type_param.send = true;
+                if (!b.relaxed and std.mem.eql(u8, n, "Share")) res.type_param.share = true;
             };
             try self.define("types", gp.name, res, gp.span, true);
             for (gp.bounds) |b| try self.resolveTypeBound(b);
@@ -321,7 +333,10 @@ const Resolver = struct {
             self.cur_fn_def = prev_fn;
         }
 
-        try self.bindGenerics(f.generic_params);
+        try self.bindGenerics(f.generic_params, self.generic_base);
+        const outer_base = self.generic_base;
+        self.generic_base = 0;
+        defer self.generic_base = outer_base;
         for (f.params, 0..) |p, pi| {
             try self.resolveTypeExpr(p.ty);
             try self.define("values", p.name, .{ .local = try self.addLocal(p.name, p.is_mut, true, @intCast(pi), p.span) }, p.span, true);
@@ -506,7 +521,7 @@ const Resolver = struct {
             },
             .tuple => |es| for (es) |e| try self.resolvePattern(e),
             .variant_tuple => |vt| {
-                if (vt.path.len > 0) if (self.lookup("values", vt.path[vt.path.len - 1])) |res| {
+                if (vt.path.len > 0) if (self.lookup("values", vt.path[vt.path.len - 1]) orelse self.lookup("types", vt.path[vt.path.len - 1])) |res| {
                     self.out.pat_res[pid.index()] = res;
                 };
                 for (vt.elems) |e| try self.resolvePattern(e);
