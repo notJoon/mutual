@@ -153,6 +153,9 @@ pub fn build(b: *std.Build) void {
         .{ "box_field_index", "42\n" },
         .{ "out_fieldwise", "42\n" },
         .{ "copy_aggregate", "3\n" },
+        .{ "array_loop", "10\n" },
+        .{ "array_mut_param", "25\n" },
+        .{ "slice_len", "6\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));

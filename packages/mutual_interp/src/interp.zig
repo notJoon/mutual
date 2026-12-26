@@ -300,7 +300,12 @@ pub const Interpreter = struct {
                 try self.heap.append(self.gpa, try self.evalOp(fi, f, bn.inner));
                 break :blk .{ .box_ptr = idx };
             },
-            .mmio_read, .len_of => |p| self.readPlace(fi, p),
+            .mmio_read => |p| self.readPlace(fi, p),
+            .len_of => |p| blk: {
+                var v = try self.readPlace(fi, p);
+                while (v == .ref_val) v = (try self.resolveAddr(v.ref_val.target)).*;
+                break :blk if (v == .aggregate) .{ .int = v.aggregate.fields.len } else error.UnsupportedOperation;
+            },
         };
     }
 
@@ -335,7 +340,15 @@ pub const Interpreter = struct {
             .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
         };
         for (p.projs) |proj| {
-            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} }) else if (proj == .deref) {
+            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} }) else if (proj == .index) {
+                const iv = self.frames.items[fi].slots[@backingInt(proj.index)];
+                if (iv != .int) return error.DynamicUninitializedRead;
+                const arr = (try self.resolveAddr(addr)).*;
+                if (arr != .aggregate) return error.DynamicUninitializedRead;
+                // Out of bounds is a runtime panic, the same trap as a failed checked operation.
+                if (iv.int < 0 or iv.int >= arr.aggregate.fields.len) return error.DynamicTrapAbort;
+                addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{@intCast(iv.int)} });
+            } else if (proj == .deref) {
                 const v = (try self.resolveAddr(addr)).*;
                 if (v == .ref_val) {
                     // Only accesses that overlap this borrow's own target end it, so a field view

@@ -100,8 +100,9 @@ pub const CompileUnit = struct {
         for (ast.exprs.items) |e| if (e.kind == .call) callees.set(e.kind.call.callee.index());
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
-                .try_op, .for_expr, .closure, .index, .string_lit, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => false,
-                .method_call => !native and typed.method_targets.contains(@fromBackingInt(@intCast(i))),
+                .try_op, .for_expr, .closure, .string_lit => false,
+                .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => !native,
+                .method_call => |mc| !native and (typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len")),
                 .tuple_lit, .array_lit, .struct_lit, .field => !native,
                 .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
                 .binary => |b| switch (b.op) {
@@ -124,12 +125,7 @@ pub const CompileUnit = struct {
                 },
                 else => true,
             };
-            // ponytail: the oracle opens only constructs the NIR interpreter runs correctly (loops, become).
-            const oracle_ok = output == .oracle and switch (e.kind) {
-                .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => true,
-                else => false,
-            };
-            if (!ok and !oracle_ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
+            if (!ok) try self.diags.addError(gpa, .unsupported_feature, e.span, "{s} is not implemented for this execution target", .{@tagName(e.kind)});
         }
         for (ast.stmts.items) |st| if (st.kind == .item_stmt) try self.diags.addError(gpa, .unsupported_feature, st.span, "executing nested function declarations is not implemented", .{});
     }

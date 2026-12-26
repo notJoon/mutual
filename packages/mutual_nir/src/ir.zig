@@ -46,9 +46,11 @@ pub const PlaceRoot = union(enum) {
 
 pub const Projection = union(enum) {
     field: u16,
-    index,
+    /// The local holding the index value. Analyses treat every index as the same element.
+    index: NirLocalId,
     deref,
     pub fn eql(a: Projection, b: Projection) bool {
+        if (a == .index and b == .index) return true;
         return std.meta.eql(a, b);
     }
 };
@@ -329,7 +331,8 @@ test "Place prefix overlap semantics match design doc" {
     const x = Place.local(NirLocalId.from(0));
     const xa = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 0 }} };
     const xb = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 1 }} };
-    const xi = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.index} };
+    const xi = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .index = NirLocalId.from(2) }} };
+    const xj = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .index = NirLocalId.from(3) }} };
     const y = Place.local(NirLocalId.from(1));
-    try std.testing.expect(x.overlaps(xa) and xa.overlaps(x) and !xa.overlaps(xb) and x.overlaps(xi) and xi.overlaps(xi) and !x.overlaps(y));
+    try std.testing.expect(x.overlaps(xa) and xa.overlaps(x) and !xa.overlaps(xb) and x.overlaps(xi) and xi.overlaps(xi) and xi.overlaps(xj) and !x.overlaps(y));
 }

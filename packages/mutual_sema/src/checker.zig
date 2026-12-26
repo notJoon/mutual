@@ -983,6 +983,15 @@ const Checker = struct {
             }
             if (act_ty != .ref_ty) if (self.unifier.unifyMono(actual, exp_ty.ref_ty.inner)) |_| return self.out.implicit_borrows.put(self.gpa, eid, expected) else |_| {};
         }
+        // `&[T; N]` passes as `&[T]` (and `&mut` as `&mut`); the view keeps pointing at the array.
+        if (exp_ty == .ref_ty and exp_ty.ref_ty.kind != .out) {
+            const act_ty = self.out.type_arena.getMono(actual);
+            if (act_ty == .ref_ty and act_ty.ref_ty.kind == exp_ty.ref_ty.kind) {
+                const ai = self.out.type_arena.getMono(act_ty.ref_ty.inner);
+                const ei = self.out.type_arena.getMono(exp_ty.ref_ty.inner);
+                if (ai == .array and ei == .slice) return self.unifyOrErr(ai.array.elem, ei.slice, .type_mismatch, expr.span, "type mismatch in expression");
+            }
+        }
         try self.unifyOrErr(actual, expected, .type_mismatch, expr.span, "type mismatch in expression");
     }
 

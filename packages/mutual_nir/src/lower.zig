@@ -247,10 +247,10 @@ const FnLowerer = struct {
                 return try self.dupPlace(base_p.root, list.items);
             },
             .index => |ix| {
-                _ = try self.lowerExpr(ix.idx);
+                const idx = try self.stageVal(try self.lowerExpr(ix.idx), self.typed.expr_types[ix.idx.index()], true, self.ast.exprs.items[ix.idx.index()].span);
                 var base_p = try self.lowerPlaceOrStage(ix.base);
                 if (self.typed.type_arena.getMono(self.typed.expr_types[ix.base.index()]) == .ref_ty) base_p = try self.appendProj(base_p, .deref);
-                return try self.appendProj(base_p, .index);
+                return try self.appendProj(base_p, .{ .index = idx });
             },
             .unary => |u| {
                 if (u.op != .deref) return null;
