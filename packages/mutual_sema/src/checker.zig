@@ -70,6 +70,7 @@ const Checker = struct {
     cur_self_type: ?MonoTypeId = null,
     cur_fn_ret: MonoTypeId = .unit,
     cur_fn_def: DefId = .none,
+    alias_depth: u8 = 0,
 
     fn err(self: *Checker, code: base.DiagCode, span: Span, comptime fmt: []const u8, args: anytype) !void {
         try self.diags.addError(self.gpa, code, span, fmt, args);
@@ -481,15 +482,31 @@ const Checker = struct {
                     .primitive_str => .str_ty,
                     .primitive_int => |sym| if (types.IntType.parseName(self.interner.resolve(sym))) |it| try self.addMono(.{ .int_ty = it }) else .err_ty,
                     .self_type => self.cur_self_type orelse tr: {
-                        base.trace.log("sema.fallback", "`Self` outside an instance -> err_ty", .{});
+                        try self.err(.unresolved_name, self.ast.types.items[tid.index()].span, "`Self` is only a type inside an instance", .{});
                         break :tr .err_ty;
                     },
                     .type_param => |tp| try self.addMono(.{ .type_param = .{ .owner = tp.owner, .index = tp.index, .name = tp.name, .allow_linear = tp.allow_linear, .allow_non_escape = tp.allow_non_escape } }),
                     .def => |did| if (self.out.def_to_typedef.get(did)) |td| try self.addMono(.{ .named = .{ .def = td, .args = args } }) else tr: {
-                        base.trace.log("sema.fallback", "type name is a non-type def (alias or trait) -> err_ty", .{});
+                        const di = self.resolved.getDef(did);
+                        const span = self.ast.types.items[tid.index()].span;
+                        if (di.kind == .type_alias_def and di.ast_item != .none) {
+                            const ta = self.ast.items.items[di.ast_item.index()].kind.type_alias;
+                            // ponytail: depth cap instead of a visited set; aliases nested deeper than 16 are reported as cyclic.
+                            if (self.alias_depth >= 16 or args.len != ta.generic_params.len) {
+                                try self.err(.type_mismatch, span, "alias `{s}` is cyclic or has the wrong number of type arguments", .{self.interner.resolve(di.name)});
+                                break :tr .err_ty;
+                            }
+                            self.alias_depth += 1;
+                            defer self.alias_depth -= 1;
+                            break :tr try self.instFieldTy(args, try self.lowerTypeExpr(ta.target));
+                        }
+                        try self.err(.unresolved_name, span, "`{s}` is not a type", .{self.interner.resolve(di.name)});
                         break :tr .err_ty;
                     },
-                    .builtin => |bk| if (self.bdef(bk) != .none) try self.addMono(.{ .named = .{ .def = self.bdef(bk), .args = args } }) else .unit,
+                    .builtin => |bk| if (self.bdef(bk) != .none) try self.addMono(.{ .named = .{ .def = self.bdef(bk), .args = args } }) else tr: {
+                        try self.err(.unresolved_name, self.ast.types.items[tid.index()].span, "builtin `{s}` is not a type", .{@tagName(bk)});
+                        break :tr .err_ty;
+                    },
                     else => .err_ty,
                 };
             },
@@ -594,6 +611,30 @@ const Checker = struct {
         return (ty == .ref_ty and ty.ref_ty.kind == .shared) or self.crossesSharedView(base_e);
     }
 
+    /// Reports a use of `ty` that its type does not support and returns `err_ty`.
+    /// Silent if `ty` is already an error; a still-unknown type asks for an annotation instead.
+    fn notAFmt(self: *Checker, ty: MonoTypeId, span: Span, comptime msg: []const u8, args: anytype) !MonoTypeId {
+        switch (self.out.type_arena.getMono(self.unifier.resolveMono(ty))) {
+            .err_ty => {},
+            .type_var => try self.err(.type_mismatch, span, "type annotation needed before this use", .{}),
+            else => try self.err(.type_mismatch, span, msg, args),
+        }
+        return .err_ty;
+    }
+    fn notA(self: *Checker, ty: MonoTypeId, span: Span, comptime msg: []const u8) !MonoTypeId {
+        return self.notAFmt(ty, span, msg, .{});
+    }
+
+    /// Element type of an array, slice or `Vec`.
+    fn elemTypeOf(self: *const Checker, ty: MonoTypeId) ?MonoTypeId {
+        return switch (self.out.type_arena.getMono(self.unifier.resolveMono(ty))) {
+            .slice => |el| el,
+            .array => |ar| ar.elem,
+            .named => |n| if (self.out.type_arena.getTypeDef(n.def).builtin == .vec_ty and n.args.len == 1) n.args[0] else null,
+            else => null,
+        };
+    }
+
     /// A type definition's field type with the definition's parameters replaced by `args`.
     fn instFieldTy(self: *Checker, args: []const MonoTypeId, fty: MonoTypeId) !MonoTypeId {
         if (args.len == 0) return fty;
@@ -665,7 +706,10 @@ const Checker = struct {
                     try self.err(.type_mismatch, expr.span, "`{s}` is not a value", .{self.interner.resolve(di.name)});
                     break :blk .err_ty;
                 },
-                .builtin => |bk| if (bk == .none_ctor) try self.addNamed(self.bdef(.option_ty), &.{try self.unifier.freshVar()}) else try self.unifier.freshVar(),
+                .builtin => |bk| if (bk == .none_ctor) try self.addNamed(self.bdef(.option_ty), &.{try self.unifier.freshVar()}) else tr: {
+                    try self.err(.type_mismatch, expr.span, "builtin `{s}` is not a value", .{@tagName(bk)});
+                    break :tr .err_ty;
+                },
                 else => .err_ty,
             },
             .unary => |u| blk: {
@@ -695,13 +739,9 @@ const Checker = struct {
                                 if (self.isPinnedType(n.args[0])) try self.err(.type_mismatch, expr.span, "cannot unbox a `pinned` type", .{});
                                 break :blk2 n.args[0];
                             }
-                            base.trace.log("sema.fallback", "deref of non-pointer named type -> fresh var", .{});
-                            break :blk2 try self.unifier.freshVar();
+                            break :blk2 try self.notA(inner, expr.span, "cannot dereference a value that is not a view, pointer or `Box`");
                         },
-                        else => tr: {
-                            base.trace.log("sema.fallback", "deref of non-pointer -> fresh var", .{});
-                            break :tr try self.unifier.freshVar();
-                        },
+                        else => try self.notA(inner, expr.span, "cannot dereference a value that is not a view, pointer or `Box`"),
                     },
                 };
             },
@@ -738,33 +778,30 @@ const Checker = struct {
                     else => rlt,
                 };
             },
-            .try_op => |inner| switch (self.out.type_arena.getMono(self.unifier.resolveMono(try self.inferMono(inner)))) {
-                .named => |n| tr: {
-                    base.trace.log("sema.try_unchecked", "`?` takes args[0] of the operand type; return and error types unchecked", .{});
-                    break :tr if (n.args.len >= 1) n.args[0] else try self.unifier.freshVar();
-                },
-                else => tr: {
-                    base.trace.log("sema.fallback", "`?` on non-named type -> fresh var", .{});
-                    break :tr try self.unifier.freshVar();
-                },
+            .try_op => |inner| blk: {
+                const oty = self.unifier.resolveMono(try self.inferMono(inner));
+                const om = self.out.type_arena.getMono(oty);
+                const bk: types.BuiltinTypeKind = if (om == .named) self.out.type_arena.getTypeDef(om.named.def).builtin else .none;
+                const want: usize = if (bk == .option_ty) 1 else 2;
+                if ((bk != .option_ty and bk != .result_ty) or om.named.args.len != want) break :blk try self.notA(oty, expr.span, "`?` requires an `Option` or `Result` operand");
+                // The enclosing function must return the same carrier; for `Result` the error types must agree.
+                const rm = self.out.type_arena.getMono(self.unifier.resolveMono(self.cur_fn_ret));
+                if (rm != .named or rm.named.def != om.named.def or rm.named.args.len != want) {
+                    try self.err(.type_mismatch, expr.span, "`?` requires the enclosing function to return the same `Option` or `Result`", .{});
+                } else if (bk == .result_ty) try self.unifyOrErr(om.named.args[1], rm.named.args[1], .type_mismatch, expr.span, "`?` error type differs from the function's error type");
+                break :blk om.named.args[0];
             },
             .field => |f| blk: {
                 const s = self.out.type_arena.getMono(self.stripRefAndMmio(try self.inferMono(f.base)));
                 if (s == .named) for (self.out.type_arena.getTypeDef(s.named.def).fields) |fd| if (fd.name == f.name) break :blk try self.instFieldTy(s.named.args, fd.ty);
-                base.trace.log("sema.fallback", "unknown field `{s}` -> fresh var", .{self.interner.resolve(f.name)});
-                break :blk try self.unifier.freshVar();
+                break :blk try self.notAFmt(self.stripRefAndMmio(self.out.expr_types[f.base.index()]), expr.span, "unknown field `{s}`", .{self.interner.resolve(f.name)});
             },
             .index => |ix| blk: {
-                const b = self.out.type_arena.getMono(self.stripRefAndMmio(try self.inferMono(ix.base)));
-                _ = try self.inferMono(ix.idx);
-                base.trace.log("sema.index_type_unchecked", "index operand type not checked", .{});
-                if (b != .slice and b != .array and !(b == .named and self.out.type_arena.getTypeDef(b.named.def).builtin == .vec_ty)) base.trace.log("sema.fallback", "index of non-indexable -> fresh var", .{});
-                break :blk switch (b) {
-                    .slice => |el| el,
-                    .array => |ar| ar.elem,
-                    .named => |n| if (self.out.type_arena.getTypeDef(n.def).builtin == .vec_ty and n.args.len >= 1) n.args[0] else try self.unifier.freshVar(),
-                    else => try self.unifier.freshVar(),
-                };
+                const bty = self.stripRefAndMmio(try self.inferMono(ix.base));
+                if (self.ast.exprs.items[ix.idx.index()].kind == .int_lit) self.out.expr_types[ix.idx.index()] = .usize_ty;
+                const ity = try self.inferMono(ix.idx);
+                if (ity != .err_ty and self.out.type_arena.getMono(ity) != .int_ty) try self.err(.type_mismatch, expr.span, "index must be an integer", .{});
+                break :blk if (self.elemTypeOf(bty)) |el| el else try self.notA(bty, expr.span, "cannot index a value that is not an array, slice or `Vec`");
             },
             .call => |c| try self.inferCall(eid, c),
             .method_call => |mc| try self.inferMethodCall(eid, mc),
@@ -794,7 +831,7 @@ const Checker = struct {
             },
             .array_lit => |es| blk: {
                 const et = if (es.len > 0) try self.inferMono(es[0]) else try self.unifier.freshVar();
-                for (es[1..]) |e| _ = self.unifier.unifyMono(et, try self.inferMono(e)) catch {};
+                if (es.len > 0) for (es[1..]) |e| try self.checkMono(e, et);
                 break :blk try self.addMono(.{ .array = .{ .elem = et, .len = es.len } });
             },
             .block => |blk_e| blk: {
@@ -854,9 +891,8 @@ const Checker = struct {
                 break :blk .unit;
             },
             .for_expr => |fe| blk: {
-                _ = try self.inferMono(fe.iter);
-                base.trace.log("sema.fallback", "`for` binder and iterator type unchecked -> fresh var", .{});
-                try self.bindPatternType(fe.pattern, try self.unifier.freshVar());
+                const ity = self.stripRefAndMmio(try self.inferMono(fe.iter));
+                try self.bindPatternType(fe.pattern, if (self.elemTypeOf(ity)) |el| el else try self.notA(ity, expr.span, "`for` requires an array, slice or `Vec`"));
                 _ = try self.inferMono(fe.body);
                 break :blk .unit;
             },
@@ -970,8 +1006,8 @@ const Checker = struct {
             return self.checkDirectCall(eid, fid, mc.type_args, mc.args, .{ .expr = mc.receiver, .ty = recv_ty, .stripped = stripped }, span);
         }
         for (mc.args) |a| _ = try self.inferMono(a);
-        base.trace.log("sema.fallback", "unknown method `{s}` -> fresh var", .{mname});
-        return self.unifier.freshVar();
+        if (recv_ty != .err_ty) try self.err(if (self.out.type_arena.getMono(stripped) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
+        return .err_ty;
     }
 
     fn inferCall(self: *Checker, eid: ast_mod.ExprId, c: anytype) anyerror!MonoTypeId {
