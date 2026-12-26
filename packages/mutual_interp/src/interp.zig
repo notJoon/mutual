@@ -53,6 +53,8 @@ pub const Interpreter = struct {
     statics: []Value = &.{},
     frames: std.ArrayList(Frame) = .empty,
     heap: std.ArrayList(Value) = .empty,
+    /// `freed[i]`: heap cell `i` was released (its Box was dropped, overwritten or unboxed).
+    freed: std.ArrayList(bool) = .empty,
     borrows: std.ArrayList(BorrowTag) = .empty,
     /// Ids of borrows that are neither invalidated nor expired; only these can still change state.
     live: std.ArrayList(u32) = .empty,
@@ -72,6 +74,7 @@ pub const Interpreter = struct {
         self.frames.deinit(self.gpa);
         if (self.statics.len > 0) self.gpa.free(self.statics);
         self.heap.deinit(self.gpa);
+        self.freed.deinit(self.gpa);
         self.borrows.deinit(self.gpa);
         self.live.deinit(self.gpa);
         self.val_arena.deinit();
@@ -165,6 +168,7 @@ pub const Interpreter = struct {
             },
             .drop => |dr| {
                 try self.checkDynamic(.{ .frame_id = fid, .slot = @backingInt(dr.local) }, null, true);
+                self.release(self.frames.items[fi].slots[dr.local.index()]);
                 self.frames.items[fi].slots[dr.local.index()] = .uninit;
             },
             .scope_end => |lid| {
@@ -177,12 +181,15 @@ pub const Interpreter = struct {
                 for (self.live.items) |id| if (self.borrows.items[id].target.overlaps(addr)) {
                     self.borrows.items[id].expired_target = true;
                 };
+                if (!(l.is_param and l.pass_mode != .owned)) self.release(sv);
                 self.frames.items[fi].slots[lid.index()] = .uninit;
             },
             .box_unbox => |bu| {
                 const bv = try self.readPlace(fi, nir.Place.local(bu.src));
                 self.frames.items[fi].slots[bu.src.index()] = .uninit;
-                try self.writePlace(fi, nir.Place.local(bu.dest), if (bv == .box_ptr and bv.box_ptr < self.heap.items.len) self.heap.items[bv.box_ptr] else bv);
+                const inner = if (bv == .box_ptr and bv.box_ptr < self.heap.items.len) self.heap.items[bv.box_ptr] else bv;
+                if (bv == .box_ptr) self.freeCell(bv.box_ptr);
+                try self.writePlace(fi, nir.Place.local(bu.dest), inner);
             },
             .nop => {},
         }
@@ -337,7 +344,7 @@ pub const Interpreter = struct {
     }
 
     fn resolveAddr(self: *Interpreter, addr: MemAddr) InterpError!*Value {
-        var value = if (addr.frame_id == 0) &self.statics[addr.slot] else if (addr.frame_id == MemAddr.heap_frame) &self.heap.items[addr.slot] else blk: {
+        var value = if (addr.frame_id == 0) &self.statics[addr.slot] else if (addr.frame_id == MemAddr.heap_frame) (if (self.isFreed(addr.slot)) return error.DynamicUseAfterFree else &self.heap.items[addr.slot]) else blk: {
             // Frames are never removed and ids are handed out in push order, so id `n` sits at index `n - 1`.
             const fr = self.frames.items[addr.frame_id - 1];
             std.debug.assert(fr.id == addr.frame_id);
@@ -366,7 +373,41 @@ pub const Interpreter = struct {
         const addr = try self.addrOfPlace(fi, p, &through);
         if (through != null and self.borrows.items[through.?].kind == .shared) return error.DynamicAliasViolation;
         try self.checkDynamic(addr, through, true);
-        (try self.resolveAddr(addr)).* = val;
+        const slot = try self.resolveAddr(addr);
+        // Overwriting an owned value drops it first (`:=` on a Box releases the old cell).
+        self.release(slot.*);
+        slot.* = val;
+    }
+
+    /// Release every Box cell an owned value holds, recursively.
+    fn release(self: *Interpreter, v: Value) void {
+        switch (v) {
+            .box_ptr => |p| if (p < self.heap.items.len and !self.isFreed(p)) {
+                const inner = self.heap.items[p];
+                self.freeCell(p);
+                self.release(inner);
+            },
+            .aggregate => |ag| for (ag.fields) |fv| self.release(fv),
+            else => {},
+        }
+    }
+
+    fn isFreed(self: *const Interpreter, p: u32) bool {
+        return p < self.freed.items.len and self.freed.items[p];
+    }
+
+    /// Mark a heap cell released; a borrow into it then traps as use-after-free.
+    fn freeCell(self: *Interpreter, p: u32) void {
+        if (p >= self.freed.items.len) {
+            const old = self.freed.items.len;
+            self.freed.resize(self.gpa, p + 1) catch return;
+            @memset(self.freed.items[old..], false);
+        }
+        self.freed.items[p] = true;
+        for (self.live.items) |id| {
+            const b = &self.borrows.items[id];
+            if (b.target.frame_id == MemAddr.heap_frame and b.target.slot == p) b.expired_target = true;
+        }
     }
 
     /// Drop ids whose borrow can no longer change state. Runs only when a borrow is created,
