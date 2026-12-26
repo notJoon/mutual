@@ -54,6 +54,8 @@ pub const Interpreter = struct {
     frames: std.ArrayList(Frame) = .empty,
     heap: std.ArrayList(Value) = .empty,
     borrows: std.ArrayList(BorrowTag) = .empty,
+    /// Ids of borrows that are neither invalidated nor expired; only these can still change state.
+    live: std.ArrayList(u32) = .empty,
     next_frame_id: u32 = 1,
     val_arena: std.heap.ArenaAllocator,
 
@@ -71,6 +73,7 @@ pub const Interpreter = struct {
         if (self.statics.len > 0) self.gpa.free(self.statics);
         self.heap.deinit(self.gpa);
         self.borrows.deinit(self.gpa);
+        self.live.deinit(self.gpa);
         self.val_arena.deinit();
     }
 
@@ -142,7 +145,9 @@ pub const Interpreter = struct {
         const fid = self.frames.items[fi].id;
         switch (stmt.kind) {
             .assign => |a| try self.writePlace(fi, a.dest, try self.evalRvalue(fi, f, a.dest, a.rvalue)),
-            .activate_two_phase => |lid| for (self.borrows.items) |*b| if (!b.expired_target and b.owner_frame == fid and b.owner_local == lid.index() and b.reserved) {
+            .activate_two_phase => |lid| for (self.live.items) |id| {
+                const b = &self.borrows.items[id];
+                if (b.expired_target or b.owner_frame != fid or b.owner_local != lid.index() or !b.reserved) continue;
                 const was = b.invalidated;
                 b.reserved = false;
                 try self.checkDynamic(b.target, b.parent, true);
@@ -169,8 +174,8 @@ pub const Interpreter = struct {
                     if (sv != .ref_val or (try self.resolveAddr(sv.ref_val.target)).hasHole()) return error.DynamicUninitializedRead;
                 } else if (l.usage == .linear and self.owesLinear(sv, l.ty)) return error.DynamicLinearLeak;
                 const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
-                for (self.borrows.items) |*b| if (b.target.overlaps(addr)) {
-                    b.expired_target = true;
+                for (self.live.items) |id| if (self.borrows.items[id].target.overlaps(addr)) {
+                    self.borrows.items[id].expired_target = true;
                 };
                 self.frames.items[fi].slots[lid.index()] = .uninit;
             },
@@ -267,6 +272,8 @@ pub const Interpreter = struct {
                 if (!reserved) try self.checkDynamic(addr, parent, br.kind != .shared);
                 if ((try self.resolveAddr(addr)).hasHole() and br.kind != .out) return error.DynamicUninitializedRead;
                 const bid: u32 = @intCast(self.borrows.items.len);
+                self.pruneLive();
+                try self.live.append(self.gpa, bid);
                 try self.borrows.append(self.gpa, .{ .target = addr, .kind = br.kind, .parent = parent, .reserved = reserved, .owner_frame = self.frames.items[fi].id, .owner_local = if (dest.root == .local) @backingInt(dest.root.local) else 0 });
                 break :blk .{ .ref_val = .{ .target = addr, .kind = br.kind, .borrow_id = bid } };
             },
@@ -331,8 +338,10 @@ pub const Interpreter = struct {
 
     fn resolveAddr(self: *Interpreter, addr: MemAddr) InterpError!*Value {
         var value = if (addr.frame_id == 0) &self.statics[addr.slot] else if (addr.frame_id == MemAddr.heap_frame) &self.heap.items[addr.slot] else blk: {
-            for (self.frames.items) |fr| if (fr.id == addr.frame_id) break :blk if (fr.alive) &fr.slots[addr.slot] else return error.DynamicUseAfterFree;
-            return error.DynamicUseAfterFree;
+            // Frames are never removed and ids are handed out in push order, so id `n` sits at index `n - 1`.
+            const fr = self.frames.items[addr.frame_id - 1];
+            std.debug.assert(fr.id == addr.frame_id);
+            break :blk if (fr.alive) &fr.slots[addr.slot] else return error.DynamicUseAfterFree;
         };
         for (addr.fields) |i| {
             if (value.* == .uninit) return error.DynamicUninitializedRead;
@@ -360,9 +369,26 @@ pub const Interpreter = struct {
         (try self.resolveAddr(addr)).* = val;
     }
 
+    /// Drop ids whose borrow can no longer change state. Runs only when a borrow is created,
+    /// never while `live` is being iterated.
+    /// ponytail: a shared borrow made on every loop iteration stays live until its target's scope
+    /// ends, so such loops are still quadratic; collecting tags no value refers to would fix that.
+    fn pruneLive(self: *Interpreter) void {
+        var w: usize = 0;
+        for (self.live.items) |id| {
+            const b = self.borrows.items[id];
+            if (b.invalidated or b.expired_target) continue;
+            self.live.items[w] = id;
+            w += 1;
+        }
+        self.live.shrinkRetainingCapacity(w);
+    }
+
     /// An access that conflicts with a borrow it does not go through ends that borrow.
     fn checkDynamic(self: *Interpreter, addr: MemAddr, through: ?u32, is_write: bool) InterpError!void {
-        for (self.borrows.items, 0..) |*b, i| {
+        for (self.live.items) |i| {
+            const b = &self.borrows.items[i];
+            if (b.invalidated) continue;
             var tag = through;
             const auth = while (tag) |id| : (tag = self.borrows.items[id].parent) {
                 if (id == i) break true;
