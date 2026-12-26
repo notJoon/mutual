@@ -30,16 +30,7 @@ pub const TypedFnInfo = struct {
     body: ?ExprId = null,
 };
 
-pub const TypedStaticInfo = struct {
-    id: StaticId,
-    def_id: DefId,
-    name: base.SymbolId,
-    span: base.Span,
-    is_pub: bool = false,
-    ty: MonoTypeId = .unit,
-    init: ?ExprId = null,
-};
-
+pub const TypedStaticInfo = struct { id: StaticId, def_id: DefId, name: base.SymbolId, span: base.Span, is_pub: bool = false, ty: MonoTypeId = .unit, init: ?ExprId = null };
 pub const TraitImplInfo = struct { trait_id: types.TraitDefId, target_def: TypeDefId, span: base.Span };
 pub const CaptureEntry = struct { local: LocalId, ty: MonoTypeId, mutated: bool, moved: bool };
 
@@ -61,15 +52,7 @@ pub const TypedModule = struct {
     def_to_trait: std.AutoHashMapUnmanaged(DefId, types.TraitDefId) = .empty,
     def_to_fn: std.AutoHashMapUnmanaged(DefId, FnId) = .empty,
     def_to_static: std.AutoHashMapUnmanaged(DefId, StaticId) = .empty,
-    builtin_box: TypeDefId = .none,
-    builtin_vec: TypeDefId = .none,
-    builtin_option: TypeDefId = .none,
-    builtin_result: TypeDefId = .none,
-    builtin_reg: TypeDefId = .none,
-    builtin_mmio: TypeDefId = .none,
-    builtin_irq_lock: TypeDefId = .none,
-    builtin_mutex: TypeDefId = .none,
-    builtin_atomic: TypeDefId = .none,
+    builtins: std.EnumArray(resolve.BuiltinKind, TypeDefId) = .initFill(.none),
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *TypedModule, gpa: std.mem.Allocator) void {
