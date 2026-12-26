@@ -96,7 +96,7 @@ const Checker = struct {
     result_hint: ?MonoTypeId = null,
     /// Types of unannotated bindings initialised only from integer literals (`v = 0`): later uses
     /// decide them (grammar rule 26); whatever is still open when the function ends becomes `u32`.
-    lit_vars: std.ArrayList(MonoTypeId) = .empty,
+    lit_vars: std.ArrayList(struct { ty: MonoTypeId, init: ast_mod.ExprId }) = .empty,
     /// Set by a caller whose declared parameter or field type is not `&T`: the next `checkMono` must not insert an implicit borrow.
     no_implicit_borrow: bool = false,
     /// Enclosing loops of the expression being checked. `break_ty` is null for `while`/`for`, which carry no value.
@@ -805,7 +805,11 @@ const Checker = struct {
             self.in_unsafe = false;
             try self.checkMono(body, fi.ret_type);
             // ponytail: an unconstrained literal binding falls back to `u32`; rule 26 would make it an error.
-            for (self.lit_vars.items) |v| if (self.out.type_arena.getMono(self.unifier.resolveMono(v)) == .type_var) self.unifier.unifyMono(v, .u32_ty) catch {};
+            for (self.lit_vars.items) |v| switch (self.out.type_arena.getMono(self.unifier.resolveMono(v.ty))) {
+                .type_var => self.unifier.unifyMono(v.ty, .u32_ty) catch {},
+                .int_ty, .err_ty => {},
+                else => try self.err(.type_mismatch, self.ast.exprs.items[v.init.index()].span, "an integer literal cannot initialise a value of non-integer type", .{}),
+            };
             self.lit_vars.clearRetainingCapacity();
         };
         var neg = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, self.ast.exprs.items.len);
@@ -1065,6 +1069,35 @@ const Checker = struct {
         const res = self.unifier.resolveMono(try self.inferMonoInner(eid));
         self.out.expr_types[eid.index()] = res;
         return res;
+    }
+
+    const BinderKinds = struct { shared: bool = false, exclusive: bool = false, owning_move: ?Span = null };
+
+    fn binderKinds(self: *const Checker, pid: ast_mod.PatternId, k: *BinderKinds) void {
+        const pat = self.ast.patterns.items[pid.index()];
+        switch (pat.kind) {
+            .borrow => |b| if (b.exclusive) {
+                k.exclusive = true;
+            } else {
+                k.shared = true;
+            },
+            .ident => if (self.resolved.pat_res[pid.index()] == .local) {
+                if (!self.out.type_arena.isCopy(self.out.local_types[self.resolved.pat_res[pid.index()].local.index()])) k.owning_move = k.owning_move orelse pat.span;
+            },
+            .tuple => |es| for (es) |e| self.binderKinds(e, k),
+            .variant_tuple => |vt| for (vt.elems) |e| self.binderKinds(e, k),
+            .struct_pat => |sp| for (sp.fields) |f| if (f.pattern) |sub| self.binderKinds(sub, k),
+            else => {},
+        }
+    }
+
+    /// Rule 10/11: `&mut x` needs a writable scrutinee, and a pattern may not mix `&`/`&mut`
+    /// binders with binders that move a non-Copy component out.
+    fn checkBorrowBinders(self: *Checker, pid: ast_mod.PatternId, scrutinee: ast_mod.ExprId) !void {
+        var k: BinderKinds = .{};
+        self.binderKinds(pid, &k);
+        if (k.exclusive and !self.writablePlace(scrutinee)) try self.err(.borrow_conflict, self.ast.patterns.items[pid.index()].span, "a `&mut` binder requires a writable place to match on", .{});
+        if ((k.shared or k.exclusive) and k.owning_move != null) try self.err(.type_mismatch, k.owning_move.?, "a pattern cannot mix `&`/`&mut` binders with a binder that moves a non-Copy value", .{});
     }
 
     fn writablePlace(self: *Checker, eid: ast_mod.ExprId) bool {
@@ -1367,11 +1400,12 @@ const Checker = struct {
                                 if (lit_array) {
                                     for (ik.array_lit) |e| self.contextualizeLiterals(e, bty);
                                 } else self.contextualizeLiterals(ie, bty);
-                                try self.lit_vars.append(self.out.arena.allocator(), bty);
+                                try self.lit_vars.append(self.out.arena.allocator(), .{ .ty = bty, .init = ie });
                                 bty = try self.inferMono(ie);
                             } else bty = try self.inferMono(ie);
                         }
                         try self.bindPatternType(ls.pattern, self.unifier.resolveMono(bty));
+                        if (ls.init) |ie| try self.checkBorrowBinders(ls.pattern, ie);
                         try self.checkIrrefutable(ls.pattern, bty);
                     },
                     .expr_stmt => |es| _ = try self.inferMono(es.expr),
@@ -1391,7 +1425,7 @@ const Checker = struct {
                 if (ife.else_branch) |eb| {
                     if (self.out.type_arena.getMono(tt) == .int_ty) self.contextualizeLiterals(eb, tt);
                     var et = try self.inferMono(eb);
-                    if (self.out.type_arena.getMono(et) == .int_ty and tt != et) {
+                    if (self.out.type_arena.getMono(et) == .int_ty and tt != et and self.literalOnly(ife.then_branch)) {
                         self.contextualizeLiterals(ife.then_branch, et);
                         const tt2 = try self.inferMono(ife.then_branch);
                         if (tt2 == et) break :blk et;
@@ -1410,6 +1444,7 @@ const Checker = struct {
                 var all_diverge = me.arms.len > 0;
                 for (me.arms) |arm| {
                     try self.bindPatternType(arm.pattern, scr);
+                    try self.checkBorrowBinders(arm.pattern, me.scrutinee);
                     if (arm.guard) |g| try self.checkMono(g, .bool_ty);
                     const bt = try self.inferMono(arm.body);
                     if (bt != .never) {
@@ -1419,6 +1454,10 @@ const Checker = struct {
                     }
                 }
                 try self.checkMatchExhaustiveness(expr.span, scr, me.arms);
+                for (me.arms) |arm| if (arm.guard != null) {
+                    try self.out.guard_refs.put(self.gpa, eid, try self.addMono(.{ .ref_ty = .{ .kind = .shared, .inner = scr } }));
+                    break;
+                };
                 // Every arm leaves (`continue`, `break`, `return`): the match itself never yields.
                 break :blk if (all_diverge) .never else res;
             },

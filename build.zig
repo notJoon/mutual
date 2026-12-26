@@ -168,6 +168,10 @@ pub fn build(b: *std.Build) void {
         .{ "literal_array_backprop", "3\n" },
         .{ "char_compare_match", "4272\n" },
         .{ "unbox_run", "42\n" },
+        .{ "nested_tuple_pattern", "2\n" },
+        .{ "nested_alternatives", "3\n" },
+        .{ "nested_variant_pattern", "3\n" },
+        .{ "match_guards", "9112\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -206,6 +210,7 @@ pub fn build(b: *std.Build) void {
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
             \\extra/fc_field_mut_handover extra/fc_field_mut_handover_param extra/fc_nested_view_handover
             \\extra/fc_borrow_binder_conflict extra/fc_borrow_binder_return extra/fc_borrow_binder_box_write
+            \\extra/fc_mut_binder_shared_view extra/fc_mut_binder_immutable extra/fc_mut_binder_static extra/fc_guard_mutates_scrutinee
         },
         .{
             "dangling_return_view",
@@ -244,6 +249,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
             \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
+            \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct
         },
         .{
             "use_of_moved_value",

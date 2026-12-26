@@ -616,18 +616,24 @@ const FnLowerer = struct {
                         } } });
                         self.cur_block = matched;
                     };
+                    // Refutable sub-patterns (`S(R)`, `(1, _)`, `S(R | G)`) test their components too.
+                    if (scr.place()) |sp| try self.emitSubTests(arm.pattern, sp, self.typed.expr_types[me.scrutinee.index()], next, arm.span);
                     try self.pushScope();
                     const scr_ty = self.typed.expr_types[me.scrutinee.index()];
                     if (arm.guard) |guard| {
                         // The guard sees read-only copies; the arm only moves out of the scrutinee once it commits.
+                        // The scrutinee is held by a shared borrow while the guard runs, so the guard cannot change it.
+                        const hold: ?ir.Operand = if (scr.place()) |sp| (if (self.typed.guard_refs.get(eid)) |rt| try self.lowerBorrow(sp, rt, .shared, arm.span) else null) else null;
                         try self.lowerPatternBind(arm.pattern, scr, scr_ty, true, arm.span);
                         const body_bb = try self.newBlock();
                         const fail_bb = try self.newBlock();
                         self.branchBb(try self.lowerExpr(guard), body_bb, fail_bb, arm.span);
                         self.cur_block = fail_bb;
+                        if (hold) |h| try self.emitAssignLocal(try self.allocTemp(self.typed.guard_refs.get(eid).?, arm.span), .{ .use = .{ .copy = h.place().? } }, arm.span);
                         try self.emitScopeExit(self.scopes.items.len - 1, arm.span);
                         self.gotoBb(next, arm.span);
                         self.cur_block = body_bb;
+                        if (hold) |h| try self.emitAssignLocal(try self.allocTemp(self.typed.guard_refs.get(eid).?, arm.span), .{ .use = .{ .copy = h.place().? } }, arm.span);
                     }
                     try self.lowerPatternBind(arm.pattern, scr, scr_ty, false, arm.span);
                     try self.emitAssignLocal(dest, .{ .use = try self.lowerExpr(arm.body) }, arm.span);
@@ -898,6 +904,68 @@ const FnLowerer = struct {
     /// Where a destructuring pattern reads its components from. Through a view the scrutinee stays
     /// put; an owned non-Copy scrutinee is moved into a temp, so destructuring consumes it and
     /// whatever the pattern leaves unbound is still owed there.
+    /// The discriminant values a pattern head accepts, or null when it matches anything there.
+    fn headValues(self: *FnLowerer, pid: ast_mod.PatternId) !?[]const u64 {
+        const arena = self.mod.arena.allocator();
+        const alts: []const ast_mod.PatternId = switch (self.ast.patterns.items[pid.index()].kind) {
+            .alternatives => |a| a,
+            else => &.{pid},
+        };
+        var vals: std.ArrayList(u64) = .empty;
+        for (alts) |ap| {
+            const r = self.resolved.pat_res[ap.index()];
+            const v: ?u64 = switch (self.ast.patterns.items[ap.index()].kind) {
+                .int_lit => |n| n,
+                .bool_lit => |b| @intFromBool(b),
+                .literal => |le| switch (self.ast.exprs.items[le.index()].kind) {
+                    .char_lit => |ch| ch,
+                    else => null,
+                },
+                .wildcard, .borrow, .tuple => null,
+                else => if (r == .def and self.resolved.getDef(r.def).kind == .variant_def) self.resolved.getDef(r.def).sub_index else null,
+            };
+            try vals.append(arena, v orelse return null);
+        }
+        return vals.items;
+    }
+
+    /// Emits a test for every refutable component of `pid` (matched at `place` of type `ty`); any
+    /// failing test jumps to `fail`.
+    fn emitSubTests(self: *FnLowerer, pid: ast_mod.PatternId, place: ir.Place, ty: MonoTypeId, fail: u32, span: Span) anyerror!void {
+        const res = self.resolved.pat_res[pid.index()];
+        const variant: ?u16 = if (res == .def and self.resolved.getDef(res.def).kind == .variant_def) @intCast(self.resolved.getDef(res.def).sub_index) else null;
+        switch (self.ast.patterns.items[pid.index()].kind) {
+            .tuple => |es| for (es, 0..) |e, i| try self.testComponent(e, place, ty, null, i, fail, span),
+            .variant_tuple => |vt| for (vt.elems, 0..) |e, i| try self.testComponent(e, place, ty, variant, i, fail, span),
+            .struct_pat => |sp| for (sp.fields) |f| if (f.pattern) |sub| try self.testComponent(sub, place, ty, null, self.findFieldIndex(ty, f.name), fail, span),
+            else => {},
+        }
+    }
+
+    fn testComponent(self: *FnLowerer, sub: ast_mod.PatternId, place: ir.Place, ty: MonoTypeId, variant: ?u16, i: usize, fail: u32, span: Span) anyerror!void {
+        const ta = &self.typed.type_arena;
+        const cty = self.compTy(ty, variant, i) orelse return;
+        const parent = if (ta.getMono(ty) == .ref_ty) try self.appendProj(place, .deref) else place;
+        const cp = try self.appendProj(parent, .{ .field = @intCast(i) });
+        if (try self.headValues(sub)) |vals| {
+            const is_ref = ta.getMono(cty) == .ref_ty;
+            const dp = if (is_ref) try self.appendProj(cp, .deref) else cp;
+            const arena = self.mod.arena.allocator();
+            const matched = try self.newBlock();
+            const targets = try arena.alloc(ir.BlockId, vals.len);
+            @memset(targets, @fromBackingInt(@intCast(matched)));
+            self.terminate(.{ .span = span, .kind = .{ .switch_int = .{
+                .discr = .{ .copy = dp },
+                .discr_ty = if (is_ref) ta.getMono(cty).ref_ty.inner else cty,
+                .values = vals,
+                .targets = targets,
+                .otherwise = @fromBackingInt(@intCast(fail)),
+            } } });
+            self.cur_block = matched;
+        }
+        try self.emitSubTests(sub, cp, cty, fail, span);
+    }
+
     /// A pattern with a `&x`/`&mut x` binder views its scrutinee in place (rule 11 forbids
     /// mixing those with move binders), so the scrutinee is not moved into a temporary.
     fn patBorrows(self: *const FnLowerer, pid: ast_mod.PatternId) bool {
