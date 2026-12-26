@@ -173,6 +173,9 @@ pub fn build(b: *std.Build) void {
         .{ "nested_variant_pattern", "3\n" },
         .{ "match_guards", "9112\n" },
         .{ "shared_outer_from_p", "3\n" },
+        .{ "uninit_out_fill", "3\n" },
+        .{ "uninit_store", "7\n" },
+        .{ "uninit_array", "3\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -227,7 +230,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "linear_not_consumed",
-            \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3
+            \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3 extra/fc_uninit_linear_unconsumed
         },
         .{
             "mut_ref_uninit_on_return",
@@ -258,7 +261,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "use_of_moved_value",
-            \\extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
+            \\extra/fc_uninit_read_one_path extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
             \\extra/ow_q6_box_refill extra/ri_bad5_double_move_field extra/ri_bad6_arg_move_then_use
             \\extra/ty_x_once_arrow
         },

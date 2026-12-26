@@ -605,6 +605,14 @@ const Parser = struct {
                 try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{ .span = Span.merge(ssp, self.peek().span), .kind = .{ .item_stmt = iid } }));
                 continue;
             };
+            // `mut x: T` with no `=`: an uninitialised place (rule 20).
+            if (self.isAt(.kw_mut) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon and !self.startsTopLevelOp(true)) {
+                const pat = try self.parsePattern();
+                _ = try self.expect(.colon);
+                const ty = try self.parseTypeExpr();
+                try stmts.append(self.gpa, try self.ast.addStmt(self.gpa, .{ .span = Span.merge(ssp, self.peek().span), .kind = .{ .let_stmt = .{ .pattern = pat, .ty = ty, .init = null } } }));
+                continue;
+            }
             if (self.startsTopLevelOp(true)) {
                 const pat = try self.parsePattern();
                 const ty = if (self.eat(.colon)) try self.parseTypeExpr() else null;
