@@ -826,7 +826,8 @@ const Parser = struct {
             .string_lit => {
                 self.advance();
                 const raw = self.text(t);
-                const buf = try self.ast.arena.allocator().alloc(u8, raw.len);
+                const buf = try self.gpa.alloc(u8, raw.len);
+                defer self.gpa.free(buf);
                 const n = unescape(raw[1 .. raw.len - 1], buf);
                 return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .string_lit = try self.interner.intern(self.gpa, buf[0..n]) } });
             },

@@ -97,7 +97,7 @@ const Checker = struct {
     /// A `&mut p` checked against `&mut &mut T`: it borrows the view `p` itself instead of reborrowing `*p`.
     direct_mut_borrow: ?ast_mod.ExprId = null,
     /// Types of unannotated bindings initialised only from integer literals (`v = 0`): later uses
-    /// decide them (grammar rule 26); whatever is still open when the function ends becomes `u32`.
+    /// decide them (grammar rule 26); whatever is still open when the function ends is an error.
     lit_vars: std.ArrayList(struct { ty: MonoTypeId, init: ast_mod.ExprId }) = .empty,
     /// `widen`/`narrow`/`wrap` calls, checked once the function's types are settled.
     conversions: std.ArrayList(struct { eid: ast_mod.ExprId, src: MonoTypeId, dst: MonoTypeId, kind: resolve.BuiltinKind }) = .empty,
@@ -825,7 +825,12 @@ const Checker = struct {
                 const span = self.ast.exprs.items[cv.eid.index()].span;
                 if (s == .err_ty or d == .err_ty) continue;
                 if (s != .int_ty or d != .int_ty) {
-                    try self.err(.type_mismatch, span, "`{s}` converts between integer types; annotate the source and the target", .{@tagName(cv.kind)[0 .. @tagName(cv.kind).len - 3]});
+                    const name = switch (cv.kind) {
+                        .widen_fn => "widen",
+                        .narrow_fn => "narrow",
+                        else => "wrap",
+                    };
+                    try self.err(.type_mismatch, span, "`{s}` converts between integer types; annotate the source and the target", .{name});
                     continue;
                 }
                 if (cv.kind == .widen_fn and !widens(s.int_ty, d.int_ty)) try self.err(.type_mismatch, span, "`widen` cannot convert this source to this target without losing values on every target; use `narrow` or `wrap`", .{});
@@ -843,10 +848,10 @@ const Checker = struct {
 
     /// Every value of `a` is a value of `b` on every target (`usize` is 32 to 64 bits wide).
     fn widens(a: types.IntType, b: types.IntType) bool {
-        const a_max: u16 = if (a.is_ptr_sized) 64 else a.bits;
+        // `usize`/`isize` have `bits = 64`; as a target they count as 32.
         const b_min: u16 = if (b.is_ptr_sized) 32 else b.bits;
         if (a.signed and !b.signed) return false;
-        return if (a.signed == b.signed) b_min >= a_max else b_min > a_max;
+        return if (a.signed == b.signed) b_min >= a.bits else b_min > a.bits;
     }
 
     fn literalFits(n: u64, ty: types.IntType, negated: bool) bool {
@@ -1721,49 +1726,39 @@ const Checker = struct {
         return null;
     }
 
+    /// A builtin taking one positional argument: reports and infers the arguments otherwise.
+    fn oneArg(self: *Checker, args: anytype, span: Span, msg: []const u8) !bool {
+        try self.rejectNamedArgs(args);
+        if (args.len == 1) return true;
+        for (args) |a| _ = try self.inferMono(a);
+        try self.err(.type_mismatch, span, "{s}", .{msg});
+        return false;
+    }
+
     fn inferCall(self: *Checker, eid: ast_mod.ExprId, c: anytype, hint: ?MonoTypeId) anyerror!MonoTypeId {
         const span = self.ast.exprs.items[eid.index()].span;
         switch (self.resolved.expr_res[c.callee.index()]) {
             .builtin => |bk| switch (bk) {
                 .box_new_fn => {
-                    try self.rejectNamedArgs(c.args);
-                    if (c.args.len != 1) {
-                        for (c.args) |a| _ = try self.inferMono(a);
-                        try self.err(.type_mismatch, span, "`box` expects exactly one argument", .{});
-                        return .err_ty;
-                    }
+                    if (!try self.oneArg(c.args, span, "`box` expects exactly one argument")) return .err_ty;
                     const inner = try self.inferMono(c.args[0]);
                     if (!self.out.type_arena.propsOf(inner).escape) try self.err(.escape_violation, span, "Box element must satisfy Escape", .{});
                     return self.addNamed(self.bdef(.box_ty), &.{inner});
                 },
                 .bytes_fn => {
-                    try self.rejectNamedArgs(c.args);
-                    if (c.args.len != 1) {
-                        for (c.args) |a| _ = try self.inferMono(a);
-                        try self.err(.type_mismatch, span, "`bytes` expects exactly one `&str` argument", .{});
-                        return .err_ty;
-                    }
+                    if (!try self.oneArg(c.args, span, "`bytes` expects exactly one `&str` argument")) return .err_ty;
                     try self.checkMono(c.args[0], try self.addRef(.shared, .str_ty));
                     return self.addRef(.shared, try self.addMono(.{ .slice = .u8_ty }));
                 },
                 .widen_fn, .narrow_fn, .wrap_fn => {
-                    try self.rejectNamedArgs(c.args);
-                    if (c.args.len != 1) {
-                        for (c.args) |a| _ = try self.inferMono(a);
-                        try self.err(.type_mismatch, span, "an integer conversion expects exactly one argument", .{});
-                        return .err_ty;
-                    }
+                    if (!try self.oneArg(c.args, span, "an integer conversion expects exactly one argument")) return .err_ty;
                     const src = try self.inferMono(c.args[0]);
                     const dst = try self.unifier.freshVar();
                     try self.conversions.append(self.out.arena.allocator(), .{ .eid = eid, .src = src, .dst = dst, .kind = bk });
                     return if (bk == .narrow_fn) try self.addNamed(self.bdef(.option_ty), &.{dst}) else dst;
                 },
                 .unbox_fn => {
-                    try self.rejectNamedArgs(c.args);
-                    if (c.args.len != 1) {
-                        try self.err(.type_mismatch, span, "`unbox` expects exactly one `Box<T>` argument", .{});
-                        return .err_ty;
-                    }
+                    if (!try self.oneArg(c.args, span, "`unbox` expects exactly one `Box<T>` argument")) return .err_ty;
                     const arg = self.out.type_arena.getMono(self.unifier.resolveMono(try self.inferMono(c.args[0])));
                     if (arg == .named and self.out.type_arena.getTypeDef(arg.named.def).builtin == .box_ty and arg.named.args.len >= 1) {
                         if (self.isPinnedType(arg.named.args[0])) try self.err(.type_mismatch, span, "cannot `unbox` a `pinned` type", .{});

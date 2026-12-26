@@ -592,44 +592,11 @@ const FnLowerer = struct {
                 const scr = if (scr_place) |p| ir.Operand{ .move = p } else try self.snapshotScalar(me.scrutinee);
                 const join_bb = try self.newBlock();
                 const dest = try self.allocTemp(ty, expr.span);
-                const arena = self.mod.arena.allocator();
                 const discr = if (scr == .move) ir.Operand{ .copy = scr.move } else scr;
                 for (me.arms, 0..) |arm, ai| {
                     const next = try self.newBlock();
-                    const res = self.resolved.pat_res[arm.pattern.index()];
-                    const alts: []const ast_mod.PatternId = switch (self.ast.patterns.items[arm.pattern.index()].kind) {
-                        .alternatives => |a| a,
-                        else => &.{arm.pattern},
-                    };
-                    var vals: std.ArrayList(u64) = .empty;
-                    var catch_all = false;
-                    for (alts) |ap| {
-                        const r = self.resolved.pat_res[ap.index()];
-                        const v: ?u64 = switch (self.ast.patterns.items[ap.index()].kind) {
-                            .int_lit => |n| n,
-                            .bool_lit => |b| @intFromBool(b),
-                            .literal => |le| switch (self.ast.exprs.items[le.index()].kind) {
-                                .char_lit => |ch| ch,
-                                else => null,
-                            },
-                            else => if (self.variantOf(r)) |x| x else null,
-                        };
-                        if (v) |x| try vals.append(arena, x) else catch_all = true;
-                    }
-                    _ = res;
-                    if (ai + 1 < me.arms.len or arm.guard != null) if (!catch_all and vals.items.len > 0) {
-                        const matched = try self.newBlock();
-                        const targets = try arena.alloc(ir.BlockId, vals.items.len);
-                        @memset(targets, @fromBackingInt(@intCast(matched)));
-                        self.terminate(.{ .span = arm.span, .kind = .{ .switch_int = .{
-                            .discr = discr,
-                            .discr_ty = self.typed.expr_types[me.scrutinee.index()],
-                            .values = vals.items,
-                            .targets = targets,
-                            .otherwise = @fromBackingInt(@intCast(next)),
-                        } } });
-                        self.cur_block = matched;
-                    };
+                    if (ai + 1 < me.arms.len or arm.guard != null) if (try self.headValues(arm.pattern)) |vals|
+                        try self.emitSwitch(discr, self.typed.expr_types[me.scrutinee.index()], vals, next, arm.span);
                     // Refutable sub-patterns (`S(R)`, `(1, _)`, `S(R | G)`) test their components too.
                     if (scr.place()) |sp| try self.emitSubTests(arm.pattern, sp, self.typed.expr_types[me.scrutinee.index()], next, arm.span);
                     try self.pushScope();
@@ -773,17 +740,7 @@ const FnLowerer = struct {
                 return .{ .move = ir.Place.local(try self.emitCallStmt(eid, .{ .intrinsic = ik }, &.{src}, ty, span)) };
             },
             // `bytes(s)`: the same pointer, read as `&[u8]`; a plain use, so the view's origin carries over.
-            .bytes_fn => if (c.args.len == 1) {
-                const dest = try self.allocTemp(ty, span);
-                try self.emitAssign(ir.Place.local(dest), .{ .use = try self.lowerExpr(c.args[0]) }, .none, span);
-                return .{ .copy = ir.Place.local(dest) };
-            },
-            .some_ctor, .ok_ctor, .err_ctor => {
-                const fields = try self.gpa.alloc(ir.Operand, c.args.len);
-                defer self.gpa.free(fields);
-                for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
-                return self.emitAggregate(ty, .none, self.variantOf(res).?, fields, self.typed.type_arena.isViewKind(ty), false, span);
-            },
+            .bytes_fn => if (c.args.len == 1) return .{ .copy = ir.Place.local(try self.stageVal(try self.lowerExpr(c.args[0]), ty, true, span)) },
             .panic_fn => {
                 for (c.args) |a| _ = try self.lowerExpr(a);
                 _ = try self.emitCallStmt(eid, .{ .intrinsic = .panic_abort }, &.{}, .unit, span);
@@ -792,16 +749,18 @@ const FnLowerer = struct {
             },
             else => {},
         };
+        // A variant constructor (`S(x)`, `Some(x)`, `Ok(x)`) builds its value.
+        if (self.variantOf(res)) |vi| {
+            const fields = try self.gpa.alloc(ir.Operand, c.args.len);
+            defer self.gpa.free(fields);
+            for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
+            return self.emitAggregate(ty, .none, vi, fields, self.typed.type_arena.isViewKind(ty), false, span);
+        }
         var callee: ir.CallCallee = .{ .intrinsic = .panic_abort };
         switch (res) {
             .def => |did| if (self.typed.def_to_fn.get(did)) |fid| {
                 callee = .{ .direct = fid };
                 try self.addCallEdge(fid);
-            } else {
-                const fields = try self.gpa.alloc(ir.Operand, c.args.len);
-                defer self.gpa.free(fields);
-                for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
-                return self.emitAggregate(ty, .none, @intCast(self.resolved.getDef(did).sub_index), fields, self.typed.type_arena.isViewKind(ty), false, span);
             },
             .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| {
                 const nl = self.locals.items[nlid.index()];
@@ -957,7 +916,15 @@ const FnLowerer = struct {
         };
     }
 
-    /// The discriminant values a pattern head accepts, or null when it matches anything there.
+    /// Continues in a new block when `discr` is one of `vals`, else jumps to `fail`.
+    fn emitSwitch(self: *FnLowerer, discr: ir.Operand, discr_ty: MonoTypeId, vals: []const u64, fail: u32, span: Span) !void {
+        const matched = try self.newBlock();
+        const targets = try self.mod.arena.allocator().alloc(ir.BlockId, vals.len);
+        @memset(targets, @fromBackingInt(@intCast(matched)));
+        self.terminate(.{ .span = span, .kind = .{ .switch_int = .{ .discr = discr, .discr_ty = discr_ty, .values = vals, .targets = targets, .otherwise = @fromBackingInt(@intCast(fail)) } } });
+        self.cur_block = matched;
+    }
+
     /// The variant a constructor path or pattern names: a user variant, or a builtin `None`/`Some`/`Ok`/`Err`.
     fn variantOf(self: *const FnLowerer, r: resolve.Res) ?u16 {
         return switch (r) {
@@ -971,6 +938,7 @@ const FnLowerer = struct {
         };
     }
 
+    /// The discriminant values a pattern head accepts, or null when it matches anything there.
     fn headValues(self: *FnLowerer, pid: ast_mod.PatternId) !?[]const u64 {
         const arena = self.mod.arena.allocator();
         const alts: []const ast_mod.PatternId = switch (self.ast.patterns.items[pid.index()].kind) {
@@ -987,7 +955,6 @@ const FnLowerer = struct {
                     .char_lit => |ch| ch,
                     else => null,
                 },
-                .wildcard, .borrow, .tuple => null,
                 else => if (self.variantOf(r)) |x| x else null,
             };
             try vals.append(arena, v orelse return null);
@@ -1016,18 +983,7 @@ const FnLowerer = struct {
         if (try self.headValues(sub)) |vals| {
             const is_ref = ta.getMono(cty) == .ref_ty;
             const dp = if (is_ref) try self.appendProj(cp, .deref) else cp;
-            const arena = self.mod.arena.allocator();
-            const matched = try self.newBlock();
-            const targets = try arena.alloc(ir.BlockId, vals.len);
-            @memset(targets, @fromBackingInt(@intCast(matched)));
-            self.terminate(.{ .span = span, .kind = .{ .switch_int = .{
-                .discr = .{ .copy = dp },
-                .discr_ty = if (is_ref) ta.getMono(cty).ref_ty.inner else cty,
-                .values = vals,
-                .targets = targets,
-                .otherwise = @fromBackingInt(@intCast(fail)),
-            } } });
-            self.cur_block = matched;
+            try self.emitSwitch(.{ .copy = dp }, if (is_ref) ta.getMono(cty).ref_ty.inner else cty, vals, fail, span);
         }
         try self.emitSubTests(sub, cp, cty, fail, span);
     }

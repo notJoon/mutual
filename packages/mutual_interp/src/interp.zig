@@ -53,6 +53,8 @@ pub const Interpreter = struct {
     statics: []Value = &.{},
     frames: std.ArrayList(Frame) = .empty,
     heap: std.ArrayList(Value) = .empty,
+    /// One heap cell per string literal, keyed by its bytes' address in the module.
+    strings: std.AutoHashMapUnmanaged(usize, Value) = .empty,
     /// `freed[i]`: heap cell `i` was released (its Box was dropped, overwritten or unboxed).
     freed: std.ArrayList(bool) = .empty,
     borrows: std.ArrayList(BorrowTag) = .empty,
@@ -74,6 +76,7 @@ pub const Interpreter = struct {
         self.frames.deinit(self.gpa);
         if (self.statics.len > 0) self.gpa.free(self.statics);
         self.heap.deinit(self.gpa);
+        self.strings.deinit(self.gpa);
         self.freed.deinit(self.gpa);
         self.borrows.deinit(self.gpa);
         self.live.deinit(self.gpa);
@@ -213,8 +216,10 @@ pub const Interpreter = struct {
     }
 
     /// A string literal: a shared view of a heap cell holding its bytes, never freed or written.
-    /// ponytail: a fresh cell per evaluation; intern per literal if a long loop makes the heap grow.
     fn stringValue(self: *Interpreter, s: []const u8) InterpError!Value {
+        const gop = try self.strings.getOrPut(self.gpa, @intFromPtr(s.ptr));
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = self.strings.remove(@intFromPtr(s.ptr));
         const bytes = try self.val_arena.allocator().alloc(Value, s.len);
         for (bytes, s) |*b, ch| b.* = .{ .int = ch };
         const slot: u32 = @intCast(self.heap.items.len);
@@ -222,7 +227,8 @@ pub const Interpreter = struct {
         const addr: MemAddr = .{ .frame_id = MemAddr.heap_frame, .slot = slot };
         const bid: u32 = @intCast(self.borrows.items.len);
         try self.borrows.append(self.gpa, .{ .target = addr, .kind = .shared, .owner_frame = std.math.maxInt(u32), .owner_local = 0 });
-        return .{ .ref_val = .{ .target = addr, .kind = .shared, .borrow_id = bid } };
+        gop.value_ptr.* = .{ .ref_val = .{ .target = addr, .kind = .shared, .borrow_id = bid } };
+        return gop.value_ptr.*;
     }
 
     /// `widen`/`narrow`/`wrap`: reinterpret the source bits by the source type, then fit them to the target.
@@ -232,20 +238,11 @@ pub const Interpreter = struct {
         var dst_ty = arena.getMono(self.mod.placeType(arena, f, dest));
         if (ik == .int_narrow) dst_ty = if (dst_ty == .named and dst_ty.named.args.len == 1) arena.getMono(dst_ty.named.args[0]) else return error.UnsupportedOperation;
         if (src_ty != .int_ty or dst_ty != .int_ty or v != .int) return error.UnsupportedOperation;
-        const s = src_ty.int_ty;
-        const d = dst_ty.int_ty;
-        // ponytail: `usize`/`isize` are 64 bits wide in the interpreter.
-        const s_bits: u16 = if (s.is_ptr_sized) 64 else s.bits;
-        const d_bits: u16 = if (d.is_ptr_sized) 64 else d.bits;
-        const s_mod = @as(i256, 1) << @intCast(s_bits);
-        const d_mod = @as(i256, 1) << @intCast(d_bits);
-        var n = @as(i256, v.int) & (s_mod - 1);
-        if (s.signed and n >= @divTrunc(s_mod, 2)) n -= s_mod;
-        const d_min = if (d.signed) -@divTrunc(d_mod, 2) else 0;
-        const d_max = if (d.signed) @divTrunc(d_mod, 2) - 1 else d_mod - 1;
-        const bits: u64 = @intCast(@mod(n, d_mod));
+        const n = IntRange.of(src_ty.int_ty).value(v.int);
+        const d = IntRange.of(dst_ty.int_ty);
+        const bits: u64 = @intCast(@mod(n, d.modulus));
         return switch (ik) {
-            .int_narrow => if (n < d_min or n > d_max)
+            .int_narrow => if (n < d.min or n > d.max)
                 .{ .aggregate = .{ .variant = 0, .fields = &.{} } }
             else blk: {
                 const fields = try self.val_arena.allocator().alloc(Value, 1);
@@ -268,13 +265,12 @@ pub const Interpreter = struct {
             else => return error.UnsupportedOperation,
         } else .{ .bits = 64, .signed = false };
         if (it.bits > 64) return error.UnsupportedOperation;
-        const mod_v = @as(i256, 1) << @intCast(it.bits);
-        const min = if (it.signed) -@divTrunc(mod_v, 2) else 0;
-        const max = if (it.signed) @divTrunc(mod_v, 2) - 1 else mod_v - 1;
-        const x = @as(i256, lhs) & (mod_v - 1);
-        const y = @as(i256, rhs) & (mod_v - 1);
-        const a = if (x > max) x - mod_v else x;
-        const b = if (y > max) y - mod_v else y;
+        const r = IntRange.of(it);
+        const mod_v = r.modulus;
+        const min = r.min;
+        const max = r.max;
+        const a = r.value(lhs);
+        const b = r.value(rhs);
         const n = switch (op) {
             .eq => return .{ .bool_val = a == b },
             .ne => return .{ .bool_val = a != b },
@@ -529,6 +525,21 @@ pub const Interpreter = struct {
             // A reserved two-phase borrow only observes until it is activated.
             if (!auth and (is_write or (b.kind != .shared and !b.reserved)) and b.target.overlaps(addr)) b.invalidated = true;
         }
+    }
+};
+
+/// The values of an integer type, and how its stored bits read as one of them.
+const IntRange = struct {
+    modulus: i256,
+    min: i256,
+    max: i256,
+    fn of(it: types.IntType) IntRange {
+        const m = @as(i256, 1) << @intCast(it.bits);
+        return .{ .modulus = m, .min = if (it.signed) -@divTrunc(m, 2) else 0, .max = if (it.signed) @divTrunc(m, 2) - 1 else m - 1 };
+    }
+    fn value(r: IntRange, raw: u64) i256 {
+        const x = @as(i256, raw) & (r.modulus - 1);
+        return if (x > r.max) x - r.modulus else x;
     }
 };
 

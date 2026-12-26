@@ -124,6 +124,8 @@ pub fn resolveModule(gpa: std.mem.Allocator, ast: *const Ast, interner: *base.In
     defer r.deinit();
     try r.pushScope();
     try r.registerBuiltins();
+    // The module's items live in their own scope, so one named like a builtin shadows it.
+    try r.pushScope();
     for (ast.top_level_items.items) |item_id| try r.collectTopItem(item_id);
     for (ast.top_level_items.items) |item_id| try r.resolveItem(item_id);
     return out;
@@ -182,9 +184,7 @@ const Resolver = struct {
 
     fn define(self: *Resolver, comptime ns: []const u8, name: SymbolId, res: Res, span: Span, shadow: bool) !void {
         const map = &@field(self.curScope(), ns);
-        // A program's own item replaces a builtin function of the same name (`fn wrap`, `fn widen`).
-        const replaces_builtin = if (map.get(name)) |old| old == .builtin else false;
-        if (!shadow and !replaces_builtin and map.contains(name)) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
+        if (!shadow and map.contains(name)) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
         try map.put(self.gpa, name, res);
     }
 
