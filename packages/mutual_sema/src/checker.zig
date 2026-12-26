@@ -538,6 +538,7 @@ const Checker = struct {
             },
             .struct_lit => |sl| for (sl.fields) |fld| try walkExpr(c, fld.value, ctx, post, visit),
             .tuple_lit, .array_lit => |es| for (es) |e| try walkExpr(c, e, ctx, post, visit),
+            .array_repeat => |ar| try walkExpr(c, ar.elem, ctx, post, visit),
             .unary => |u| try walkExpr(c, u.operand, ctx, post, visit),
             .field => |f| try walkExpr(c, f.base, ctx, post, visit),
             .closure => |cl| try walkExpr(c, cl.body, ctx, post, visit),
@@ -985,6 +986,7 @@ const Checker = struct {
         if (expr.kind == .array_lit and exp_ty == .array) for (expr.kind.array_lit) |e| {
             if (self.out.type_arena.getMono(exp_ty.array.elem) == .int_ty) self.contextualizeLiterals(e, exp_ty.array.elem);
         };
+        if (expr.kind == .array_repeat and exp_ty == .array and self.out.type_arena.getMono(exp_ty.array.elem) == .int_ty) self.contextualizeLiterals(expr.kind.array_repeat.elem, exp_ty.array.elem);
         if (expr.kind == .tuple_lit and exp_ty == .tuple and exp_ty.tuple.len == expr.kind.tuple_lit.len) for (expr.kind.tuple_lit, exp_ty.tuple) |e, t| {
             if (self.out.type_arena.getMono(t) == .int_ty) self.contextualizeLiterals(e, t);
         };
@@ -1390,6 +1392,14 @@ const Checker = struct {
                 for (es, 0..) |e, i| ts[i] = try self.inferMono(e);
                 break :blk try self.addMono(.{ .tuple = try self.out.type_arena.dupeSlice(MonoTypeId, ts) });
             },
+            .array_repeat => |ar| blk: {
+                const lk = self.ast.exprs.items[ar.len.index()].kind;
+                if (lk != .int_lit) try self.err(.type_mismatch, self.ast.exprs.items[ar.len.index()].span, "the length of `[x; N]` must be an integer literal", .{});
+                const et = try self.inferMono(ar.elem);
+                const rt = self.unifier.resolveMono(et);
+                if (self.out.type_arena.getMono(rt) != .type_var and !self.out.type_arena.isCopy(rt)) try self.err(.type_mismatch, expr.span, "the element of `[x; N]` must be Copy", .{});
+                break :blk try self.addMono(.{ .array = .{ .elem = et, .len = if (lk == .int_lit) lk.int_lit else 0 } });
+            },
             .array_lit => |es| blk: {
                 const et = if (es.len > 0) try self.inferMono(es[0]) else try self.unifier.freshVar();
                 if (es.len > 0) for (es[1..]) |e| try self.checkMono(e, et);
@@ -1401,9 +1411,12 @@ const Checker = struct {
                         var bty = if (ls.ty) |t| try self.lowerTypeExpr(t) else try self.unifier.freshVar();
                         if (ls.init) |ie| {
                             const ik = self.ast.exprs.items[ie.index()].kind;
-                            const lit_array = ik == .array_lit and ik.array_lit.len > 0 and for (ik.array_lit) |e| (if (!self.literalOnly(e)) break false) else true;
+                            const lit_array = (ik == .array_lit and ik.array_lit.len > 0 and for (ik.array_lit) |e| (if (!self.literalOnly(e)) break false) else true) or
+                                (ik == .array_repeat and self.literalOnly(ik.array_repeat.elem));
                             if (ls.ty != null) try self.checkMono(ie, bty) else if (self.literalOnly(ie) or lit_array) {
-                                if (lit_array) {
+                                if (ik == .array_repeat) {
+                                    self.contextualizeLiterals(ik.array_repeat.elem, bty);
+                                } else if (lit_array) {
                                     for (ik.array_lit) |e| self.contextualizeLiterals(e, bty);
                                 } else self.contextualizeLiterals(ie, bty);
                                 try self.lit_vars.append(self.out.arena.allocator(), .{ .ty = bty, .init = ie });

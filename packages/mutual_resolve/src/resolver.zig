@@ -443,6 +443,10 @@ const Resolver = struct {
                 for (sl.fields) |f| try self.resolveExpr(f.value);
             },
             .tuple_lit, .array_lit => |es| try self.resolveExprList(es),
+            .array_repeat => |ar| {
+                try self.resolveExpr(ar.elem);
+                try self.resolveExpr(ar.len);
+            },
             .block => |blk| {
                 try self.pushScope();
                 defer self.popScope();

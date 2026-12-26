@@ -179,6 +179,8 @@ pub const Expr = struct {
         struct_lit: struct { path: []const SymbolId, type_args: []const TypeExprId = &.{}, fields: []const StructFieldInit },
         tuple_lit: []const ExprId,
         array_lit: []const ExprId,
+        /// `[x; N]`: `x` evaluated once and copied into each of the `N` elements.
+        array_repeat: struct { elem: ExprId, len: ExprId },
         block: struct { stmts: []const StmtId, tail: ?ExprId },
         unsafe_block: ExprId,
         if_expr: struct { cond: ExprId, then_branch: ExprId, else_branch: ?ExprId },

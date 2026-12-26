@@ -536,6 +536,17 @@ const FnLowerer = struct {
                 const m = self.typed.type_arena.getMono(ty);
                 return self.emitAggregate(ty, if (m == .named) m.named.def else .none, 0, fields, self.typed.type_arena.isViewKind(ty), false, expr.span);
             },
+            .array_repeat => |ar| {
+                const m = self.typed.type_arena.getMono(ty);
+                const n: usize = if (m == .array) @intCast(m.array.len) else 0;
+                // Evaluated once, then copied into every element.
+                const ety = self.typed.expr_types[ar.elem.index()];
+                const tmp = try self.stageVal(try self.lowerExpr(ar.elem), ety, false, expr.span);
+                const ops = try self.gpa.alloc(ir.Operand, n);
+                defer self.gpa.free(ops);
+                for (ops) |*o| o.* = .{ .copy = ir.Place.local(tmp) };
+                return self.emitAggregate(ty, .none, 0, ops, false, false, expr.span);
+            },
             .tuple_lit, .array_lit => |elems| {
                 const ops = try self.gpa.alloc(ir.Operand, elems.len);
                 defer self.gpa.free(ops);

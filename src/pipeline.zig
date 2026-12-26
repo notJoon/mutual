@@ -103,7 +103,7 @@ pub const CompileUnit = struct {
                 .try_op, .for_expr, .closure, .string_lit => false,
                 .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr => !native,
                 .method_call => |mc| !native and (typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len")),
-                .tuple_lit, .array_lit, .struct_lit, .field => !native,
+                .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => !native,
                 .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,

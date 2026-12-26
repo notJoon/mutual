@@ -103,6 +103,7 @@ ctor_arg    ::= (LOWER ":")? expr
 
 primary     ::= literal | ctor | name | block | "unsafe" block
               | "(" ")" | "(" expr ("," expr)* ")" | "[" args? "]"
+              | "[" expr ";" INT "]"
               | "if" cond block ("else" (block | else_if))?
               | "match" cond "{" arm (NL arm)* "}"
               | "for" pattern "in" cond block
@@ -179,7 +180,7 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 28. 서로 다른 비트 연산자(`&`, `|`, `^`)를 괄호 없이 섞으면 구문 오류다(`a | b & c` 거부). 같은 연산자의 연쇄(`a | b | c`)는 허용한다.
 29. `unbox`는 내장 연산이다. 비운 셀은 같은 레이아웃의 `box`가 재사용할 수 있다. `pinned` 타입에는 쓸 수 없다. `*b`로는 `Copy` 읽기, 쓰기, 빌림만 할 수 있고 내용을 이동할 수 없다.
 30. `loop`의 타입은 `break`가 넘기는 값의 타입이다. `break 식`은 `loop` 안에서만 쓴다. 루프 밖의 `break`/`continue`는 오류이고, 람다 안에서 바깥 루프를 벗어날 수 없다. `return`과 `?`는 가장 안쪽의 함수나 람다를 대상으로 한다.
-31. `for`는 `&[T]`, `&[T; N]`, `&Vec<T>`(원소 `&T`), 그 `&mut` 꼴(원소 `&mut T`), 정수 범위 `a..b`만 돈다. 반복 대상에 암시적 빌림을 넣지 않는다.
+31. `for`는 `&[T]`, `&[T; N]`, `&Vec<T>`(원소 `&T`), 그 `&mut` 꼴(원소 `&mut T`), 정수 범위 `a..b`만 돈다. 반복 대상에 암시적 빌림을 넣지 않는다. `[x; N]`은 `x`를 한 번 평가해 `N`칸에 복사한다. `x`는 `Copy`여야 하고 `N`은 정수 리터럴이다.
 
 ### 함수 값과 고차 함수
 

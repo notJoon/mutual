@@ -883,6 +883,20 @@ const Parser = struct {
             },
             .l_bracket => {
                 self.advance();
+                if (!self.isAt(.r_bracket)) {
+                    const first = try self.parseArg();
+                    if (self.eat(.semi)) {
+                        // `[x; N]`
+                        const len = try self.parseExpr();
+                        _ = try self.expect(.r_bracket);
+                        return self.mkExpr(t.span, .{ .array_repeat = .{ .elem = first, .len = len } });
+                    }
+                    const rest: []const ast_mod.ExprId = if (self.eat(.comma)) try self.parseList(ast_mod.ExprId, .r_bracket, .comma, parseArgOpt) else blk: {
+                        _ = try self.expect(.r_bracket);
+                        break :blk &.{};
+                    };
+                    return self.mkExpr(t.span, .{ .array_lit = try self.prependFirst(ast_mod.ExprId, first, rest) });
+                }
                 return self.mkExpr(t.span, .{ .array_lit = try self.parseList(ast_mod.ExprId, .r_bracket, .comma, parseArgOpt) });
             },
             .ident => {
