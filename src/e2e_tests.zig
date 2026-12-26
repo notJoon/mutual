@@ -355,7 +355,7 @@ test "view permissions, heap escape and generic bounds hold at call sites" {
     try expectDiagnostic("fn f(x:& &mut u32) { **x:=42 }", .borrow_conflict);
     try expectDiagnostic("fn f(x:&u32) -> &mut u32 { &mut *x }", .borrow_conflict);
     try expectDiagnostic("fn f() { x=1; x:=2 }", .borrow_conflict);
-    try expectDiagnostic("fn f() { mut x=1; x:=2 }", null);
+    try expectDiagnostic("fn f() { mut x: u32 =1; x:=2 }", null);
     try expectDiagnostic("linear type Token(x:u32); fn drop_it<t>(x:t) {}; fn f(t:Token) { drop_it(t) }", .trait_not_implemented);
     try expectDiagnostic("fn store<t: ?Escape>(x:t) -> Box<t> { box(x) }", .escape_violation);
     try expectDiagnostic("fn keep<t: ?Escape>(x:t) -> t { x }; fn f(p:&u32) { _ = keep(p) }", null);
@@ -521,7 +521,7 @@ test "scalar programs reject invalid operand types, guards, patterns and literal
 test "execution targets diagnose unsupported syntax before lowering" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{
-        "fn main() -> u32 { unused = [1, 2]; 0 }",
+        "fn main() -> u32 { unused: [u32; 2] = [1, 2]; 0 }",
         "fn main(n: u32) -> u32 = n",
         "extern fn get() -> u32; fn main() -> u32 = unsafe { get() }",
     }) |source| {

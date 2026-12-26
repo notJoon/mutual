@@ -809,9 +809,12 @@ const Checker = struct {
             self.cur_fn_def = fi.def_id;
             self.in_unsafe = false;
             try self.checkMono(body, fi.ret_type);
-            // ponytail: an unconstrained literal binding falls back to `u32`; rule 26 would make it an error.
+            // Rule 26: a literal binding nothing settles is an error, not a silent `u32`.
             for (self.lit_vars.items) |v| switch (self.out.type_arena.getMono(self.unifier.resolveMono(v.ty))) {
-                .type_var => self.unifier.unifyMono(v.ty, .u32_ty) catch {},
+                .type_var => {
+                    try self.err(.type_mismatch, self.ast.exprs.items[v.init.index()].span, "nothing settles the integer type of this literal; add a type annotation", .{});
+                    self.unifier.unifyMono(v.ty, .u32_ty) catch {}; // one error, no cascade
+                },
                 .int_ty, .err_ty => {},
                 else => try self.err(.type_mismatch, self.ast.exprs.items[v.init.index()].span, "an integer literal cannot initialise a value of non-integer type", .{}),
             };
