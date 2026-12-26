@@ -125,7 +125,8 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
         em.set(lc + si);
         ey.set(lc + si);
     }
-    for (paths, 0..) |p, i| if (em.isSet(rootIdx(p, lc))) {
+    // A pointee starts whole whatever the view's own state; only a move through the view opens a hole.
+    for (paths, 0..) |p, i| if (isPointeeLeaf(f, p) or em.isSet(rootIdx(p, lc))) {
         em.set(lc + sc + i);
         ey.set(lc + sc + i);
     };
@@ -180,7 +181,7 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
                         try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags);
                         applyMove(paths, lc + sc, f, a, &cm, &cy);
                     }
-                    applyCallOutInit(paths, lc + sc, lc, f, summaries, tc.callee, tc.args, &cm, &cy);
+                    applyCallOutInit(paths, lc + sc, mod, f, summaries, tc.callee, tc.args, &cm, &cy);
                 } else if (term.kind.return_val) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
                 has_ret = true;
                 _ = ret_must.intersectWith(cm);
@@ -192,12 +193,22 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
     return .{ .must_in = must_in, .may_in = may_in, .ret_init_is_top = !has_ret, .ret_must_init = ret_must, .drop_decisions = drops, .local_count = lc, .static_count = sc };
 }
 
-fn applyCallOutInit(paths: []const nir.Place, off: usize, lc: usize, f: *const nir.NirFn, summaries: []const FnSummary, callee: nir.CallCallee, args: []const nir.Operand, cm: *BitSet, cy: *BitSet) void {
+fn applyCallOutInit(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary, callee: nir.CallCallee, args: []const nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (callee != .direct) return;
-    for (summaries[callee.direct.index()].init.items) |it| if (it.out_param < args.len) if (args[it.out_param].place()) |p| {
-        const target = if (p.root == .local and p.projs.len == 0) f.getLocal(p.root.local).out_target orelse p else p;
-        updatePlace(paths, off, lc, target, cm, cy, true);
+    const sum = &summaries[callee.direct.index()];
+    const Ctx = struct {
+        fn mark(ps: []const nir.Place, o: usize, fun: *const nir.NirFn, as: []const nir.Operand, out_param: usize, m: *BitSet, y: *BitSet) void {
+            if (out_param >= as.len) return;
+            const p = as[out_param].place() orelse return;
+            const target = if (p.root == .local and p.projs.len == 0) fun.getLocal(p.root.local).out_target orelse p else p;
+            updatePlace(ps, o, fun, target, m, y, true);
+        }
     };
+    // While a recursive callee's `init` is still ⊤ it promises every `&out` parameter.
+    if (sum.init_is_top) {
+        const cf = mod.getFn(callee.direct);
+        for (0..cf.param_count) |pi| if (cf.param(pi).pass_mode == .out_view) Ctx.mark(paths, off, f, args, pi, cm, cy);
+    } else for (sum.init.items) |it| Ctx.mark(paths, off, f, args, it.out_param, cm, cy);
 }
 
 fn checkRetParams(gpa: std.mem.Allocator, paths: []const nir.Place, f: *const nir.NirFn, cm: BitSet, lc: usize, sc: usize, span: base.Span, interner: *const base.Interner, db: *base.DiagnosticBag) !void {
@@ -221,30 +232,54 @@ fn rootIdx(p: nir.Place, lc: usize) usize {
     };
 }
 
+/// For a `&T` / `&mut T` local the root bit is the view itself; a leaf behind its deref is a hole
+/// in the pointee. (`&out` keeps the root bit as "target initialised".)
+fn isPointeeLeaf(f: *const nir.NirFn, p: nir.Place) bool {
+    if (p.root != .local or p.projs.len == 0 or p.projs[0] != .deref) return false;
+    const pm = f.getLocal(p.root.local).pass_mode;
+    return pm == .mut_view or pm == .shared_view;
+}
+
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
+    // A bare `&out` parameter may be forwarded before its target is initialised.
+    if (place.root == .local and place.projs.len == 0 and f.getLocal(place.root.local).is_param and f.getLocal(place.root.local).pass_mode == .out_view) return;
     var ok = cm.isSet(rootIdx(place, lc));
     var matched = false;
+    var pointee_ok = true;
     for (paths, 0..) |p, i| if (place.overlaps(p)) {
+        const set = cm.isSet(lc + mod.statics.items.len + i);
+        if (isPointeeLeaf(f, p)) {
+            pointee_ok = pointee_ok and set;
+            continue;
+        }
         if (!matched) ok = true;
         matched = true;
-        ok = ok and cm.isSet(lc + mod.statics.items.len + i);
+        ok = ok and set;
     };
-    if (!ok) if (diags) |db| if (place.root == .local and f.getLocal(place.root.local).name != .empty)
+    if (!(ok and pointee_ok)) if (diags) |db| if (place.root == .local and f.getLocal(place.root.local).name != .empty)
         try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(f.getLocal(place.root.local).name)});
 }
 
-fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
-    const root = rootIdx(p, lc);
+fn updatePlace(paths: []const nir.Place, off: usize, f: *const nir.NirFn, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
+    const root = rootIdx(p, f.locals.len);
+    const through_view = isPointeeLeaf(f, p);
+    // An indexed write cannot prove the whole aggregate initialised.
+    var proves = init;
+    for (p.projs) |pr| if (pr == .index) {
+        proves = false;
+    };
     var any = false;
     var all_m = true;
     var any_y = false;
     for (paths, 0..) |leaf, i| {
         if (!p.root.eql(leaf.root)) continue;
+        // Pointee holes are not the view's own state: moving or rebinding the view leaves them alone.
+        if (isPointeeLeaf(f, leaf) != through_view) continue;
         any = true;
         if (p.overlaps(leaf) and p.projs.len <= leaf.projs.len) {
             if (init) {
-                must.set(off + i);
+                if (proves) must.set(off + i);
                 may.set(off + i);
             } else {
                 must.unset(off + i);
@@ -254,15 +289,24 @@ fn updatePlace(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, mu
         all_m = all_m and must.isSet(off + i);
         any_y = any_y or may.isSet(off + i);
     }
-    if (if (any) all_m else init) must.set(root) else must.unset(root);
-    if (if (any) any_y else init) may.set(root) else may.unset(root);
+    if (through_view) return;
+    if (any) {
+        if (all_m) must.set(root) else must.unset(root);
+        if (any_y) may.set(root) else may.unset(root);
+    } else if (init) {
+        if (proves) must.set(root);
+        may.set(root);
+    } else {
+        must.unset(root);
+        may.unset(root);
+    }
 }
 
 fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.Operand, cm: *BitSet, cy: *BitSet) void {
     if (op != .move) return;
     if (op.move.projs.len == 0 and op.move.root == .local and f.getLocal(op.move.root.local).usage == .copy) return;
     for (op.move.projs) |pr| if (pr == .deref) base.trace.log("check.move_through_deref", "move out through a view: only the view's own path is un-initialised, not the referent", .{});
-    updatePlace(paths, off, f.locals.len, op.move, cm, cy, false);
+    updatePlace(paths, off, f, op.move, cm, cy, false);
 }
 
 fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: []const types.MonoTypeId, depth: u8) bool {
@@ -348,6 +392,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 }
                 if (diags) |db| if (a.dest.root == .local) {
                     const dl = f.getLocal(a.dest.root.local);
+                    if (isPointeeLeaf(f, a.dest) and !cm.isSet(dl.id.index()) and dl.name != .empty)
+                        try db.addError(gpa, .use_of_moved_value, stmt.span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(dl.name)});
                     if (a.dest.projs.len == 0) {
                         if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
                             try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
@@ -356,7 +402,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                             try db.addError(gpa, .linear_not_consumed, stmt.span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
                     };
                 };
-                updatePlace(paths, off, lc, a.dest, cm, cy, true);
+                updatePlace(paths, off, f, a.dest, cm, cy, true);
             },
             .box_unbox => |bu| {
                 try checkOp(gpa, paths, mod, f, .{ .move = nir.Place.local(bu.src) }, cm.*, lc, stmt.span, intr, diags);
@@ -367,8 +413,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
-                applyCallOutInit(paths, off, lc, f, summaries, c.callee, c.args, cm, cy);
-                updatePlace(paths, off, lc, c.dest, cm, cy, true);
+                applyCallOutInit(paths, off, mod, f, summaries, c.callee, c.args, cm, cy);
+                updatePlace(paths, off, f, c.dest, cm, cy, true);
             },
             .drop => |dr| if (f.getLocal(dr.local).usage == .affine) {
                 const strat: DropStrategy = if (cm.isSet(dr.local.index())) .static_drop else if (!cy.isSet(dr.local.index())) .noop else .drop_flag;
@@ -381,7 +427,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*)) if (diags) |db|
                     try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
                 if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
-                    updatePlace(paths, off, lc, nir.Place.local(lid), cm, cy, false);
+                    updatePlace(paths, off, f, nir.Place.local(lid), cm, cy, false);
             },
             .activate_two_phase, .nop => {},
         }
