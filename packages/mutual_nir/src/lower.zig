@@ -300,6 +300,16 @@ const FnLowerer = struct {
         return if (op == .copy and (m == .int_ty or m == .bool_ty)) .{ .copy = ir.Place.local(try self.stageVal(op, ty, true, self.ast.exprs.items[eid.index()].span)) } else op;
     }
 
+    /// An argument that moves out of a named place is moved when it is evaluated, not when the
+    /// call runs, so a later argument of the same call cannot still read or borrow that place.
+    fn lowerArg(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
+        const op = try self.snapshotScalar(eid);
+        // Passing a view on keeps its identity (an `&out` parameter stays the caller's slot).
+        if (self.typed.type_arena.getMono(self.typed.expr_types[eid.index()]) == .ref_ty) return op;
+        if (op != .move or (op.move.root == .local and op.move.projs.len == 0 and self.locals.items[op.move.root.local.index()].name == .empty)) return op;
+        return .{ .move = ir.Place.local(try self.stageVal(op, self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span)) };
+    }
+
     fn lowerBorrow(self: *FnLowerer, place: ir.Place, ty: MonoTypeId, kind: ir.BorrowKind, span: Span) !ir.Operand {
         const dest = try self.allocTemp(ty, span);
         if (kind == .out) self.locals.items[dest.index()].out_target = place;
@@ -708,7 +718,7 @@ const FnLowerer = struct {
                     continue;
                 }
             }
-            arg_ops[i] = try self.snapshotScalar(a);
+            arg_ops[i] = try self.lowerArg(a);
         }
         const dest = try self.emitCallStmt(eid, callee, arg_ops, ty, span);
         if (callee == .direct and self.typed.type_arena.propsOf(ty).escape) {
@@ -753,10 +763,10 @@ const FnLowerer = struct {
                 }
             } else if (tmode == .shared_view and rmode != .shared_view) {
                 try args.append(self.gpa, try self.lowerBorrow(if (rmode == .mut_view) try self.dupPlace(rp.root, &.{.deref}) else rp, self.typed.receiver_borrows.get(eid) orelse rty, .shared, span));
-            } else try args.append(self.gpa, try self.lowerExpr(mc.receiver));
-        } else try args.append(self.gpa, try self.lowerExpr(mc.receiver));
+            } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
+        } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
 
-        for (mc.args) |a| try args.append(self.gpa, try self.lowerExpr(a));
+        for (mc.args) |a| try args.append(self.gpa, try self.lowerArg(a));
         if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
 
         const callee: ir.CallCallee = if (std.mem.eql(u8, mname, "push")) .{ .intrinsic = .vec_push } else if (std.mem.eql(u8, mname, "write")) .{ .intrinsic = .mmio_write } else if (target) |fid| blk: {
