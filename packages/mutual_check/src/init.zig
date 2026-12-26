@@ -181,6 +181,11 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
                         try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags);
                         applyMove(paths, lc + sc, f, a, &cm, &cy);
                     }
+                    if (calleeLocal(f, tc.callee)) |cl| {
+                        const cop: nir.Operand = if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) };
+                        try checkOp(gpa, paths, mod, f, cop, cm, lc, term.span, interner, diags);
+                        applyMove(paths, lc + sc, f, cop, &cm, &cy);
+                    }
                     applyCallOutInit(paths, lc + sc, mod, f, summaries, tc.callee, tc.args, &cm, &cy);
                 } else if (term.kind.return_val) |op| try checkOp(gpa, paths, mod, f, op, cm, lc, term.span, interner, diags);
                 has_ret = true;
@@ -358,6 +363,23 @@ fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f
     return !any and cy.isSet(lid.index());
 }
 
+fn calleeLocal(f: *const nir.NirFn, callee: nir.CallCallee) ?nir.NirLocalId {
+    return switch (callee) {
+        .indirect_local => |l| l,
+        .indirect_param => |pi| f.param(pi).id,
+        else => null,
+    };
+}
+
+fn isOnceCallable(mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId) bool {
+    const arena = mod.type_arena orelse return false;
+    return switch (arena.getMono(f.getLocal(lid).ty)) {
+        .closure => |cid| arena.getClosure(cid).kind == .fn_once,
+        .fn_mono => |fm| fm.kind == .fn_once,
+        else => false,
+    };
+}
+
 /// Storing into `dest` (by `:=` or by handing it out as `&out`) must not bury a linear value it may still hold.
 fn checkLinearOverwrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, dest: nir.Place, cy: BitSet, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const db = diags orelse return;
@@ -422,6 +444,8 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
+                // Calling a function value reads it, and calling a `once` one consumes it.
+                if (calleeLocal(f, c.callee)) |cl| try OpCtx.go(ctx, if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) });
                 // Forwarding an `&out` parameter to a callee `&out` slot overwrites its target too.
                 if (c.callee == .direct) for (c.args, 0..) |a, ai| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
                     const al = f.getLocal(ap.root.local);
