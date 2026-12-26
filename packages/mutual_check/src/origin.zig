@@ -430,7 +430,7 @@ fn addRetFromRow(gpa: std.mem.Allocator, mat: *const DenseBitMatrix, loans: []co
     };
 }
 
-fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot, dest_o: nir.OriginVarId, point: nir.StmtPoint, dcomp: ?u16, edges: *std.ArrayList(Csr(u32).Edge), projects: anytype) !void {
+fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, args: []const nir.Operand, slot: OriginSlot, dest_o: nir.OriginVarId, point: nir.StmtPoint, dcomp: ?u16, edges: *std.ArrayList(Csr(u32).Edge), projects: *std.ArrayList(Project)) !void {
     if (slot == .param_deref) {
         const d = slot.param_deref;
         if (d.param >= args.len) return;
@@ -451,12 +451,8 @@ fn applyFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *c
 /// what it reaches, and the callee value with its captures — may reach the result, may be stored into the
 /// contents of any *other* argument, and (arguments only) into the callee's captures.
 fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, callee: nir.CallCallee, args: []const nir.Operand, dest_o: nir.OriginVarId, dest_c: nir.OriginVarId, comps: []const nir.OriginVarId) !void {
-    const callee_l: ?nir.NirLocalId = switch (callee) {
-        .indirect_local => |l| l,
-        .indirect_param => |pi| f.param(pi).id,
-        .direct, .intrinsic => null,
-    };
-    const callee_o: nir.OriginVarId = if (callee_l) |l| (if (active[l.index()] != .none) active[l.index()] else f.getLocal(l).origin_var) else .none;
+    const callee_l = callee.local(f);
+    const callee_o: nir.OriginVarId = if (callee_l) |l| originOfOperand(f, cv, active, .{ .copy = nir.Place.local(l) }) orelse .none else .none;
     const callee_c: nir.OriginVarId = if (callee_l) |l| cv[l.index()] else .none;
     for ([_]nir.OriginVarId{ callee_o, callee_c }) |src| {
         for ([_]nir.OriginVarId{ dest_o, dest_c }) |to| try addEdge(gpa, edges, src, to);

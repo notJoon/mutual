@@ -148,7 +148,21 @@ pub const Rvalue = union(enum) {
 };
 
 pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write };
-pub const CallCallee = union(enum) { direct: FnId, indirect_param: u16, indirect_local: NirLocalId, intrinsic: IntrinsicKind };
+pub const CallCallee = union(enum) {
+    direct: FnId,
+    indirect_param: u16,
+    indirect_local: NirLocalId,
+    intrinsic: IntrinsicKind,
+
+    /// The local holding the function value being called, if the call goes through one.
+    pub fn local(self: CallCallee, f: *const NirFn) ?NirLocalId {
+        return switch (self) {
+            .indirect_local => |l| l,
+            .indirect_param => |pi| f.param(pi).id,
+            .direct, .intrinsic => null,
+        };
+    }
+};
 
 pub const StmtKind = union(enum) {
     assign: struct { dest: Place, rvalue: Rvalue, ssa_origin: OriginVarId = .none },

@@ -20,7 +20,6 @@ pub const TypedFnInfo = struct {
     is_pub: bool = false,
     is_extern: bool = false,
     is_method: bool = false,
-    owner_type: TypeDefId = .none,
     generic_params: []const types.GenericParamDef = &.{},
     param_locals: []const LocalId = &.{},
     param_types: []const MonoTypeId = &.{},
@@ -49,7 +48,6 @@ pub const TypedModule = struct {
     statics: std.ArrayList(TypedStaticInfo) = .empty,
     trait_impls: std.ArrayList(TraitImplInfo) = .empty,
     def_to_typedef: std.AutoHashMapUnmanaged(DefId, TypeDefId) = .empty,
-    def_to_trait: std.AutoHashMapUnmanaged(DefId, types.TraitDefId) = .empty,
     def_to_fn: std.AutoHashMapUnmanaged(DefId, FnId) = .empty,
     def_to_static: std.AutoHashMapUnmanaged(DefId, StaticId) = .empty,
     builtins: std.EnumArray(resolve.BuiltinKind, TypeDefId) = .initFill(.none),
@@ -70,7 +68,6 @@ pub const TypedModule = struct {
         self.statics.deinit(gpa);
         self.trait_impls.deinit(gpa);
         self.def_to_typedef.deinit(gpa);
-        self.def_to_trait.deinit(gpa);
         self.def_to_fn.deinit(gpa);
         self.def_to_static.deinit(gpa);
         self.arena.deinit();

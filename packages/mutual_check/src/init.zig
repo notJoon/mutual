@@ -181,8 +181,7 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
                         try checkOp(gpa, paths, mod, f, a, cm, lc, term.span, interner, diags);
                         applyMove(paths, lc + sc, f, a, &cm, &cy);
                     }
-                    if (calleeLocal(f, tc.callee)) |cl| {
-                        const cop: nir.Operand = if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) };
+                    if (calleeOperand(mod, f, tc.callee)) |cop| {
                         try checkOp(gpa, paths, mod, f, cop, cm, lc, term.span, interner, diags);
                         applyMove(paths, lc + sc, f, cop, &cm, &cy);
                     }
@@ -387,12 +386,10 @@ fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f
     return !any and cy.isSet(lid.index());
 }
 
-fn calleeLocal(f: *const nir.NirFn, callee: nir.CallCallee) ?nir.NirLocalId {
-    return switch (callee) {
-        .indirect_local => |l| l,
-        .indirect_param => |pi| f.param(pi).id,
-        else => null,
-    };
+/// Calling a function value reads it, and calling a `once` one consumes it.
+fn calleeOperand(mod: *const nir.NirModule, f: *const nir.NirFn, callee: nir.CallCallee) ?nir.Operand {
+    const cl = callee.local(f) orelse return null;
+    return if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) };
 }
 
 fn isOnceCallable(mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId) bool {
@@ -473,8 +470,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .call => |c| {
                 for (c.args) |a| try OpCtx.go(ctx, a);
-                // Calling a function value reads it, and calling a `once` one consumes it.
-                if (calleeLocal(f, c.callee)) |cl| try OpCtx.go(ctx, if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) });
+                if (calleeOperand(mod, f, c.callee)) |cop| try OpCtx.go(ctx, cop);
                 // Forwarding an `&out` parameter to a callee `&out` slot overwrites its target too.
                 if (c.callee == .direct) for (c.args, 0..) |a, ai| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
                     const al = f.getLocal(ap.root.local);
@@ -493,7 +489,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*)) if (diags) |db|
+                if (diags) |db| if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*))
                     try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
                 if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
                     updatePlace(paths, off, f, nir.Place.local(lid), cm, cy, false);

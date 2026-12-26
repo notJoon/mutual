@@ -34,13 +34,6 @@ pub const TypeDefId = enum(u32) {
         return @backingInt(self);
     }
 };
-pub const TraitDefId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
-    pub fn index(self: TraitDefId) usize {
-        return @backingInt(self);
-    }
-};
 pub const FnId = enum(u32) {
     none = std.math.maxInt(u32),
     _,

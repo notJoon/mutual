@@ -5,7 +5,6 @@ pub const SubstEntry = type_algebra.SubstEntry;
 pub const MonoTypeId = type_algebra.MonoTypeId;
 pub const TypeVarId = type_algebra.TypeVarId;
 pub const TypeDefId = type_algebra.TypeDefId;
-pub const TraitDefId = type_algebra.TraitDefId;
 pub const FnId = type_algebra.FnId;
 pub const StaticId = type_algebra.StaticId;
 pub const ClosureId = type_algebra.ClosureId;

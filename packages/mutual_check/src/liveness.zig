@@ -57,7 +57,7 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
         lo.clearAll();
         for (f.succ_csr.slice(bi)) |s| _ = lo.unionWith(live_in.row(s));
         cur.copyFrom(lo);
-        stepBlockBackward(f, bi, local_to_view, &cur, null);
+        stepBlockBackward(f, bi, local_to_view, &cur);
         if (!live_in.row(bi).eql(cur)) {
             var li = live_in.rowMut(bi);
             li.copyFrom(cur);
@@ -70,7 +70,7 @@ pub fn analyzeLiveness(gpa: std.mem.Allocator, f: *const nir.NirFn) !LivenessRes
     return .{ .live_in = live_in, .live_out = live_out, .local_to_view = local_to_view, .view_to_local = try views.toOwnedSlice(gpa) };
 }
 
-pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live: *BitSet, after: ?*DenseBitMatrix) void {
+fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live: *BitSet) void {
     const blk = f.blocks[bi];
     switch (blk.terminator.kind) {
         .branch => |br| markOp(l2v, br.cond, live),
@@ -85,7 +85,6 @@ pub fn stepBlockBackward(f: *const nir.NirFn, bi: usize, l2v: []const ?u32, live
     var i = blk.stmts.len;
     while (i > 0) {
         i -= 1;
-        if (after) |matrix| for (l2v, 0..) |v, lid| if (v != null and live.isSet(v.?)) matrix.set(blk.stmts[i].point, lid);
         stepStmtBackward(f, blk.stmts[i], l2v, live);
     }
 }
@@ -132,12 +131,7 @@ pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, 
 
 /// Calling a function value uses it: its captured loans must be live at the call.
 pub fn markCallee(f: *const nir.NirFn, l2v: []const ?u32, callee: nir.CallCallee, live: *BitSet) void {
-    const lid: nir.NirLocalId = switch (callee) {
-        .indirect_local => |l| l,
-        .indirect_param => |pi| f.param(pi).id,
-        .direct, .intrinsic => return,
-    };
-    if (l2v[lid.index()]) |vi| live.set(vi);
+    if (callee.local(f)) |lid| if (l2v[lid.index()]) |vi| live.set(vi);
 }
 
 fn markPlace(l2v: []const ?u32, place: nir.Place, live: *BitSet) void {
