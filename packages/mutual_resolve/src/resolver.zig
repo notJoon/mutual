@@ -4,79 +4,28 @@ const syntax = @import("mutual_syntax");
 
 const Span = base.Span;
 const SymbolId = base.SymbolId;
-const Interner = base.Interner;
-const DiagnosticBag = base.DiagnosticBag;
 const Ast = syntax.Ast;
 const ast_mod = syntax.ast;
 
-pub const DefId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
-    pub fn index(self: DefId) usize {
-        return @backingInt(self);
-    }
-};
-
-pub const LocalId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
-    pub fn index(self: LocalId) usize {
-        return @backingInt(self);
-    }
-};
+pub const DefId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: DefId) usize { return @backingInt(self); } };
+pub const LocalId = enum(u32) { none = std.math.maxInt(u32), _, pub fn index(self: LocalId) usize { return @backingInt(self); } };
 
 pub const BuiltinKind = enum {
-    box_ty,
-    vec_ty,
-    option_ty,
-    result_ty,
-    reg_ty,
-    mmio_ty,
-    ro_tag,
-    wo_tag,
-    rw_tag,
-    irq_lock_ty,
-    mutex_ty,
-    atomic_ty,
-    some_ctor,
-    none_ctor,
-    ok_ctor,
-    err_ctor,
-    ord_trait,
-    copy_trait,
-    discard_trait,
-    escape_trait,
-    send_trait,
-    share_trait,
-    fn_trait,
-    fn_mut_trait,
-    fn_once_trait,
-    panic_fn,
-    box_new_fn,
-    unbox_fn,
+    box_ty, vec_ty, option_ty, result_ty, reg_ty, mmio_ty, ro_tag, wo_tag, rw_tag,
+    irq_lock_ty, mutex_ty, atomic_ty, some_ctor, none_ctor, ok_ctor, err_ctor,
+    ord_trait, copy_trait, discard_trait, escape_trait, send_trait, share_trait,
+    fn_trait, fn_mut_trait, fn_once_trait, panic_fn, box_new_fn, unbox_fn,
 };
 
-pub const DefKind = enum {
-    fn_def,
-    method_def,
-    struct_def,
-    enum_def,
-    variant_def,
-    trait_def,
-    impl_def,
-    static_def,
-    type_alias_def,
-};
+pub const DefKind = enum { fn_def, method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
 
 pub const DefInfo = struct {
     id: DefId,
     kind: DefKind,
     name: SymbolId,
     span: Span,
-    /// Index into `ast.items` for top-level/nested items (`.none` for impl methods/variants)
     ast_item: ast_mod.ItemId = .none,
     parent_def: DefId = .none,
-    /// Index inside parent (e.g., variant index or impl method index)
     sub_index: u32 = 0,
 };
 
@@ -94,12 +43,7 @@ pub const Res = union(enum) {
     unresolved,
     local: LocalId,
     def: DefId,
-    type_param: struct {
-        allow_linear: bool = false,
-        allow_non_escape: bool = false,
-        index: u32,
-        name: SymbolId,
-    },
+    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, index: u32, name: SymbolId },
     self_type,
     primitive_int: SymbolId,
     primitive_bool,
@@ -108,30 +52,16 @@ pub const Res = union(enum) {
     builtin: BuiltinKind,
 };
 
-pub const OriginTarget = struct {
-    fields: []const SymbolId,
-    is_deref: bool,
-    is_disjoint: bool = false,
-    param_index: u16,
-};
+pub const OriginTarget = struct { fields: []const SymbolId, is_deref: bool, is_disjoint: bool = false, param_index: u16 };
 
-/// Resolved HIR produced by Layer 1b (`mutual_resolve`).
-/// Every expression path, type path, pattern binding, and `from` clause
-/// is statically bound to a typed `Res` / `DefId` / `LocalId`.
 pub const ResolvedModule = struct {
     defs: std.ArrayList(DefInfo) = .empty,
     locals: std.ArrayList(LocalInfo) = .empty,
-    /// Map from ast ExprId.index() -> Res
     expr_res: []Res = &.{},
-    /// Map from ast TypeExprId.index() -> Res
     type_res: []Res = &.{},
-    /// Map from ast PatternId.index() -> Res (for bindings & variant patterns)
     pat_res: []Res = &.{},
-    /// Map from ast ItemId.index() -> DefId
     item_def: []DefId = &.{},
-    /// Map from DefId (fn/method) -> resolved `from` targets
     fn_from_targets: std.AutoHashMapUnmanaged(DefId, []const OriginTarget) = .empty,
-    /// Map from DefId (fn/method) -> slice of LocalIds belonging to that function
     fn_locals: std.AutoHashMapUnmanaged(DefId, []const LocalId) = .empty,
     arena: std.heap.ArenaAllocator,
 
@@ -147,26 +77,13 @@ pub const ResolvedModule = struct {
         self.arena.deinit();
     }
 
-    pub fn getDef(self: *const ResolvedModule, id: DefId) *const DefInfo {
-        return &self.defs.items[id.index()];
-    }
-
-    pub fn getLocal(self: *const ResolvedModule, id: LocalId) *const LocalInfo {
-        return &self.locals.items[id.index()];
-    }
+    pub fn getDef(self: *const ResolvedModule, id: DefId) *const DefInfo { return &self.defs.items[id.index()]; }
+    pub fn getLocal(self: *const ResolvedModule, id: LocalId) *const LocalInfo { return &self.locals.items[id.index()]; }
 };
 
-pub fn resolveModule(
-    gpa: std.mem.Allocator,
-    ast: *const Ast,
-    interner: *Interner,
-    diags: *DiagnosticBag,
-) !ResolvedModule {
-    var out: ResolvedModule = .{
-        .arena = std.heap.ArenaAllocator.init(gpa),
-    };
+pub fn resolveModule(gpa: std.mem.Allocator, ast: *const Ast, interner: *base.Interner, diags: *base.DiagnosticBag) !ResolvedModule {
+    var out: ResolvedModule = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer out.deinit(gpa);
-
     out.expr_res = try gpa.alloc(Res, ast.exprs.items.len);
     @memset(out.expr_res, .unresolved);
     out.type_res = try gpa.alloc(Res, ast.types.items.len);
@@ -176,35 +93,18 @@ pub fn resolveModule(
     out.item_def = try gpa.alloc(DefId, ast.items.items.len);
     @memset(out.item_def, .none);
 
-    var r = Resolver{
-        .gpa = gpa,
-        .ast = ast,
-        .interner = interner,
-        .diags = diags,
-        .out = &out,
-    };
+    var r = Resolver{ .gpa = gpa, .ast = ast, .interner = interner, .diags = diags, .out = &out };
     defer r.deinit();
-
     try r.pushScope();
     try r.registerBuiltins();
-
-    // Pass 1: collect all top-level items (allows mutual recursion across functions & types)
-    for (ast.top_level_items.items) |item_id| {
-        try r.collectTopItem(item_id);
-    }
-
-    // Pass 2: resolve bodies, signatures, impls, statics
-    for (ast.top_level_items.items) |item_id| {
-        try r.resolveItem(item_id);
-    }
-
+    for (ast.top_level_items.items) |item_id| try r.collectTopItem(item_id);
+    for (ast.top_level_items.items) |item_id| try r.resolveItem(item_id);
     return out;
 }
 
 const Scope = struct {
     values: std.AutoHashMapUnmanaged(SymbolId, Res) = .empty,
     types: std.AutoHashMapUnmanaged(SymbolId, Res) = .empty,
-
     fn deinit(self: *Scope, gpa: std.mem.Allocator) void {
         self.values.deinit(gpa);
         self.types.deinit(gpa);
@@ -214,8 +114,8 @@ const Scope = struct {
 const Resolver = struct {
     gpa: std.mem.Allocator,
     ast: *const Ast,
-    interner: *Interner,
-    diags: *DiagnosticBag,
+    interner: *base.Interner,
+    diags: *base.DiagnosticBag,
     out: *ResolvedModule,
     scopes: std.ArrayList(Scope) = .empty,
     cur_fn_def: DefId = .none,
@@ -227,227 +127,91 @@ const Resolver = struct {
         self.cur_fn_locals.deinit(self.gpa);
     }
 
-    fn pushScope(self: *Resolver) !void {
-        try self.scopes.append(self.gpa, .{});
-    }
-
-    fn popScope(self: *Resolver) void {
-        var s = self.scopes.pop().?;
-        s.deinit(self.gpa);
-    }
-
-    fn currentScope(self: *Resolver) *Scope {
-        return &self.scopes.items[self.scopes.items.len - 1];
-    }
+    fn pushScope(self: *Resolver) !void { try self.scopes.append(self.gpa, .{}); }
+    fn popScope(self: *Resolver) void { var s = self.scopes.pop().?; s.deinit(self.gpa); }
+    fn curScope(self: *Resolver) *Scope { return &self.scopes.items[self.scopes.items.len - 1]; }
 
     fn addDef(self: *Resolver, info: DefInfo) !DefId {
-        const id: DefId = @fromBackingInt(@intCast(@as(u32, @intCast(self.out.defs.items.len))));
         var copy = info;
-        copy.id = id;
+        copy.id = @fromBackingInt(@intCast(@as(u32, @intCast(self.out.defs.items.len))));
         try self.out.defs.append(self.gpa, copy);
-        return id;
+        return copy.id;
     }
 
     fn addLocal(self: *Resolver, name: SymbolId, is_mut: bool, is_param: bool, param_index: u16, span: Span) !LocalId {
         const id: LocalId = @fromBackingInt(@intCast(@as(u32, @intCast(self.out.locals.items.len))));
-        try self.out.locals.append(self.gpa, .{
-            .id = id,
-            .owner_def = self.cur_fn_def,
-            .name = name,
-            .is_mut = is_mut,
-            .is_param = is_param,
-            .param_index = param_index,
-            .span = span,
-        });
+        try self.out.locals.append(self.gpa, .{ .id = id, .owner_def = self.cur_fn_def, .name = name, .is_mut = is_mut, .is_param = is_param, .param_index = param_index, .span = span });
         try self.cur_fn_locals.append(self.gpa, id);
         return id;
     }
 
-    fn defineValue(self: *Resolver, name: SymbolId, res: Res, span: Span, allow_shadow: bool) !void {
-        const sc = self.currentScope();
-        if (!allow_shadow and sc.values.contains(name)) {
+    fn define(self: *Resolver, comptime ns: []const u8, name: SymbolId, res: Res, span: Span, shadow: bool) !void {
+        const map = &@field(self.curScope(), ns);
+        if (!shadow and map.contains(name)) {
             try self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
             return;
         }
-        try sc.values.put(self.gpa, name, res);
+        try map.put(self.gpa, name, res);
     }
 
-    fn defineType(self: *Resolver, name: SymbolId, res: Res, span: Span, allow_shadow: bool) !void {
-        const sc = self.currentScope();
-        if (!allow_shadow and sc.types.contains(name)) {
-            try self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate type `{s}`", .{self.interner.resolve(name)});
-            return;
-        }
-        try sc.types.put(self.gpa, name, res);
-    }
-
-    fn lookupValue(self: *const Resolver, name: SymbolId) ?Res {
+    fn lookup(self: *const Resolver, comptime ns: []const u8, name: SymbolId) ?Res {
         var i = self.scopes.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.scopes.items[i].values.get(name)) |r| return r;
-        }
-        return null;
-    }
-
-    fn lookupType(self: *const Resolver, name: SymbolId) ?Res {
-        var i = self.scopes.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.scopes.items[i].types.get(name)) |r| return r;
+            if (@field(self.scopes.items[i], ns).get(name)) |r| return r;
         }
         return null;
     }
 
     fn registerBuiltins(self: *Resolver) !void {
         const type_builtins = [_]struct { []const u8, Res }{
-            .{ "bool", .primitive_bool },
-            .{ "char", .primitive_char },
-            .{ "str", .primitive_str },
-            .{ "Self", .self_type },
-            .{ "Box", .{ .builtin = .box_ty } },
-            .{ "Vec", .{ .builtin = .vec_ty } },
-            .{ "Option", .{ .builtin = .option_ty } },
-            .{ "Result", .{ .builtin = .result_ty } },
-            .{ "Reg", .{ .builtin = .reg_ty } },
-            .{ "Mmio", .{ .builtin = .mmio_ty } },
-            .{ "RO", .{ .builtin = .ro_tag } },
-            .{ "WO", .{ .builtin = .wo_tag } },
-            .{ "RW", .{ .builtin = .rw_tag } },
-            .{ "IrqLock", .{ .builtin = .irq_lock_ty } },
-            .{ "Mutex", .{ .builtin = .mutex_ty } },
-            .{ "Atomic", .{ .builtin = .atomic_ty } },
-            .{ "Ord", .{ .builtin = .ord_trait } },
-            .{ "Copy", .{ .builtin = .copy_trait } },
-            .{ "Discard", .{ .builtin = .discard_trait } },
-            .{ "Escape", .{ .builtin = .escape_trait } },
-            .{ "Send", .{ .builtin = .send_trait } },
-            .{ "Share", .{ .builtin = .share_trait } },
-            .{ "Fn", .{ .builtin = .fn_trait } },
-            .{ "FnMut", .{ .builtin = .fn_mut_trait } },
-            .{ "FnOnce", .{ .builtin = .fn_once_trait } },
+            .{ "bool", .primitive_bool }, .{ "char", .primitive_char }, .{ "str", .primitive_str }, .{ "Self", .self_type },
+            .{ "Box", .{ .builtin = .box_ty } }, .{ "Vec", .{ .builtin = .vec_ty } }, .{ "Option", .{ .builtin = .option_ty } },
+            .{ "Result", .{ .builtin = .result_ty } }, .{ "Reg", .{ .builtin = .reg_ty } }, .{ "Mmio", .{ .builtin = .mmio_ty } },
+            .{ "RO", .{ .builtin = .ro_tag } }, .{ "WO", .{ .builtin = .wo_tag } }, .{ "RW", .{ .builtin = .rw_tag } },
+            .{ "IrqLock", .{ .builtin = .irq_lock_ty } }, .{ "Mutex", .{ .builtin = .mutex_ty } }, .{ "Atomic", .{ .builtin = .atomic_ty } },
+            .{ "Ord", .{ .builtin = .ord_trait } }, .{ "Copy", .{ .builtin = .copy_trait } }, .{ "Discard", .{ .builtin = .discard_trait } },
+            .{ "Escape", .{ .builtin = .escape_trait } }, .{ "Send", .{ .builtin = .send_trait } }, .{ "Share", .{ .builtin = .share_trait } },
+            .{ "Fn", .{ .builtin = .fn_trait } }, .{ "FnMut", .{ .builtin = .fn_mut_trait } }, .{ "FnOnce", .{ .builtin = .fn_once_trait } },
         };
-        for (type_builtins) |entry| {
-            const sym = try self.interner.intern(self.gpa, entry[0]);
-            try self.currentScope().types.put(self.gpa, sym, entry[1]);
-        }
-
+        for (type_builtins) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
         const val_builtins = [_]struct { []const u8, BuiltinKind }{
-            .{ "Some", .some_ctor },
-            .{ "None", .none_ctor },
-            .{ "Ok", .ok_ctor },
-            .{ "Err", .err_ctor },
-            .{ "box", .box_new_fn },
-            .{ "unbox", .unbox_fn },
-            .{ "panic", .panic_fn },
+            .{ "Some", .some_ctor }, .{ "None", .none_ctor }, .{ "Ok", .ok_ctor }, .{ "Err", .err_ctor },
+            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "panic", .panic_fn },
         };
-        for (val_builtins) |entry| {
-            const sym = try self.interner.intern(self.gpa, entry[0]);
-            try self.currentScope().values.put(self.gpa, sym, .{ .builtin = entry[1] });
-        }
+        for (val_builtins) |e| try self.curScope().values.put(self.gpa, try self.interner.intern(self.gpa, e[0]), .{ .builtin = e[1] });
+    }
+
+    fn addItemDef(self: *Resolver, item_id: ast_mod.ItemId, kind: DefKind, name: SymbolId, span: Span) !DefId {
+        const id = try self.addDef(.{ .id = .none, .kind = kind, .name = name, .span = span, .ast_item = item_id });
+        self.out.item_def[item_id.index()] = id;
+        return id;
     }
 
     fn collectTopItem(self: *Resolver, item_id: ast_mod.ItemId) !void {
         const item = self.ast.items.items[item_id.index()];
         switch (item.kind) {
             .use_decl => try self.diags.addError(self.gpa, .unsupported_feature, item.span, "module imports are not implemented", .{}),
-            .fn_decl => |f| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .fn_def,
-                    .name = f.name,
-                    .span = f.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineValue(f.name, .{ .def = def_id }, f.span, false);
-            },
+            .fn_decl => |f| try self.define("values", f.name, .{ .def = try self.addItemDef(item_id, .fn_def, f.name, f.span) }, f.span, false),
+            .static_decl => |st| try self.define("values", st.name, .{ .def = try self.addItemDef(item_id, .static_def, st.name, st.span) }, st.span, false),
+            .trait_decl => |t| try self.define("types", t.name, .{ .def = try self.addItemDef(item_id, .trait_def, t.name, t.span) }, t.span, false),
+            .type_alias => |ta| try self.define("types", ta.name, .{ .def = try self.addItemDef(item_id, .type_alias_def, ta.name, ta.span) }, ta.span, false),
             .struct_decl => |s| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .struct_def,
-                    .name = s.name,
-                    .span = s.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineType(s.name, .{ .def = def_id }, s.span, false);
-                try self.defineValue(s.name, .{ .def = def_id }, s.span, true);
+                const id = try self.addItemDef(item_id, .struct_def, s.name, s.span);
+                try self.define("types", s.name, .{ .def = id }, s.span, false);
+                try self.define("values", s.name, .{ .def = id }, s.span, true);
             },
             .enum_decl => |e| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .enum_def,
-                    .name = e.name,
-                    .span = e.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineType(e.name, .{ .def = def_id }, e.span, false);
+                const id = try self.addItemDef(item_id, .enum_def, e.name, e.span);
+                try self.define("types", e.name, .{ .def = id }, e.span, false);
                 for (e.variants, 0..) |v, vi| {
-                    const vdef = try self.addDef(.{
-                        .id = .none,
-                        .kind = .variant_def,
-                        .name = v.name,
-                        .span = v.span,
-                        .parent_def = def_id,
-                        .sub_index = @intCast(vi),
-                    });
-                    try self.defineValue(v.name, .{ .def = vdef }, v.span, true);
+                    const vid = try self.addDef(.{ .id = .none, .kind = .variant_def, .name = v.name, .span = v.span, .parent_def = id, .sub_index = @intCast(vi) });
+                    try self.define("values", v.name, .{ .def = vid }, v.span, true);
                 }
-            },
-            .trait_decl => |t| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .trait_def,
-                    .name = t.name,
-                    .span = t.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineType(t.name, .{ .def = def_id }, t.span, false);
             },
             .impl_decl => |im| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .impl_def,
-                    .name = .empty,
-                    .span = im.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                for (im.methods, 0..) |m, mi| {
-                    _ = try self.addDef(.{
-                        .id = .none,
-                        .kind = .method_def,
-                        .name = m.name,
-                        .span = m.span,
-                        .parent_def = def_id,
-                        .sub_index = @intCast(mi),
-                    });
-                }
-            },
-            .static_decl => |st| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .static_def,
-                    .name = st.name,
-                    .span = st.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineValue(st.name, .{ .def = def_id }, st.span, false);
-            },
-            .type_alias => |ta| {
-                const def_id = try self.addDef(.{
-                    .id = .none,
-                    .kind = .type_alias_def,
-                    .name = ta.name,
-                    .span = ta.span,
-                    .ast_item = item_id,
-                });
-                self.out.item_def[item_id.index()] = def_id;
-                try self.defineType(ta.name, .{ .def = def_id }, ta.span, false);
+                const id = try self.addItemDef(item_id, .impl_def, .empty, im.span);
+                for (im.methods, 0..) |m, mi| _ = try self.addDef(.{ .id = .none, .kind = .method_def, .name = m.name, .span = m.span, .parent_def = id, .sub_index = @intCast(mi) });
             },
         }
     }
@@ -458,16 +222,20 @@ const Resolver = struct {
         switch (item.kind) {
             .use_decl => {},
             .fn_decl => |f| try self.resolveFnDecl(def_id, f),
+            .static_decl => |st| {
+                try self.resolveTypeExpr(st.ty);
+                if (st.init) |ie| try self.resolveExpr(ie);
+            },
             .struct_decl => |s| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(s.generic_params, 0);
-                for (s.fields) |field| try self.resolveTypeExpr(field.ty);
+                try self.bindGenerics(s.generic_params);
+                for (s.fields) |f| try self.resolveTypeExpr(f.ty);
             },
             .enum_decl => |e| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(e.generic_params, 0);
+                try self.bindGenerics(e.generic_params);
                 for (e.variants) |v| {
                     for (v.payload_types) |pt| try self.resolveTypeExpr(pt);
                     for (v.named_fields) |nf| try self.resolveTypeExpr(nf.ty);
@@ -476,69 +244,57 @@ const Resolver = struct {
             .trait_decl => |t| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(t.generic_params, 0);
+                try self.bindGenerics(t.generic_params);
                 for (t.assoc_types) |at| {
                     for (at.bounds) |b| try self.resolveTypeBound(b);
                     if (at.default_ty) |dt| try self.resolveTypeExpr(dt);
                 }
-                for (t.methods) |m| {
-                    try self.resolveFnDecl(.none, m);
-                }
+                for (t.methods) |m| try self.resolveFnDecl(.none, m);
             },
             .impl_decl => |im| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(im.generic_params, 0);
+                try self.bindGenerics(im.generic_params);
                 if (im.trait_ref) |tr| try self.resolveTypeExpr(tr);
                 try self.resolveTypeExpr(im.target_type);
                 for (im.assoc_types) |at| try self.resolveTypeExpr(at.ty);
-                var m_idx: usize = 0;
-                for (self.out.defs.items) |d| {
-                    if (d.kind == .method_def and d.parent_def == def_id) {
-                        try self.resolveFnDecl(d.id, im.methods[m_idx]);
-                        m_idx += 1;
-                    }
-                }
-            },
-            .static_decl => |st| {
-                try self.resolveTypeExpr(st.ty);
-                if (st.init) |ie| try self.resolveExpr(ie);
+                var mi: usize = 0;
+                for (self.out.defs.items) |d| if (d.kind == .method_def and d.parent_def == def_id) {
+                    try self.resolveFnDecl(d.id, im.methods[mi]);
+                    mi += 1;
+                };
             },
             .type_alias => |ta| {
                 try self.pushScope();
                 defer self.popScope();
-                try self.bindGenerics(ta.generic_params, 0);
+                try self.bindGenerics(ta.generic_params);
                 try self.resolveTypeExpr(ta.target);
             },
         }
     }
 
-    fn bindGenerics(self: *Resolver, params: []const ast_mod.GenericParam, base_idx: u32) !void {
+    fn bindGenerics(self: *Resolver, params: []const ast_mod.GenericParam) !void {
         for (params, 0..) |gp, i| {
-            var res = Res{ .type_param = .{ .index = base_idx + @as(u32, @intCast(i)), .name = gp.name } };
-            for (gp.bounds) |bound| {
-                if (!bound.relaxed or bound.path.len == 0) continue;
-                const name = self.interner.resolve(bound.path[0]);
-                if (std.mem.eql(u8, name, "Discard")) res.type_param.allow_linear = true;
-                if (std.mem.eql(u8, name, "Escape")) res.type_param.allow_non_escape = true;
-            }
-            try self.defineType(gp.name, res, gp.span, true);
+            var res = Res{ .type_param = .{ .index = @intCast(i), .name = gp.name } };
+            for (gp.bounds) |b| if (b.relaxed and b.path.len > 0) {
+                const n = self.interner.resolve(b.path[0]);
+                if (std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
+                if (std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
+            };
+            try self.define("types", gp.name, res, gp.span, true);
             for (gp.bounds) |b| try self.resolveTypeBound(b);
         }
     }
 
     fn resolveTypeBound(self: *Resolver, b: ast_mod.TypeBound) !void {
         for (b.args) |a| try self.resolveTypeExpr(a);
-        if (b.fn_params) |fps| {
-            for (fps) |fp| try self.resolveTypeExpr(fp);
-        }
+        if (b.fn_params) |fps| for (fps) |fp| try self.resolveTypeExpr(fp);
         if (b.fn_ret) |fr| try self.resolveTypeExpr(fr);
     }
 
     fn resolveFnDecl(self: *Resolver, def_id: DefId, f: ast_mod.FnDecl) !void {
         try self.pushScope();
         defer self.popScope();
-
         const prev_fn = self.cur_fn_def;
         const prev_locals = self.cur_fn_locals;
         self.cur_fn_def = def_id;
@@ -549,93 +305,51 @@ const Resolver = struct {
             self.cur_fn_def = prev_fn;
         }
 
-        try self.bindGenerics(f.generic_params, 0);
-
-        for (f.params, 0..) |param, pi| {
-            try self.resolveTypeExpr(param.ty);
-            const lid = try self.addLocal(param.name, param.is_mut, true, @intCast(pi), param.span);
-            try self.defineValue(param.name, .{ .local = lid }, param.span, true);
+        try self.bindGenerics(f.generic_params);
+        for (f.params, 0..) |p, pi| {
+            try self.resolveTypeExpr(p.ty);
+            try self.define("values", p.name, .{ .local = try self.addLocal(p.name, p.is_mut, true, @intCast(pi), p.span) }, p.span, true);
         }
-
         if (f.ret_type) |rt| try self.resolveTypeExpr(rt);
 
-        // Resolve `from` origin expressions strictly to parameter indices
         if (f.from_clause) |fc| {
             var targets: std.ArrayList(OriginTarget) = .empty;
             defer targets.deinit(self.gpa);
             for (fc) |oe| {
-                var found: ?u16 = null;
-                for (f.params, 0..) |param, pi| {
-                    if (param.name == oe.name) {
-                        found = @intCast(pi);
-                        break;
-                    }
-                }
-                if (found) |pidx| {
-                    try targets.append(self.gpa, .{
-                        .fields = oe.fields,
-                        .is_deref = oe.is_deref,
-                        .is_disjoint = oe.is_disjoint,
-                        .param_index = pidx,
-                    });
-                } else {
-                    try self.diags.addError(self.gpa, .unresolved_name, oe.span, "unknown parameter `{s}` in `from` clause", .{self.interner.resolve(oe.name)});
-                }
+                for (f.params, 0..) |p, pi| if (p.name == oe.name) {
+                    try targets.append(self.gpa, .{ .fields = oe.fields, .is_deref = oe.is_deref, .is_disjoint = oe.is_disjoint, .param_index = @intCast(pi) });
+                    break;
+                } else {} else try self.diags.addError(self.gpa, .unresolved_name, oe.span, "unknown parameter `{s}` in `from` clause", .{self.interner.resolve(oe.name)});
             }
-            if (def_id != .none) {
-                const dup = try self.out.arena.allocator().dupe(OriginTarget, targets.items);
-                try self.out.fn_from_targets.put(self.gpa, def_id, dup);
-            }
+            if (def_id != .none) try self.out.fn_from_targets.put(self.gpa, def_id, try self.out.arena.allocator().dupe(OriginTarget, targets.items));
         }
-
-        if (f.body) |body| {
-            try self.resolveExpr(body);
-        }
-
-        if (def_id != .none) {
-            const dup_locals = try self.out.arena.allocator().dupe(LocalId, self.cur_fn_locals.items);
-            try self.out.fn_locals.put(self.gpa, def_id, dup_locals);
-        }
+        if (f.body) |body| try self.resolveExpr(body);
+        if (def_id != .none) try self.out.fn_locals.put(self.gpa, def_id, try self.out.arena.allocator().dupe(LocalId, self.cur_fn_locals.items));
     }
 
     fn resolveTypeExpr(self: *Resolver, tid: ast_mod.TypeExprId) anyerror!void {
         const te = self.ast.types.items[tid.index()];
         switch (te.kind) {
-            .erased_fn => |bounds| for (bounds) |bound| try self.resolveTypeBound(bound),
+            .erased_fn => |bs| for (bs) |b| try self.resolveTypeBound(b),
             .int_arg => try self.diags.addError(self.gpa, .unsupported_feature, te.span, "integer type arguments are not implemented", .{}),
             .unit, .never => {},
             .ref_ty => |r| try self.resolveTypeExpr(r.inner),
             .raw_ptr => |p| try self.resolveTypeExpr(p.inner),
             .slice => |s| try self.resolveTypeExpr(s),
-            .array => |a| {
-                try self.resolveTypeExpr(a.elem);
-                try self.resolveExpr(a.len);
-            },
-            .tuple => |elems| for (elems) |e| try self.resolveTypeExpr(e),
-            .fn_ptr => |fp| {
-                for (fp.params) |p| try self.resolveTypeExpr(p);
-                if (fp.ret) |r| try self.resolveTypeExpr(r);
-            },
-            .impl_trait => |it| {
-                for (it.bounds) |b| try self.resolveTypeBound(b);
-            },
-            .dyn_trait => |dt| {
-                for (dt.bounds) |b| try self.resolveTypeBound(b);
-            },
+            .array => |a| { try self.resolveTypeExpr(a.elem); try self.resolveExpr(a.len); },
+            .tuple => |es| for (es) |e| try self.resolveTypeExpr(e),
+            .fn_ptr => |fp| { for (fp.params) |p| try self.resolveTypeExpr(p); if (fp.ret) |r| try self.resolveTypeExpr(r); },
+            .impl_trait => |it| for (it.bounds) |b| try self.resolveTypeBound(b),
+            .dyn_trait => |dt| for (dt.bounds) |b| try self.resolveTypeBound(b),
             .named => |n| {
                 for (n.args) |a| try self.resolveTypeExpr(a);
                 if (n.path.len == 0) return;
-                const first = n.path[0];
-                const txt = self.interner.resolve(first);
+                const txt = self.interner.resolve(n.path[0]);
                 if (isStandardIntTypeName(txt)) {
-                    self.out.type_res[tid.index()] = .{ .primitive_int = first };
-                    return;
-                }
-                if (self.lookupType(first)) |res| {
+                    self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] };
+                } else if (self.lookup("types", n.path[0])) |res| {
                     self.out.type_res[tid.index()] = res;
-                } else {
-                    try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
-                }
+                } else try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
             },
         }
     }
@@ -647,92 +361,49 @@ const Resolver = struct {
             .path => |segs| {
                 if (segs.len == 0) return;
                 if (segs.len == 1) {
-                    if (self.lookupValue(segs[0])) |res| {
-                        // Nested `fn` declarations cannot capture outer function's local variables!
+                    if (self.lookup("values", segs[0])) |res| {
                         if (res == .local and self.cur_fn_def != .none and self.out.getLocal(res.local).owner_def != self.cur_fn_def) {
                             try self.diags.addError(self.gpa, .closure_capture_error, expr.span, "nested `fn` cannot capture outer local `{s}`; use a closure instead", .{self.interner.resolve(segs[0])});
-                        } else {
-                            self.out.expr_res[eid.index()] = res;
-                        }
-                    } else if (self.lookupType(segs[0])) |res| {
+                        } else self.out.expr_res[eid.index()] = res;
+                    } else if (self.lookup("types", segs[0])) |res| {
                         self.out.expr_res[eid.index()] = res;
-                    } else {
-                        try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved name `{s}`", .{self.interner.resolve(segs[0])});
-                    }
-                } else {
-                    const first = self.interner.resolve(segs[0]);
-                    const second = self.interner.resolve(segs[1]);
-                    if (std.mem.eql(u8, first, "Box") and std.mem.eql(u8, second, "new")) {
-                        self.out.expr_res[eid.index()] = .{ .builtin = .box_new_fn };
-                    } else if (self.lookupValue(segs[segs.len - 1])) |res| {
-                        self.out.expr_res[eid.index()] = res;
-                    } else if (self.lookupType(segs[0])) |res| {
-                        self.out.expr_res[eid.index()] = res;
-                    } else {
-                        self.out.expr_res[eid.index()] = .unresolved;
-                    }
-                }
+                    } else try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved name `{s}`", .{self.interner.resolve(segs[0])});
+                } else if (std.mem.eql(u8, self.interner.resolve(segs[0]), "Box") and std.mem.eql(u8, self.interner.resolve(segs[1]), "new")) {
+                    self.out.expr_res[eid.index()] = .{ .builtin = .box_new_fn };
+                } else self.out.expr_res[eid.index()] = self.lookup("values", segs[segs.len - 1]) orelse self.lookup("types", segs[0]) orelse .unresolved;
             },
             .unary => |u| try self.resolveExpr(u.operand),
-            .binary => |b| {
-                try self.resolveExpr(b.lhs);
-                try self.resolveExpr(b.rhs);
-            },
-            .try_op => |inner| try self.resolveExpr(inner),
+            .binary => |b| { try self.resolveExpr(b.lhs); try self.resolveExpr(b.rhs); },
+            .try_op, .unsafe_block, .loop_expr, .become_expr => |e| try self.resolveExpr(e),
             .field => |f| try self.resolveExpr(f.base),
-            .index => |ix| {
-                try self.resolveExpr(ix.base);
-                try self.resolveExpr(ix.idx);
-            },
-            .call => |c| {
-                try self.resolveExpr(c.callee);
-                for (c.type_args) |ta| try self.resolveTypeExpr(ta);
-                for (c.args) |a| try self.resolveExpr(a);
-            },
-            .method_call => |mc| {
-                try self.resolveExpr(mc.receiver);
-                for (mc.type_args) |ta| try self.resolveTypeExpr(ta);
-                for (mc.args) |a| try self.resolveExpr(a);
-            },
+            .index => |ix| { try self.resolveExpr(ix.base); try self.resolveExpr(ix.idx); },
+            .multi_index => |ix| { try self.resolveExpr(ix.base); for (ix.args) |a| try self.resolveExpr(a); },
+            .range_expr => |r| { try self.resolveExpr(r.start); try self.resolveExpr(r.end); },
+            .call => |c| { try self.resolveExpr(c.callee); for (c.type_args) |t| try self.resolveTypeExpr(t); for (c.args) |a| try self.resolveExpr(a); },
+            .method_call => |mc| { try self.resolveExpr(mc.receiver); for (mc.type_args) |t| try self.resolveTypeExpr(t); for (mc.args) |a| try self.resolveExpr(a); },
             .struct_lit => |sl| {
                 if (sl.path.len > 0) {
-                    if (self.lookupType(sl.path[0])) |res| {
-                        self.out.expr_res[eid.index()] = res;
-                    } else {
-                        try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved struct `{s}`", .{self.interner.resolve(sl.path[0])});
-                    }
+                    if (self.lookup("types", sl.path[0])) |res| self.out.expr_res[eid.index()] = res else try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved struct `{s}`", .{self.interner.resolve(sl.path[0])});
                 }
-                for (sl.type_args) |ta| try self.resolveTypeExpr(ta);
+                for (sl.type_args) |t| try self.resolveTypeExpr(t);
                 for (sl.fields) |f| try self.resolveExpr(f.value);
             },
-            .tuple_lit => |elems| for (elems) |e| try self.resolveExpr(e),
-            .array_lit => |elems| for (elems) |e| try self.resolveExpr(e),
+            .tuple_lit, .array_lit => |es| for (es) |e| try self.resolveExpr(e),
             .block => |blk| {
                 try self.pushScope();
                 defer self.popScope();
-                for (blk.stmts) |sid| {
-                    const st = self.ast.stmts.items[sid.index()];
-                    switch (st.kind) {
-                        .let_stmt => |ls| {
-                            if (ls.init) |ie| try self.resolveExpr(ie);
-                            if (ls.ty) |ty| try self.resolveTypeExpr(ty);
-                            try self.resolvePattern(ls.pattern);
-                        },
-                        .expr_stmt => |es| try self.resolveExpr(es.expr),
-                        .item_stmt => |iid| {
-                            try self.collectTopItem(iid);
-                            try self.resolveItem(iid);
-                        },
-                    }
-                }
+                for (blk.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
+                    .let_stmt => |ls| {
+                        if (ls.init) |ie| try self.resolveExpr(ie);
+                        if (ls.ty) |ty| try self.resolveTypeExpr(ty);
+                        try self.resolvePattern(ls.pattern);
+                    },
+                    .expr_stmt => |es| try self.resolveExpr(es.expr),
+                    .item_stmt => |iid| { try self.collectTopItem(iid); try self.resolveItem(iid); },
+                };
                 if (blk.tail) |t| try self.resolveExpr(t);
             },
-            .unsafe_block => |blk| try self.resolveExpr(blk),
-            .if_expr => |ife| {
-                try self.resolveExpr(ife.cond);
-                try self.resolveExpr(ife.then_branch);
-                if (ife.else_branch) |eb| try self.resolveExpr(eb);
-            },
+            .if_expr => |ife| { try self.resolveExpr(ife.cond); try self.resolveExpr(ife.then_branch); if (ife.else_branch) |eb| try self.resolveExpr(eb); },
             .match_expr => |me| {
                 try self.resolveExpr(me.scrutinee);
                 for (me.arms) |arm| {
@@ -743,19 +414,7 @@ const Resolver = struct {
                     try self.resolveExpr(arm.body);
                 }
             },
-            .multi_index => |ix| {
-                try self.resolveExpr(ix.base);
-                for (ix.args) |a| try self.resolveExpr(a);
-            },
-            .range_expr => |r| {
-                try self.resolveExpr(r.start);
-                try self.resolveExpr(r.end);
-            },
-            .while_expr => |we| {
-                try self.resolveExpr(we.cond);
-                try self.resolveExpr(we.body);
-            },
-            .loop_expr => |body| try self.resolveExpr(body),
+            .while_expr => |we| { try self.resolveExpr(we.cond); try self.resolveExpr(we.body); },
             .for_expr => |fe| {
                 try self.resolveExpr(fe.iter);
                 try self.pushScope();
@@ -768,19 +427,13 @@ const Resolver = struct {
                 defer self.popScope();
                 for (cl.params, 0..) |cp, pi| {
                     if (cp.ty) |ct| try self.resolveTypeExpr(ct);
-                    const lid = try self.addLocal(cp.name, false, true, @intCast(pi), cp.span);
-                    try self.defineValue(cp.name, .{ .local = lid }, cp.span, true);
+                    try self.define("values", cp.name, .{ .local = try self.addLocal(cp.name, false, true, @intCast(pi), cp.span) }, cp.span, true);
                 }
                 if (cl.ret_type) |rt| try self.resolveTypeExpr(rt);
                 try self.resolveExpr(cl.body);
             },
-            .return_expr => |rv| if (rv) |e| try self.resolveExpr(e),
-            .break_expr => |bv| if (bv) |e| try self.resolveExpr(e),
-            .become_expr => |be| try self.resolveExpr(be),
-            .ascribe => |asc| {
-                try self.resolveExpr(asc.expr);
-                try self.resolveTypeExpr(asc.ty);
-            },
+            .return_expr, .break_expr => |rv| if (rv) |e| try self.resolveExpr(e),
+            .ascribe => |asc| { try self.resolveExpr(asc.expr); try self.resolveTypeExpr(asc.ty); },
         }
     }
 
@@ -790,44 +443,28 @@ const Resolver = struct {
             .literal, .borrow, .alternatives => try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
             .wildcard, .int_lit, .bool_lit => {},
             .ident => |id| {
-                // Local shadowing with `=` is allowed in v0.1.0 (allocates a distinct LocalId).
                 const lid = try self.addLocal(id.name, id.is_mut, false, 0, pat.span);
                 self.out.pat_res[pid.index()] = .{ .local = lid };
-                try self.defineValue(id.name, .{ .local = lid }, pat.span, true);
+                try self.define("values", id.name, .{ .local = lid }, pat.span, true);
             },
-            .path => |segs| {
-                if (segs.len > 0) {
-                    if (self.lookupValue(segs[segs.len - 1])) |res| {
-                        self.out.pat_res[pid.index()] = res;
-                    } else {
-                        const lid = try self.addLocal(segs[0], false, false, 0, pat.span);
-                        self.out.pat_res[pid.index()] = .{ .local = lid };
-                        try self.defineValue(segs[0], .{ .local = lid }, pat.span, true);
-                    }
+            .path => |segs| if (segs.len > 0) {
+                if (self.lookup("values", segs[segs.len - 1])) |res| {
+                    self.out.pat_res[pid.index()] = res;
+                } else {
+                    const lid = try self.addLocal(segs[0], false, false, 0, pat.span);
+                    self.out.pat_res[pid.index()] = .{ .local = lid };
+                    try self.define("values", segs[0], .{ .local = lid }, pat.span, true);
                 }
             },
-            .tuple => |elems| for (elems) |e| try self.resolvePattern(e),
+            .tuple => |es| for (es) |e| try self.resolvePattern(e),
             .variant_tuple => |vt| {
-                if (vt.path.len > 0) {
-                    if (self.lookupValue(vt.path[vt.path.len - 1])) |res| {
-                        self.out.pat_res[pid.index()] = res;
-                    }
-                }
+                if (vt.path.len > 0) if (self.lookup("values", vt.path[vt.path.len - 1])) |res| { self.out.pat_res[pid.index()] = res; };
                 for (vt.elems) |e| try self.resolvePattern(e);
             },
             .struct_pat => |sp| {
-                if (sp.path.len > 0) {
-                    if (self.lookupType(sp.path[0])) |res| {
-                        self.out.pat_res[pid.index()] = res;
-                    }
-                }
+                if (sp.path.len > 0) if (self.lookup("types", sp.path[0])) |res| { self.out.pat_res[pid.index()] = res; };
                 for (sp.fields) |f| {
-                    if (f.pattern) |sub| {
-                        try self.resolvePattern(sub);
-                    } else {
-                        const lid = try self.addLocal(f.name, false, false, 0, f.span);
-                        try self.defineValue(f.name, .{ .local = lid }, f.span, true);
-                    }
+                    if (f.pattern) |sub| try self.resolvePattern(sub) else try self.define("values", f.name, .{ .local = try self.addLocal(f.name, false, false, 0, f.span) }, f.span, true);
                 }
             },
         }
@@ -835,42 +472,31 @@ const Resolver = struct {
 };
 
 fn isStandardIntTypeName(name: []const u8) bool {
-    const allowed = [_][]const u8{ "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize" };
-    for (allowed) |w| if (std.mem.eql(u8, name, w)) return true;
-    return false;
+    return std.StaticStringMap(void).initComptime(.{
+        .{ "u8", {} }, .{ "u16", {} }, .{ "u32", {} }, .{ "u64", {} }, .{ "usize", {} },
+        .{ "i8", {} }, .{ "i16", {} }, .{ "i32", {} }, .{ "i64", {} }, .{ "isize", {} },
+    }).has(name);
 }
 
 test "resolveModule resolves params, from clauses, local shadowing, and rejects non-standard ints" {
     const gpa = std.testing.allocator;
     const src =
-        \\fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v {
-        \\    &v[0]
-        \\}
-        \\fn shadow_ok(x: u32) -> u32 {
-        \\    x = x + 1
-        \\    x = x + 2
-        \\    x
-        \\}
+        \\fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v { &v[0] }
+        \\fn shadow_ok(x: u32) -> u32 { x = x + 1; x = x + 2; x }
         \\fn bad() -> u3 { missing_var }
     ;
-    var interner = try Interner.init(gpa);
+    var interner = try base.Interner.init(gpa);
     defer interner.deinit(gpa);
-    var diags: DiagnosticBag = .{};
+    var diags: base.DiagnosticBag = .{};
     defer diags.deinit(gpa);
-
     var ast = try syntax.parseSource(gpa, .none, src, &interner, &diags);
     defer ast.deinit(gpa);
     try std.testing.expect(!diags.hasErrors());
-
     var resolved = try resolveModule(gpa, &ast, &interner, &diags);
     defer resolved.deinit(gpa);
-
     try std.testing.expect(diags.hasCode(.unresolved_name));
-    // Both `u3` (non-standard int width) and `missing_var` are unresolved!
     try std.testing.expectEqual(@as(usize, 2), diags.errorCount());
-
-    const head_def = resolved.item_def[ast.top_level_items.items[0].index()];
-    const from_targets = resolved.fn_from_targets.get(head_def).?;
+    const from_targets = resolved.fn_from_targets.get(resolved.item_def[ast.top_level_items.items[0].index()]).?;
     try std.testing.expectEqual(@as(usize, 1), from_targets.len);
     try std.testing.expectEqual(@as(u16, 0), from_targets[0].param_index);
     try std.testing.expect(!from_targets[0].is_deref);

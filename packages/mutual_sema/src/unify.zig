@@ -5,176 +5,105 @@ const MonoTypeId = types.MonoTypeId;
 const TypeVarId = types.TypeVarId;
 const TypeArena = types.TypeArena;
 
-pub const UnifyError = error{
-    TypeMismatch,
-    OccursCheck,
-    OutOfMemory,
-};
-
+pub const UnifyError = error{ TypeMismatch, OccursCheck, OutOfMemory };
 pub const SubstEntry = types.SubstEntry;
 
-/// Rank-1 monotype unification engine.
 pub const Unifier = struct {
     gpa: std.mem.Allocator,
     arena: *TypeArena,
-    /// Substitution map: TypeVarId.index() -> bound MonoTypeId (or null if unbound)
     vars: std.ArrayList(?MonoTypeId) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, arena: *TypeArena) Unifier {
-        return .{ .gpa = gpa, .arena = arena };
-    }
-
-    pub fn deinit(self: *Unifier) void {
-        self.vars.deinit(self.gpa);
-    }
+    pub fn init(gpa: std.mem.Allocator, arena: *TypeArena) Unifier { return .{ .gpa = gpa, .arena = arena }; }
+    pub fn deinit(self: *Unifier) void { self.vars.deinit(self.gpa); }
 
     pub fn freshVar(self: *Unifier) !MonoTypeId {
         const vid: TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(self.vars.items.len))));
         try self.vars.append(self.gpa, null);
-        return try self.arena.addMono(self.gpa, .{ .type_var = vid });
+        return self.arena.addMono(self.gpa, .{ .type_var = vid });
     }
 
     pub fn resolveMono(self: *const Unifier, id: MonoTypeId) MonoTypeId {
         var cur = id;
-        var steps: usize = 0;
-        while (steps < 64) : (steps += 1) {
-            switch (self.arena.getMono(cur)) {
-                .type_var => |vid| {
-                    if (self.vars.items[vid.index()]) |bound| {
-                        cur = bound;
-                    } else return cur;
-                },
-                else => return cur,
-            }
+        for (0..64) |_| {
+            if (self.arena.getMono(cur) != .type_var) return cur;
+            cur = self.vars.items[self.arena.getMono(cur).type_var.index()] orelse return cur;
         }
         return cur;
     }
 
     pub fn occursIn(self: *const Unifier, target: TypeVarId, ty_id: MonoTypeId) bool {
-        const cur = self.resolveMono(ty_id);
-        return switch (self.arena.getMono(cur)) {
+        return switch (self.arena.getMono(self.resolveMono(ty_id))) {
             .type_var => |vid| vid == target,
-            .named => |n| {
-                for (n.args) |a| if (self.occursIn(target, a)) return true;
-                return false;
-            },
+            .named => |n| blk: { for (n.args) |a| if (self.occursIn(target, a)) break :blk true; break :blk false; },
             .ref_ty => |r| self.occursIn(target, r.inner),
             .raw_ptr => |p| self.occursIn(target, p.inner),
             .slice => |s| self.occursIn(target, s),
             .array => |a| self.occursIn(target, a.elem),
-            .tuple => |elems| {
-                for (elems) |e| if (self.occursIn(target, e)) return true;
-                return false;
-            },
-            .fn_mono => |f| {
-                for (f.params) |p| if (self.occursIn(target, p)) return true;
-                return self.occursIn(target, f.ret);
-            },
+            .tuple => |es| blk: { for (es) |e| if (self.occursIn(target, e)) break :blk true; break :blk false; },
+            .fn_mono => |f| blk: { for (f.params) |p| if (self.occursIn(target, p)) break :blk true; break :blk self.occursIn(target, f.ret); },
             else => false,
         };
     }
 
-    /// Rank-1 monotype unification (`τ1 ~ τ2`).
+    fn unifySlices(self: *Unifier, a: []const MonoTypeId, b: []const MonoTypeId) UnifyError!void {
+        if (a.len != b.len) return error.TypeMismatch;
+        for (a, b) |x, y| try self.unifyMono(x, y);
+    }
+
     pub fn unifyMono(self: *Unifier, a_in: MonoTypeId, b_in: MonoTypeId) UnifyError!void {
         const a = self.resolveMono(a_in);
         const b = self.resolveMono(b_in);
         if (a == b) return;
-
         const ma = self.arena.getMono(a);
         const mb = self.arena.getMono(b);
-
         if (ma == .err_ty or mb == .err_ty or ma == .never or mb == .never) return;
-
         if (ma == .type_var) {
             if (self.occursIn(ma.type_var, b)) return error.OccursCheck;
             self.vars.items[ma.type_var.index()] = b;
             return;
         }
-        if (mb == .type_var) {
-            if (self.occursIn(mb.type_var, a)) return error.OccursCheck;
-            self.vars.items[mb.type_var.index()] = a;
-            return;
+        if (mb == .type_var) return self.unifyMono(b, a);
+        if (ma == .closure and mb == .fn_mono) return self.unifyMono(b, a);
+        if (ma == .fn_mono and mb == .closure) {
+            const c = self.arena.getClosure(mb.closure);
+            const ok_kind = switch (ma.fn_mono.kind) { .fn_once => true, .fn_mut => c.kind != .fn_once, .fn_shared => c.kind == .fn_shared };
+            if ((ma.fn_mono.callable == .fn_ptr and (c.captures_view or c.capture_types.len > 0)) or !ok_kind) return error.TypeMismatch;
+            try self.unifySlices(ma.fn_mono.params, c.param_types);
+            return self.unifyMono(ma.fn_mono.ret, c.ret_type);
         }
-
+        if (std.meta.activeTag(ma) != std.meta.activeTag(mb)) return error.TypeMismatch;
         switch (ma) {
-            .unit => if (mb != .unit) return error.TypeMismatch,
-            .bool_ty => if (mb != .bool_ty) return error.TypeMismatch,
-            .char_ty => if (mb != .char_ty) return error.TypeMismatch,
-            .str_ty => if (mb != .str_ty) return error.TypeMismatch,
-            .int_ty => |ia| switch (mb) {
-                .int_ty => |ib| if (!ia.eql(ib)) return error.TypeMismatch,
-                else => return error.TypeMismatch,
+            .unit, .bool_ty, .char_ty, .str_ty => {},
+            .int_ty => |ia| if (!ia.eql(mb.int_ty)) return error.TypeMismatch,
+            .type_param => |pa| if (pa.index != mb.type_param.index) return error.TypeMismatch,
+            .closure => |cid| if (cid != mb.closure) return error.TypeMismatch,
+            .named => |na| {
+                if (na.def != mb.named.def) return error.TypeMismatch;
+                try self.unifySlices(na.args, mb.named.args);
             },
-            .type_param => |pa| switch (mb) {
-                .type_param => |pb| if (pa.index != pb.index) return error.TypeMismatch,
-                else => return error.TypeMismatch,
+            .ref_ty => |ra| {
+                if (ra.kind != mb.ref_ty.kind) return error.TypeMismatch;
+                try self.unifyMono(ra.inner, mb.ref_ty.inner);
             },
-            .named => |na| switch (mb) {
-                .named => |nb| {
-                    if (na.def != nb.def or na.args.len != nb.args.len) return error.TypeMismatch;
-                    for (na.args, nb.args) |aa, ab| try self.unifyMono(aa, ab);
-                },
-                else => return error.TypeMismatch,
+            .raw_ptr => |pa| {
+                if (pa.is_mut != mb.raw_ptr.is_mut) return error.TypeMismatch;
+                try self.unifyMono(pa.inner, mb.raw_ptr.inner);
             },
-            .ref_ty => |ra| switch (mb) {
-                .ref_ty => |rb| {
-                    if (ra.kind != rb.kind) return error.TypeMismatch;
-                    try self.unifyMono(ra.inner, rb.inner);
-                },
-                else => return error.TypeMismatch,
+            .slice => |sa| try self.unifyMono(sa, mb.slice),
+            .array => |aa| {
+                if (aa.len != mb.array.len) return error.TypeMismatch;
+                try self.unifyMono(aa.elem, mb.array.elem);
             },
-            .raw_ptr => |pa| switch (mb) {
-                .raw_ptr => |pb| {
-                    if (pa.is_mut != pb.is_mut) return error.TypeMismatch;
-                    try self.unifyMono(pa.inner, pb.inner);
-                },
-                else => return error.TypeMismatch,
+            .tuple => |ta| try self.unifySlices(ta, mb.tuple),
+            .fn_mono => |fa| {
+                const fb = mb.fn_mono;
+                if (fa.is_unsafe != fb.is_unsafe or fa.kind != fb.kind or fa.callable != fb.callable) return error.TypeMismatch;
+                try self.unifySlices(fa.params, fb.params);
+                try self.unifyMono(fa.ret, fb.ret);
             },
-            .slice => |sa| switch (mb) {
-                .slice => |sb| try self.unifyMono(sa, sb),
-                else => return error.TypeMismatch,
-            },
-            .array => |aa| switch (mb) {
-                .array => |ab| {
-                    if (aa.len != ab.len) return error.TypeMismatch;
-                    try self.unifyMono(aa.elem, ab.elem);
-                },
-                else => return error.TypeMismatch,
-            },
-            .tuple => |ta| switch (mb) {
-                .tuple => |tb| {
-                    if (ta.len != tb.len) return error.TypeMismatch;
-                    for (ta, tb) |ea, eb| try self.unifyMono(ea, eb);
-                },
-                else => return error.TypeMismatch,
-            },
-            .fn_mono => |fa| switch (mb) {
-                .fn_mono => |fb| {
-                    if (fa.is_unsafe != fb.is_unsafe or fa.kind != fb.kind or fa.callable != fb.callable or fa.params.len != fb.params.len) return error.TypeMismatch;
-                    for (fa.params, fb.params) |pa, pb| try self.unifyMono(pa, pb);
-                    try self.unifyMono(fa.ret, fb.ret);
-                },
-                .closure => |cid| {
-                    const c = self.arena.getClosure(cid);
-                    if (fa.params.len != c.param_types.len) return error.TypeMismatch;
-                    if (fa.callable == .fn_ptr and (c.captures_view or c.capture_types.len > 0)) return error.TypeMismatch;
-                    if (!closureFitsKind(c.kind, fa.kind)) return error.TypeMismatch;
-                    for (fa.params, c.param_types) |pa, pb| try self.unifyMono(pa, pb);
-                    try self.unifyMono(fa.ret, c.ret_type);
-                },
-                else => return error.TypeMismatch,
-            },
-            .closure => |cid| switch (mb) {
-                .closure => |cb| if (cid != cb) return error.TypeMismatch,
-                .fn_mono => try self.unifyMono(b, a),
-                else => return error.TypeMismatch,
-            },
-            .assoc => |aa| switch (mb) {
-                .assoc => |ab| {
-                    if (aa.trait_id != ab.trait_id or aa.name != ab.name) return error.TypeMismatch;
-                    try self.unifyMono(aa.self_ty, ab.self_ty);
-                },
-                else => return error.TypeMismatch,
+            .assoc => |aa| {
+                if (aa.trait_id != mb.assoc.trait_id or aa.name != mb.assoc.name) return error.TypeMismatch;
+                try self.unifyMono(aa.self_ty, mb.assoc.self_ty);
             },
             else => return error.TypeMismatch,
         }
@@ -189,27 +118,16 @@ pub const Unifier = struct {
     }
 };
 
-fn closureFitsKind(actual: types.FnTraitKind, expected: types.FnTraitKind) bool {
-    return switch (expected) {
-        .fn_once => true,
-        .fn_mut => actual != .fn_once,
-        .fn_shared => actual == .fn_shared,
-    };
-}
-
 test "Rank-1 unification solves type variables and rejects mismatches and occurs check" {
     const gpa = std.testing.allocator;
     var arena = try TypeArena.init(gpa);
     defer arena.deinit(gpa);
     var u = Unifier.init(gpa, &arena);
     defer u.deinit();
-
     const v = try u.freshVar();
     try u.unifyMono(v, .u32_ty);
     try std.testing.expectEqual(MonoTypeId.u32_ty, u.resolveMono(v));
     try std.testing.expectError(error.TypeMismatch, u.unifyMono(v, .bool_ty));
-
     const v2 = try u.freshVar();
-    const ref_v2 = try arena.addMono(gpa, .{ .ref_ty = .{ .kind = .shared, .inner = v2 } });
-    try std.testing.expectError(error.OccursCheck, u.unifyMono(v2, ref_v2));
+    try std.testing.expectError(error.OccursCheck, u.unifyMono(v2, try arena.addMono(gpa, .{ .ref_ty = .{ .kind = .shared, .inner = v2 } })));
 }
