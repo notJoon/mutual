@@ -11,6 +11,5 @@ fn main() -> u32 {
     b = B(x: 1)
     mut y: u32 = 2
     r = pick(&b, &y)
-    y := 9
     *r
 }

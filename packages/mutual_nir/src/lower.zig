@@ -653,12 +653,24 @@ const FnLowerer = struct {
                     return .{ .constant = .unit };
                 }
                 const c = inner_e.kind.call;
-                var callee: ir.CallCallee = .{ .direct = self.fn_info.id };
-                if (self.resolved.expr_res[c.callee.index()] == .def) if (self.typed.def_to_fn.get(self.resolved.expr_res[c.callee.index()].def)) |fid| {
-                    callee = .{ .direct = fid };
-                    try self.addCallEdge(fid);
+                // Only a named function or a function value held in a local can be the target; anything
+                // else is an ordinary call followed by a return.
+                const callee_opt: ?ir.CallCallee = switch (self.resolved.expr_res[c.callee.index()]) {
+                    .def => |did| if (self.typed.def_to_fn.get(did)) |fid| blk: {
+                        try self.addCallEdge(fid);
+                        break :blk ir.CallCallee{ .direct = fid };
+                    } else null,
+                    // The function value is staged like an argument: its own local ends with the frame.
+                    .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| blk: {
+                        const cty = self.typed.expr_types[c.callee.index()];
+                        break :blk ir.CallCallee{ .indirect_local = try self.stageVal(self.operandForPlace(ir.Place.local(nlid), cty), cty, false, expr.span) };
+                    } else null,
+                    else => null,
                 };
-                if (self.resolved.expr_res[c.callee.index()] != .def) base.trace.log("nir.become_indirect_as_self", "`become` through a non-function callee is lowered as a direct self call", .{});
+                const callee = callee_opt orelse {
+                    _ = try self.emitReturn(try self.lowerExpr(be), true, expr.span);
+                    return .{ .constant = .unit };
+                };
                 const args = try self.gpa.alloc(ir.Operand, c.args.len);
                 defer self.gpa.free(args);
                 for (c.args, 0..) |a, i| {
