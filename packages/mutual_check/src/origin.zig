@@ -378,7 +378,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     errdefer origin_mat.deinit(gpa);
 
     for (loans.items) |*loan| {
-        loan.slot = try slotOfLoan(alloc, f, cv, loan.*);
+        loan.slot = try slotOfLoan(alloc, mod, f, cv, loan.*);
         if (loan.kind == .concrete and loan.kind.concrete.place.root == .local)
             try local_loan_edges.append(gpa, .{ .from = @backingInt(loan.kind.concrete.place.root.local), .to = loan.id });
     }
@@ -512,6 +512,14 @@ fn contentOriginOfArgSlot(cv: []const nir.OriginVarId, args: []const nir.Operand
     return if (c != .none) c else null;
 }
 
+fn innerViewShared(mod: *const nir.NirModule, ty: types.MonoTypeId) bool {
+    const arena = mod.type_arena orelse return false;
+    const outer = arena.getMono(ty);
+    if (outer != .ref_ty) return false;
+    const inner = arena.getMono(outer.ref_ty.inner);
+    return outer.ref_ty.kind == .shared and inner == .ref_ty and inner.ref_ty.kind == .shared;
+}
+
 pub fn projectPlace(alloc: std.mem.Allocator, loan: Loan, path: []const nir.Projection) !nir.Place {
     var place: nir.Place = switch (loan.kind) {
         .concrete => |c| c.place,
@@ -525,7 +533,7 @@ pub fn projectPlace(alloc: std.mem.Allocator, loan: Loan, path: []const nir.Proj
     return place;
 }
 
-pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir.OriginVarId, loan: Loan) !?OriginSlot {
+pub fn slotOfLoan(alloc: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, cv: []const nir.OriginVarId, loan: Loan) !?OriginSlot {
     return switch (loan.kind) {
         .pseudo => |s| s,
         .concrete => |c| if (c.place.root != .local) null else blk: {
@@ -534,7 +542,10 @@ pub fn slotOfLoan(alloc: std.mem.Allocator, f: *const nir.NirFn, cv: []const nir
             // The parameter's own storage dies with the frame; only what its views point to outlives the call.
             if (c.place.projs[0] != .deref) break :blk null;
             const suf = c.place.projs[1..];
-            if (suf.len > 0 and suf[0] == .deref and cv[c.place.root.local.index()] != .none and c.borrow_kind == .shared) break :blk .{ .content = l.param_index };
+            // A shared loan behind the parameter's inner view is a copy of what that view reaches, so it
+            // depends only on the contents, but only when every pointer on the way is a shared `&`: through
+            // an inner `&mut` (`p: & &mut T`, `&**p`) the result is also bounded by the outer borrow `p`.
+            if (suf.len > 0 and suf[0] == .deref and cv[c.place.root.local.index()] != .none and c.borrow_kind == .shared and innerViewShared(mod, l.ty)) break :blk .{ .content = l.param_index };
             var n: usize = 0;
             while (n < suf.len and suf[n] == .field) n += 1;
             const fields = try alloc.alloc(u16, n);

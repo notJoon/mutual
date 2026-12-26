@@ -172,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .{ "nested_alternatives", "3\n" },
         .{ "nested_variant_pattern", "3\n" },
         .{ "match_guards", "9112\n" },
+        .{ "shared_outer_from_p", "3\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -210,7 +211,11 @@ pub fn build(b: *std.Build) void {
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
             \\extra/fc_field_mut_handover extra/fc_field_mut_handover_param extra/fc_nested_view_handover
             \\extra/fc_borrow_binder_conflict extra/fc_borrow_binder_return extra/fc_borrow_binder_box_write
-            \\extra/fc_mut_binder_shared_view extra/fc_mut_binder_immutable extra/fc_mut_binder_static extra/fc_guard_mutates_scrutinee
+            \\extra/fc_mut_binder_shared_view extra/fc_mut_binder_immutable extra/fc_mut_binder_static extra/fc_guard_mutates_scrutinee extra/bo_q3h_no_from
+        },
+        .{
+            "origin_bound_violation",
+            \\extra/bo_q3h_shared_outer
         },
         .{
             "dangling_return_view",
@@ -294,10 +299,6 @@ pub fn build(b: *std.Build) void {
         .{
             "linear_not_consumed",
             \\extra/ow_q4_static_linear extra/ty_q1_linear_erase2 extra/ty_q1_linear_param
-        },
-        .{
-            "origin_bound_violation",
-            \\extra/bo_q3h_shared_outer
         },
         .{
             "type_mismatch",

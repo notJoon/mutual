@@ -1,0 +1,8 @@
+fn rd2(p: & &mut u32) -> &u32 { &**p }
+fn main() -> u32 {
+    mut x: u32 = 1
+    m: &mut u32 = &mut x
+    r = rd2(&m)
+    *m := 2
+    *r
+}
