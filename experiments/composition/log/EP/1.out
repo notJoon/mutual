@@ -1,0 +1,6 @@
+experiments/composition/pairs/EP.mt:7:24: error[syntax_error]: expected `semi`, found `store`
+experiments/composition/pairs/EP.mt:7:24: error[syntax_error]: expected pattern
+experiments/composition/pairs/EP.mt:7:27: error[syntax_error]: expected `arrow`, found `star`
+experiments/composition/pairs/EP.mt:8:24: error[syntax_error]: expected `semi`, found `store`
+experiments/composition/pairs/EP.mt:8:24: error[syntax_error]: expected pattern
+experiments/composition/pairs/EP.mt:8:27: error[syntax_error]: expected `arrow`, found `star`

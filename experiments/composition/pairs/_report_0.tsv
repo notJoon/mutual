@@ -1,0 +1,31 @@
+SE	PASS	1	enum variant holds a struct; match destructures it with a nested struct pattern
+SV	PASS	1	shared view of a struct field returned with from p, choosing between two fields
+SO	PASS	3	&out parameter constructs a whole struct in the caller's place; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+SW	PASS	1	struct fields mutated as loop state with break
+SX	PASS	1	pub fn from o.inner.v on a nested struct; sibling field written while the view is live
+EV	PASS	3	match *o on an enum behind a shared view selects which view to return; rejections believed wrong: `Some(&x)` is unsupported_feature, and `match o` on &Opt gives type_mismatch (no matching through a view without explicit *)
+EO	PASS	3	&out parameter constructs an enum variant by branch, then match; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+EW	PASS	1	match on an enum inside loop, one arm breaks
+EX	PASS	3	pub fn from h.o returns &Opt, matched while h.n is written; same rejections as EV: `Some(&x)` on &h.o unsupported, so a view into the payload cannot be returned
+GM	PASS	1	one generic fn writing through &mut t, instantiated at u32 and bool
+GL	PASS	2	generic fn receives and consumes a linear W<t>; rejection believed wrong: first try passed a named fn as `fn (t -> u32)` to <t: ?Discard> and got unsupported_feature (call, path), so generic consumption via a function value could not be expressed
+GR	PASS	1	generic fn with become tail call, two instantiations
+TV	PASS	2	trait method returns a view from v, sibling field written while live; first try called it on a type parameter (unsupported, and excluded by the brief: writer error)
+TO	PASS	3	trait method with &out parameter fills caller place; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+TW	PASS	1	trait method on &mut self-like receiver drives a while condition
+TX	PASS	1	pub trait method from v, instance narrows to from v.a, pub fn from p.a built on it; sibling field written while live
+VO	PASS	3	&out &u32 parameter receives one of two shared views; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+VW	PASS	1	view variable reassigned in a loop to the result of a from a, b function
+VX	PASS	1	pub fn from x.a, y.b over two structs; other fields of both written while the view is live
+ML	PASS	1	&mut of a linear value mutates a field, then the value is consumed once
+MR	PASS	1	become passing a reborrowed &mut accumulator
+PO	PASS	1	&out on one field while an exclusive borrow of the other field is live; place was initialised beforehand
+PW	PASS	1	exclusive field borrow held across loop iterations while the sibling field is the loop counter
+PX	PASS	1	pub fn returning &mut from p.a, then &mut p.b while it is live
+OW	PASS	3	&out call initialising a loop-local place each iteration; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+OX	PASS	3	pub fn with both &out parameter and returned view from h.a; h.b written afterwards; rejection believed wrong: `mut x: T` on its own line (grammar binding form) gives syntax_error at `mut`, with or without trailing `;`; initialised the place instead
+LR	PASS	1	linear token unpacked and rebuilt across become
+BW	PASS	2	box replaced each loop iteration; first try wrote `b = box(*b + 6)` in the loop: silently shadows, check OK, ran to 0 instead of 42 (writer error the checker did not flag)
+BX	PASS	1	pub fn from h.a through a Box field (&*h.a); sibling field written while live
+WX	PASS	1	view from pub fn from h.step held across a loop that writes h.total
+UX	PASS	1	pub fn returns a tuple of views from h.a, h.b; destructured, sibling field written while live

@@ -1,0 +1,2 @@
+experiments/composition/triples/EOB_bad.mt:12:13: error[unsupported_feature]: binding or matching this pattern is not implemented
+experiments/composition/triples/EOB_bad.mt:14:14: error[unresolved_name]: unresolved name `v`

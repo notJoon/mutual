@@ -1,0 +1,20 @@
+-- pair: PRU
+-- expect: 55
+type S(n: u32, acc: u32)
+fn add(x: &mut u32, k: u32) {
+    *x := *x + k
+}
+fn go(st: (u32, u32)) -> u32 {
+    (n, acc) = st
+    mut s = S(n: n, acc: acc)
+    if s.n == 0 {
+        s.acc
+    } else {
+        ra = &mut s.acc
+        add(ra, s.n)
+        rn = &mut s.n
+        *rn := *rn - 1
+        become go((s.n, s.acc))
+    }
+}
+fn main() -> u32 = go((10, 0))

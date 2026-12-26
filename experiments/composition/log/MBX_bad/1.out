@@ -1,0 +1,2 @@
+check: use_of_moved_value use_of_moved_value use_of_moved_value borrow_conflict
+run: DynamicUninitializedRead

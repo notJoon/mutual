@@ -1,0 +1,3 @@
+experiments/composition/pairs/TB.mt:18:5: error[syntax_error]: ambiguous newline before `(`; keep call arguments on the same line or terminate the previous statement with `;`
+experiments/composition/pairs/TB.mt:19:5: error[syntax_error]: ambiguous newline before `(`; keep call arguments on the same line or terminate the previous statement with `;`
+experiments/composition/pairs/TB.mt:20:5: error[syntax_error]: ambiguous newline before `(`; keep call arguments on the same line or terminate the previous statement with `;`

@@ -1,0 +1,20 @@
+-- pair: EOL
+-- expect: 42
+linear type Tok(v: u32)
+type Msg = Has(Tok) | Empty
+fn open(m: Msg, res: &out u32) {
+    match m {
+        Has(t) -> {
+            Tok(v: v) = t
+            *res := v
+        }
+        Empty -> *res := 0
+    }
+}
+fn main() -> u32 {
+    mut a: u32 = 0
+    mut b: u32 = 0
+    open(Has(Tok(v: 42)), &out a)
+    open(Empty, &out b)
+    a + b
+}

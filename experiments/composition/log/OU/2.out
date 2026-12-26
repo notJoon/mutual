@@ -1,0 +1,4 @@
+experiments/composition/pairs/OU.mt:7:5: error[syntax_error]: expected expression, found `kw_mut`
+experiments/composition/pairs/OU.mt:7:9: error[syntax_error]: expected `semi`, found `ident`
+experiments/composition/pairs/OU.mt:7:10: error[syntax_error]: expected `semi`, found `colon`
+experiments/composition/pairs/OU.mt:7:10: error[syntax_error]: expected expression, found `colon`

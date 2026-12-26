@@ -1,0 +1,3 @@
+experiments/composition/pairs/EP.mt:7:9: error[type_mismatch]: pattern type differs from match scrutinee
+experiments/composition/pairs/EP.mt:8:9: error[type_mismatch]: pattern type differs from match scrutinee
+experiments/composition/pairs/EP.mt:6:5: error[non_exhaustive_match]: non-exhaustive `match`: some value of the scrutinee is not covered

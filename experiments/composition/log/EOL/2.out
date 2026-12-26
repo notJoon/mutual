@@ -1,0 +1,3 @@
+EOL.mt:11:23: error[syntax_error]: expected `semi`, found `store`
+EOL.mt:11:23: error[syntax_error]: expected pattern
+EOL.mt:11:26: error[syntax_error]: expected `arrow`, found `int_lit`

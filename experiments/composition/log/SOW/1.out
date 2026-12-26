@@ -1,0 +1,18 @@
+SOW.mt:7:17: error[syntax_error]: expected identifier
+SOW.mt:7:17: error[syntax_error]: expected `r_paren`, found `kw_out`
+SOW.mt:7:17: error[syntax_error]: expected function body
+SOW.mt:7:17: error[syntax_error]: expected `semi`, found `kw_out`
+SOW.mt:7:17: error[syntax_error]: unexpected token at top level
+SOW.mt:7:20: error[syntax_error]: unexpected token at top level
+SOW.mt:7:22: error[syntax_error]: unexpected token at top level
+SOW.mt:7:23: error[syntax_error]: unexpected token at top level
+SOW.mt:7:27: error[syntax_error]: unexpected token at top level
+SOW.mt:7:30: error[syntax_error]: unexpected token at top level
+SOW.mt:7:32: error[syntax_error]: unexpected token at top level
+SOW.mt:8:5: error[syntax_error]: unexpected token at top level
+SOW.mt:8:6: error[syntax_error]: unexpected token at top level
+SOW.mt:8:10: error[syntax_error]: unexpected token at top level
+SOW.mt:8:13: error[syntax_error]: unexpected token at top level
+SOW.mt:8:15: error[syntax_error]: unexpected token at top level
+SOW.mt:8:17: error[syntax_error]: unexpected token at top level
+SOW.mt:9:1: error[syntax_error]: unexpected token at top level

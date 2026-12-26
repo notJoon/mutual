@@ -1,0 +1,19 @@
+-- pair: TPW
+-- expect: 42
+type C(n: u32)
+type S(c: C, step: u32)
+trait Bump<t> { fn bump(x: &mut t, by: &u32) }
+instance Bump<C> {
+    fn bump(x: &mut C, by: &u32) { x.n := x.n + *by }
+}
+fn main() -> u32 {
+    mut s = S(c: C(n: 0), step: 6)
+    step = &s.step
+    c = &mut s.c
+    mut i: u32 = 0
+    while i < 7 {
+        c.bump(step)
+        i := i + 1
+    }
+    s.c.n
+}

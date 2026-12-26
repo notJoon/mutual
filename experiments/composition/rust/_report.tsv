@@ -1,0 +1,91 @@
+BR	OK	
+BU	OK	
+BW	OK	
+BX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+EB	OK	
+EG	OK	
+EL	OK	mutual fn `run` renamed `step` (collides with harness run())
+EM	OK	
+EO	OK	
+EP	OK	
+ER	OK	
+ET	OK	
+EU	OK	
+EV	OK	explicit lifetime 'a (same information as `from a, b`; o excluded)
+EW	OK	
+EX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+GB	OK	
+GL	OK	
+GM	OK	
+GO	OK	
+GP	OK	
+GR	OK	
+GT	OK	
+GU	OK	
+GV	OK	explicit lifetime 'a
+GW	OK	
+GX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+LB	OK	
+LR	OK	mutual fn `run` renamed `go` (collides with harness run())
+LU	OK	
+LW	OK	
+LX	OK	
+MB	OK	
+ML	OK	
+MO	OK	
+MP	OK	
+MR	OK	
+MU	OK	
+MW	OK	
+MX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+OB	OK	
+OL	OK	&out on a moved place: had to re-initialise t with a dummy Tok before passing &mut t
+OR	OK	
+OU	OK	
+OW	OK	
+OX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live; also takes &h.b as a parameter; explicit lifetime 'a
+PB	OK	
+PL	OK	
+PO	OK	
+PR	OK	
+PU	OK	
+PW	OK	
+PX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+RU	OK	
+RX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+SB	OK	
+SE	OK	
+SG	OK	
+SL	OK	
+SM	OK	
+SO	OK	
+SP	OK	
+SR	OK	
+ST	OK	
+SU	OK	
+SV	OK	
+SW	OK	
+SX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live
+TB	OK	
+TL	OK	
+TM	OK	
+TO	OK	
+TP	OK	
+TR	OK	
+TU	OK	
+TV	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live; trait instance moved from P to u32 (the field type)
+TW	OK	
+TX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live; trait instance moved from P to u32, key_of takes &u32
+UX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live; explicit lifetimes 'a, 'b
+VB	OK	
+VL	OK	
+VM	OK	
+VO	OK	explicit lifetime 'a tying a, b and the &mut &u32 out slot; mutual had no annotation
+VP	OK	
+VR	OK	explicit lifetime 'a
+VU	OK	
+VW	OK	explicit lifetime 'a
+VX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live; explicit lifetime 'a
+WR	OK	
+WU	OK	
+WX	OK	field-precise `from` not expressible: passes the field(s) instead of the whole struct so the caller can use a sibling field while the result is live

@@ -1,0 +1,1 @@
+BR.mt:7:9: error[borrow_conflict]: assignment requires a writable place

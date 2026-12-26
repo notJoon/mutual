@@ -1,0 +1,2 @@
+GL.mt:9:5: error[unsupported_feature]: call is not implemented for this execution target
+GL.mt:13:16: error[unsupported_feature]: path is not implemented for this execution target

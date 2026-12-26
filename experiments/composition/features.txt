@@ -1,0 +1,14 @@
+S	struct with named fields
+E	enum + match
+G	generic function or generic type
+T	trait + instance + method call
+V	shared view &T param/return with from
+M	exclusive view &mut T passed to a function
+P	disjoint field borrows (&mut p.a while p.b used)
+O	&out parameter that initializes the caller's place
+L	linear type consumed exactly once
+B	Box via box(...) and deref
+W	while or loop with break/continue
+R	become tail call
+U	tuple + destructuring pattern
+X	pub fn with explicit from contract on a field path

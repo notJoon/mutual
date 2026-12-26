@@ -1,0 +1,2 @@
+EV.mt:6:14: error[unsupported_feature]: binding or matching this pattern is not implemented
+EV.mt:6:21: error[unresolved_name]: unresolved name `x`

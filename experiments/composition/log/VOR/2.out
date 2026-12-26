@@ -1,0 +1,2 @@
+VOR.mt:14:29: error[borrow_conflict]: exclusive borrow requires a writable place
+VOR.mt:14:29: error[type_mismatch]: type mismatch in expression

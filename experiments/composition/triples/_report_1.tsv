@@ -1,0 +1,15 @@
+BWU	PASS	1	check=use_of_moved_value run=DynamicUninitializedRead	Box holding a tuple, loop reads/updates it through *b and destructures; twin moves box on break path
+EOL	PASS	4	check=linear_not_consumed run=DynamicLinearLeak	enum with linear payload consumed by match arm that fills &out; fails: `out` as param name is reserved, arm cannot be a bare assignment, enum must be declared linear
+GMP	PASS	1	check=borrow_conflict run=DynamicAliasViolation	generic swap<t: Copy> over disjoint exclusive field borrows of Pair<t>
+MBX	PASS	1	check=use_of_moved_value use_of_moved_value use_of_moved_value borrow_conflict run=DynamicUninitializedRead	pub from n.val returns exclusive view through Box; sibling field written after view dies
+MLX	PASS	1	check=borrow_conflict run=DynamicAliasViolation	exclusive field view via pub from on a linear struct, then linear consume
+OWR	PASS	3	check=borrow_conflict run=DynamicUseAfterFree	loop with break, become forwarding &out. SUSPECTED FALSE REJECT: become go(k,a,&out *res) gives out_param_uninit (run was correct); &out res gives borrow_conflict; workaround is dummy *res := 0 before become
+PLR	PASS	1	check=linear_not_consumed run=DynamicLinearLeak	linear Job destructured, disjoint &mut fields of scratch struct, become with rebuilt linear value
+PRU	PASS	1	check=borrow_conflict borrow_conflict run=DynamicAliasViolation	disjoint/sequential field borrows feeding a tuple passed by become
+SMO	PASS	1	check=out_param_uninit run=42	struct built through &out then mutated through &mut; twin partial &out init rejected statically (oracle still runs 42)
+SOW	PASS	2	check=out_param_uninit run=12	&out callee filling a per-iteration slot accumulated into struct in a loop; first fail was reserved `out` param name; twin rejected statically (oracle runs 12)
+SWR	PASS	1	check=use_of_moved_value run=DynamicUninitializedRead	struct reassigned in loop then passed to become
+TPO	PASS	3	check=borrow_conflict run=DynamicAliasViolation	trait method with shared receiver on p.a and &out p.b; fails: reserved `out` param name, then split(ra,..) is unresolved_name (only receiver syntax works)
+VLW	PASS	1	check=borrow_conflict run=DynamicAliasViolation	view into linear value read each iteration, then destructure and rebuild
+VOR	PASS	3	check=borrow_conflict run=DynamicUseAfterFree	view returned by larger() carried through become with &out. SUSPECTED FALSE REJECT: same as OWR (out_param_uninit / borrow_conflict), same dummy-write workaround
+WRX	PASS	1	check=borrow_conflict run=DynamicAliasViolation	pub from total_of view on loop-mutated struct that is then moved into become

@@ -1,0 +1,3 @@
+EV.mt:6:9: error[type_mismatch]: pattern type differs from match scrutinee
+EV.mt:7:9: error[type_mismatch]: pattern type differs from match scrutinee
+EV.mt:5:5: error[non_exhaustive_match]: non-exhaustive `match`: some value of the scrutinee is not covered

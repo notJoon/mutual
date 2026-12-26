@@ -1,0 +1,15 @@
+BWR	PASS	1	check=use_of_moved_value use_of_moved_value use_of_moved_value use_of_moved_value run=DynamicUninitializedRead	Box carried through a while loop and passed by move to become
+EOB	PASS	1	check=error[unsupported_feature] run=none	&out *box writes an enum, then match reads it. BAD REJECTED FOR WRONG REASON: unsupported_feature on `Num(&v)` under match *b (+ follow-on unresolved_name), borrow rule not exercised
+EPB	PASS	1	check=borrow_conflict run=42	disjoint borrows of two fields of a boxed struct, one an enum, passed twice to &mut fn. bad: oracle missed the free (run 42)
+LBX	PASS	1	check=borrow_conflict run=42	linear struct holding a Box, view via pub from, then consumed. bad: oracle missed use-after-free (run 42)
+MLR	PASS	1	check=borrow_conflict run=DynamicUseAfterFree	linear token rebuilt and passed to become with reborrowed &mut accumulator
+OBX	PASS	1	check=borrow_conflict run=DynamicAliasViolation	&out into Box contents, view via pub from on the same Box field
+OWX	PASS	1	check=borrow_conflict run=DynamicAliasViolation	loop fills a field via &out and reads it back through a pub from accessor
+POL	PASS	2	check=use_of_moved_value run=42	linear consumed to fill &out field while sibling field borrowed; attempt 1 was my error (field named `out`, a keyword; diagnostics cascade). bad: rejected as use_of_moved_value, oracle ran 42
+SMB	PASS	1	check=borrow_conflict run=0	&mut reborrow of boxed struct passed twice. bad: oracle missed the free (run 0, no dynamic error)
+SMW	PASS	1	check=borrow_conflict borrow_conflict borrow_conflict run=DynamicAliasViolation	exclusive struct view renewed each loop iteration, broken out of on a field
+SPO	PASS	1	check=borrow_conflict run=DynamicAliasViolation	&out on one field with shared view of the sibling as input
+TMB	PASS	1	check=borrow_conflict run=0	trait &mut method called inside a fn fed by &mut *box. bad: oracle missed the free (run 0)
+TPW	PASS	1	check=borrow_conflict borrow_conflict run=DynamicAliasViolation	trait &mut method on one field with shared view of sibling held across loop
+VML	PASS	1	check=borrow_conflict run=DynamicAliasViolation	view of linear value fed into &mut accumulator, then consumed
+VPL	PASS	2	check=borrow_conflict run=DynamicAliasViolation	view of linear field, sibling field mutated, then struct destructured and linear consumed; attempt 1 was my error (struct with linear field needs `linear type`, correct rejection)

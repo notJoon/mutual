@@ -1,0 +1,2 @@
+check: out_param_uninit
+run: 42

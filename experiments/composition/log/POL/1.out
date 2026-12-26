@@ -1,0 +1,32 @@
+experiments/composition/triples/POL.mt:4:8: error[syntax_error]: expected identifier
+experiments/composition/triples/POL.mt:4:8: error[syntax_error]: expected `r_paren`, found `kw_out`
+experiments/composition/triples/POL.mt:4:8: error[syntax_error]: expected `semi`, found `kw_out`
+experiments/composition/triples/POL.mt:4:8: error[syntax_error]: unexpected token at top level
+experiments/composition/triples/POL.mt:4:11: error[syntax_error]: unexpected token at top level
+experiments/composition/triples/POL.mt:4:13: error[syntax_error]: unexpected token at top level
+experiments/composition/triples/POL.mt:4:16: error[syntax_error]: unexpected token at top level
+experiments/composition/triples/POL.mt:4:27: error[syntax_error]: expected `eq`, found `r_paren`
+experiments/composition/triples/POL.mt:4:27: error[syntax_error]: expected expression, found `r_paren`
+experiments/composition/triples/POL.mt:10:15: error[syntax_error]: expected expression, found `kw_out`
+experiments/composition/triples/POL.mt:10:18: error[syntax_error]: expected `r_paren`, found `colon`
+experiments/composition/triples/POL.mt:10:18: error[syntax_error]: expected `semi`, found `colon`
+experiments/composition/triples/POL.mt:10:18: error[syntax_error]: expected expression, found `colon`
+experiments/composition/triples/POL.mt:10:20: error[syntax_error]: expected `semi`, found `int_lit`
+experiments/composition/triples/POL.mt:10:21: error[syntax_error]: expected `semi`, found `comma`
+experiments/composition/triples/POL.mt:10:21: error[syntax_error]: expected expression, found `comma`
+experiments/composition/triples/POL.mt:10:23: error[syntax_error]: expected `semi`, found `ident`
+experiments/composition/triples/POL.mt:10:27: error[syntax_error]: expected `semi`, found `colon`
+experiments/composition/triples/POL.mt:10:27: error[syntax_error]: expected expression, found `colon`
+experiments/composition/triples/POL.mt:10:29: error[syntax_error]: expected `semi`, found `int_lit`
+experiments/composition/triples/POL.mt:10:30: error[syntax_error]: expected `semi`, found `r_paren`
+experiments/composition/triples/POL.mt:10:30: error[syntax_error]: expected expression, found `r_paren`
+experiments/composition/triples/POL.mt:12:29: error[syntax_error]: expected identifier
+experiments/composition/triples/POL.mt:12:29: error[syntax_error]: expected `r_paren`, found `kw_out`
+experiments/composition/triples/POL.mt:12:29: error[syntax_error]: expected `semi`, found `kw_out`
+experiments/composition/triples/POL.mt:12:29: error[syntax_error]: expected expression, found `kw_out`
+experiments/composition/triples/POL.mt:12:32: error[syntax_error]: expected `semi`, found `r_paren`
+experiments/composition/triples/POL.mt:12:32: error[syntax_error]: expected expression, found `r_paren`
+experiments/composition/triples/POL.mt:13:24: error[syntax_error]: expected identifier
+experiments/composition/triples/POL.mt:13:24: error[syntax_error]: expected `semi`, found `kw_out`
+experiments/composition/triples/POL.mt:13:24: error[syntax_error]: expected expression, found `kw_out`
+experiments/composition/triples/POL.mt:14:5: error[syntax_error]: expected `semi`, found `ident`

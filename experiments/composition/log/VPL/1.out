@@ -1,0 +1,1 @@
+experiments/composition/triples/VPL.mt:4:8: error[type_mismatch]: type `S` contains linear field `tok` and must be declared `linear type`

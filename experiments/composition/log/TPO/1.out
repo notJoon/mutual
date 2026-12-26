@@ -1,0 +1,54 @@
+TPO.mt:4:34: error[syntax_error]: expected identifier
+TPO.mt:4:34: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:4:34: error[syntax_error]: expected `kw_fn`, found `kw_out`
+TPO.mt:4:34: error[syntax_error]: expected identifier
+TPO.mt:4:34: error[syntax_error]: expected `l_paren`, found `kw_out`
+TPO.mt:4:34: error[syntax_error]: expected identifier
+TPO.mt:4:34: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:4:37: error[syntax_error]: expected `kw_fn`, found `colon`
+TPO.mt:4:37: error[syntax_error]: expected identifier
+TPO.mt:4:37: error[syntax_error]: expected `l_paren`, found `colon`
+TPO.mt:4:37: error[syntax_error]: expected identifier
+TPO.mt:4:37: error[syntax_error]: expected `r_paren`, found `colon`
+TPO.mt:4:39: error[syntax_error]: expected `kw_fn`, found `amp`
+TPO.mt:4:39: error[syntax_error]: expected identifier
+TPO.mt:4:39: error[syntax_error]: expected `l_paren`, found `amp`
+TPO.mt:4:39: error[syntax_error]: expected identifier
+TPO.mt:4:39: error[syntax_error]: expected `r_paren`, found `amp`
+TPO.mt:4:40: error[syntax_error]: expected `kw_fn`, found `kw_out`
+TPO.mt:4:40: error[syntax_error]: expected identifier
+TPO.mt:4:40: error[syntax_error]: expected `l_paren`, found `kw_out`
+TPO.mt:4:40: error[syntax_error]: expected identifier
+TPO.mt:4:40: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:4:44: error[syntax_error]: expected `kw_fn`, found `ident`
+TPO.mt:4:47: error[syntax_error]: expected `l_paren`, found `r_paren`
+TPO.mt:6:23: error[syntax_error]: expected identifier
+TPO.mt:6:23: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:6:23: error[syntax_error]: expected function body
+TPO.mt:6:23: error[syntax_error]: expected `kw_fn`, found `kw_out`
+TPO.mt:6:23: error[syntax_error]: expected identifier
+TPO.mt:6:23: error[syntax_error]: expected `l_paren`, found `kw_out`
+TPO.mt:6:23: error[syntax_error]: expected identifier
+TPO.mt:6:23: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:6:23: error[syntax_error]: expected function body
+TPO.mt:6:26: error[syntax_error]: expected `kw_fn`, found `colon`
+TPO.mt:6:26: error[syntax_error]: expected identifier
+TPO.mt:6:26: error[syntax_error]: expected `l_paren`, found `colon`
+TPO.mt:6:26: error[syntax_error]: expected identifier
+TPO.mt:6:26: error[syntax_error]: expected `r_paren`, found `colon`
+TPO.mt:6:26: error[syntax_error]: expected function body
+TPO.mt:6:28: error[syntax_error]: expected `kw_fn`, found `amp`
+TPO.mt:6:28: error[syntax_error]: expected identifier
+TPO.mt:6:28: error[syntax_error]: expected `l_paren`, found `amp`
+TPO.mt:6:28: error[syntax_error]: expected identifier
+TPO.mt:6:28: error[syntax_error]: expected `r_paren`, found `amp`
+TPO.mt:6:28: error[syntax_error]: expected function body
+TPO.mt:6:29: error[syntax_error]: expected `kw_fn`, found `kw_out`
+TPO.mt:6:29: error[syntax_error]: expected identifier
+TPO.mt:6:29: error[syntax_error]: expected `l_paren`, found `kw_out`
+TPO.mt:6:29: error[syntax_error]: expected identifier
+TPO.mt:6:29: error[syntax_error]: expected `r_paren`, found `kw_out`
+TPO.mt:6:29: error[syntax_error]: expected function body
+TPO.mt:6:33: error[syntax_error]: expected `kw_fn`, found `ident`
+TPO.mt:6:36: error[syntax_error]: expected `l_paren`, found `r_paren`
+TPO.mt:7:10: error[syntax_error]: expected expression, found `kw_out`

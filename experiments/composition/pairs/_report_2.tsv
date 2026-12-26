@@ -1,0 +1,30 @@
+ST	PASS	1	trait &mut method mutates struct field in place
+SP	PASS	1	disjoint borrows of nested struct fields, one held across calls
+SB	PASS	1	struct owning Box<struct>; &mut fn writes through box using sibling field
+SU	PASS	1	fn consumes struct and returns (u32, struct); destructured and fed back
+ET	PASS	2	trait instance on enum matching its receiver; match x on &Shape rejected type_mismatch, needed match *x (not documented)
+EP	PASS	3	match on enum field through & while sibling field mutably borrowed; needed braces around := arm (syntax_error), then match *op (type_mismatch)
+EB	PASS	4	recursion abandoned: unbox gives unsupported_feature, &t under match *l unsupported_feature, moving t out of a view borrow_conflict (correct); final form peeks a boxed tail by match
+EU	PASS	2	enum in, (value,flag) tuple out; match on (a,b) tuple passed check but oracle gave UnsupportedOperation
+GV	PASS	1	generic view selector with from a, b
+GO	PASS	4	generic &out writes u32 and struct; 'mut x: T' on own line rejected syntax_error expected expression found kw_mut (grammar allows it, believed wrong), initialized instead
+GW	PASS	1	generic Copy swap inside while
+GX	PASS	1	pub generic from p.a; sibling field written while view live
+TP	PASS	1	trait &mut method on one field while other field borrowed
+TB	PASS	3	trait methods on boxed value; b.step() on Box passes check but oracle UnsupportedOperation; then (*b).step() hit ambiguous-newline syntax_error; reborrow c = &mut *b works
+TU	PASS	1	trait method returns tuple, destructured
+VP	PASS	1	view of field a held while field b mutated
+VB	PASS	1	returned views into two boxed structs
+VU	PASS	1	tuple of two views returned and destructured
+MO	PASS	1	&mut S reborrowed as &out on its fields
+MW	PASS	1	two &mut args across loop iterations with continue/break
+MX	PASS	1	pub fn returns &mut field; write through it while sibling read
+PB	PASS	3	disjoint borrows of boxed fields; direct p.a/p.b: check borrow_conflict (believed wrong) + DynamicAliasViolation; via q=&mut *p but reading p.a+p.b gave 34 (MISCOMPILE: box auto-deref reads wrong field); all via q passes
+PU	PASS	1	tuple of two disjoint &mut field borrows destructured
+OB	PASS	4	&out into boxed fields; &out b.b / reading through Box auto-deref: check OK but run 22/1012 instead of 42 (MISCOMPILE: field b resolves to a); via q=&mut *b passes
+OU	PASS	4	&out fills a tuple then destructured; 'mut t: (u32, u32)' on own line syntax_error (believed wrong), initialized instead
+LW	PASS	1	linear token consumed and remade each loop iteration
+LX	PASS	1	pub linear type; view from t.n used before consumption
+BU	PASS	2	tuple of Boxes destructured, re-tupled; writing through binder needs mut a (diagnostic says borrow_conflict)
+WU	PASS	1	loop state updated from tuple destructure with break
+RX	PASS	1	become recursion returning view under pub from h.a

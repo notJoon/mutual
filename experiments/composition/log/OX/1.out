@@ -1,0 +1,5 @@
+OX.mt:10:5: error[syntax_error]: expected expression, found `kw_mut`
+OX.mt:10:9: error[syntax_error]: expected `semi`, found `ident`
+OX.mt:10:10: error[syntax_error]: expected `semi`, found `colon`
+OX.mt:10:10: error[syntax_error]: expected expression, found `colon`
+OX.mt:10:12: error[syntax_error]: expected `semi`, found `ident`

@@ -1,0 +1,30 @@
+SG	PASS	2	generic struct taken apart and rebuilt field-swapped by a generic fn (first fail was my arithmetic)
+SM	PASS	1	fn mutates two struct fields through &mut, repeated calls
+SL	PASS	1	linear struct destructured and rebuilt across fns, then consumed
+SR	PASS	1	struct is the become accumulator, fields read then rebuilt in the tail arg
+EG	PASS	1	generic enum consumed and re-tagged by generic fns
+EM	PASS	3	enum overwritten through &mut while matched; `match s` on &mut State is type_mismatch, needs `match *s` (other attempt 2 fail was my bad edit)
+EL	PASS	1	linear enum threaded through match arms and consumed once
+ER	PASS	1	enum is the become state argument
+GT	PASS	1	generic instance `instance<t> Count<Wrap<t>>` called at two instantiations
+GP	PASS	1	generic swap<t: Copy> receives two disjoint field borrows
+GB	PASS	2	generic fns write and read through Box; unbox rejected by oracle with misleading unsupported_feature "call is not implemented", so used t: Copy and *b
+GU	PASS	1	generic fn destructures and returns swapped heterogeneous tuple
+TM	PASS	1	trait method with &mut receiver, auto-borrow
+TL	PASS	1	trait method takes linear subject by value and consumes it
+TR	PASS	1	trait method result feeds a become loop, subject forwarded by value
+VM	PASS	1	fn mutates through &mut then returns shared view from it; borrowed again after view dies
+VL	PASS	1	shared view from linear value, last use before consumption
+VR	PASS	1	become permutes two view params under `from a, b`
+MP	PASS	1	two disjoint field &mut passed to one fn
+MB	PASS	1	reborrow of Box content as &mut, named and unnamed
+MU	PASS	1	tuple destructured and overwritten through &mut
+PL	PASS	1	disjoint field borrows of a linear struct, then consumed
+PR	PASS	1	field borrow held across other-field write inside a become fn on &mut param
+OL	PASS	5	&out re-initializes a place emptied by consuming a linear value; documented `mut t: Tok` (also features/out_uninit.mt form) is a syntax_error in attempts 1-4, believed wrong
+OR	PASS	6	&out forwarded through become only accepted if *p is written first; `become fill(&out *p,..)` in one branch gives out_param_uninit although the run yields 42, believed wrong (also `mut x: u32` syntax_error, believed wrong)
+LB	PASS	2	linear struct owns a Box, destructured with mut binder and rebuilt; original Box<linear> + unbox hit unsupported_feature in the oracle (move out of box not runnable)
+LU	PASS	1	tuple of two linear values returned and destructured, each consumed
+BR	PASS	2	Box moved through become and mutated each step; param needs `mut` (borrow_conflict on first try was correct)
+WR	PASS	1	while loop with mutable locals feeds a become tail call
+RU	PASS	1	tuple param destructured, new tuple built in become arg

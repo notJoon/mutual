@@ -1,0 +1,2 @@
+experiments/composition/pairs/EB.mt:7:17: error[unsupported_feature]: binding or matching this pattern is not implemented
+experiments/composition/pairs/EB.mt:7:35: error[unresolved_name]: unresolved name `t`

@@ -1,0 +1,2 @@
+OWR.mt:16:25: error[borrow_conflict]: exclusive borrow requires a writable place
+OWR.mt:16:25: error[type_mismatch]: type mismatch in expression

@@ -1,0 +1,2 @@
+EM.mt:10:35: error[type_mismatch]: cannot dereference a value that is not a view, pointer or `Box`
+EM.mt:10:29: error[non_exhaustive_match]: non-exhaustive `match`: some value of the scrutinee is not covered
