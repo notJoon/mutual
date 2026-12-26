@@ -148,6 +148,7 @@ pub fn build(b: *std.Build) void {
     for ([_]struct { []const u8, []const u8 }{
         .{ "b06_nested_tuple", "2\n" },
         .{ "c11_struct_pat_field", "3\n" },
+        .{ "box_field_index", "42\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));

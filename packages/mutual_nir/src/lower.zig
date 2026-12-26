@@ -279,7 +279,7 @@ const FnLowerer = struct {
             .ref_ty => |r| cur = r.inner,
             .named => |n| {
                 const td = self.typed.type_arena.getTypeDef(n.def);
-                if (td.builtin == .mmio_ty and n.args.len >= 1) {
+                if ((td.builtin == .mmio_ty or td.builtin == .box_ty) and n.args.len >= 1) {
                     cur = n.args[0];
                     continue;
                 }
