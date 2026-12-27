@@ -145,21 +145,18 @@ pub const CompileUnit = struct {
                             .int_ty, .bool_ty, .char_ty => null,
                             else => "this comparison",
                         },
-                        .aggregate => |ag| if (ag.is_closure) "a closure" else null,
-                        .fn_ref => "a function value",
+                        // Calls through a value use `tailcc`, which an `extern` body does not.
+                        .fn_ref => |r| if (!self.mono_mod.?.fns.items[r.fn_id.index()].nir_fn.has_body) "an `extern` function as a value" else null,
                         else => null,
                     },
                     .call => |c| switch (c.callee) {
-                        .direct => null,
                         .intrinsic => |ik| if (ik == .vec_push) "`Vec`" else null,
-                        else => "a call through a function value",
+                        else => null,
                     },
                     else => null,
                 };
                 if (what) |w| try self.diags.addError(gpa, .unsupported_feature, st.span, "{s} is not implemented for native code", .{w});
             }
-            if (bb.terminator.kind == .tail_call and bb.terminator.kind.tail_call.callee != .direct)
-                try self.diags.addError(gpa, .unsupported_feature, bb.terminator.span, "a call through a function value is not implemented for native code", .{});
         };
     }
 

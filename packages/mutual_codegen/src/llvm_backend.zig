@@ -31,27 +31,59 @@ pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner
     var str_count: u32 = 0;
     var drops: std.AutoArrayHashMapUnmanaged(MonoTypeId, void) = .empty;
     defer drops.deinit(gpa);
+    var vtables: std.AutoArrayHashMapUnmanaged(MonoTypeId, void) = .empty;
+    defer vtables.deinit(gpa);
+    var spill_words: u32 = 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     for (mmod.fns.items) |*mf| {
         _ = arena.reset(.retain_capacity);
-        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &str_count, &drops);
+        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &str_count, &drops, &vtables, &spill_words);
+    }
+    // A vtable (and its thunks) for every type converted to a `dyn`; they can ask for drop glue.
+    var vi: usize = 0;
+    while (vi < vtables.count()) : (vi += 1) {
+        _ = arena.reset(.retain_capacity);
+        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
+        try em.emitVtable(vtables.keys()[vi]);
     }
     // Drop glue for every type a function released; glue can ask for more (a Box's contents).
     var i: usize = 0;
     while (i < drops.count()) : (i += 1) {
         _ = arena.reset(.retain_capacity);
-        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops };
+        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
         try em.emitDropGlue(drops.keys()[i]);
     }
+    if (spill_words > 0) try buf.print(gpa, "@mutual.spill = internal global [{d} x i64] zeroinitializer, align 8\n", .{spill_words});
     try buf.appendSlice(gpa, strings.items);
     return .{ .ir_text = try buf.toOwnedSlice(gpa) };
 }
 
 const MonoTypeId = types.MonoTypeId;
 
-/// A place's address; `len` is the element count when the place is a slice or `str`.
-const Addr = struct { ptr: []const u8, ty: MonoTypeId, len: ?[]const u8 = null };
+/// A place's address; `len` is the element count when the place is a slice or `str`, `vt` the
+/// vtable when the place is a `dyn` reached through its pointer.
+const Addr = struct { ptr: []const u8, ty: MonoTypeId, len: ?[]const u8 = null, vt: ?[]const u8 = null };
+
+/// How a call passes arguments and gets its result: per parameter `abiTy`, an aggregate result
+/// through a pointer (`retByPtr`), and the calling convention.
+const Sig = struct { params: []const MonoTypeId, ret: MonoTypeId, by_ptr: bool, ret_zst: bool, tailcc: bool };
+/// An argument already in its ABI form, and how many 8-byte registers it takes.
+const Raw = struct { ty: []const u8, v: []const u8, words: u32 = 1, attr: []const u8 = "" };
+
+/// Integer registers a `tailcc` call may use for arguments (and the `%ret` pointer): six on x86-64,
+/// eight on AArch64. Past that, arguments travel through `@mutual.spill` instead of the stack:
+/// a `tailcc` callee pops its stack arguments, and LLVM's -O0 register allocator reloads spilled
+/// values between such a call and the caller's stack readjustment, from the wrong offsets (a
+/// `become` with ten `u64` arguments printed garbage at -O0). The callee copies the buffer out on
+/// entry, before any other call can reuse it; there is one thread.
+const tailcc_regs = 6;
+
+fn spills(by_ptr: bool, args: []const Raw) bool {
+    var n: u32 = @intFromBool(by_ptr);
+    for (args) |r| n += r.words;
+    return n > tailcc_regs;
+}
 
 const FnEmitter = struct {
     gpa: std.mem.Allocator,
@@ -65,6 +97,8 @@ const FnEmitter = struct {
     strings: *std.ArrayList(u8),
     str_count: *u32,
     drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
+    vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
+    spill_words: *u32,
     tmp: u32 = 0,
     /// Allocas a statement needs; spliced into the entry block so a loop does not grow the stack.
     entry: std.ArrayList(u8) = .empty,
@@ -149,9 +183,22 @@ const FnEmitter = struct {
                 const fi = (try mono.fieldAt(self.ta(), self.gpa, t, 0, @intCast(i))).?;
                 try self.release(fi.ty, try self.gep("%p", fi.offset));
             },
+            .closure => |c| for (0..self.ta().getClosure(c.id).field_types.len) |i| {
+                const fi = (try mono.fieldAt(self.ta(), self.gpa, t, 0, @intCast(i))).?;
+                try self.release(fi.ty, try self.gep("%p", fi.offset));
+            },
             .named => |n| {
                 const td = self.ta().getTypeDef(n.def);
-                if (td.builtin == .box_ty) {
+                if (mono.isDynPtr(self.ta(), t)) {
+                    // A `Box<dyn>`: the vtable's drop (if the value owns anything), then the cell.
+                    const pair = try self.val("load {{ ptr, ptr }}, ptr %p", .{});
+                    const env = try self.val("extractvalue {{ ptr, ptr }} {s}, 0", .{pair});
+                    try self.out("  br i1 {s}, label %done, label %live\nlive:\n", .{try self.val("icmp eq ptr {s}, null", .{env})});
+                    const vt = try self.val("extractvalue {{ ptr, ptr }} {s}, 1", .{pair});
+                    const d = try self.val("load ptr, ptr {s}", .{try self.gep(vt, 16)});
+                    try self.out("  br i1 {s}, label %free, label %glue\nglue:\n  call void {s}(ptr {s})\n  br label %free\nfree:\n", .{ try self.val("icmp eq ptr {s}, null", .{d}), d, env });
+                    try self.out("  call void @free(ptr {s})\n  br label %done\ndone:\n", .{env});
+                } else if (td.builtin == .box_ty) {
                     const b = try self.load(t, "%p");
                     try self.out("  br i1 {s}, label %done, label %live\nlive:\n", .{try self.val("icmp eq ptr {s}, null", .{b})});
                     try self.release(n.args[0], b);
@@ -225,6 +272,10 @@ const FnEmitter = struct {
 
     fn deref(self: *FnEmitter, a: Addr) !Addr {
         const inner = self.pointee(a.ty);
+        if (mono.isDynPtr(self.ta(), a.ty)) {
+            const pair = try self.val("load {{ ptr, ptr }}, ptr {s}", .{a.ptr});
+            return .{ .ptr = try self.val("extractvalue {{ ptr, ptr }} {s}, 0", .{pair}), .vt = try self.val("extractvalue {{ ptr, ptr }} {s}, 1", .{pair}), .ty = inner };
+        }
         if (mono.isFat(self.ta(), a.ty)) {
             const fat = try self.val("load {{ ptr, i64 }}, ptr {s}", .{a.ptr});
             return .{ .ptr = try self.val("extractvalue {{ ptr, i64 }} {s}, 0", .{fat}), .len = try self.val("extractvalue {{ ptr, i64 }} {s}, 1", .{fat}), .ty = inner };
@@ -287,6 +338,18 @@ const FnEmitter = struct {
             },
             .copy, .move => |p| {
                 const a = try self.addr(p);
+                // The conversions sema recorded (`typed.coercions`) are where the types differ:
+                // a pointer to a callable becomes a `dyn` pointer (environment and vtable), and a
+                // closure that captures nothing becomes its body's address.
+                if (mono.isDynPtr(self.ta(), want) and !mono.isDynPtr(self.ta(), a.ty)) {
+                    try self.vtables.put(self.gpa, self.pointee(a.ty), {});
+                    const env = try self.load(a.ty, a.ptr);
+                    if (op == .move) try self.zero(a.ty, a.ptr);
+                    const half = try self.val("insertvalue {{ ptr, ptr }} poison, ptr {s}, 0", .{env});
+                    return self.val("insertvalue {{ ptr, ptr }} {s}, ptr @mutual.vt.{d}, 1", .{ half, @backingInt(self.pointee(a.ty)) });
+                }
+                if (self.ta().getMono(want) == .fn_mono and self.ta().getMono(a.ty) == .closure)
+                    return std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, try self.closureBody(a.ty))});
                 if (mono.isFat(self.ta(), want) and !mono.isFat(self.ta(), a.ty) and self.isPtrLike(a.ty)) {
                     const target = try self.load(a.ty, a.ptr);
                     return self.fatOf(.{ .ptr = target, .ty = self.pointee(a.ty) });
@@ -360,22 +423,39 @@ const FnEmitter = struct {
         return self.val("{s} {s} {s}, {s}", .{ inst, t, lhs, rhs });
     }
 
+    fn sigOf(self: *FnEmitter, cmf: *const mono.MonoFn) !Sig {
+        const ps = try self.a.alloc(MonoTypeId, cmf.nir_fn.param_count);
+        for (ps, 0..) |*p, i| p.* = cmf.nir_fn.param(i).ty;
+        return .{ .params = ps, .ret = cmf.nir_fn.ret_type, .by_ptr = try retByPtr(self.a, self.ta(), cmf), .ret_zst = cmf.ret_is_zst, .tailcc = cmf.tailcc };
+    }
+    /// The convention of a call through a value: the target is always a body called with `tailcc`.
+    fn valueSig(self: *FnEmitter, params: []const MonoTypeId, ret: MonoTypeId) !Sig {
+        return .{ .params = params, .ret = ret, .by_ptr = try retByPtrTy(self.a, self.ta(), ret), .ret_zst = self.size(ret) == 0, .tailcc = true };
+    }
+
     fn emitCall(self: *FnEmitter, cmf: *const mono.MonoFn, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
+        return self.emitCallSig(try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, cmf)}), try self.sigOf(cmf), &.{}, args, dest, is_tail);
+    }
+
+    /// A call of `callee` (a symbol or a pointer value): `pre` goes first as given, then `args` for
+    /// `sig.params`.
+    fn emitCallSig(self: *FnEmitter, callee: []const u8, sig: Sig, pre: []const Raw, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
         var abuf: std.ArrayList(u8) = .empty;
         // An aggregate result comes back through memory: the caller's own return slot under `become`
         // (the result types are equal), else a fresh slot read after the call.
-        const by_ptr = try retByPtr(self.a, self.ta(), cmf);
+        const by_ptr = sig.by_ptr;
         var slot: []const u8 = "%ret";
         if (by_ptr and !is_tail) {
             slot = try std.fmt.allocPrint(self.a, "%rs{d}", .{self.tmp});
             self.tmp += 1;
-            const sa = mono.computeSizeAlign(self.ta(), cmf.nir_fn.ret_type);
+            const sa = mono.computeSizeAlign(self.ta(), sig.ret);
             try self.entry.print(self.a, "  {s} = alloca [{d} x i8], align {d}\n", .{ slot, sa.size, sa.align_b });
         }
-        if (by_ptr) try abuf.print(self.a, "ptr {s}", .{slot});
+        var raws: std.ArrayList(Raw) = .empty;
+        try raws.appendSlice(self.a, pre);
         for (args, 0..) |op, i| {
-            if (i < cmf.param_is_zst.len and cmf.param_is_zst[i]) continue;
-            const pt = cmf.nir_fn.param(i).ty;
+            const pt = sig.params[i];
+            if (self.size(pt) == 0) continue;
             var v = try self.operand(op, pt);
             const at = try abiTy(self.a, self.ta(), pt);
             if (at.words) |k| {
@@ -386,24 +466,206 @@ const FnEmitter = struct {
                 try self.store(pt, v, tmp);
                 v = try self.val("load {s}, ptr {s}", .{ at.ty, tmp });
             }
-            if (abuf.items.len > 0) try abuf.appendSlice(self.a, ", ");
-            try abuf.print(self.a, "{s} {s}", .{ at.ty, v });
+            try raws.append(self.a, .{ .ty = at.ty, .v = v, .words = self.words(pt) });
         }
+        try self.passArgs(&abuf, if (by_ptr) slot else null, raws.items, sig.tailcc);
         // `become` between bodies is `musttail` under `tailcc`, which lets the two signatures differ.
-        // ponytail: `become` into an `extern` body has no guarantee (C convention); a plain tail call.
-        const tc = usesTailcc(self.mmod, cmf);
+        // `become` into an `extern` body (C convention) has no such guarantee: a plain tail call.
+        const tc = sig.tailcc;
         const prefix = if (is_tail and tc) "musttail call tailcc" else if (is_tail) "tail call" else if (tc) "call tailcc" else "call";
-        const callee = try symbol(self.a, self.mmod, cmf);
-        if (cmf.ret_is_zst or by_ptr) {
-            try self.out("  {s} void @{s}({s})\n", .{ prefix, callee, abuf.items });
+        if (sig.ret_zst or by_ptr) {
+            try self.out("  {s} void {s}({s})\n", .{ prefix, callee, abuf.items });
             if (is_tail) return self.out("  ret void\n", .{});
-            if (by_ptr) try self.write(cmf.nir_fn.ret_type, try self.load(cmf.nir_fn.ret_type, slot), (try self.addr(dest.?)).ptr);
+            if (by_ptr) try self.write(sig.ret, try self.load(sig.ret, slot), (try self.addr(dest.?)).ptr);
             return;
         }
-        const rty = try self.ty(cmf.nir_fn.ret_type);
-        const r = try self.val("{s} {s} @{s}({s})", .{ prefix, rty, callee, abuf.items });
+        const rty = try self.ty(sig.ret);
+        const r = try self.val("{s} {s} {s}({s})", .{ prefix, rty, callee, abuf.items });
         if (is_tail) return self.out("  ret {s} {s}\n", .{ rty, r });
-        try self.write(cmf.nir_fn.ret_type, r, (try self.addr(dest.?)).ptr);
+        try self.write(sig.ret, r, (try self.addr(dest.?)).ptr);
+    }
+
+    fn words(self: *FnEmitter, t: MonoTypeId) u32 {
+        return @max(1, (self.size(t) + 7) / 8);
+    }
+
+    /// The argument list of a call, `%ret` slot first; a `tailcc` call past the register budget
+    /// stores its arguments in `@mutual.spill` instead (`spills`).
+    fn passArgs(self: *FnEmitter, abuf: *std.ArrayList(u8), ret_slot: ?[]const u8, args: []const Raw, tailcc: bool) !void {
+        if (ret_slot) |rs| try abuf.print(self.a, "ptr {s}", .{rs});
+        if (tailcc and spills(ret_slot != null, args)) {
+            var off: u32 = 0;
+            for (args) |r| {
+                try self.out("  store {s} {s}, ptr {s}\n", .{ r.ty, r.v, try self.gep("@mutual.spill", off * 8) });
+                off += r.words;
+            }
+            self.spill_words.* = @max(self.spill_words.*, off);
+            return;
+        }
+        for (args) |r| {
+            if (abuf.items.len > 0) try abuf.appendSlice(self.a, ", ");
+            try abuf.print(self.a, "{s} {s}", .{ r.ty, r.v });
+        }
+    }
+
+    /// The parameter list of a definition taking `params` (named by their values); past the
+    /// `tailcc` register budget they come out of `@mutual.spill`, loaded first thing.
+    fn receiveParams(self: *FnEmitter, plist: *std.ArrayList(u8), entry: *std.ArrayList(u8), by_ptr: bool, params: []const Raw, tailcc: bool) !void {
+        if (by_ptr) try plist.appendSlice(self.a, "ptr noalias %ret");
+        if (tailcc and spills(by_ptr, params)) {
+            var off: u32 = 0;
+            for (params) |r| {
+                try entry.print(self.a, "  {s}.a = getelementptr inbounds i8, ptr @mutual.spill, i64 {d}\n  {s} = load {s}, ptr {s}.a\n", .{ r.v, off * 8, r.v, r.ty, r.v });
+                off += r.words;
+            }
+            self.spill_words.* = @max(self.spill_words.*, off);
+            return;
+        }
+        for (params) |r| {
+            if (plist.items.len > 0) try plist.appendSlice(self.a, ", ");
+            try plist.print(self.a, "{s} {s}{s}", .{ r.ty, r.attr, r.v });
+        }
+    }
+
+    /// The body instance a closure type runs.
+    fn closureBody(self: *FnEmitter, t: MonoTypeId) !*const mono.MonoFn {
+        const c = self.ta().getMono(t).closure;
+        const body = self.ta().getClosure(c.id).body;
+        for (self.mmod.fns.items) |*mf| if (mf.source_fn == body and self.ta().sameTypes(mf.type_args, c.args)) return mf;
+        return error.UnsupportedNative;
+    }
+
+    /// A call through the function value at `place`, as the interpreter's `callValue`: a closure
+    /// known after monomorphisation is called directly with its environment, a `fn` pointer through
+    /// the pointer, a `dyn` through its vtable.
+    fn emitValueCall(self: *FnEmitter, place: nir.Place, kind: types.FnTraitKind, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
+        const pt = (try self.placeTy(place)) orelse return error.UnsupportedNative;
+        switch (self.ta().getMono(pt)) {
+            .closure => {
+                if (is_tail) return error.UnsupportedNative;
+                const body = try self.closureBody(pt);
+                const callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, body)});
+                var sig = try self.sigOf(body);
+                switch (body.nir_fn.env) {
+                    .none => try self.emitCallSig(callee, sig, &.{}, args, dest, false),
+                    .shared, .exclusive => {
+                        const a = try self.addr(place);
+                        sig.params = sig.params[1..];
+                        try self.emitCallSig(callee, sig, &.{.{ .ty = "ptr", .v = a.ptr }}, args, dest, false);
+                    },
+                    .owned => {
+                        const ops = try self.a.alloc(nir.Operand, args.len + 1);
+                        ops[0] = .{ .move = place };
+                        @memcpy(ops[1..], args);
+                        try self.emitCallSig(callee, sig, &.{}, ops, dest, false);
+                    },
+                }
+                // A `once` call uses up a closure whose body only borrowed its environment.
+                if (kind == .fn_once and body.nir_fn.env != .owned) {
+                    const a = try self.addr(place);
+                    try self.release(pt, a.ptr);
+                    try self.zero(pt, a.ptr);
+                }
+            },
+            .fn_mono => |fm| if (fm.callable == .fn_ptr) {
+                const fp = try self.load(pt, (try self.addr(place)).ptr);
+                try self.emitCallSig(fp, try self.valueSig(fm.params, fm.ret), &.{}, args, dest, is_tail);
+            } else {
+                if (is_tail) return error.UnsupportedNative;
+                const a = try self.addr(place);
+                const vt = a.vt orelse return error.UnsupportedNative;
+                const code = try self.val("load ptr, ptr {s}", .{try self.gep(vt, if (kind == .fn_once) @as(u32, 8) else 0)});
+                try self.emitCallSig(code, try self.valueSig(fm.params, fm.ret), &.{.{ .ty = "ptr", .v = a.ptr }}, args, dest, false);
+                // A `once` call through a `Box<dyn>` consumed the value; the cell goes with it.
+                if (kind == .fn_once) {
+                    if (place.projs.len == 0 or place.projs[place.projs.len - 1] != .deref) return error.UnsupportedNative;
+                    const base_p: nir.Place = .{ .root = place.root, .projs = place.projs[0 .. place.projs.len - 1] };
+                    const bt = (try self.placeTy(base_p)) orelse return error.UnsupportedNative;
+                    const b = try self.addr(base_p);
+                    try self.out("  call void @free(ptr {s})\n", .{a.ptr});
+                    try self.zero(bt, b.ptr);
+                }
+            },
+            else => return error.UnsupportedNative,
+        }
+    }
+
+    /// The vtable `{ call, call_once, drop }` of a type converted to `dyn`, and its thunks. A thunk
+    /// takes the environment pointer, then the arguments as any call through a value does
+    /// (`valueSig`), and calls the real code: a closure body (with the environment as it expects
+    /// it) or the `fn` pointer stored in the environment. `call_once` also uses the value up.
+    fn emitVtable(self: *FnEmitter, src: MonoTypeId) !void {
+        const id = @backingInt(src);
+        var params: []const MonoTypeId = undefined;
+        var ret: MonoTypeId = undefined;
+        var body: ?*const mono.MonoFn = null;
+        switch (self.ta().getMono(src)) {
+            .closure => |c| {
+                const ci = self.ta().getClosure(c.id);
+                const ps = try self.a.alloc(MonoTypeId, ci.param_types.len);
+                for (ps, ci.param_types) |*p, q| p.* = try mono.substArgs(self.ta(), self.gpa, q, c.args);
+                params = ps;
+                ret = try mono.substArgs(self.ta(), self.gpa, ci.ret_type, c.args);
+                body = try self.closureBody(src);
+            },
+            .fn_mono => |fm| {
+                if (fm.callable != .fn_ptr) return error.UnsupportedNative;
+                params = fm.params;
+                ret = fm.ret;
+            },
+            else => return error.UnsupportedNative,
+        }
+        const sig = try self.valueSig(params, ret);
+        const owned = body != null and body.?.nir_fn.env == .owned;
+        const drops = self.needsDrop(src);
+        if (drops) try self.drops.put(self.gpa, src, {});
+        try self.out("@mutual.vt.{d} = internal constant {{ ptr, ptr, ptr }} {{ ptr {s}, ptr @mutual.dyn1.{d}, ptr {s} }}\n\n", .{
+            id,
+            if (owned) "null" else try std.fmt.allocPrint(self.a, "@mutual.dyn.{d}", .{id}),
+            id,
+            if (drops) try std.fmt.allocPrint(self.a, "@mutual.drop.{d}", .{id}) else "null",
+        });
+        // The thunks' parameters, passed on unchanged (same types, same ABI).
+        const rty = if (sig.by_ptr or sig.ret_zst) "void" else try self.ty(ret);
+        var params_raw: std.ArrayList(Raw) = .empty;
+        try params_raw.append(self.a, .{ .ty = "ptr", .v = "%env" });
+        for (params, 0..) |p, i| if (self.size(p) > 0) {
+            try params_raw.append(self.a, .{ .ty = (try abiTy(self.a, self.ta(), p)).ty, .v = try std.fmt.allocPrint(self.a, "%a{d}", .{i}), .words = self.words(p) });
+        };
+        for ([_]bool{ false, true }) |once| {
+            if (!once and owned) continue;
+            self.tmp = 0;
+            var plist: std.ArrayList(u8) = .empty;
+            var loads: std.ArrayList(u8) = .empty;
+            try self.receiveParams(&plist, &loads, sig.by_ptr, params_raw.items, true);
+            try self.out("define internal tailcc {s} @mutual.dyn{s}.{d}({s}) nounwind {{\nentry:\n{s}", .{ rty, if (once) "1" else "", id, plist.items, loads.items });
+            var callee: []const u8 = undefined;
+            var call_raw: std.ArrayList(Raw) = .empty;
+            var cc_tail = true;
+            if (body) |b| {
+                callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, b)});
+                cc_tail = b.tailcc;
+                switch (b.nir_fn.env) {
+                    .none => {},
+                    .shared, .exclusive => try call_raw.append(self.a, .{ .ty = "ptr", .v = "%env" }),
+                    .owned => if (!b.param_is_zst[0]) {
+                        const et = b.nir_fn.param(0).ty;
+                        const at = (try abiTy(self.a, self.ta(), et)).ty;
+                        try call_raw.append(self.a, .{ .ty = at, .v = try self.val("load {s}, ptr %env", .{at}), .words = self.words(et) });
+                    },
+                }
+            } else callee = try self.val("load ptr, ptr %env", .{});
+            try call_raw.appendSlice(self.a, params_raw.items[1..]);
+            var call_args: std.ArrayList(u8) = .empty;
+            try self.passArgs(&call_args, if (sig.by_ptr) "%ret" else null, call_raw.items, cc_tail);
+            const cc: []const u8 = if (cc_tail) "tailcc " else "";
+            const r = if (std.mem.eql(u8, rty, "void")) blk: {
+                try self.out("  call {s}void {s}({s})\n", .{ cc, callee, call_args.items });
+                break :blk "";
+            } else try self.val("call {s}{s} {s}({s})", .{ cc, rty, callee, call_args.items });
+            if (once and !owned) try self.release(src, "%env");
+            if (std.mem.eql(u8, rty, "void")) try self.out("  ret void\n}}\n\n", .{}) else try self.out("  ret {s} {s}\n}}\n\n", .{ rty, r });
+        }
     }
 
     /// Reads every field first (a field may move out of the destination), then drops what the
@@ -472,7 +734,11 @@ const FnEmitter = struct {
                             try self.release(src.ty, src.ptr);
                             try self.zero(src.ty, src.ptr);
                         }
-                        try self.store(dty, if (mono.isFat(self.ta(), dty)) try self.fatOf(src) else src.ptr, d.ptr);
+                        const v = if (mono.isDynPtr(self.ta(), dty)) blk: {
+                            const half = try self.val("insertvalue {{ ptr, ptr }} poison, ptr {s}, 0", .{src.ptr});
+                            break :blk try self.val("insertvalue {{ ptr, ptr }} {s}, ptr {s}, 1", .{ half, src.vt orelse return error.UnsupportedNative });
+                        } else if (mono.isFat(self.ta(), dty)) try self.fatOf(src) else src.ptr;
+                        try self.store(dty, v, d.ptr);
                     },
                     .aggregate => |ag| try self.emitAggregate(ag, d),
                     .box_new => |bn| {
@@ -486,7 +752,11 @@ const FnEmitter = struct {
                         if (self.isPtrLike(src.ty)) src = try self.deref(src);
                         try self.store(dty, src.len orelse self.arrayLen(src.ty) orelse return error.UnsupportedNative, d.ptr);
                     },
-                    .fn_ref => return error.UnsupportedNative,
+                    .fn_ref => |r| {
+                        const target = &self.mmod.fns.items[r.fn_id.index()];
+                        if (!target.nir_fn.has_body) return error.UnsupportedNative;
+                        try self.store(dty, try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, target)}), d.ptr);
+                    },
                     .mmio_read => |mp| {
                         const sp = try self.addr(mp);
                         try self.store(dty, try self.val("load volatile {s}, ptr {s}", .{ try self.ty(dty), sp.ptr }), d.ptr);
@@ -508,7 +778,7 @@ const FnEmitter = struct {
                     },
                     .vec_push => return error.UnsupportedNative,
                 },
-                else => return error.UnsupportedNative,
+                .value => |v| try self.emitValueCall(v.place, v.kind, c.args, c.dest, false),
             },
             .box_unbox => |bu| {
                 const p = try self.load(self.f.locals[bu.src.index()].ty, try std.fmt.allocPrint(self.a, "%slot_{d}", .{bu.src.index()}));
@@ -553,7 +823,11 @@ const FnEmitter = struct {
                 }
                 try self.out("  ret {s} {s}\n", .{ try self.ty(self.f.ret_type), try self.operand(rv.?, self.f.ret_type) });
             },
-            .tail_call => |tc| if (tc.callee == .direct) try self.emitCall(&self.mmod.fns.items[tc.callee.direct.index()], tc.args, null, true) else return error.UnsupportedNative,
+            .tail_call => |tc| switch (tc.callee) {
+                .direct => |fid| try self.emitCall(&self.mmod.fns.items[fid.index()], tc.args, null, true),
+                .value => |v| try self.emitValueCall(v.place, v.kind, tc.args, null, true),
+                .intrinsic => return error.UnsupportedNative,
+            },
             .abort => try self.out("  call void @llvm.trap()\n  unreachable\n", .{}),
         }
     }
@@ -568,7 +842,7 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
         ok: bool = true,
         fn place(w: *@This(), p: nir.Place) void {
             for (p.projs, 0..) |proj, i| if (proj == .deref) {
-                const root_ok = i == 0 and p.root == .local and w.f.locals[p.root.local.index()].is_param and !mono.isFat(w.mmod.type_arena, w.f.locals[p.root.local.index()].ty);
+                const root_ok = i == 0 and p.root == .local and w.f.locals[p.root.local.index()].is_param and !mono.isFat(w.mmod.type_arena, w.f.locals[p.root.local.index()].ty) and !mono.isDynPtr(w.mmod.type_arena, w.f.locals[p.root.local.index()].ty);
                 if (!root_ok) w.ok = false;
             };
         }
@@ -606,27 +880,13 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
     return w.ok;
 }
 
-/// A body that makes or receives a `become` uses `tailcc`, under which `musttail` holds whatever
-/// the two signatures. Other bodies keep the C convention: LLVM's -O0 code for `tailcc` passes
-/// byte-array arguments on the stack wrongly. An entry point in the set keeps its C name and
-/// convention through a shim around the `tailcc` body.
-/// ponytail: a linear scan per query; precompute the set if modules grow large.
-fn usesTailcc(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
-    if (!mf.nir_fn.has_body) return false;
-    if (hasBecome(mf.nir_fn)) return true;
-    for (mmod.fns.items) |*other| for (other.nir_fn.blocks) |blk| if (blk.terminator.kind == .tail_call) {
-        const tc = blk.terminator.kind.tail_call;
-        if (tc.callee == .direct and &mmod.fns.items[tc.callee.direct.index()] == mf) return true;
-    };
-    return false;
-}
-
-fn hasBecome(f: *const nir.NirFn) bool {
-    return for (f.blocks) |blk| (if (blk.terminator.kind == .tail_call) break true) else false;
-}
-
+/// A body that makes or receives a `become`, or that can be called through a value, uses `tailcc`
+/// (`MonoFn.tailcc`), under which `musttail` holds whatever the two signatures. Other bodies keep
+/// the C convention: LLVM's -O0 code for `tailcc` passes byte-array arguments on the stack wrongly.
+/// An entry point in the set keeps its C name and convention through a shim around the `tailcc` body.
 fn isEntry(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
-    return usesTailcc(mmod, mf) and (std.mem.eql(u8, mf.mangled_name, "main") or std.mem.eql(u8, mf.mangled_name, ".mutual.main"));
+    _ = mmod;
+    return mf.tailcc and (std.mem.eql(u8, mf.mangled_name, "main") or std.mem.eql(u8, mf.mangled_name, ".mutual.main"));
 }
 
 /// How a parameter crosses a call. An aggregate goes as 8-byte words (`[K x i64]`), not as its
@@ -641,41 +901,52 @@ fn abiTy(a: std.mem.Allocator, ta: *const types.TypeArena, ty: MonoTypeId) !stru
 /// Does a body return its result through a `%ret` pointer? Aggregates do: LLVM cannot keep a
 /// `musttail` whose by-value aggregate result it has to demote to memory itself.
 fn retByPtr(a: std.mem.Allocator, ta: *const types.TypeArena, mf: *const mono.MonoFn) !bool {
-    if (!mf.nir_fn.has_body or mf.ret_is_zst) return false;
-    return (try llvmTypeStr(a, ta, mf.nir_fn.ret_type))[0] == '[';
+    if (!mf.nir_fn.has_body) return false;
+    return retByPtrTy(a, ta, mf.nir_fn.ret_type);
+}
+fn retByPtrTy(a: std.mem.Allocator, ta: *const types.TypeArena, ret: MonoTypeId) !bool {
+    if (mono.computeSizeAlign(ta, ret).size == 0) return false;
+    return (try llvmTypeStr(a, ta, ret))[0] == '[';
 }
 
 fn symbol(a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn) ![]const u8 {
     return if (isEntry(mmod, mf)) std.fmt.allocPrint(a, "{s}.tc", .{mf.mangled_name}) else mf.mangled_name;
 }
 
-fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void)) !void {
+fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), spill_words: *u32) !void {
     const f = mf.nir_fn;
     const ta = mmod.type_arena;
     const rty = if (mf.ret_is_zst) "void" else try llvmTypeStr(a, ta, f.ret_type);
     const by_ptr = try retByPtr(a, ta, mf);
-    var params: std.ArrayList(u8) = .empty;
-    var args: std.ArrayList(u8) = .empty;
+    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .str_count = str_count, .drops = drops, .vtables = vtables, .spill_words = spill_words };
+    var raws: std.ArrayList(Raw) = .empty;
     for (0..f.param_count) |pi| {
         if (mf.param_is_zst[pi]) continue;
-        if (params.items.len > 0) {
-            try params.appendSlice(a, ", ");
-            try args.appendSlice(a, ", ");
-        }
         const pty = (try abiTy(a, ta, f.param(pi).ty)).ty;
         const no_alias = mf.param_noalias[pi] and std.mem.eql(u8, pty, "ptr");
-        try params.print(a, "{s} {s}%p{d}", .{ pty, if (no_alias) "noalias " else "", pi });
-        try args.print(a, "{s} %p{d}", .{ pty, pi });
+        try raws.append(a, .{ .ty = pty, .v = try std.fmt.allocPrint(a, "%p{d}", .{pi}), .words = em.words(f.param(pi).ty), .attr = if (no_alias) "noalias " else "" });
     }
     if (isEntry(mmod, mf)) {
-        const call = try std.fmt.allocPrint(a, "call tailcc {s} @{s}.tc({s}{s}{s})", .{ if (by_ptr) "void" else rty, mf.mangled_name, if (by_ptr) "ptr %r.slot" else "", if (by_ptr and args.items.len > 0) ", " else "", args.items });
+        // The C-convention shim keeps the entry point's name and calls the `tailcc` body.
+        var cparams: std.ArrayList(u8) = .empty;
+        var unused: std.ArrayList(u8) = .empty;
+        try em.receiveParams(&cparams, &unused, false, raws.items, false);
+        try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n", .{ rty, mf.mangled_name, cparams.items });
+        if (by_ptr) try buf.print(gpa, "  %r.slot = alloca {s}\n", .{rty});
+        var cargs: std.ArrayList(u8) = .empty;
+        try em.passArgs(&cargs, if (by_ptr) "%r.slot" else null, raws.items, true);
+        const call = try std.fmt.allocPrint(a, "call tailcc {s} @{s}.tc({s})", .{ if (by_ptr) "void" else rty, mf.mangled_name, cargs.items });
         if (by_ptr) {
-            try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n  %r.slot = alloca {s}\n  {s}\n  %r = load {s}, ptr %r.slot\n  ret {s} %r\n}}\n\n", .{ rty, mf.mangled_name, params.items, rty, call, rty, rty });
+            try buf.print(gpa, "  {s}\n  %r = load {s}, ptr %r.slot\n  ret {s} %r\n}}\n\n", .{ call, rty, rty });
         } else if (mf.ret_is_zst) {
-            try buf.print(gpa, "define void @{s}({s}) nounwind {{\n  {s}\n  ret void\n}}\n\n", .{ mf.mangled_name, params.items, call });
-        } else try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n  %r = {s}\n  ret {s} %r\n}}\n\n", .{ rty, mf.mangled_name, params.items, call, rty });
+            try buf.print(gpa, "  {s}\n  ret void\n}}\n\n", .{call});
+        } else try buf.print(gpa, "  %r = {s}\n  ret {s} %r\n}}\n\n", .{ call, rty });
+        em.tmp = 0;
     }
-    try buf.print(gpa, "{s} {s}{s} @{s}({s}{s}{s}", .{ if (f.has_body) "define" else "declare", if (usesTailcc(mmod, mf)) "tailcc " else "", if (by_ptr) "void" else rty, try symbol(a, mmod, mf), if (by_ptr) "ptr noalias %ret" else "", if (by_ptr and params.items.len > 0) ", " else "", params.items });
+    var params: std.ArrayList(u8) = .empty;
+    var param_loads: std.ArrayList(u8) = .empty;
+    try em.receiveParams(&params, &param_loads, by_ptr, raws.items, mf.tailcc);
+    try buf.print(gpa, "{s} {s}{s} @{s}({s}", .{ if (f.has_body) "define" else "declare", if (mf.tailcc) "tailcc " else "", if (by_ptr) "void" else rty, try symbol(a, mmod, mf), params.items });
     var reads_arg = false;
     // A result returned through `%ret` is a write to argument memory.
     var writes_arg = by_ptr;
@@ -684,7 +955,6 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         .mut_view, .out_view => writes_arg = true,
         .owned => {},
     };
-    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .str_count = str_count, .drops = drops };
     // Drop glue frees memory, which no `memory(...)` claim covers.
     const owns_box = for (f.locals) |l| (if (em.needsDrop(l.ty)) break true) else false;
     const known = f.has_body and !owns_box and derefsOnlyPtrArgs(mmod, f);
@@ -696,6 +966,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
     try buf.print(gpa, ") nounwind{s} {{\n", .{mem_attr});
     if (f.blocks.len > 0) {
         try buf.appendSlice(gpa, "entry_allocas:\n");
+        try buf.appendSlice(gpa, param_loads.items);
         for (f.locals, 0..) |l, li| {
             const sa = mono.computeSizeAlign(ta, l.ty);
             // A zero-sized local still has an address (`&[]` as a slice); nothing is stored there.
@@ -735,6 +1006,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
 /// LLVM type of a value: scalars and pointers by name, `&[T]`/`&str` as `{ ptr, i64 }`, any other
 /// aggregate as its bytes (`[N x i8]`), reached through byte offsets from `mono.fieldAt`.
 pub fn llvmTypeStr(gpa: std.mem.Allocator, arena: *const types.TypeArena, ty: types.MonoTypeId) ![]u8 {
+    if (mono.isDynPtr(arena, ty)) return gpa.dupe(u8, "{ ptr, ptr }");
     if (mono.isFat(arena, ty)) return gpa.dupe(u8, "{ ptr, i64 }");
     return switch (arena.getMono(ty)) {
         .unit, .never => gpa.dupe(u8, "void"),
@@ -748,7 +1020,7 @@ pub fn llvmTypeStr(gpa: std.mem.Allocator, arena: *const types.TypeArena, ty: ty
             .reg_ty => if (n.args.len >= 1) llvmTypeStr(gpa, arena, n.args[0]) else gpa.dupe(u8, "i64"),
             else => std.fmt.allocPrint(gpa, "[{d} x i8]", .{mono.computeSizeAlign(arena, ty).size}),
         },
-        .array, .tuple => std.fmt.allocPrint(gpa, "[{d} x i8]", .{mono.computeSizeAlign(arena, ty).size}),
+        .array, .tuple, .closure => std.fmt.allocPrint(gpa, "[{d} x i8]", .{mono.computeSizeAlign(arena, ty).size}),
         else => gpa.dupe(u8, "i64"),
     };
 }
