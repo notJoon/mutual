@@ -376,9 +376,18 @@ const FnEmitter = struct {
         for (args, 0..) |op, i| {
             if (i < cmf.param_is_zst.len and cmf.param_is_zst[i]) continue;
             const pt = cmf.nir_fn.param(i).ty;
-            const v = try self.operand(op, pt);
+            var v = try self.operand(op, pt);
+            const at = try abiTy(self.a, self.ta(), pt);
+            if (at.words) |k| {
+                // Re-read the bytes as words through a slot big enough for both views.
+                const tmp = try std.fmt.allocPrint(self.a, "%aw{d}", .{self.tmp});
+                self.tmp += 1;
+                try self.entry.print(self.a, "  {s} = alloca [{d} x i64], align 8\n", .{ tmp, k });
+                try self.store(pt, v, tmp);
+                v = try self.val("load {s}, ptr {s}", .{ at.ty, tmp });
+            }
             if (abuf.items.len > 0) try abuf.appendSlice(self.a, ", ");
-            try abuf.print(self.a, "{s} {s}", .{ try self.ty(pt), v });
+            try abuf.print(self.a, "{s} {s}", .{ at.ty, v });
         }
         // `become` between bodies is `musttail` under `tailcc`, which lets the two signatures differ.
         // ponytail: `become` into an `extern` body has no guarantee (C convention); a plain tail call.
@@ -620,6 +629,15 @@ fn isEntry(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
     return usesTailcc(mmod, mf) and (std.mem.eql(u8, mf.mangled_name, "main") or std.mem.eql(u8, mf.mangled_name, ".mutual.main"));
 }
 
+/// How a parameter crosses a call. An aggregate goes as 8-byte words (`[K x i64]`), not as its
+/// `[N x i8]` bytes: LLVM's -O0 code passes byte arrays that spill to the stack wrongly under `tailcc`.
+fn abiTy(a: std.mem.Allocator, ta: *const types.TypeArena, ty: MonoTypeId) !struct { ty: []const u8, words: ?u32 = null } {
+    const t = try llvmTypeStr(a, ta, ty);
+    if (t[0] != '[') return .{ .ty = t };
+    const k = (mono.computeSizeAlign(ta, ty).size + 7) / 8;
+    return .{ .ty = try std.fmt.allocPrint(a, "[{d} x i64]", .{k}), .words = k };
+}
+
 /// Does a body return its result through a `%ret` pointer? Aggregates do: LLVM cannot keep a
 /// `musttail` whose by-value aggregate result it has to demote to memory itself.
 fn retByPtr(a: std.mem.Allocator, ta: *const types.TypeArena, mf: *const mono.MonoFn) !bool {
@@ -644,7 +662,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
             try params.appendSlice(a, ", ");
             try args.appendSlice(a, ", ");
         }
-        const pty = try llvmTypeStr(a, ta, f.param(pi).ty);
+        const pty = (try abiTy(a, ta, f.param(pi).ty)).ty;
         const no_alias = mf.param_noalias[pi] and std.mem.eql(u8, pty, "ptr");
         try params.print(a, "{s} {s}%p{d}", .{ pty, if (no_alias) "noalias " else "", pi });
         try args.print(a, "{s} %p{d}", .{ pty, pi });
@@ -686,10 +704,15 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
                 continue;
             }
             const lty = try llvmTypeStr(a, ta, l.ty);
-            try buf.print(gpa, "  %slot_{d} = alloca {s}, align {d}\n", .{ li, lty, sa.align_b });
             if (l.is_param and !mf.param_is_zst[l.param_index]) {
-                try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ lty, l.param_index, li });
-            } else if (em.needsDrop(l.ty)) {
+                // A parameter's slot holds it as it arrived (words for an aggregate, see `abiTy`).
+                const pty = (try abiTy(a, ta, l.ty)).ty;
+                try buf.print(gpa, "  %slot_{d} = alloca {s}, align {d}\n", .{ li, pty, @max(sa.align_b, if (pty[0] == '[') @as(u32, 8) else 1) });
+                try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ pty, l.param_index, li });
+                continue;
+            }
+            try buf.print(gpa, "  %slot_{d} = alloca {s}, align {d}\n", .{ li, lty, sa.align_b });
+            if (em.needsDrop(l.ty)) {
                 // An owning slot starts empty, so the first write drops nothing.
                 try buf.print(gpa, "  store {s} {s}, ptr %slot_{d}\n", .{ lty, if (std.mem.eql(u8, lty, "ptr")) "null" else "zeroinitializer", li });
             }
