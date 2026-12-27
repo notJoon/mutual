@@ -204,17 +204,17 @@ fn parse_members(src: &[u8], pos: &mut usize) -> Res<Json> {
 
 view type Parser(src: &[u8], pos: usize)
 
-fn source(p: &Parser) -> &[u8] = p.src
+fn source(p: &Parser) -> & &[u8] = &p.src
 
 fn parse(input: &[u8]) -> Res<Json> {
     mut p = Parser(src: input, pos: 0)
     -- The source view stays live while only the cursor is borrowed exclusively.
     src = source(&p)
-    match parse_value(src, &mut p.pos) {
+    match parse_value(*src, &mut p.pos) {
         Bad(e) -> Bad(e)
         Good(v) -> {
-            skip_ws(src, &mut p.pos)
-            if p.pos < src.len() { Bad(Err(kind: Trailing, pos: p.pos)) } else { Good(v) }
+            skip_ws(*src, &mut p.pos)
+            if p.pos < (*src).len() { Bad(Err(kind: Trailing, pos: p.pos)) } else { Good(v) }
         }
     }
 }
@@ -350,13 +350,7 @@ fn kind_code(k: ErrKind) -> u64 {
 
 fn collect_stats(j: &Json, src: &[u8], st: &out Stats) {
     mut stats = Stats(nodes: 0, pos_sum: 0, neg_sum: 0, max_depth: 0, hash: 0)
-    match *j {
-        Nil -> {
-            *st := stats
-            return
-        }
-        Node(_, _, _, _) -> walk(j, src, false, 1, &mut stats)
-    }
+    walk(j, src, false, 1, &mut stats)
     *st := stats
 }
 
