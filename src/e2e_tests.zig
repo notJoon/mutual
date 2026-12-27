@@ -892,7 +892,7 @@ test "regression #5: indirect and extern calls conservatively flow view args int
     try expectDiagnostic(
         \\fn bad(f: fn ((&mut &u32, &u32) -> ()), dst: &mut &u32) {
         \\    x: u32 = 1
-        \\    f(dst, &x)
+        \\    f(&mut dst, &x)
         \\}
     , .dangling_return_view);
 

@@ -312,7 +312,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
     var scc = try base.tarjanScc(gpa, constraint_csr);
     defer scc.deinit(gpa);
 
-    var by_point: std.AutoHashMapUnmanaged(struct { point: nir.StmtPoint, comp: u16, is_disjoint: bool }, std.ArrayList(LoanId)) = .empty;
+    var by_point: std.AutoHashMapUnmanaged(struct { point: nir.StmtPoint, dest: u32, disjoint_comp: ?u16 }, std.ArrayList(LoanId)) = .empty;
     var ancestors: Ancestors = .empty;
     defer ancestors.deinit(gpa);
     var first: usize = 0;
@@ -341,11 +341,18 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                 // An exclusive view is never derived through a shared loan; a coarse origin (one per struct,
                 // folded contents) may still list one, so it is not a possible parent.
                 if (pr.kind) |k| if (k != .shared and parent.kind == .concrete and parent.kind.concrete.borrow_kind == .shared) continue;
-                const gop = try by_point.getOrPut(alloc, .{ .point = pr.point, .comp = pr.disjoint_comp orelse 0, .is_disjoint = pr.disjoint_comp != null });
+                const gop = try by_point.getOrPut(alloc, .{ .point = pr.point, .dest = pr.dest, .disjoint_comp = pr.disjoint_comp });
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 if (gop.value_ptr.items.len != 0) {
                     try collectAncestors(gpa, loans.items, parent.id, &ancestors);
-                    for (gop.value_ptr.items) |id| if (ancestors.contains(id)) continue :parents;
+                    for (gop.value_ptr.items) |id| if (ancestors.contains(id)) {
+                        // A repeated projection can reach any descendant of the first iteration.
+                        if (!loans.items[id].widened) {
+                            loans.items[id].widened = true;
+                            next_first = @min(next_first, id);
+                        }
+                        continue :parents;
+                    };
                 }
                 const place = try projectPlace(alloc, parent, if (parent.widened) &.{} else pr.path);
                 const kind = pr.kind orelse switch (parent.kind) {
@@ -461,6 +468,7 @@ fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), 
     for (args, 0..) |sa, si| {
         const so = originOfOperand(f, cv, active, sa) orelse .none;
         const sc: nir.OriginVarId = if (sa.place()) |sp| contentOfRoot(cv, sp) else .none;
+        try addEdge(gpa, edges, dest_c, sc);
         for ([_]nir.OriginVarId{ so, sc }) |src| {
             for ([_]nir.OriginVarId{ dest_o, dest_c, callee_c }) |to| try addEdge(gpa, edges, src, to);
             for (comps) |co| try addEdge(gpa, edges, src, co);

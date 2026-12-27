@@ -1425,6 +1425,7 @@ const Checker = struct {
                 const inner = self.unifier.resolveMono(try self.inferMono(u.operand));
                 const im = self.out.type_arena.getMono(inner);
                 if (u.op == .ref_mut and im == .ref_ty and im.ref_ty.kind == .exclusive and self.direct_mut_borrow != eid) {
+                    if (!self.writableBase(u.operand)) try self.err(.borrow_conflict, expr.span, "cannot reborrow exclusively through a shared view", .{});
                     try self.out.mut_reborrow_exprs.put(self.gpa, eid, {});
                     break :blk inner;
                 }
@@ -1770,11 +1771,7 @@ const Checker = struct {
                 continue;
             };
             self.no_implicit_borrow = decl != .ref_ty;
-            // Rule 3: a `&mut` parameter takes a written `&mut` argument, even when the argument is already a view.
-            if (decl == .ref_ty and decl.ref_ty.kind == .exclusive) {
-                const ak = self.ast.exprs.items[a.index()].kind;
-                if (!(ak == .unary and ak.unary.op == .ref_mut)) try self.err(.type_mismatch, self.ast.exprs.items[a.index()].span, "a `&mut` parameter needs a written `&mut` argument (rule 3); for a view `p` write `&mut p`, which reborrows `*p`", .{});
-            }
+            try self.checkMutArgument(a, f.param_types[i + offset]);
             try self.checkMono(a, try self.unifier.substMono(f.param_types[i + offset], subst));
         } else {
             _ = try self.inferMono(a);
@@ -2004,8 +2001,19 @@ const Checker = struct {
         if (kind == .fn_mut and !self.writableBase(c.callee)) try self.err(.borrow_conflict, span, "calling `mut` function value requires a mutable binding or `&mut` view", .{});
         if (is_unsafe and !self.in_unsafe) try self.err(.unsafe_required, span, "unsafe function call requires unsafe block", .{});
         if (c.args.len != params.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
-        for (c.args[0..@min(c.args.len, params.len)], 0..) |a, i| try self.checkMono(a, params[i]);
+        for (c.args[0..@min(c.args.len, params.len)], 0..) |a, i| {
+            try self.checkMutArgument(a, params[i]);
+            try self.checkMono(a, params[i]);
+        }
         return ret;
+    }
+
+    fn checkMutArgument(self: *Checker, a: ast_mod.ExprId, param: MonoTypeId) !void {
+        // Rule 3: a `&mut` parameter takes a written `&mut` argument, even when the argument is already a view.
+        if (self.out.type_arena.passModeOf(param) == .mut_view) {
+            const ak = self.ast.exprs.items[a.index()].kind;
+            if (!(ak == .unary and ak.unary.op == .ref_mut)) try self.err(.type_mismatch, self.ast.exprs.items[a.index()].span, "a `&mut` parameter needs a written `&mut` argument (rule 3); for a view `p` write `&mut p`, which reborrows `*p`", .{});
+        }
     }
 
     fn stripRefAndMmio(self: *const Checker, ty: MonoTypeId) MonoTypeId {

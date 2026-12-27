@@ -153,6 +153,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
+            \\check/p07c check/p07ctl check/p08b check/p08c check/p09a check/p09ctl check/p10a check/p10ctl check/p11_0 check/p11_1 check/p11_ctrl_diff check/p16b check/p16c check/p16d
             \\check/autoderef_alias check/become_implicit_local check/implicit_borrow_origin check/two_phase_through_view
             \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/e01_closure_shared_noncopy check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
             \\check/a04b_nested_view_write check/a05_move_through_local_mut check/a06_move_via_moved_param
@@ -169,6 +170,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "dangling_return_view",
+            \\check/p11_ret check/p12_direct check/p12_dyn check/p12_fp
             \\check/b01_copy_view_param check/c24_indirect_param_capture design/r13_closure_dangle
         },
         .{
@@ -207,6 +209,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\check/p08a check/p08ctl check/p08f check/p08h
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
             \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant
             \\sema/a17_cmp sema/a19_index sema/a20_deref sema/a23_inst_sig sema/a24_rec_type sema/a25_for
@@ -227,6 +230,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
+        \\check/p08ctl check/p09ctl check/p07ctl check/p10ctl check/p11_0 check/p11_ctrl_diff check/p12_direct
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local

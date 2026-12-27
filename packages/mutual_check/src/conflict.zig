@@ -115,6 +115,10 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
                 liveness_mod.markCallee(f, live_res.local_to_view, tc.callee, &live_views);
                 for (tc.args) |a| liveness_mod.markOp(live_res.local_to_view, a, &live_views);
+                computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
+                scope.filter(origin_res, blk.terminator.point, &live_loans);
+                const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = blk.terminator.span, .interner = interner, .diags = diags };
+                for (tc.args) |op| try ctx.go(op);
             },
             .branch => |br| liveness_mod.markOp(live_res.local_to_view, br.cond, &live_views),
             .switch_int => |sw| liveness_mod.markOp(live_res.local_to_view, sw.discr, &live_views),
@@ -125,6 +129,8 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         while (i > 0) {
             i -= 1;
             const stmt = blk.stmts[i];
+            // All arguments coexist at entry to the call, including their last uses.
+            if (stmt.kind == .call) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
             computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
             scope.filter(origin_res, stmt.point, &live_loans);
             const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = stmt.span, .interner = interner, .diags = diags };
@@ -176,7 +182,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 },
                 .nop => {},
             }
-            if (vc > 0) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
+            if (vc > 0 and stmt.kind != .call) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
         }
     }
 }
@@ -271,13 +277,20 @@ fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: 
     var it = held.iterator();
     while (it.next()) |id| {
         const loan = origin_res.loans[id];
-        if (loan.kind != .concrete or loan.kind.concrete.borrow_kind == .shared) continue;
+        const place = try origin_mod.projectPlace(gpa, loan, &.{});
+        switch (loan.kind) {
+            .concrete => |c| if (c.borrow_kind == .shared) continue,
+            .pseudo => {
+                const param = f.getLocal(place.root.local);
+                if (param.pass_mode == .shared_view or param.usage == .copy) continue;
+            },
+        }
         try origin_mod.collectAncestors(gpa, origin_res.loans, loan.id, &anc);
         // Loans the view itself holds (e.g. one derived from `loan` by `r := step(r)`) go with it.
         var hit = held.iterator();
         while (hit.next()) |hid| try anc.put(gpa, @intCast(hid), {});
-        if (try conflictingLoan(gpa, loan.kind.concrete.place, .write, live_loans, origin_res, reserved, null, &anc, loan.id, loan.disjoint_tag)) |kind| {
-            const name = switch (loan.kind.concrete.place.root) {
+        if (try conflictingLoan(gpa, place, .write, live_loans, origin_res, reserved, null, &anc, loan.id, loan.disjoint_tag)) |kind| {
+            const name = switch (place.root) {
                 .local => |l| interner.resolve(f.getLocal(l).name),
                 .static_var => |sv| interner.resolve(mod.statics.items[sv.index()].name),
             };

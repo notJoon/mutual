@@ -471,7 +471,6 @@ const FnLowerer = struct {
                     };
                     var place = (try self.lowerPlace(u.operand)) orelse ir.Place.local(try self.stageVal(try self.lowerExpr(u.operand), self.typed.expr_types[u.operand.index()], true, expr.span));
                     if (self.typed.mut_reborrow_exprs.contains(eid)) place = try self.appendProj(place, .deref);
-                    if (place.projs.len == 0 and place.root == .local and self.locals.items[place.root.local.index()].is_view) self.locals.items[place.root.local.index()].address_taken = true;
                     return self.lowerBorrow(place, ty, bk, expr.span);
                 },
                 .deref => {
@@ -505,11 +504,7 @@ const FnLowerer = struct {
                         const rhs = try self.lowerExpr(b.rhs);
                         const lp = (try self.lowerPlace(b.lhs)) orelse return error.UnsupportedOperand;
                         if (b.op == .assign) {
-                            const ssa: ir.OriginVarId = if (lp.projs.len == 0 and lp.root == .local and self.locals.items[lp.root.local.index()].is_view) blk: {
-                                const l = self.locals.items[lp.root.local.index()];
-                                break :blk if (l.address_taken) l.origin_var else self.allocOrigin();
-                            } else .none;
-                            try self.emitAssign(lp, .{ .use = rhs }, ssa, expr.span);
+                            try self.emitAssign(lp, .{ .use = rhs }, .none, expr.span);
                         } else {
                             const bo: ir.BinOp = switch (b.op) {
                                 .add_assign => .add,
@@ -1319,6 +1314,11 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     var raw_edges: std.ArrayList(Csr(u32).Edge) = .empty;
     defer raw_edges.deinit(gpa);
     for (l.blocks.items, 0..) |blk, bi| {
+        // Collect borrows before splitting reassignment origins, regardless of statement order.
+        for (blk.stmts.items) |st| if (st.kind == .assign and st.kind.assign.rvalue == .borrow) {
+            const place = st.kind.assign.rvalue.borrow.place;
+            if (place.projs.len == 0 and place.root == .local) l.locals.items[place.root.local.index()].address_taken = true;
+        };
         var t = blk.terminator orelse ir.Terminator{ .kind = .abort };
         const Ctx = struct {
             g: std.mem.Allocator,
@@ -1351,6 +1351,13 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         const stmts = try gpa.dupe(ir.Stmt, l.blocks.items[old_bb].stmts.items);
         errdefer if (stmts.len > 0) gpa.free(stmts);
         for (stmts) |*s| {
+            if (s.kind == .assign) {
+                const a = &s.kind.assign;
+                if (a.ssa_origin == .none and a.rvalue == .use and a.dest.root == .local and a.dest.projs.len == 0) {
+                    const local = l.locals.items[a.dest.root.local.index()];
+                    if (local.is_view) a.ssa_origin = if (local.address_taken) local.origin_var else l.allocOrigin();
+                }
+            }
             s.point = next_pt;
             next_pt += 1;
         }
