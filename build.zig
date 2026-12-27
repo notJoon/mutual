@@ -46,6 +46,18 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/poly_inner_fn.mt", "7\n" },
         .{ "tests/soundness/must_output/boxed_generic_dot.mt", "42\n" },
         .{ "tests/soundness/must_output/boxed_generic_fn.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_closure_box.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_closure_box_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_explicit_targs.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_explicit_targs_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_len_shadow.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_len_shadow_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_multi_param.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_multi_param_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_trait_len_shadow.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_trait_len_shadow_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_literal_receiver.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_literal_receiver_direct.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_copy_view.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_view_layer.mt", "42\n" },
         .{ "tests/soundness/must_output/tail_mut_view.mt", "42\n" },
@@ -426,7 +438,7 @@ pub fn build(b: *std.Build) void {
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local check/hof_non_returning_view check/pub_shared_view_peek
-        \\sema/a30_pat_alternatives sema/recursive_box_props sema/recursive_view_ref sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
+        \\sema/nested_dot sema/a30_pat_alternatives sema/recursive_box_props sema/recursive_view_ref sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call sema/e02_fn_kinds sema/c14_fnvalue_generic
         \\extra/become_indirect_ok extra/fc_become_out_forward_ok extra/fc_pub_out_flow_ok extra/ow_q4_option_none extra/rb_ok1_read_after
         \\extra/rb_ok3_param_reborrow extra/ri_ok1_param_refill
