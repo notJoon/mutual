@@ -32,6 +32,7 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
     defer c.loops.deinit(gpa);
     defer c.wf_seen.deinit(gpa);
     defer c.param_bounds.deinit(gpa);
+    defer c.call_scopes.deinit(gpa);
     try c.registerBuiltinTypeDefs();
     try c.collectTypeDefsAndTraits();
     try c.populateTypeDefBodies();
@@ -117,6 +118,8 @@ fn checkCallBounds(c: *Checker) !void {
     }
     var it = out.call_type_args.iterator();
     calls: while (it.next()) |e| {
+        c.self_scope = c.call_scopes.get(e.key_ptr.*);
+        defer c.self_scope = null;
         const expr = ast.exprs.items[e.key_ptr.index()];
         const fid: ?FnId = switch (expr.kind) {
             .call => |call| if (resolved.expr_res[call.callee.index()] == .def) out.def_to_fn.get(resolved.expr_res[call.callee.index()].def) else null,
@@ -133,6 +136,10 @@ fn checkCallBounds(c: *Checker) !void {
                 continue :calls;
             }
             try c.checkBounds(param, arg, args, expr.span);
+        }
+        if (f.self_bound) |bound| {
+            const subject = try c.instFieldTy(args, f.impl_subject.?);
+            try c.checkBounds(bound, subject, args, expr.span);
         }
         for (args) |arg| if (!out.type_arena.propsOf(arg).sized) {
             for (f.param_types) |pt| try c.checkValueType(try c.instFieldTy(args, pt), expr.span);
@@ -165,6 +172,9 @@ const Checker = struct {
     in_unsafe: bool = false,
     cur_fn_ret: MonoTypeId = .unit,
     cur_fn_def: DefId = .none,
+    // Deferred call checks need the same Self assumptions as the enclosing item.
+    self_scope: ?FnId = null,
+    call_scopes: std.AutoHashMapUnmanaged(ast_mod.ExprId, FnId) = .empty,
     alias_depth: u8 = 0,
     callable_requirements: std.ArrayList(struct { src: MonoTypeId, kind: types.FnTraitKind, dyn: bool = false, escape: bool = false, span: Span }) = .empty,
     /// Expected type of the constructor or call being inferred; lets `w: W<u64> = W(v: 3)` type the literal as `u64`.
@@ -470,7 +480,7 @@ const Checker = struct {
                 try self.registerFn(d.id, self.ast.items.items[d.ast_item.index()].kind.fn_decl, null, &.{});
             } else if (d.kind == .method_def and d.parent_def != .none) {
                 const im = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.impl_decl;
-                try self.registerFn(d.id, im.methods[d.sub_index], im, im.generic_params);
+                try self.registerFn(d.id, im.methods[d.sub_index], im, if (im.trait_ref == null) &.{} else im.generic_params);
             } else if (d.kind == .trait_method_def) {
                 const td = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.trait_decl;
                 // A default body is not compiled; an instance must define every method it is called with.
@@ -553,6 +563,8 @@ const Checker = struct {
             .is_extern = f.is_extern,
             .is_method = im != null and im.?.trait_ref != null,
             .impl_owner = owner,
+            .impl_subject = if (f.impl_subject) |subject| try self.lowerTypeExpr(subject) else null,
+            .self_bound = if (f.self_bounds.len == 0) null else (try self.lowerGenericParams(&.{.{ .name = .empty, .span = f.span, .bounds = f.self_bounds }}))[0],
             .from_offset = f.from_offset,
             .receiver = f.receiver,
             .generic_params = gparams,
@@ -830,10 +842,42 @@ const Checker = struct {
         return self.param_bounds.get(boundKey(tp)) orelse &.{};
     }
 
-    /// The declared (non-relaxed) bound named `name` on a type parameter.
-    fn paramBound(self: *const Checker, tp: anytype, name: SymbolId) ?ast_mod.TypeBound {
-        for (self.boundsOf(tp)) |b| if (!b.relaxed and b.path.len > 0 and b.path[0] == name) return b;
-        return null;
+    // Follow where Self bounds with the arguments of each edge. Builtins need only the name.
+    fn implies(self: *Checker, bounds: []const ast_mod.TypeBound, name: SymbolId, wanted: ?[]const MonoTypeId, actuals: []const MonoTypeId, path: []const SymbolId) anyerror!bool {
+        for (bounds) |b| {
+            if (b.relaxed or b.path.len == 0) continue;
+            const trait = b.path[0];
+            if (trait == name and wanted == null) return true;
+            if (std.mem.eql(u8, self.interner.resolve(name), "Eq") and std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return true;
+            if (std.mem.indexOfScalar(SymbolId, path, trait) != null) continue;
+            const td = self.traitByName(trait);
+            if (trait != name and td == null) continue;
+            const args = try self.gpa.alloc(MonoTypeId, if (wanted != null) b.args.len + 1 else 0);
+            defer self.gpa.free(args);
+            if (wanted) |goal| {
+                args[0] = goal[0];
+                for (b.args, args[1..]) |arg, *t| t.* = try self.instFieldTy(actuals, try self.lowerTypeExpr(arg));
+                if (trait == name and self.out.type_arena.sameTypes(args, goal)) return true;
+            }
+            const decl = td orelse continue;
+            if (decl.generic_params.len != b.args.len + 1) continue;
+            const next = try std.mem.concat(self.gpa, SymbolId, &.{ path, &.{trait} });
+            defer self.gpa.free(next);
+            if (try self.implies(decl.generic_params[0].bounds, name, wanted, args, next)) return true;
+        }
+        return false;
+    }
+
+    fn hasProperty(self: *Checker, bounds: []const ast_mod.TypeBound, name: []const u8) !bool {
+        return self.implies(bounds, try self.interner.intern(self.gpa, name), null, &.{}, &.{});
+    }
+
+    fn subjectBounds(self: *const Checker, ty: MonoTypeId) []const ast_mod.TypeBound {
+        const f = self.out.getFn(self.self_scope orelse return &.{});
+        if (!self.out.type_arena.sameMono(ty, f.impl_subject.?)) return &.{};
+        const def = self.resolved.getDef(f.def_id);
+        const im = self.resolved.getDef(def.parent_def);
+        return self.ast.items.items[im.ast_item.index()].kind.impl_decl.methods[def.sub_index].self_bounds;
     }
 
     /// Whether `ty` implements the trait named `trait`. Unknown and error types pass; they are reported elsewhere.
@@ -851,17 +895,14 @@ const Checker = struct {
         const m = self.out.type_arena.getMono(ty);
         switch (m) {
             .err_ty, .type_var, .never => return true,
-            // `Ord` includes `Eq`.
-            .type_param => |tp| {
-                for (self.boundsOf(tp)) |b| if (!b.relaxed and b.path.len != 0 and b.path[0] == trait and self.out.type_arena.sameTypes(try self.lowerTypeList(b.args), args[1..])) return true;
-                return std.mem.eql(u8, self.interner.resolve(trait), "Eq") and self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null;
-            },
+            .type_param => |tp| return self.implies(self.boundsOf(tp), trait, args, &.{}, &.{}),
             else => {},
         }
         // `Ord` is the comparison operators' bound and those are only defined on scalars,
         // so a user `instance Ord for T` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
         if (std.mem.eql(u8, self.interner.resolve(trait), "Eq")) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
+        if (m == .named and try self.implies(self.subjectBounds(ty), trait, args, &.{}, &.{})) return true;
         return self.hasInstance(trait, args);
     }
 
@@ -885,6 +926,7 @@ const Checker = struct {
         if (m == .err_ty or m == .type_var) return true;
         const p = self.out.type_arena.propsOf(arg);
         if (!p.satisfies(param)) return false;
+        if (param.callable_bound != null and m != .type_param and self.callableOf(arg) == null) return false;
         for (param.trait_bounds) |t| if (!try self.satisfies(arg, t, actuals)) return false;
         return true;
     }
@@ -895,7 +937,7 @@ const Checker = struct {
         if (m == .err_ty or m == .type_var) return;
         const p = self.out.type_arena.propsOf(arg);
         if ((param.require_discard and !p.discard) or (param.require_escape and !p.escape)) try self.err(.trait_not_implemented, span, "type argument violates its Discard or Escape bound", .{});
-        if (param.require_copy and !p.copy) try self.err(.trait_not_implemented, span, "type argument violates its Copy bound", .{});
+        if (param.require_copy and !p.copy and !try self.hasProperty(self.subjectBounds(arg), "Copy")) try self.err(.trait_not_implemented, span, "type argument violates its Copy bound", .{});
         for (param.trait_bounds) |t| if (!try self.satisfies(arg, t, actuals)) try self.err(.trait_not_implemented, span, "type argument does not implement `{s}`", .{self.interner.resolve(t.name)});
     }
 
@@ -958,6 +1000,8 @@ const Checker = struct {
         for (self.out.fns.items) |fi| if (fi.body) |body| {
             self.cur_fn_ret = fi.ret_type;
             self.cur_fn_def = fi.def_id;
+            if (fi.self_bound != null) self.self_scope = fi.id;
+            defer self.self_scope = null;
             self.in_unsafe = false;
             try self.checkMono(body, fi.ret_type);
             // Rule 26: a literal binding nothing settles is an error, not a silent `u32`.
@@ -1145,7 +1189,14 @@ const Checker = struct {
                     .primitive_int => |sym| if (types.IntType.parseName(self.interner.resolve(sym))) |it| try self.addMono(.{ .int_ty = it }) else .err_ty,
                     .type_param => |tp| tr: {
                         try self.param_bounds.put(self.gpa, boundKey(tp), tp.bounds);
-                        break :tr try self.addMono(.{ .type_param = .{ .owner = tp.owner, .index = tp.index, .name = tp.name, .allow_linear = tp.allow_linear, .allow_non_escape = tp.allow_non_escape, .copy = tp.copy } });
+                        break :tr try self.addMono(.{ .type_param = .{
+                            .owner = tp.owner,
+                            .index = tp.index,
+                            .name = tp.name,
+                            .allow_linear = tp.allow_linear and !try self.hasProperty(tp.bounds, "Discard"),
+                            .allow_non_escape = tp.allow_non_escape and !try self.hasProperty(tp.bounds, "Escape"),
+                            .copy = tp.copy or try self.hasProperty(tp.bounds, "Copy"),
+                        } });
                     },
                     .def => |did| if (self.out.def_to_typedef.get(did)) |td| try self.namedChecked(td, args, self.ast.types.items[tid.index()].span) else tr: {
                         const di = self.resolved.getDef(did);
@@ -1369,6 +1420,9 @@ const Checker = struct {
         const allowed_out = self.out_use == eid;
         const res = self.unifier.resolveMono(try self.inferMonoInner(eid));
         if (!allowed_out and self.out.type_arena.passModeOf(res) == .out_view) try self.err(.type_mismatch, self.ast.exprs.items[eid.index()].span, "out views can only be dereferenced or forwarded to out parameters", .{});
+        if (self.self_scope) |scope| {
+            if (self.out.call_type_args.contains(eid)) try self.call_scopes.put(self.gpa, eid, scope);
+        }
         self.out.expr_types[eid.index()] = res;
         return res;
     }
@@ -1554,7 +1608,7 @@ const Checker = struct {
                         // A named function as a value is a `fn` pointer (rule 39); a generic one is
                         // instantiated here, its type arguments inferred like a call's.
                         const f = self.out.getFn(fid);
-                        if (f.generic_params.len == 0) break :blk try self.addMono(.{ .fn_mono = .{ .is_unsafe = f.is_extern, .params = f.param_types, .ret = f.ret_type } });
+                        if (f.generic_params.len == 0 and f.self_bound == null) break :blk try self.addMono(.{ .fn_mono = .{ .is_unsafe = f.is_extern, .params = f.param_types, .ret = f.ret_type } });
                         const subst = try self.gpa.alloc(unify_mod.SubstEntry, f.generic_params.len);
                         defer self.gpa.free(subst);
                         const ta = try self.out.arena.allocator().alloc(MonoTypeId, subst.len);
@@ -1658,8 +1712,8 @@ const Checker = struct {
                         const comparable = switch (self.out.type_arena.getMono(self.unifier.resolveMono(rlt))) {
                             .int_ty, .char_ty, .bool_ty, .err_ty, .never, .type_var => true,
                             .unit, .raw_ptr => !ordered,
-                            .type_param => |tp| self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null or
-                                (!ordered and self.paramBound(tp, try self.interner.intern(self.gpa, "Eq")) != null),
+                            .type_param => |tp| try self.hasProperty(self.boundsOf(tp), "Ord") or
+                                (!ordered and try self.hasProperty(self.boundsOf(tp), "Eq")),
                             else => false,
                         };
                         if (!comparable) try self.err(.trait_not_implemented, expr.span, "operand type does not support {s}; a type parameter needs an `{s}` bound", .{ @tagName(b.op), if (ordered) "Ord" else "Eq" });
@@ -1943,7 +1997,13 @@ const Checker = struct {
         const prepared = if (recv_opt) |rv| rv.prepared else null;
         const subst = prepared orelse try self.callSubst(f, explicit, hint, span);
         defer if (prepared == null) self.gpa.free(subst);
-        if (subst.len != 0) {
+        if (f.impl_subject) |target| {
+            const kind = self.ast.exprs.items[eid.index()].kind;
+            if (kind == .call) if (kind.call.subject) |subject| {
+                try self.unifyOrErr(try self.lowerTypeExpr(subject), try self.unifier.substMono(target, subst), .type_mismatch, span, "Self type mismatch");
+            };
+        }
+        if (subst.len != 0 or f.self_bound != null) {
             const ta = try self.out.arena.allocator().alloc(MonoTypeId, subst.len);
             for (subst, ta) |s, *a| a.* = s.repl;
             try self.out.call_type_args.put(self.gpa, eid, ta);
@@ -1984,12 +2044,12 @@ const Checker = struct {
         // Instance methods implement a declaration. Only the declaration is a call candidate.
         var declared = false;
         var candidates: usize = 0;
-        var candidate: FnId = undefined;
+        var multi: ?FnId = null;
         for (self.out.fns.items) |f| {
             if (f.is_method or f.receiver == .none or f.name != mc.method) continue;
             declared = true;
             if (f.param_types.len == mc.args.len + 1) {
-                candidate = f.id;
+                if (f.dispatch and self.resolvedTrait(f).generic_params.len > 1) multi = f.id;
                 candidates += 1;
             }
         }
@@ -2000,16 +2060,23 @@ const Checker = struct {
             return .err_ty;
         }
         var layer = try self.unifier.resolveDeep(recv_ty);
-        // Infer once against the declaration. Each layer binds the receiver to the
-        // same argument constraints in a private unifier.
+        // Only a multi-parameter predicate needs argument types before receiver selection.
         var prepared: ?[]const unify_mod.SubstEntry = null;
         defer if (prepared) |subst| self.gpa.free(subst);
-        if (candidates == 1 and arena.autoDerefInner(layer) != null) {
-            const f = self.out.getFn(candidate);
+        const overloaded = multi != null and candidates > 1;
+        if (multi != null and !overloaded and (arena.autoDerefInner(layer) != null or builtin_len)) {
+            const f = self.out.getFn(multi.?);
             prepared = try self.callSubst(f, mc.type_args, hint, span);
             try self.checkCallArgs(f, prepared.?, mc.args, 1, span);
-        } else if (candidates > 1) {
-            for (mc.args) |a| _ = try self.inferMono(a);
+        } else if (overloaded) {
+            for (mc.args) |a| {
+                if (self.literalOnly(a)) {
+                    const ty = try self.unifier.freshVar();
+                    self.contextualizeLiterals(a, ty);
+                    try self.lit_vars.append(self.out.arena.allocator(), .{ .ty = ty, .init = a });
+                }
+                _ = try self.inferMono(a);
+            }
         }
         var depth: usize = 0;
         var shared = false;
@@ -2023,16 +2090,18 @@ const Checker = struct {
                 return .err_ty;
             }
             const inner = if (m == .ref_ty and m.ref_ty.kind == .out) null else arena.autoDerefInner(layer);
-            const recv = Receiver{ .overloaded = candidates > 1, .prepared = prepared, .ty = layer, .writable = if (depth == 0) self.writablePlace(mc.receiver) else !shared and self.writableBase(mc.receiver) };
+            const recv = Receiver{ .overloaded = overloaded, .prepared = prepared, .ty = layer, .writable = if (depth == 0) self.writablePlace(mc.receiver) else !shared and self.writableBase(mc.receiver) };
             var matched: ?FnId = null;
             for (self.out.fns.items) |f| {
-                if (f.is_method or f.receiver == .none or f.name != mc.method or f.param_types.len != mc.args.len + 1) continue;
+                if (f.is_method or f.receiver == .none or f.name != mc.method) continue;
                 const first = arena.getMono(f.param_types[0]);
                 const borrow = first == .ref_ty and first.ref_ty.kind != .out;
                 if (!borrow and (boxed or (depth != 0 and !arena.isCopy(layer)))) continue;
-                // With no alternative, let the direct call report its own diagnostics.
-                if (inner != null or candidates > 1 or has_len) {
-                    if (!try self.methodApplies(eid, f.id, mc, recv, hint, span)) continue;
+                // I1 forbids specialization, so the owner alone identifies an inherent receiver.
+                if (f.impl_owner) |owner| {
+                    if (m != .named or m.named.def != owner) continue;
+                } else if (inner != null or candidates > 1 or has_len or f.param_types.len != mc.args.len + 1) {
+                    if (!try self.traitCandidate(f, mc, recv, span)) continue;
                 }
                 if (matched != null) {
                     try self.err(.type_mismatch, span, "ambiguous method `{s}` for this receiver", .{mname});
@@ -2041,6 +2110,10 @@ const Checker = struct {
                 matched = f.id;
             }
             if (matched) |fid| {
+                if (self.out.getFn(fid).param_types.len != mc.args.len + 1) {
+                    try self.err(.type_mismatch, span, "wrong function argument count", .{});
+                    return .err_ty;
+                }
                 try self.out.method_targets.put(self.gpa, eid, .{ .id = fid, .derefs = depth });
                 return self.checkDirectCall(eid, fid, mc.type_args, mc.args, recv, hint, span);
             }
@@ -2049,7 +2122,7 @@ const Checker = struct {
             shared = shared or (m == .ref_ty and m.ref_ty.kind == .shared);
             boxed = boxed or m == .named;
         }
-        if (prepared == null and candidates <= 1) for (mc.args) |a| {
+        if (prepared == null and !overloaded) for (mc.args) |a| {
             _ = try self.inferMono(a);
         };
         if (!declared) for (self.out.fns.items) |f| {
@@ -2062,15 +2135,15 @@ const Checker = struct {
         return .err_ty;
     }
 
-    /// Trial bindings, coercions and diagnostics belong only to this receiver layer.
-    fn methodApplies(self: *Checker, eid: ast_mod.ExprId, fid: FnId, mc: anytype, recv: Receiver, hint: ?MonoTypeId, span: Span) anyerror!bool {
+    fn resolvedTrait(self: *const Checker, f: tir.TypedFnInfo) ast_mod.TraitDecl {
+        const parent = self.resolved.getDef(self.resolved.getDef(f.def_id).parent_def);
+        return self.ast.items.items[parent.ast_item.index()].kind.trait_decl;
+    }
+
+    /// Only the instance predicate participates in lookup. Its unifications are speculative.
+    fn traitCandidate(self: *Checker, f: tir.TypedFnInfo, mc: anytype, recv: Receiver, span: Span) anyerror!bool {
         const src = self.out;
-        const f = src.getFn(fid);
-        if (f.generic_params.len == 0 and !self.hasTypeVar(recv.ty)) {
-            const first = src.type_arena.getMono(f.param_types[0]);
-            const target = if (first == .ref_ty and first.ref_ty.kind != .out) first.ref_ty.inner else f.param_types[0];
-            if (!src.type_arena.sameMono(target, recv.ty)) return false;
-        }
+        const td = self.resolvedTrait(f);
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -2103,12 +2176,24 @@ const Checker = struct {
         trial.lit_vars = .empty;
         trial.conversions = .empty;
         trial.callable_requirements = .empty;
-        _ = try trial.checkDirectCall(eid, fid, mc.type_args, mc.args, recv, hint, span);
-        if (diags.hasErrors()) return false;
+        trial.param_bounds = try self.param_bounds.clone(a);
+        const n = td.generic_params.len;
+        const args = try a.alloc(MonoTypeId, n - 1);
+        if (n > 1) {
+            const subst = recv.prepared orelse try trial.callSubst(&f, mc.type_args, null, span);
+            if (recv.overloaded) {
+                for (mc.args, 0..) |arg, i| {
+                    if (i + 1 >= f.param_types.len) break;
+                    const pt = f.param_types[i + 1];
+                    const expected = try trial.unifier.substMono(pt, subst);
+                    try trial.matchArgument(arg, trial.unifier.resolveMono(src.expr_types[arg.index()]), expected, out.type_arena.getMono(pt) == .ref_ty);
+                }
+            }
+            for (args, subst[1..n]) |*arg, sub| arg.* = try trial.unifier.resolveDeep(sub.repl);
+        }
+        if (!try trial.satisfies(recv.ty, .{ .name = td.name, .args = args }, &.{})) return false;
         for (self.lit_vars.items) |v| if (self.intOrVar(v.ty) and !trial.intOrVar(v.ty)) return false;
-        try out.method_targets.put(a, eid, .{ .id = fid, .derefs = 0 });
-        try checkCallBounds(&trial);
-        return !diags.hasErrors();
+        return true;
     }
 
     /// The declaration of `method` in the trait named `trait`.

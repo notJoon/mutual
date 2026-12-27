@@ -413,7 +413,9 @@ const Resolver = struct {
         defer self.first_generic_owner = first_owner;
         if (prev_fn != .none) self.first_generic_owner = self.next_generic_owner;
         self.out.defs.items[def_id.index()].generic_owner = self.next_generic_owner;
-        try self.bindGenerics(f.generic_params, self.generic_base);
+        try self.bindGenerics(f.generic_params, if (f.impl_subject != null) 0 else self.generic_base);
+        if (f.impl_subject) |subject| try self.resolveTypeExpr(subject);
+        for (f.self_bounds) |b| try self.resolveTypeBound(b);
         const outer_base = self.generic_base;
         self.generic_base = 0;
         defer self.generic_base = outer_base;
@@ -533,7 +535,7 @@ const Resolver = struct {
             },
             .method_call => |mc| {
                 if (try self.resolveAssociated(mc.receiver, mc.receiver, mc.method)) {
-                    self.ast.exprs.items[eid.index()].kind = .{ .call = .{ .callee = mc.receiver, .type_args = mc.type_args, .args = mc.args } };
+                    self.ast.exprs.items[eid.index()].kind = .{ .call = .{ .subject = mc.subject, .callee = mc.receiver, .type_args = mc.type_args, .args = mc.args } };
                 } else try self.resolveExpr(mc.receiver);
                 try self.resolveTypeList(mc.type_args);
                 try self.resolveExprList(mc.args);

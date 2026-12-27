@@ -57,6 +57,15 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/dot_explicit_targs_direct.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_len_shadow.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_len_shadow_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_layer_writable.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_same_name_literal.mt", "42\n" },
+        .{ "tests/soundness/must_output/item_where_block_param.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_where_self.mt", "42\n" },
+        .{ "tests/soundness/must_output/where_self_trait.mt", "42\n" },
+        .{ "tests/soundness/must_output/item_where_self.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_block_bound_body.mt", "42\n" },
+        .{ "tests/soundness/must_output/trait_super_bound.mt", "42\n" },
+        .{ "tests/soundness/must_output/trait_transitive.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_multi_param.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_multi_param_direct.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_trait_len_shadow.mt", "42\n" },
@@ -304,7 +313,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "unresolved_name",
-            \\sema/free_dot sema/impl_bare
+            \\sema/free_dot sema/impl_bare sema/trait_transitive_wrong_arg
             \\sema/relaxed_owned_nonview_dot sema/dot_owned_box sema/dot_owned_view
             \\frontend/p25a frontend/p25g frontend/s16a
             \\sema/a06_unknown_method sema/c05_self sema/c07_method_on_tp
@@ -323,6 +332,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "borrow_conflict",
+            \\sema/dot_layer_unwritable sema/dot_layer_view
             \\check/trait check/trait_func check/flow_trait check/flow_trait_free check/become_dot check/tail_trait
             \\check/p08a check/p08ctl check/p08f
             \\check/shared_auto_field check/shared_auto_index check/shared_auto_receiver check/holder_mut_arg check/holder_mut_receiver sema/range_mut_borrow
@@ -406,12 +416,14 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "trait_not_implemented",
+            \\sema/impl_where_self_fail sema/dot_bound_layer
             \\extra/fc_eq_not_ord sema/trait_missing sema/trait_unbound sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/d05b_copy_bound_call
             \\sema/a23_inst_missing_method extra/ty_q4_copy_view_mut sema/inst_trait_param_bound sema/trait_bound_wrong_arg
             \\extra/trait_arg_bound closure/linear_capture_discard_bound closure/linear_capture_dyn closure/linear_capture_dyn_ref
         },
         .{
             "type_mismatch",
+            \\sema/dot_layer_arg_mismatch
             \\sema/impl_mut_path sema/impl_repeat sema/unsized_default sema/impl_alias sema/impl_builtin sema/impl_foreign sema/impl_specialized sema/impl_ambiguous sema/receiver_form sema/unsized_receiver
             \\sema/c_mixed sema/variant_mixed
             \\sema/generic_method_return sema/generic_method_order
@@ -474,6 +486,9 @@ fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Comp
         chk.expectExitCode(if (reject_code == null) 0 else 1);
         if (reject_code) |code| chk.addCheck(.{ .expect_stdout_match = b.fmt("error[{s}]", .{code}) });
         if (reject_code) |code| if (std.mem.eql(u8, code, "unsupported_feature")) chk.expectStdOutMatch("v0.2");
+        if (std.mem.eql(u8, name, "sema/dot_layer_unwritable") or std.mem.eql(u8, name, "sema/dot_layer_view")) chk.expectStdOutMatch("mutating method call requires a writable receiver");
+        if (std.mem.eql(u8, name, "sema/dot_layer_arg_mismatch")) chk.expectStdOutMatch("type mismatch in expression");
+        if (std.mem.eql(u8, name, "sema/impl_where_self_fail") or std.mem.eql(u8, name, "sema/dot_bound_layer")) chk.expectStdOutMatch("type argument violates its Copy bound");
         if (std.mem.eql(u8, name, "sema/free_dot")) chk.expectStdOutMatch("use `f(x)`");
         if (std.mem.eql(u8, name, "sema/impl_ambiguous")) chk.expectStdOutMatch("ambiguous method");
         step.dependOn(&chk.step);

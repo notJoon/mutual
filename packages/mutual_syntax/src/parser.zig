@@ -38,6 +38,7 @@ const Parser = struct {
     tokens: []const Token,
     pos: usize = 0,
     subject: ?ast_mod.TypeExprId = null,
+    impl_scope: []const ast_mod.GenericParam = &.{},
     pending_gt: bool = false,
     pending_gt_span: Span = Span.dummy,
     interner: *base.Interner,
@@ -338,7 +339,11 @@ const Parser = struct {
             }
             self.subject = target;
             defer self.subject = null;
-            const constrained = try self.parseWhere(generics);
+            const scope = if (inherent) try self.prependFirst(ast_mod.GenericParam, .{ .name = try self.interner.intern(self.gpa, "Self"), .span = start }, generics) else generics;
+            const all = try self.parseWhere(scope);
+            if (inherent) self.impl_scope = all;
+            defer self.impl_scope = &.{};
+            const constrained = if (inherent) all[1..] else all;
             const body = try self.parseTraitOrImplBody(false, inherent);
             const sp = Span.merge(start, self.peek().span);
             return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .target_end = target_end, .methods = body, .span = sp } } });
@@ -452,6 +457,19 @@ const Parser = struct {
     }
 
     fn parseFnDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span, context: enum { function, trait, method }) ParseError!ast_mod.FnDecl {
+        const outer = if (context == .method) self.impl_scope else &[_]ast_mod.GenericParam{};
+        const block_subject = self.subject;
+        defer self.subject = block_subject;
+        // Each item can strengthen the block parameters, so its Self needs its own resolution.
+        if (outer.len != 0) {
+            var ty = self.ast.types.items[block_subject.?.index()];
+            if (ty.kind == .named) {
+                const args = try self.ast.arena.allocator().dupe(ast_mod.TypeExprId, ty.kind.named.args);
+                for (args) |*arg| arg.* = try self.ast.addType(self.gpa, self.ast.types.items[arg.index()]);
+                ty.kind.named.args = args;
+                self.subject = try self.ast.addType(self.gpa, ty);
+            }
+        }
         const is_extern = self.eat(.kw_extern);
         _ = try self.expect(.kw_fn);
         const name = (try self.parseName(false)) orelse .empty;
@@ -480,11 +498,13 @@ const Parser = struct {
         const ret_type = if (self.eat(.arrow)) try self.parseTypeExpr() else null;
         const from_offset = self.peek().span.start;
         const from_clause = try self.parseOriginClause();
-        const constrained = try self.parseWhere(generics);
+        const scope = if (outer.len == 0) generics else try std.mem.concat(self.ast.arena.allocator(), ast_mod.GenericParam, &.{ outer, generics });
+        const all = try self.parseWhere(scope);
+        const constrained = if (outer.len == 0) all else all[1..];
         self.beforeBlock();
         var body: ?ast_mod.ExprId = null;
         if (!is_extern and self.isAt(.l_brace)) body = try self.parseBlockExpr() else if (!is_extern and self.eat(.eq)) body = try self.parseExpr() else if (!is_extern and context != .trait) try self.err(self.peek().span, "expected function body", .{});
-        return .{ .receiver = receiver, .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_offset = from_offset, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
+        return .{ .impl_subject = if (outer.len == 0) null else self.subject, .self_bounds = if (outer.len == 0) &.{} else all[0].bounds, .receiver = receiver, .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_offset = from_offset, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
     }
 
     fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span) ParseError!?ast_mod.ItemId {
@@ -860,6 +880,7 @@ const Parser = struct {
     fn parsePostfix(self: *Parser) ParseError!ast_mod.ExprId {
         const is_self = self.wordAt(0, "Self");
         var expr = try self.parsePrimary();
+        const head = expr;
         // Keep the enclosing type arguments even when the constructor has no result hint.
         if (is_self and self.subject != null and (self.ast.exprs.items[expr.index()].kind.path.len == 2 or !self.isAt(.dot))) {
             const sp = self.ast.exprs.items[expr.index()].span;
@@ -877,7 +898,7 @@ const Parser = struct {
                 const name = (try self.parseIdent()) orelse break;
                 const targs = if (self.eat(.colon_colon)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
                 if (self.eat(.l_paren)) {
-                    expr = try self.mkExpr(sp, .{ .method_call = .{ .receiver = expr, .method = name, .type_args = targs, .args = try self.parseList(ast_mod.ExprId, .r_paren, .comma, parseArgOpt) } });
+                    expr = try self.mkExpr(sp, .{ .method_call = .{ .subject = if (is_self and expr == head) self.subject else null, .receiver = expr, .method = name, .type_args = targs, .args = try self.parseList(ast_mod.ExprId, .r_paren, .comma, parseArgOpt) } });
                 } else {
                     if (targs.len > 0) try self.err(self.peek().span, "expected `(` after method type arguments", .{});
                     expr = try self.mkExpr(sp, .{ .field = .{ .base = expr, .name = name } });
