@@ -289,8 +289,8 @@ const FnLowerer = struct {
                 try list.appendSlice(self.gpa, base_p.projs);
                 const bty = self.typed.expr_types[f.base.index()];
                 // `b.f` on a view or a Box names the same place as `(*b).f`.
-                const is_box = self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty;
-                if (self.typed.type_arena.getMono(bty) == .ref_ty or is_box) try list.append(self.gpa, .deref);
+                const is_box = self.isBox(bty);
+                if (self.autoDerefs(bty)) try list.append(self.gpa, .deref);
                 const fidx = self.findFieldIndex(bty, f.name);
                 try list.append(self.gpa, .{ .field = .{ .index = fidx } });
                 var cont = self.typed.type_arena.getMono(bty);
@@ -307,7 +307,7 @@ const FnLowerer = struct {
             .index => |ix| {
                 const idx = try self.stageVal(try self.lowerExpr(ix.idx), self.typed.expr_types[ix.idx.index()], true, self.ast.exprs.items[ix.idx.index()].span);
                 var base_p = try self.lowerPlaceOrStage(ix.base);
-                if (self.typed.type_arena.getMono(self.typed.expr_types[ix.base.index()]) == .ref_ty) base_p = try self.appendProj(base_p, .deref);
+                if (self.autoDerefs(self.typed.expr_types[ix.base.index()])) base_p = try self.appendProj(base_p, .deref);
                 return try self.appendProj(base_p, .{ .index = idx });
             },
             .unary => |u| {
@@ -317,6 +317,15 @@ const FnLowerer = struct {
             },
             else => return null,
         }
+    }
+
+    fn isBox(self: *const FnLowerer, ty: MonoTypeId) bool {
+        const m = self.typed.type_arena.getMono(ty);
+        return m == .named and self.typed.type_arena.getTypeDef(m.named.def).builtin == .box_ty;
+    }
+    /// `x.f` and `x[i]` look through one view or Box, as the checker types them.
+    fn autoDerefs(self: *const FnLowerer, ty: MonoTypeId) bool {
+        return self.typed.type_arena.getMono(ty) == .ref_ty or self.isBox(ty);
     }
 
     /// A binding of this function, or a capture of the closure body being lowered.
@@ -1089,7 +1098,8 @@ const FnLowerer = struct {
                 },
                 else => if (self.variantOf(r)) |x| x else null,
             };
-            try vals.append(arena, v orelse return null);
+            // `5 | 5` names one value; a switch may list each case only once.
+            if (std.mem.indexOfScalar(u64, vals.items, v orelse return null) == null) try vals.append(arena, v.?);
         }
         return vals.items;
     }

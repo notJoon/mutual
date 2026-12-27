@@ -51,6 +51,10 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/become_agg_args.mt", "1000\n" },
         .{ "tests/soundness/must_output/become_agg_ret.mt", "1007\n" },
         .{ "tests/soundness/must_output/o0_aggregate_abi.mt", "18\n" },
+        .{ "tests/soundness/must_output/index_through_box.mt", "6\n" },
+        .{ "tests/soundness/must_output/index_through_box_field.mt", "6\n" },
+        .{ "tests/soundness/must_output/dup_or_pattern.mt", "1\n" },
+        .{ "tests/soundness/must_output/dup_variant_or_pattern.mt", "1\n" },
         .{ "tests/soundness/must_output/trait_dispatch.mt", "214\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
@@ -215,6 +219,10 @@ pub fn build(b: *std.Build) void {
         .{ "become_agg_args", "1000\n" },
         .{ "become_agg_ret", "1007\n" },
         .{ "o0_aggregate_abi", "18\n" },
+        .{ "index_through_box", "6\n" },
+        .{ "index_through_box_field", "6\n" },
+        .{ "dup_or_pattern", "1\n" },
+        .{ "dup_variant_or_pattern", "1\n" },
         .{ "string_escapes", "10344\n" },
         .{ "closure_apply_capture", "42\n" },
         .{ "closure_two_types", "22\n" },
