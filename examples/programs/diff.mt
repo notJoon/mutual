@@ -59,9 +59,11 @@ fn fill_table(a: &[u32], b: &[u32], t: &mut Table) {
     }
 }
 
-fn push_op(s: &mut Script, op: Op) {
-    s.ops[s.len] := op
-    s.len += 1
+impl Script {
+    fn push_op(&mut self, op: Op) {
+        self.ops[self.len] := op
+        self.len += 1
+    }
 }
 
 -- walk the suffix table forwards; on ties delete before insert

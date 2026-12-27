@@ -19,7 +19,8 @@ pub const TypedFnInfo = struct {
     span: base.Span,
     is_pub: bool = false,
     is_extern: bool = false,
-    is_method: bool = false,
+    is_method: bool = false, // Instance implementation, never a lookup candidate.
+    receiver: syntax.ast.Receiver = .none,
     trait_method: ?FnId = null,
     /// A trait method declaration: callers through a bound reach it; monomorphisation calls the instance's method.
     dispatch: bool = false,
@@ -32,7 +33,7 @@ pub const TypedFnInfo = struct {
 };
 
 pub const TypedStaticInfo = struct { id: StaticId, def_id: DefId, name: base.SymbolId, span: base.Span, is_pub: bool = false, ty: MonoTypeId = .unit, init: ?ExprId = null };
-/// One `instance Trait<Target>`; `target` may mention the instance's own type parameters.
+/// One `instance Trait for Target`; `target` may mention the instance's own type parameters.
 pub const TraitImplInfo = struct { trait: base.SymbolId, args: []const types.MonoTypeId, generics: []const types.GenericParamDef = &.{}, impl_def: DefId, span: base.Span };
 pub const CaptureEntry = struct { local: LocalId, ty: MonoTypeId, mode: types.CaptureMode, store: ?base.Span };
 

@@ -1,2 +1,2 @@
-trait Fill<t> { fn fill(s: &t, dst: &out u32) }
-instance Fill<u32> { fn fill(s: &u32, dst: &out u32) {} }
+trait Fill { fn fill(&self, dst: &out u32) }
+instance Fill for u32 { fn fill(&self, dst: &out u32) {} }

@@ -1,6 +1,7 @@
 struct P { x:u32 }
-trait Read<t> { fn read(s: &t) -> u32 }
-instance Read<P> { fn read(s: &P) -> u32 = 42 }
-instance Read<Box<P>> { fn read(s: &Box<P>) -> u32 = 7 }
-fn get<t: Read>(s:&t) -> u32 = read(s)
+trait Read { fn read(&self) -> u32 }
+instance Read for P { fn read(&self) -> u32 = 42 }
+instance Read for Box<P> { fn read(&self) -> u32 = 7 }
+trait Get where Self: Read { fn get(&self) -> u32 }
+instance<t: Read> Get for t { fn get(&self) -> u32 = read(self) }
 fn main() -> u32 { p = box(P(41)); p.get() }

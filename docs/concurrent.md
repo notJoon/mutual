@@ -188,15 +188,15 @@ suspend update(db: &mut Database) {
 `Abandon`은 선형 값이 취소될 때 처리되는 기본 방법이다. 타입의 정의 모듈이 구현한다.
 
 ```
-trait Abandon[t] {
+trait Abandon where Self: ?Discard {
   @no(block)
-  abandon(x: t)
+  fn abandon(self)
 }
 
 linear struct Ticket { id: u64 }
 
-instance Abandon[Ticket] {
-  abandon(x: Ticket) { refund(x) }
+instance Abandon for Ticket {
+  fn abandon(self) { refund(self) }
 }
 ```
 

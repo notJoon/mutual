@@ -37,6 +37,7 @@ const Parser = struct {
     source: []const u8,
     tokens: []const Token,
     pos: usize = 0,
+    subject: ?ast_mod.TypeExprId = null,
     pending_gt: bool = false,
     pending_gt_span: Span = Span.dummy,
     interner: *base.Interner,
@@ -126,8 +127,26 @@ const Parser = struct {
         const t = self.peek();
         self.advance();
         const name = self.text(t);
-        if (std.mem.eql(u8, name, "Self") or std.mem.eql(u8, name, "self")) try self.err(t.span, "use an explicit type parameter and receiver name", .{});
+        if (std.mem.eql(u8, name, "Self") or std.mem.eql(u8, name, "self")) try self.err(t.span, "reserved identifier", .{});
         return try self.interner.intern(self.gpa, name);
+    }
+
+    fn takeSymbol(self: *Parser) !SymbolId {
+        const t = self.peek();
+        self.advance();
+        return self.interner.intern(self.gpa, self.text(t));
+    }
+
+    fn pathHead(self: *Parser) ParseError!?SymbolId {
+        if (!self.wordAt(0, "Self")) return self.parseIdent();
+        if (self.subject) |id| {
+            const ty = self.ast.types.items[id.index()].kind;
+            if (ty == .named and ty.named.path.len == 1 and !std.mem.eql(u8, self.interner.resolve(ty.named.path[0]), "Self")) {
+                self.advance();
+                return ty.named.path[0];
+            }
+        }
+        return self.parseIdent();
     }
 
     fn parseName(self: *Parser, upper: bool) ParseError!?SymbolId {
@@ -228,7 +247,7 @@ const Parser = struct {
         const disj = self.wordAt(0, "disjoint");
         if (disj) self.advance();
         const deref = self.eat(.star);
-        const name = (try self.parseIdent()) orelse return null;
+        const name = if (self.wordAt(0, "self")) try self.takeSymbol() else (try self.parseIdent()) orelse return null;
         const fields = if (self.eat(.dot)) try self.parseList(SymbolId, null, .dot, parseIdent) else &[_]SymbolId{};
         return .{ .fields = fields, .is_deref = deref, .is_disjoint = disj, .name = name, .span = Span.merge(sp, self.peek().span) };
     }
@@ -287,31 +306,39 @@ const Parser = struct {
             return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .static_decl = .{ .span = sp, .is_pub = is_pub, .name = name, .ty = ty, .init = val } } });
         }
         if (self.isAt(.kw_fn) or (self.isAt(.kw_extern) and self.peekAt(1).kind == .kw_fn)) {
-            const d = try self.parseFnDecl(is_pub, attrs, start, false);
+            const d = try self.parseFnDecl(is_pub, attrs, start, .function);
             return try self.ast.addItem(self.gpa, .{ .span = d.span, .kind = .{ .fn_decl = d } });
         }
         if (self.isAt(.kw_copy) or self.isAt(.kw_struct) or self.isAt(.kw_enum) or self.wordAt(0, "type") or self.isAt(.kw_view) or self.isAt(.kw_linear) or self.isAt(.kw_pinned) or self.isAt(.kw_extern))
             return try self.parseTypeDecl(is_pub, attrs, start);
         if (self.eat(.kw_trait)) {
             const name = (try self.parseName(true)) orelse .empty;
-            const generics = try self.parseGenericParams();
-            if (generics.len == 0) try self.err(start, "a trait needs at least one type parameter", .{});
-            const body = try self.parseTraitOrImplBody(true);
+            const symbol = try self.interner.intern(self.gpa, "Self");
+            self.subject = try self.mkTy(start, .{ .named = .{ .path = try self.ast.dupe(SymbolId, &.{symbol}), .args = &.{} } });
+            defer self.subject = null;
+            const all = try self.prependFirst(ast_mod.GenericParam, .{ .name = symbol, .span = start }, try self.parseGenericParams());
+            const generics = try self.parseWhere(all);
+            const body = try self.parseTraitOrImplBody(true, false);
             const sp = Span.merge(start, self.peek().span);
             return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .trait_decl = .{ .is_pub = is_pub, .name = name, .generic_params = generics, .methods = body, .span = sp } } });
         }
-        if (self.eat(.kw_instance)) {
+        const inherent = self.eat(.kw_impl);
+        if (inherent or self.eat(.kw_instance)) {
+            if (inherent and is_pub) try self.err(start, "put pub on individual impl items", .{});
             const generics = try self.parseGenericParams();
-            const first = try self.parseTypeExpr();
-            var target = first;
-            switch (self.ast.types.items[first.index()].kind) {
-                .named => |ref| if (ref.args.len != 0) {
-                    target = ref.args[0];
-                } else try self.err(start, "instance requires a type argument", .{}),
-                else => try self.err(start, "expected trait name", .{}),
+            const first = if (inherent) null else try self.parseTypeExpr();
+            if (!inherent) _ = try self.expect(.kw_for);
+            const target = try self.parseTypeExpr();
+            if (first) |tr| {
+                const ref = &self.ast.types.items[tr.index()].kind;
+                if (ref.* == .named) {
+                    ref.named.args = try self.prependFirst(ast_mod.TypeExprId, target, ref.named.args);
+                } else try self.err(start, "expected trait name", .{});
             }
+            self.subject = target;
+            defer self.subject = null;
             const constrained = try self.parseWhere(generics);
-            const body = try self.parseTraitOrImplBody(false);
+            const body = try self.parseTraitOrImplBody(false, inherent);
             const sp = Span.merge(start, self.peek().span);
             return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .methods = body, .span = sp } } });
         }
@@ -326,7 +353,7 @@ const Parser = struct {
         return null;
     }
 
-    fn parseTraitOrImplBody(self: *Parser, is_trait: bool) ParseError![]const ast_mod.FnDecl {
+    fn parseTraitOrImplBody(self: *Parser, is_trait: bool, inherent: bool) ParseError![]const ast_mod.FnDecl {
         self.beforeBlock();
         _ = try self.expect(.l_brace);
         var ms: std.ArrayList(ast_mod.FnDecl) = .empty;
@@ -341,8 +368,11 @@ const Parser = struct {
                 const msp = self.peek().span;
                 const mattrs = try self.parseAttributes();
                 const before = self.pos;
-                try ms.append(self.gpa, try self.parseFnDecl(false, mattrs, msp, is_trait));
+                const public = inherent and self.eat(.kw_pub);
+                if (self.isAt(.kw_extern)) try self.err(msp, "expected method", .{});
+                try ms.append(self.gpa, try self.parseFnDecl(public, mattrs, msp, if (is_trait) .trait else .method));
                 if (self.pos == before) self.advance();
+                if (!self.isAt(.r_brace) and !self.diags.hasErrors()) _ = try self.expect(.semi);
             }
         }
         _ = try self.expect(.r_brace);
@@ -404,7 +434,7 @@ const Parser = struct {
         const out = try self.ast.arena.allocator().dupe(ast_mod.GenericParam, params);
         while (true) {
             const sp = self.peek().span;
-            const name = (try self.parseIdent()) orelse break;
+            const name = if (self.wordAt(0, "Self")) try self.takeSymbol() else (try self.parseIdent()) orelse break;
             if (self.eat(.dot)) {
                 try self.deferred(sp, "associated type bounds");
                 _ = try self.parseIdent();
@@ -420,20 +450,39 @@ const Parser = struct {
         return out;
     }
 
-    fn parseFnDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span, trait_method: bool) ParseError!ast_mod.FnDecl {
+    fn parseFnDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span, context: enum { function, trait, method }) ParseError!ast_mod.FnDecl {
         const is_extern = self.eat(.kw_extern);
         _ = try self.expect(.kw_fn);
         const name = (try self.parseName(false)) orelse .empty;
         const generics = try self.parseGenericParams();
         _ = try self.expect(.l_paren);
-        const params = try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt);
+        const recv = context != .function and (self.wordAt(0, "self") or
+            ((self.isAt(.amp) or self.isAt(.kw_mut)) and self.wordAt(1, "self")) or
+            (self.isAt(.amp) and self.peekAt(1).kind == .kw_mut and self.wordAt(2, "self")));
+        var receiver: ast_mod.Receiver = .none;
+        const params = if (recv) blk: {
+            const sp = self.peek().span;
+            const borrow = self.eat(.amp);
+            const mutable = self.eat(.kw_mut);
+            const symbol = try self.takeSymbol();
+            if (self.eat(.colon)) {
+                try self.err(sp, "a self receiver cannot have an explicit type", .{});
+                _ = try self.parseTypeExpr();
+            }
+            receiver = if (borrow) (if (mutable) .exclusive else .shared) else (if (mutable) .mutable else .value);
+            const subject = self.subject.?;
+            const ty = if (borrow) try self.mkTy(sp, .{ .ref_ty = .{ .kind = if (mutable) .exclusive else .shared, .inner = subject } }) else subject;
+            const first = ast_mod.FnParam{ .name = symbol, .is_mut = mutable and !borrow, .ty = ty, .span = sp };
+            if (!self.isAt(.r_paren)) _ = try self.expect(.comma);
+            break :blk try self.prependFirst(ast_mod.FnParam, first, try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt));
+        } else try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt);
         const ret_type = if (self.eat(.arrow)) try self.parseTypeExpr() else null;
         const from_clause = try self.parseOriginClause();
         const constrained = try self.parseWhere(generics);
         self.beforeBlock();
         var body: ?ast_mod.ExprId = null;
-        if (!is_extern and self.isAt(.l_brace)) body = try self.parseBlockExpr() else if (!is_extern and self.eat(.eq)) body = try self.parseExpr() else if (!is_extern and !trait_method) try self.err(self.peek().span, "expected function body", .{});
-        return .{ .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
+        if (!is_extern and self.isAt(.l_brace)) body = try self.parseBlockExpr() else if (!is_extern and self.eat(.eq)) body = try self.parseExpr() else if (!is_extern and context != .trait) try self.err(self.peek().span, "expected function body", .{});
+        return .{ .receiver = receiver, .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
     }
 
     fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span) ParseError!?ast_mod.ItemId {
@@ -546,6 +595,10 @@ const Parser = struct {
             }
             return self.mkTy(start, if (dyn) .{ .dyn_trait = .{ .bounds = bounds } } else .{ .erased_fn = bounds });
         }
+        if (self.wordAt(0, "Self")) if (self.subject) |id| {
+            self.advance();
+            return id;
+        };
         const path = try self.parseTypePath();
         const args = if (self.isAt(.lt)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
         if (path.len == 1 and args.len == 2 and std.mem.eql(u8, self.interner.resolve(path[0]), "Box")) try self.deferred(start, "Box<T, A>");
@@ -803,7 +856,17 @@ const Parser = struct {
     }
 
     fn parsePostfix(self: *Parser) ParseError!ast_mod.ExprId {
+        const is_self = self.wordAt(0, "Self");
         var expr = try self.parsePrimary();
+        // Keep the enclosing type arguments even when the constructor has no result hint.
+        if (is_self and self.subject != null and (self.ast.exprs.items[expr.index()].kind.path.len == 2 or !self.isAt(.dot))) {
+            const sp = self.ast.exprs.items[expr.index()].span;
+            const targs = if (self.eat(.colon_colon)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
+            if (self.eat(.l_paren)) {
+                expr = try self.mkExpr(sp, .{ .call = .{ .callee = expr, .type_args = targs, .args = try self.parseList(ast_mod.ExprId, .r_paren, .comma, parseArgOpt) } });
+            } else if (targs.len != 0) try self.err(sp, "expected constructor arguments", .{});
+            expr = try self.mkExpr(sp, .{ .ascribe = .{ .expr = expr, .ty = self.subject.? } });
+        }
         while (true) {
             const sp = self.ast.exprs.items[expr.index()].span;
             if (self.eat(.question)) {
@@ -978,7 +1041,8 @@ const Parser = struct {
             .ident => {
                 var plist: std.ArrayList(SymbolId) = .empty;
                 defer plist.deinit(self.gpa);
-                try plist.append(self.gpa, (try self.parseIdent()).?);
+                if (self.wordAt(0, "Self") and self.peekAt(1).kind != .dot and self.peekAt(1).kind != .l_paren and self.peekAt(1).kind != .colon_colon) try self.err(t.span, "Self is not a value", .{});
+                try plist.append(self.gpa, if (self.wordAt(0, "self")) try self.takeSymbol() else (try self.pathHead()).?);
                 while (self.isAt(.dot) and self.peekAt(1).kind == .ident and std.ascii.isUpper(self.text(self.peekAt(1))[0])) {
                     self.advance();
                     try plist.append(self.gpa, (try self.parseIdent()).?);
@@ -1035,7 +1099,9 @@ const Parser = struct {
             self.advance();
             return self.ast.addPattern(self.gpa, .{ .span = start, .kind = .wildcard });
         }
-        const path = try self.parseList(SymbolId, null, .dot, parseIdent);
+        const head = (try self.pathHead()).?;
+        const rest = if (self.eat(.dot)) try self.parseList(SymbolId, null, .dot, parseIdent) else &[_]SymbolId{};
+        const path = try self.prependFirst(SymbolId, head, rest);
         const named = self.isAt(.l_paren) and (self.peekAt(2).kind == .colon or self.peekAt(1).kind == .dot_dot);
         if (!named and self.eat(.l_paren)) return self.mkPat(start, .{ .variant_tuple = .{ .path = path, .elems = try self.parseList(ast_mod.PatternId, .r_paren, .comma, parsePatOpt) } });
         if (named and self.eat(.l_paren)) {
@@ -1076,7 +1142,7 @@ test "Parser parses v0.1.0 core language examples" {
         \\linear struct IrqOff { saved: usize }
         \\fn irq_save() -> IrqOff { IrqOff(saved: unsafe { arch.cli_save() }) }
         \\fn irq_restore(t: IrqOff) { IrqOff(saved: saved) = t; unsafe { arch.restore(saved) } }
-        \\trait Iterator<t> { fn next(it: &mut t) -> Option<u32> from *it }
+        \\trait Iterator { fn next(&mut self) -> Option<u32> from *self }
         \\extern fn split_at_mut<t>(s: &mut [t], mid: usize) -> (&mut [t], &mut [t]) from disjoint *s
         \\extern struct Header { pub data: u8 }
         \\fn call_explicit(x: &mut u32) -> &mut u32 { id::<&mut u32>(x) }

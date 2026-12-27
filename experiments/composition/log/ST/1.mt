@@ -1,12 +1,12 @@
 -- pair: ST
 -- expect: 42
 struct Acc { total: u32, step: u32 }
-trait Advance<t> {
-    fn advance(x: &mut t)
+trait Advance {
+    fn advance(&mut self)
 }
-instance Advance<Acc> {
-    fn advance(x: &mut Acc) {
-        x.total := x.total + x.step
+instance Advance for Acc {
+    fn advance(&mut self) {
+        self.total := self.total + self.step
     }
 }
 fn main() -> u32 {

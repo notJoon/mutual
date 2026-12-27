@@ -12,6 +12,7 @@ pub const TokenKind = enum {
     kw_fn,
     kw_mut,
     kw_out,
+    kw_impl,
     kw_trait,
     kw_instance,
     kw_struct,
@@ -110,6 +111,6 @@ pub fn keywordLookup(text: []const u8) ?TokenKind {
         .{ "loop", .kw_loop },     .{ "if", .kw_if },             .{ "else", .kw_else },         .{ "match", .kw_match },
         .{ "return", .kw_return }, .{ "break", .kw_break },       .{ "continue", .kw_continue }, .{ "become", .kw_become },
         .{ "from", .kw_from },     .{ "dyn", .kw_dyn },           .{ "where", .kw_where },       .{ "true", .kw_true },
-        .{ "false", .kw_false },   .{ "use", .kw_use },
+        .{ "false", .kw_false },   .{ "use", .kw_use },           .{ "impl", .kw_impl },
     }).get(text);
 }

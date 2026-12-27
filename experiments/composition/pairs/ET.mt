@@ -1,12 +1,12 @@
 -- pair: ET
 -- expect: 42
 enum Shape { Square(u32), Rect(u32, u32) }
-trait Area<t> {
-    fn area(x: &t) -> u32
+trait Area {
+    fn area(&self) -> u32
 }
-instance Area<Shape> {
-    fn area(x: &Shape) -> u32 {
-        match *x {
+instance Area for Shape {
+    fn area(&self) -> u32 {
+        match *self {
             Square(s) -> s * s
             Rect(w, h) -> w * h
         }

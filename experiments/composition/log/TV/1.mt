@@ -1,8 +1,8 @@
 -- pair: TV
 -- expect: 42
 struct P { x: u32, y: u32 }
-trait Head<t> { fn head(v: &t) -> &u32 from v }
-instance Head<P> { fn head(v: &P) -> &u32 from v { &v.x } }
+trait Head { fn head(&self) -> &u32 from self }
+instance Head for P { fn head(&self) -> &u32 from self { &self.x } }
 fn twice<a: Head>(v: &a) -> u32 {
     r = v.head()
     *r + *r

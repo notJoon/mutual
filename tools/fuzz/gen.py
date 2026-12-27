@@ -721,7 +721,7 @@ class G:
         key = self.ts(t)
         if key in self.insts:
             return
-        self.insts[key] = f"instance Hh<{key}> {{ fn hh(x: &{key}) -> u64 = {self.h(t)}(x) }}"
+        self.insts[key] = f"instance Hh for {key} {{ fn hh(&self) -> u64 = {self.h(t)}(self) }}"
 
     def slice_helper(self, et):
         name = self.fresh("sl_")
@@ -771,7 +771,7 @@ class G:
         if "pick" in self.used_lib:
             lib.append("fn pick<t: Copy>(c: bool, a: t, b: t) -> t = if c { a } else { b }")
         if self.insts:
-            lib.append("trait Hh<t> { fn hh(x: &t) -> u64 }")
+            lib.append("trait Hh { fn hh(&self) -> u64 }")
             lib.append("fn hsum<t: Hh>(a: &t, b: &t) -> u64 = a.hh() *% 31 +% b.hh()")
             lib += list(self.insts.values())
         lib += list(self.getters.values())

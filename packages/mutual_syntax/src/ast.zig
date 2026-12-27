@@ -45,7 +45,10 @@ pub const GenericParam = struct { name: SymbolId, bounds: []const TypeBound = &.
 pub const OriginExpr = struct { fields: []const SymbolId = &.{}, is_deref: bool, is_disjoint: bool = false, name: SymbolId, span: Span };
 pub const FnParam = struct { is_mut: bool = false, name: SymbolId, ty: TypeExprId, span: Span };
 
+pub const Receiver = enum { none, value, mutable, shared, exclusive };
+
 pub const FnDecl = struct {
+    receiver: Receiver = .none,
     is_pub: bool = false,
     is_extern: bool = false,
     attrs: []const Attribute = &.{},

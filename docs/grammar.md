@@ -11,7 +11,9 @@
 
 (* 최상위 *)
 file        ::= (item (NL item)*)?
-item        ::= "pub"? decl
+item        ::= "pub"? decl | impl_block
+impl_block  ::= "impl" type_params? UPPER type_args? where? "{" (impl_item (NL impl_item)*)? "}"
+impl_item   ::= "pub"? func
 decl        ::= struct_def | enum_def | alias | trait_def | instance | func | extern_fn | const | static
 alias       ::= "alias" UPPER type_params? "=" type
 const       ::= name ":" type "=" expr
@@ -24,12 +26,13 @@ extern_fn   ::= "extern" "fn" signature
 signature   ::= LOWER type_params? "(" params? ")" ("->" type)? from? where?
 where_sig   ::= LOWER type_params? "(" params? ")" ("->" type)? from? where
 body        ::= "=" expr | block
-params      ::= param ("," param)* ","?
+params      ::= receiver ("," param)* ","? | param ("," param)* ","?
+receiver    ::= "&" "mut"? "self" | "mut"? "self"
 param       ::= "mut"? LOWER ":" ("&" "out")? type
 from        ::= "from" from_item ("," from_item)*
-from_item   ::= "disjoint"? "*"? LOWER ("." LOWER)*
+from_item   ::= "disjoint"? "*"? ("self" | LOWER) ("." LOWER)*
 where       ::= "where" constraint ("," constraint)*
-constraint  ::= LOWER ":" bounds
+constraint  ::= (LOWER | "Self") ":" bounds
 bounds      ::= bound ("+" bound)*
 bound       ::= "?"? UPPER type_args? | arrow | "(" arrow ")"
 arrow       ::= ("mut" | "once")? (aparam | "(" (aparam ("," aparam)*)? ")") "->" type
@@ -41,7 +44,7 @@ type        ::= ("&" "mut"? | "*" "mut"?) type
               | atom_type
 erased      ::= "(" arrow ")"
               | "(" bound ("+" bound)+ ")"
-atom_type   ::= name type_args?
+atom_type   ::= name type_args? | "Self"
               | "[" type (";" type_arg)? "]"
               | "(" (type ("," type)*)? ")"
 type_args   ::= "<" type_arg ("," type_arg)* ">"
@@ -57,9 +60,9 @@ type_mod    ::= "copy" | "linear" | "view" | "extern"
 type_params ::= "<" type_param ("," type_param)* ">"
 type_param  ::= LOWER (":" bounds)?
 
-trait_def   ::= "trait" UPPER type_params "{" (trait_item (NL trait_item)*)? "}"
+trait_def   ::= "trait" UPPER type_params? where? "{" (trait_item (NL trait_item)*)? "}"
 trait_item  ::= "fn" signature body?
-instance    ::= "instance" type_params? UPPER type_args where? "{" (inst_item (NL inst_item)*)? "}"
+instance    ::= "instance" type_params? UPPER type_args? "for" type where? "{" (inst_item (NL inst_item)*)? "}"
 inst_item   ::= func
 
 (* 문장 *)
@@ -95,13 +98,13 @@ callable    ::= primary
               | callable "(" args? ")"
               | postfix "." name turbofish? "(" args? ")"
 turbofish   ::= "::" type_args
-place       ::= name | "(" expr ")" | place "." name | place "[" expr "]"
+place       ::= name | "self" | "(" expr ")" | place "." name | place "[" expr "]"
 args        ::= expr ("," expr)* ","?
-ctor        ::= (name ".")* UPPER turbofish? "(" ctor_args? ")"
+ctor        ::= ((name ".")* UPPER | "Self" ("." UPPER)?) turbofish? "(" ctor_args? ")"
 ctor_args   ::= ctor_arg ("," ctor_arg)* ","?
 ctor_arg    ::= (LOWER ":")? expr
 
-primary     ::= literal | ctor | name | block | "unsafe" block
+primary     ::= literal | ctor | name | "self" | "Self" "." LOWER | block | "unsafe" block
               | "(" ")" | "(" expr ("," expr)* ")" | "[" args? "]"
               | "[" expr ";" INT "]"
               | "if" cond block ("else" (block | else_if))?
@@ -116,7 +119,7 @@ literal     ::= INT | FLOAT | STRING | CHAR | "true" | "false"
 (* 패턴 *)
 pattern     ::= pat ("|" pat)*
 pat         ::= "_" | "mut"? LOWER | "-"? literal | "&" "mut"? LOWER
-              | (name ".")* UPPER ("(" pat_field ("," pat_field)* ")")?
+              | ((name ".")* UPPER | "Self" ("." UPPER)?) ("(" pat_field ("," pat_field)* ")")?
               | "(" pat ("," pat)* ")"
 pat_field   ::= (LOWER ":")? pattern | ".."
 
@@ -144,7 +147,7 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 1. `mut x`는 가변 바인딩에만 쓴다. 배타적 뷰는 타입, 식, 패턴 모두 `&mut`이다.
 2. 선언된 매개변수나 반환 타입의 맨 바깥이 `&`일 때만 공유 빌림을 암시적으로 넣는다. 값의 타입이 이미 `&`이면 그대로 넘기고, `&mut`이면 공유로 재대여하고, 그 밖의 장소는 빌린다. 맨 바깥 타입이 아직 미정이면 표기를 요구한다.
 3. 일반 함수 호출에서 매개변수가 `&mut`이면 인자에도 `&mut`을 써야 한다(`push(&mut v, 7)`). 변수가 이미 배타적 뷰여도 같다. 이때 `&mut p`는 매개변수 타입이 `&mut T`이면 재대여 `&mut *p`이고, `&mut &mut T`이면 `p` 자체의 배타 빌림이다. 타입 변수 자리에서는 재대여가 기본이다.
-4. `.`의 필드 접근은 장소 투영이며 뷰와 `Box`를 통과한다(`b.f`와 `(*b).f`는 같은 장소다). 원시 포인터는 통과하지 않는다. **메서드 수신자**가 `&mut`을 요구할 때, 수신자가 `mut` 바인딩이거나 `&mut` 뷰이면 배타적 빌림을 자동으로 취한다(`v.push(7)`, `u.write_byte(*b)`). 두 단계 빌림은 이렇게 자동으로 빌린 수신자에만 적용한다.
+4. `.`의 필드 접근은 장소 투영이며 뷰와 `Box`를 통과한다(`b.f`와 `(*b).f`는 같은 장소다). 원시 포인터는 통과하지 않는다. 경로 호출 `T.f(..)`는 규칙 3을 따른다. 명시한 타입 인자는 블록 매개변수 다음에 함수 매개변수 순서로 쓴다. 점 호출 `x.f(..)`은 수신자가 있는 `impl` 항목과 인스턴스나 경계가 있는 트레이트 메서드를 찾는다. 일반 함수는 제외하며 내장 `len`보다 사용자 항목이 우선한다. 수신자 타입에서 시작해 뷰와 `Box`를 한 겹씩 벗기며 전체 인자와 경계가 맞는 첫 단계에서 고른다. 여럿이면 오류이며 `T.f(..)`나 `f(..)`로 구별한다. 값 수신자는 뷰를 벗기면 `Copy`여야 하고 `Box`를 벗길 수 없다. `&self`와 `&mut self`에는 자동 빌림을 넣으며 배타 빌림에는 쓰기 가능한 장소가 필요하다. 두 단계 빌림은 자동으로 빌린 수신자에만 적용한다.
 5. 인자는 왼쪽에서 오른쪽으로 평가하고 값 인자는 그 자리에서 이동한다. 인자로 넘긴 뷰는 호출 시점의 접근이다.
 6. 임시값은 문장 끝에서 생성 역순으로 소멸한다. `if`/`while` 조건의 임시값은 본문에 들어가기 전에 끝나고, `match` 대상과 `for` 반복 대상의 임시값은 그 구문이 끝날 때까지 산다.
 7. `from p`는 `p`가 가리키는 장소를, `from *p`는 `p`가 가리키는 값이 품은 뷰들의 내용만을 뜻한다. `p: &mut V`에서 배타 재대여(`&mut **p`)는 `p`도 잠그므로 `from *p`만으로는 반환할 수 없다.
@@ -167,7 +170,7 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 18. `:=`는 오른쪽을 먼저 평가한 뒤 옛값을 소멸시키고 저장한다. 옛값이 살아 있는 선형 값이면 오류다. 이미 이동한 자리에는 다시 저장할 수 있다.
 19. `_ = 식`에서 식이 장소이면 아무 일도 하지 않고, 계산 결과이면 임시값이 문장 끝에서 소멸한다. 선형 값은 이것으로 버릴 수 없다.
 20. `mut x: T`는 초기화하지 않은 자리를 만든다. `:=`나 `&out`으로 채우기 전에는 쓸 수 없다.
-21. `&out`은 타입이 아니라 매개변수 방식이다. 함수·람다·화살표 경계의 매개변수 맨 바깥에만 쓴다. 호출부 `f(&out π)`의 `π`에는 인덱스가 없어야 한다. `π`가 이미 값을 쥐고 있으면 호출 직전에 소멸시키고, 그 값이 선형이거나 경로에 따라 초기화 여부가 갈리면 오류다. `&out` 매개변수는 묶거나 반환하거나 캡처할 수 없고 반환 전에 완전히 초기화해야 한다.
+21. `&out self`는 없다. 초기화 함수는 `fn init(dst: &out Self)`로 선언하고 `T.init(&out x)`로 호출한다. `&out`은 타입이 아니라 매개변수 방식이다. 함수·람다·화살표 경계의 매개변수 맨 바깥에만 쓴다. 호출부 `f(&out π)`의 `π`에는 인덱스가 없어야 한다. `π`가 이미 값을 쥐고 있으면 호출 직전에 소멸시키고, 그 값이 선형이거나 경로에 따라 초기화 여부가 갈리면 오류다. `&out` 매개변수는 묶거나 반환하거나 캡처할 수 없고 반환 전에 완전히 초기화해야 한다.
 
 ### 타입, 제네릭, 산술
 
@@ -191,25 +194,29 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 36. `Discard`가 아닌 값을 캡처한 람다는 `once`이고 본문이 모든 정상 탈출에서 그 캡처를 소비해야 한다. 그런 람다는 `?Discard`를 푼 경계로만 넘길 수 있고 `dyn`에 담을 수 없다.
 37. 람다는 뷰 종류 변수를 `&mut`로 캡처할 수 없고, 캡처한 뷰 종류 변수에 저장할 수 없으며, 쓰기 가능한 뷰 내용을 가진 값을 캡처할 수 없다. 화살표 경계·`dyn`·`fn` 자리에 놓이는 람다에서는 매개변수에서 나온 대출이 본문 밖에서 선언된 것에 닿을 수 없고, 반환값이 환경 자체의 저장소를 빌릴 수 없다.
 38. 다형 클로저를 단형화로 받는 고차 함수는 `<a, f: mut &a -> ()>`처럼 타입 변수를 명시적으로 양화한다. 화살표 경계를 `+`로 다른 경계와 결합할 때는 괄호로 감싼다(`(once &mut t -> r) + Escape`).
-39. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. 이름 있는 함수를 값으로 쓰면 이 타입이다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 여러 경계를 적은 `dyn`에도 화살표 경계가 있어야 한다. 둘을 통한 호출은 불투명 호출 규칙을 따른다.
-40. `become`의 대상은 정적으로 정해진 함수나 `fn` 포인터다. 반환 타입이 같아야 하고, 인자가 지역 값이나 임시값을 빌릴 수 없으며, 선형 지역 값이 남아 있으면 안 된다.
+39. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. `T.f`를 포함한 이름 있는 함수를 값으로 쓰면 이 타입이다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 여러 경계를 적은 `dyn`에도 화살표 경계가 있어야 한다. 둘을 통한 호출은 불투명 호출 규칙을 따른다.
+40. 점 호출의 자동 수신자 빌림도 인자로 센다. `become`의 대상은 정적으로 정해진 함수나 `fn` 포인터다. 반환 타입이 같아야 하고, 인자가 지역 값이나 임시값을 빌릴 수 없으며, 선형 지역 값이 남아 있으면 안 된다.
 
-### 트레이트
+### 구현 블록과 트레이트
 
-41. 트레이트는 매개변수가 하나 이상이고 첫 매개변수가 주체다. `Self`와 `self`는 없다. `a: T<b>`는 `T(a, b)`다.
-42. 한 파일이 한 모듈이다. 트레이트 메서드와 최상위 `fn`은 값 이름공간을 공유하며 이름이 중복되면 오류다. `show(x)`와 `x.show()` 모두 가능하다. 점 호출은 수신자 타입으로 후보를 좁히고 다중 매개변수 트레이트에서는 나머지 인자도 사용한다. 후보가 여럿 남으면 오류다.
-43. 두 인스턴스의 머리가 경계를 무시하고 단일화되면 겹침 오류다. 인스턴스는 트레이트나 주체 타입의 머리가 같은 패키지에서 선언됐을 때만 쓸 수 있다.
+- `impl`은 같은 파일에서 정의한 구조체와 열거형에만 붙인다. 별칭과 기본 타입은 허용하지 않는다. 여러 블록을 둘 수 있고 타입별로 항목 이름이 유일해야 한다. `impl<t> W<t>`의 인자는 서로 다른 타입 변수여야 한다. 블록의 `where`는 모든 항목에 적용한다. 공개 여부는 항목마다 정한다.
+- `Self`는 블록의 타입, 트레이트의 주체 또는 인스턴스의 `for` 뒤 타입이다. 값으로 쓸 수 없다. 구조체는 `Self(..)`, 열거형은 `Self.V(..)`로 만들거나 분해한다. 블록 안에서도 항목은 `Self.f`나 `self.f(..)`로 부른다.
+- 수신자는 구현 블록·트레이트·인스턴스의 직접 항목에서 첫 매개변수로만 쓴다. `self`, `mut self`, `&self`, `&mut self`는 각각 값, 가변 값, 공유 뷰, 배타 뷰다. `self: T`와 재바인딩은 금지한다. `mut self`에는 저장할 수 있다. 캡처는 규칙 35–37을 따른다.
+
+41. 트레이트의 주체는 암시적 `Self`이고 명시한 매개변수는 추가 인자다. `a: T<b>`는 `T(a, b)`다. 기본 경계는 규칙 24를 따르며 `where Self: ?Discard`나 `?Escape`로 완화한다. `instance T<b> for a`에서 `a`가 크기 없는 `[t]`나 `str`이면 값 수신자를 쓸 수 없다.
+42. 한 파일이 한 모듈이다. 최상위 함수·상수와 트레이트 메서드는 값 이름공간을 공유한다. 중복은 오류다. `impl` 항목은 타입 아래에만 있다.
+43. 두 인스턴스의 머리가 경계를 무시하고 단일화되면 겹침 오류다. 인스턴스는 트레이트나 `for` 뒤 타입의 머리가 같은 패키지에서 선언됐을 때만 쓸 수 있다.
 44. `Copy`, `Discard`, `Escape`와 화살표 경계는 `instance`로 구현할 수 없다.
-45. 인스턴스의 메서드는 트레이트 선언과 매개변수·반환 타입이 같아야 하고 빠지거나 남는 메서드가 없어야 한다.
+45. 인스턴스의 메서드 서명은 트레이트의 `Self`와 타입 매개변수를 치환한 결과와 수신자 형태까지 같아야 한다. 기본 구현이 없는 메서드는 모두 정의하고 선언에 없는 메서드는 추가할 수 없다. 본문의 `ret`과 `flow`는 선언 계약 안에 있어야 하며, 선언에 없는 자기 저장소에서 자기 내용으로의 흐름도 금지한다.
 46. 연관 타입 선언·정의, `a.Item`, `where a.Item: Escape`는 v0.2로 미룬다.
 
 ### 선언과 공개 경계
 
-47. 모든 함수 선언(최상위, `pub`, `extern`, 트레이트 메서드, 인스턴스, 지역 함수)은 `fn` 키워드를 반드시 쓴다.
+47. 모든 함수 선언(최상위, `pub`, `extern`, `impl` 항목, 트레이트 메서드, 인스턴스, 지역 함수)은 `fn` 키워드를 반드시 쓴다.
 48. 이름 붙은 인자(`Point(x: 1, y: 2)`)는 구조체·배리언트 생성자에서만 허용하고 일반 함수 호출에서는 거부한다.
 49. `static`은 불변이며 정수(음수 포함) 또는 불리언 리터럴로 초기화한다. `static`에서 이동하거나 `&mut`로 빌리거나 저장할 수 없다.
 50. `extern fn`은 본문 없는 C ABI 함수이고 호출은 `unsafe`다. 원시 포인터에서 만든 뷰를 반환하는 함수는 `from` 절이 필수다.
-51. **공개 경계 단일 규칙:** 비공개 함수는 본문에서 2성분 요약(`ret`, `flow`)을 정밀 추론한다. 반면 `pub fn`, `trait` 메서드, `dyn`, `fn` 포인터, `extern fn`은 호출자에게 서명만 노출한다. `from`을 생략하면 뷰 종류 매개변수의 모든 슬롯이 상한이고, `flow`는 서로 다른 매개변수 사이의 흐름만 기본값에 있다(자기 흐름 제외). 공개 경계의 본문은 이 계약을 넘길 수 없고, `pub fn`의 `from` 절은 비공개 구조체 필드를 참조할 수 없다.
+51. **공개 경계 단일 규칙:** 비공개 함수는 본문에서 2성분 요약(`ret`, `flow`)을 정밀 추론한다. `impl` 안팎의 `pub fn`, 모든 호출 방식의 `trait` 메서드, `dyn`, `fn` 포인터, `extern fn`은 호출자에게 서명만 노출한다. `from`을 생략하면 뷰 종류 매개변수의 모든 슬롯이 상한이고, `flow`는 서로 다른 매개변수 사이의 흐름만 기본값에 있다(자기 흐름 제외). 공개 경계의 본문은 이 계약을 넘길 수 없고, `pub fn`의 `from` 절은 비공개 구조체 필드를 참조할 수 없다.
 
 ### v0.2.0+ 연기 항목
 
@@ -218,6 +225,7 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 - `Send`, `Share`, `IrqLock`, `Mutex`, `Atomic`, `UnsafeCell`, `pinned`, `Move`, `?Move`, `Mmio`, `Reg`
 - `Allocator`, `Box<T, A>`, 모든 `Vec` 타입, 리터럴 이외의 전역 초기화
 - 호출할 수 없는 `dyn Trait`, 연관 타입, `use`, 여러 모듈
+- 다른 모듈 타입과 기본 타입에 대한 `impl`, `self: Box<Self>`, 튜플형 구조체
 - 구조적 동시성, 취소, 세션 타입(`suspend`, `wait`, `join`, `scope`, `parallel scope`, `spawn`, `race`, `all`, `on cancel`, `Session`, `Protocol`, `Dual`) — v0.2.0 로드맵([concurrent.md](concurrent.md))
 - 임의 랭크 다형성(`for a. T`)과 스콜렘화
 - `defer`와 `errdefer`, 사용자 정의 소멸자

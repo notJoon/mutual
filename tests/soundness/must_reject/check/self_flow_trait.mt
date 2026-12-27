@@ -1,6 +1,6 @@
 view struct W { r: &u32, n: u32 }
-trait Tie<t: ?Escape> { fn tie(m: &mut t) }
-instance Tie<W> { fn tie(m: &mut W) { m.r := &m.n } }
+trait Tie where Self: ?Escape { fn tie(&mut self) }
+instance Tie for W { fn tie(&mut self) { self.r := &self.n } }
 fn main() -> u32 {
     x: u32 = 1
     mut w = W(r: &x, n: 2)

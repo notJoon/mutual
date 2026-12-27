@@ -3,9 +3,9 @@
 -- why: The trait method receives an exclusive view of s.c and a shared view of its own field s.c.n across loop iterations.
 struct C { n: u32 }
 struct S { c: C, step: u32 }
-trait Bump<t> { fn bump(x: &mut t, by: &u32) }
-instance Bump<C> {
-    fn bump(x: &mut C, by: &u32) { x.n := x.n + *by }
+trait Bump { fn bump(&mut self, by: &u32) }
+instance Bump for C {
+    fn bump(&mut self, by: &u32) { self.n := self.n + *by }
 }
 fn main() -> u32 {
     mut s = S(c: C(n: 0), step: 6)

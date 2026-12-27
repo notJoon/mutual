@@ -197,6 +197,10 @@ check(B, Γ) = check(C, Γ)
 `Document`의 `header.title`은 `String`이고 `body`는 별도 필드다. `normalize`는 수신자만 수정하며 `print`는 뷰를 보관하지 않는다.
 
 ```text
+impl Body {
+  fn normalize(&mut self) { normalize_contents(&mut self) }
+}
+
 fn direct(d: &mut Document) {
   t = &d.header.title
   d.body.normalize()

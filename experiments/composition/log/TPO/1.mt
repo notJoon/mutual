@@ -1,10 +1,10 @@
 -- pair: TPO
 -- expect: 42
 struct P { a: u32, b: u32 }
-trait Split<t> { fn split(x: &t, out: &out u32) }
-instance Split<u32> {
-    fn split(x: &u32, out: &out u32) {
-        *out := *x * 2
+trait Split { fn split(&self, out: &out u32) }
+instance Split for u32 {
+    fn split(&self, out: &out u32) {
+        *out := *self * 2
     }
 }
 fn main() -> u32 {

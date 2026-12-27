@@ -1,1 +1,1 @@
-trait Show<t> { fn show(self: &t) -> u32 }
+trait Show { fn show(self: &Self) -> u32 }

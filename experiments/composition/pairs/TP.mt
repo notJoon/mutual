@@ -2,12 +2,12 @@
 -- expect: 42
 struct Counter { n: u32 }
 struct Both { a: Counter, b: Counter }
-trait Tick<t> {
-    fn tick(x: &mut t)
+trait Tick {
+    fn tick(&mut self)
 }
-instance Tick<Counter> {
-    fn tick(x: &mut Counter) {
-        x.n := x.n + 1
+instance Tick for Counter {
+    fn tick(&mut self) {
+        self.n := self.n + 1
     }
 }
 fn main() -> u32 {

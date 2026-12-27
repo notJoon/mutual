@@ -37,17 +37,21 @@ pub fn current_frame(frames: &CallFrames) -> &Frame from frames.entries {
     &frames.entries[frames.depth]
 }
 
-fn push(stack: &mut Stack, v: u64) -> Step {
-    if stack.sp >= 16 { return Trap(StackOverflow) }
-    stack.data[stack.sp] := v
-    stack.sp += 1
-    Next
+impl Stack {
+    fn push(&mut self, v: u64) -> Step {
+        if self.sp >= 16 { return Trap(StackOverflow) }
+        self.data[self.sp] := v
+        self.sp += 1
+        Next
+    }
 }
 
-fn pop(stack: &mut Stack) -> Option<u64> {
-    if stack.sp == 0 { return None }
-    stack.sp -= 1
-    Some(stack.data[stack.sp])
+impl Stack {
+    fn pop(&mut self) -> Option<u64> {
+        if self.sp == 0 { return None }
+        self.sp -= 1
+        Some(self.data[self.sp])
+    }
 }
 
 fn apply(op: Instr, a: u64, b: u64) -> u64 {

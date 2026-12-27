@@ -470,7 +470,7 @@ const Checker = struct {
                 try self.registerFn(d.id, self.ast.items.items[d.ast_item.index()].kind.fn_decl, false, &.{});
             } else if (d.kind == .method_def and d.parent_def != .none) {
                 const im = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.impl_decl;
-                try self.registerFn(d.id, im.methods[d.sub_index], true, im.generic_params);
+                try self.registerFn(d.id, im.methods[d.sub_index], im.trait_ref != null, im.generic_params);
             } else if (d.kind == .trait_method_def) {
                 const td = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.trait_decl;
                 // A default body is not compiled; an instance must define every method it is called with.
@@ -548,6 +548,7 @@ const Checker = struct {
             .is_pub = f.is_pub,
             .is_extern = f.is_extern,
             .is_method = is_method,
+            .receiver = f.receiver,
             .generic_params = gparams,
             .param_locals = try self.out.arena.allocator().dupe(LocalId, param_locals.items),
             .param_types = try self.out.arena.allocator().dupe(MonoTypeId, param_monos),
@@ -727,12 +728,13 @@ const Checker = struct {
             const fi = for (self.out.fns.items) |fi| {
                 if (fi.is_method and fi.name == tm.name and self.resolved.getDef(fi.def_id).parent_def == impl_def) break fi;
             } else {
+                if (tm.receiver == .value or tm.receiver == .mutable) try self.checkValueType(trait_args[0], im.span);
                 if (tm.body == null) try self.err(.trait_not_implemented, im.span, "instance is missing method `{s}`", .{self.interner.resolve(tm.name)});
                 continue;
             };
             const msg = "method `{s}` does not match the trait's signature";
             const name = self.interner.resolve(tm.name);
-            if (fi.param_types.len != tm.params.len or fi.generic_params.len - im.generic_params.len != tm.generic_params.len) {
+            if (fi.receiver != tm.receiver or fi.param_types.len != tm.params.len or fi.generic_params.len - im.generic_params.len != tm.generic_params.len) {
                 try self.err(.type_mismatch, fi.span, msg, .{name});
                 continue;
             }
@@ -851,7 +853,7 @@ const Checker = struct {
             else => {},
         }
         // `Ord` is the comparison operators' bound and those are only defined on scalars,
-        // so a user `instance Ord<T>` does not count until operators dispatch to instances.
+        // so a user `instance Ord for T` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
         if (std.mem.eql(u8, self.interner.resolve(trait), "Eq")) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
         return self.hasInstance(trait, args);
@@ -1978,19 +1980,19 @@ const Checker = struct {
         var candidates: usize = 0;
         var candidate: FnId = undefined;
         for (self.out.fns.items) |f| {
-            if (f.is_method or f.name != mc.method) continue;
+            if (f.is_method or f.receiver == .none or f.name != mc.method) continue;
             declared = true;
             if (f.param_types.len == mc.args.len + 1) {
                 candidate = f.id;
                 candidates += 1;
             }
         }
-        if (declared and candidates == 0) {
+        const builtin_len = std.mem.eql(u8, mname, "len");
+        if (declared and candidates == 0 and !(builtin_len and mc.args.len == 0)) {
             for (mc.args) |a| _ = try self.inferMono(a);
             try self.err(.type_mismatch, span, "wrong function argument count", .{});
             return .err_ty;
         }
-        const builtin_len = !declared and std.mem.eql(u8, mname, "len");
         var layer = try self.unifier.resolveDeep(recv_ty);
         // Infer once against the declaration. Each layer binds the receiver to the
         // same argument constraints in a private unifier.
@@ -2008,21 +2010,22 @@ const Checker = struct {
         var boxed = false;
         while (true) : (depth += 1) {
             const m = arena.getMono(layer);
-            if (builtin_len and (m == .str_ty or m == .slice or m == .array)) {
+            const has_len = builtin_len and (m == .str_ty or m == .slice or m == .array);
+            if (has_len and candidates == 0 and mc.args.len != 0) {
                 for (mc.args) |a| _ = try self.inferMono(a);
-                if (mc.args.len != 0) try self.err(.type_mismatch, span, "`len` takes no arguments", .{});
-                return .usize_ty;
+                try self.err(.type_mismatch, span, "`len` takes no arguments", .{});
+                return .err_ty;
             }
             const inner = if (m == .ref_ty and m.ref_ty.kind == .out) null else arena.autoDerefInner(layer);
             const recv = Receiver{ .overloaded = candidates > 1, .prepared = prepared, .ty = layer, .writable = if (depth == 0) self.writablePlace(mc.receiver) else !shared and self.writableBase(mc.receiver) };
             var matched: ?FnId = null;
             for (self.out.fns.items) |f| {
-                if (f.is_method or f.name != mc.method or f.param_types.len != mc.args.len + 1) continue;
+                if (f.is_method or f.receiver == .none or f.name != mc.method or f.param_types.len != mc.args.len + 1) continue;
                 const first = arena.getMono(f.param_types[0]);
                 const borrow = first == .ref_ty and first.ref_ty.kind != .out;
                 if (!borrow and (boxed or (depth != 0 and !arena.isCopy(layer)))) continue;
                 // With no alternative, let the direct call report its own diagnostics.
-                if (inner != null or candidates > 1) {
+                if (inner != null or candidates > 1 or has_len) {
                     if (!try self.methodApplies(eid, f.id, mc, recv, hint, span)) continue;
                 }
                 if (matched != null) {
@@ -2035,12 +2038,19 @@ const Checker = struct {
                 try self.out.method_targets.put(self.gpa, eid, .{ .id = fid, .derefs = depth });
                 return self.checkDirectCall(eid, fid, mc.type_args, mc.args, recv, hint, span);
             }
+            if (has_len and mc.args.len == 0) return .usize_ty;
             layer = inner orelse break;
             shared = shared or (m == .ref_ty and m.ref_ty.kind == .shared);
             boxed = boxed or m == .named;
         }
         if (prepared == null and candidates <= 1) for (mc.args) |a| {
             _ = try self.inferMono(a);
+        };
+        if (!declared) for (self.out.fns.items) |f| {
+            if (f.name == mc.method and self.resolved.getDef(f.def_id).kind == .fn_def) {
+                try self.err(.unresolved_name, span, "free function `{s}` has no receiver; use `{s}(x)`", .{ mname, mname });
+                return .err_ty;
+            }
         };
         if (recv_ty != .err_ty) try self.err(if (arena.getMono(layer) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
         return .err_ty;
@@ -2783,10 +2793,10 @@ test "Sema enforces Escape, unsafe, match exhaustiveness, coherence, named-arg r
         \\view struct GoodView { r: &u32 }
         \\fn bad_match(c: Color) -> u32 { match c { Red -> 1; Green -> 2 } }
         \\fn bad_ptr(p: *u32) -> u32 { *p }
-        \\trait Foo<t> {}
+        \\trait Foo {}
         \\enum Bar { BarValue }
-        \\instance Foo<Bar> {}
-        \\instance Foo<Bar> {}
+        \\instance Foo for Bar {}
+        \\instance Foo for Bar {}
         \\fn helper(x: u32) -> u32 = x
         \\fn bad_named() -> u32 = helper(x: 1)
         \\pub struct Secret { pub ok: u32, hidden: u32 }

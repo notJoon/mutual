@@ -1,5 +1,7 @@
 struct S { a: u32, b: u32 }
-fn bump(s: &mut S) { s.a := s.a + 1 }
+impl S {
+    fn bump(&mut self) { self.a := self.a + 1 }
+}
 fn stale(v: &mut S) -> u32 {
     first = &v.a
     v.bump()

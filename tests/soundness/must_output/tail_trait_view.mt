@@ -1,5 +1,5 @@
 struct P { x: u32 }
-trait Read<t> { fn read(s: &t) -> u32 }
-instance Read<P> { fn read(s: &P) -> u32 = s.x }
+trait Read { fn read(&self) -> u32 }
+instance Read for P { fn read(&self) -> u32 = self.x }
 fn forward(p: &P) -> u32 { become p.read() }
 fn main() -> u32 { p = P(42); forward(&p) }

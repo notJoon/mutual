@@ -1,4 +1,4 @@
 struct P { x: u32 }
-trait Get<t> { fn get(x: &t) -> u32 }
-instance Get<P> { fn get(x: &P) -> u32 { x.x } }
+trait Get { fn get(&self) -> u32 }
+instance Get for P { fn get(&self) -> u32 { self.x } }
 fn main() -> u32 { p = P(x: 42); p.get() }

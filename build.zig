@@ -41,6 +41,11 @@ pub fn build(b: *std.Build) void {
     const parity = b.step("test-native", "Compare interpreter and optimized native stdout (requires clang)");
     test_step.dependOn(parity);
     for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "tests/soundness/must_output/impl_enum.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_lookup.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_paths.mt", "42\n" },
+        .{ "tests/soundness/must_output/impl_linear.mt", "42\n" },
+        .{ "tests/soundness/must_output/extension_slice.mt", "3\n" },
         .{ "tests/soundness/must_output/try_tail_box.mt", "42\n" },
         .{ "tests/soundness/must_output/poly_inner_dot.mt", "7\n" },
         .{ "tests/soundness/must_output/poly_inner_fn.mt", "7\n" },
@@ -268,11 +273,13 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const tail_method = b.addRunArtifact(exe);
-    tail_method.addArg("emit-llvm");
-    tail_method.addFileArg(b.path("tests/soundness/must_output/tail_trait_view.mt"));
-    tail_method.expectStdOutMatch("musttail call");
-    test_step.dependOn(&tail_method.step);
+    inline for (.{ "tail_trait_view", "impl_enum" }) |name| {
+        const tail_method = b.addRunArtifact(exe);
+        tail_method.addArg("emit-llvm");
+        tail_method.addFileArg(b.path("tests/soundness/must_output/" ++ name ++ ".mt"));
+        tail_method.expectStdOutMatch("musttail call");
+        test_step.dependOn(&tail_method.step);
+    }
 
     const large = b.addRunArtifact(exe);
     large.addArg("run");
@@ -297,18 +304,21 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "unresolved_name",
+            \\sema/free_dot sema/impl_bare
             \\sema/relaxed_owned_nonview_dot sema/dot_owned_box sema/dot_owned_view
             \\frontend/p25a frontend/p25g frontend/s16a
             \\sema/a06_unknown_method sema/c05_self sema/c07_method_on_tp
         },
         .{
             "duplicate_definition",
+            \\sema/impl_duplicate
             \\frontend/s13a frontend/method_named_main frontend/trait_duplicate frontend/s13b frontend/s13c frontend/s13d
         },
         .{
             "syntax_error",
+            \\sema/outside_self sema/impl_rebind sema/impl_receiver
             \\frontend/variant_pattern_mixed frontend/struct_pattern_mixed
-            \\frontend/s04a frontend/trait_self frontend/trait_zero frontend/trait_receiver frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13g
+            \\frontend/s04a frontend/trait_receiver frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13g
             \\sema/b35_break sema/b35_continue extra/rs_bad9_break_in_closure
         },
         .{
@@ -402,6 +412,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\sema/impl_mut_path sema/impl_repeat sema/unsized_default sema/impl_alias sema/impl_builtin sema/impl_foreign sema/impl_specialized sema/impl_ambiguous sema/receiver_form sema/unsized_receiver
             \\sema/c_mixed sema/variant_mixed
             \\sema/generic_method_return sema/generic_method_order
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
@@ -434,6 +445,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, test_step, exe, sound_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, test_step, exe, sound_dir ++ "must_accept/",
+        \\frontend/trait_self frontend/trait_zero
         \\check/p08ctl check/p09ctl check/p07ctl check/p10ctl check/p11_0 check/p11_ctrl_diff check/p12_direct
         \\check/b02_guard check/d20b_box_deref_twice check/d25_static_ref check/fc_loop_loan_before_issue
         \\check/fc_step_then_move check/fc_loop_move_step
@@ -462,6 +474,8 @@ fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Comp
         chk.expectExitCode(if (reject_code == null) 0 else 1);
         if (reject_code) |code| chk.addCheck(.{ .expect_stdout_match = b.fmt("error[{s}]", .{code}) });
         if (reject_code) |code| if (std.mem.eql(u8, code, "unsupported_feature")) chk.expectStdOutMatch("v0.2");
+        if (std.mem.eql(u8, name, "sema/free_dot")) chk.expectStdOutMatch("use `f(x)`");
+        if (std.mem.eql(u8, name, "sema/impl_ambiguous")) chk.expectStdOutMatch("ambiguous method");
         step.dependOn(&chk.step);
     }
 }

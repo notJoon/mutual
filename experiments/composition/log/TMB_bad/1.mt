@@ -2,9 +2,9 @@
 -- expect: reject
 -- why: The Box is reassigned (freed) while the exclusive view later passed to the trait-calling function is live.
 struct C { n: u32 }
-trait Bump<t> { fn bump(x: &mut t, by: u32) }
-instance Bump<C> {
-    fn bump(x: &mut C, by: u32) { x.n := x.n + by }
+trait Bump { fn bump(&mut self, by: u32) }
+instance Bump for C {
+    fn bump(&mut self, by: u32) { self.n := self.n + by }
 }
 fn drive(c: &mut C) {
     c.bump(20)

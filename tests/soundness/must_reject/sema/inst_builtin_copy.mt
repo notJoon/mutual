@@ -1,3 +1,3 @@
 struct Foo { b: Box<u32> }
-instance Copy<Foo> {}
+instance Copy for Foo {}
 fn main() -> u32 { 0 }

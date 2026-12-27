@@ -1,2 +1,2 @@
-trait T<t> { fn show(x: t) }
-trait U<t> { fn show(y: t) }
+trait T { fn show(self) }
+trait U { fn show(self) }

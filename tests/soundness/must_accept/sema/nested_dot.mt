@@ -1,6 +1,9 @@
 struct P { v: u64 }
-fn add(p: &P, n: u64) -> u64 = p.v + n
-fn keep<t>(p: &t, n: t) -> t = n
+impl P {
+    fn add(&self, n: u64) -> u64 = self.v + n
+}
+trait Keep { fn keep(&self, n: Self) -> Self }
+instance<t> Keep for t { fn keep(&self, n: Self) -> Self = n }
 
 fn main() -> u64 {
     b = box(P(1))

@@ -1,5 +1,5 @@
-trait Show<t: Copy> { fn show(x: &t) -> u32 }
-instance Show<Box<u32>> {
-    fn show(x: &Box<u32>) -> u32 = **x
+trait Show where Self: Copy { fn show(&self) -> u32 }
+instance Show for Box<u32> {
+    fn show(&self) -> u32 = **self
 }
 fn main() -> u32 { 0 }

@@ -65,7 +65,8 @@ test "E2E: dangling() and stale() rejected, two-phase v.push(v.len()) accepted" 
 
     // Two-phase borrow: `v.push(v.len())` MUST pass!
     const two_phase_src =
-        \\fn push(v: &mut [usize], n: usize) { v[0] := n }
+        \\trait Push { fn push(&mut self, n: usize) }
+        \\instance Push for [usize] { fn push(&mut self, n: usize) { self[0] := n } }
         \\fn push_len(v: &mut [usize]) {
         \\    v.push(v.len())
         \\}
@@ -312,7 +313,7 @@ test "v0.1.0: method receivers and mutable closures auto-borrow; named args rest
     const method_src =
         \\struct Body { n: u32 }
         \\struct Document { title: u32, body: Body }
-        \\fn normalize(b: &mut Body) { b.n := 0 }
+        \\impl Body { fn normalize(&mut self) { self.n := 0 } }
         \\fn show(t: &u32) -> u32 { *t }
         \\fn example(d: &mut Document) -> u32 {
         \\    t = &d.title
@@ -333,7 +334,7 @@ test "v0.1.0: method receivers and mutable closures auto-borrow; named args rest
     // Calling mutating method on immutable binding MUST fail
     try expectDiagnostic(
         \\struct Body { n: u32 }
-        \\fn normalize(b: &mut Body) { b.n := 0 }
+        \\impl Body { fn normalize(&mut self) { self.n := 0 } }
         \\fn bad() { b = Body(n: 1); b.normalize() }
     , .borrow_conflict);
 
@@ -1136,10 +1137,10 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
 
     // Overlapping trait instance rejected
     try expectDiagnostic(
-        \\trait Show<t> { fn show(obj: &t) -> u32 }
+        \\trait Show { fn show(&self) -> u32 }
         \\struct Foo { x: u32 }
-        \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { obj.x } }
-        \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { 0 } }
+        \\instance Show for Foo { fn show(&self) -> u32 { self.x } }
+        \\instance Show for Foo { fn show(&self) -> u32 { 0 } }
     , .overlapping_impl);
 
     // Match exhaustiveness on enum and bool
@@ -1271,8 +1272,8 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         defer cu.deinit(gpa);
         try cu.compileAll(gpa, "bad_method_arity.mt",
             \\struct Boxed { x: u32 }
-            \\trait Ops<t> { fn add(obj: &t, n: u32) -> u32 }
-            \\instance Ops<Boxed> { fn add(obj: &Boxed, n: u32) -> u32 = obj.x + n }
+            \\trait Ops { fn add(&self, n: u32) -> u32 }
+            \\instance Ops for Boxed { fn add(&self, n: u32) -> u32 = self.x + n }
             \\fn bad(b: &Boxed) -> u32 = b.add(1, 2)
         );
         try std.testing.expect(cu.diags.hasCode(.type_mismatch));

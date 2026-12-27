@@ -1,6 +1,6 @@
-trait Sum<t> { fn sum(x: &t) -> u64 }
-instance Sum<[u64; 4]> {
-    fn sum(x: &[u64; 4]) -> u64 = x[0] + x[1] + x[2] + x[3]
+trait Sum { fn sum(&self) -> u64 }
+instance Sum for [u64; 4] {
+    fn sum(&self) -> u64 = self[0] + self[1] + self[2] + self[3]
 }
 
 fn wrap<t: Copy + Sum>(x: t) -> u64 {

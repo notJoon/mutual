@@ -1,11 +1,11 @@
 struct C { n: u32 }
-trait Step<t> {
-    fn step(x: &mut t)
-    fn read(x: &t) -> u32
+trait Step {
+    fn step(&mut self)
+    fn read(&self) -> u32
 }
-instance Step<C> {
-    fn step(x: &mut C) { x.n := x.n + 1 }
-    fn read(x: &C) -> u32 { x.n }
+instance Step for C {
+    fn step(&mut self) { self.n := self.n + 1 }
+    fn read(&self) -> u32 { self.n }
 }
 fn main() -> u32 {
     mut b = box(C(n: 40))

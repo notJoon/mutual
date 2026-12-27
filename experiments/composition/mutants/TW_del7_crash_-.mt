@@ -1,10 +1,10 @@
 -- pair: TW
 -- expect: 42
 struct C { n: u32 }
-trait Tick<t> { fn tick(c: &mut t) -> bool }
-instance Tick<C> {
-    fn tick(c: &mut C) -> bool {
-        c.n < 7
+trait Tick { fn tick(&mut self) -> bool }
+instance Tick for C {
+    fn tick(&mut self) -> bool {
+        self.n < 7
     }
 }
 fn main() -> u32 {

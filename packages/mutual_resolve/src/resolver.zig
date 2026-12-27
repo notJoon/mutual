@@ -98,7 +98,7 @@ pub const ResolvedModule = struct {
     }
 };
 
-pub fn resolveModule(gpa: std.mem.Allocator, ast: *const Ast, interner: *base.Interner, diags: *base.DiagnosticBag) !ResolvedModule {
+pub fn resolveModule(gpa: std.mem.Allocator, ast: *Ast, interner: *base.Interner, diags: *base.DiagnosticBag) !ResolvedModule {
     var out: ResolvedModule = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer out.deinit(gpa);
     out.expr_res = try gpa.alloc(Res, ast.exprs.items.len);
@@ -117,6 +117,7 @@ pub fn resolveModule(gpa: std.mem.Allocator, ast: *const Ast, interner: *base.In
     // The module's items live in their own scope, so one named like a builtin shadows it.
     try r.pushScope();
     for (ast.top_level_items.items) |item_id| try r.collectTopItem(item_id);
+    try r.collectImplItems();
     for (ast.top_level_items.items) |item_id| try r.resolveItem(item_id);
     return out;
 }
@@ -132,7 +133,7 @@ const Scope = struct {
 
 const Resolver = struct {
     gpa: std.mem.Allocator,
-    ast: *const Ast,
+    ast: *Ast,
     interner: *base.Interner,
     diags: *base.DiagnosticBag,
     out: *ResolvedModule,
@@ -142,9 +143,11 @@ const Resolver = struct {
     first_generic_owner: u32 = 0,
     next_generic_owner: u32 = 0,
     generic_base: u32 = 0,
+    items: std.AutoHashMapUnmanaged(struct { owner: DefId, name: SymbolId }, DefId) = .empty,
 
     fn deinit(self: *Resolver) void {
         for (self.scopes.items) |*s| s.deinit(self.gpa);
+        self.items.deinit(self.gpa);
         self.scopes.deinit(self.gpa);
         self.cur_fn_locals.deinit(self.gpa);
     }
@@ -250,6 +253,56 @@ const Resolver = struct {
         }
     }
 
+    fn collectImplItems(self: *Resolver) !void {
+        for (self.out.defs.items) |d| {
+            if (d.kind != .impl_def) continue;
+            const im = self.ast.items.items[d.ast_item.index()].kind.impl_decl;
+            if (im.trait_ref != null) continue;
+            const ty = self.ast.types.items[im.target_type.index()].kind;
+            const owner = if (ty == .named and ty.named.path.len == 1) self.lookup("types", ty.named.path[0]) else null;
+            if (owner == null or owner.? != .def or (self.out.getDef(owner.?.def).kind != .struct_def and self.out.getDef(owner.?.def).kind != .enum_def)) {
+                try self.diags.addError(self.gpa, .type_mismatch, im.span, "impl requires a struct or enum declared in this file", .{});
+                continue;
+            }
+            const id = owner.?.def;
+            const decl = self.ast.items.items[self.out.getDef(id).ast_item.index()].kind;
+            const arity = if (decl == .struct_decl) decl.struct_decl.generic_params.len else decl.enum_decl.generic_params.len;
+            if (arity != ty.named.args.len or arity != im.generic_params.len) {
+                try self.diags.addError(self.gpa, .type_mismatch, im.span, "impl requires one type variable per type argument", .{});
+                continue;
+            }
+            for (im.generic_params) |gp| {
+                var count: usize = 0;
+                for (ty.named.args) |arg| {
+                    const a = self.ast.types.items[arg.index()].kind;
+                    if (a == .named and a.named.args.len == 0 and a.named.path.len == 1 and a.named.path[0] == gp.name) count += 1;
+                }
+                if (count != 1) try self.diags.addError(self.gpa, .type_mismatch, im.span, "impl arguments must be distinct type variables", .{});
+            }
+            for (self.out.defs.items) |m| {
+                if (m.kind != .method_def or m.parent_def != d.id) continue;
+                const entry = try self.items.getOrPut(self.gpa, .{ .owner = id, .name = m.name });
+                if (entry.found_existing) try self.diags.addError(self.gpa, .duplicate_definition, m.span, "duplicate impl item `{s}`", .{self.interner.resolve(m.name)});
+                entry.value_ptr.* = m.id;
+            }
+        }
+    }
+
+    // Resolve T.f before call checking so paths use ordinary argument and borrow rules.
+    fn resolveAssociated(self: *Resolver, base_id: ast_mod.ExprId, dest: ast_mod.ExprId, name: SymbolId) !bool {
+        const head = self.ast.exprs.items[base_id.index()].kind;
+        if (head != .path or head.path.len != 1) return false;
+        const owner = self.lookup("types", head.path[0]) orelse return false;
+        if (owner != .def) return false;
+        const kind = self.out.getDef(owner.def).kind;
+        if (kind != .struct_def and kind != .enum_def) return false;
+        if (self.items.get(.{ .owner = owner.def, .name = name })) |id| {
+            self.out.expr_res[dest.index()] = .{ .def = id };
+            self.ast.exprs.items[dest.index()].kind = .{ .path = try self.ast.dupe(SymbolId, &.{ head.path[0], name }) };
+        } else try self.diags.addError(self.gpa, .unresolved_name, self.ast.exprs.items[dest.index()].span, "unknown associated function `{s}`", .{self.interner.resolve(name)});
+        return true;
+    }
+
     fn resolveItem(self: *Resolver, item_id: ast_mod.ItemId) !void {
         const item = self.ast.items.items[item_id.index()];
         const def_id = self.out.item_def[item_id.index()];
@@ -316,8 +369,8 @@ const Resolver = struct {
                 res.type_param.allow_non_escape = for (gp.bounds) |e| (if (!e.relaxed and e.path.len > 0 and std.mem.eql(u8, self.interner.resolve(e.path[0]), "Escape")) break false) else true;
             };
             try self.define("types", gp.name, res, gp.span, false);
-            for (gp.bounds) |b| try self.resolveTypeBound(b);
         }
+        for (params) |gp| for (gp.bounds) |b| try self.resolveTypeBound(b);
     }
 
     fn resolveTypeList(self: *Resolver, tids: []const ast_mod.TypeExprId) anyerror!void {
@@ -460,7 +513,7 @@ const Resolver = struct {
                 try self.resolveExpr(b.rhs);
             },
             .try_op, .unsafe_block, .loop_expr, .become_expr => |e| try self.resolveExpr(e),
-            .field => |f| try self.resolveExpr(f.base),
+            .field => |f| if (!try self.resolveAssociated(f.base, eid, f.name)) try self.resolveExpr(f.base),
             .index => |ix| {
                 try self.resolveExpr(ix.base);
                 try self.resolveExpr(ix.idx);
@@ -479,7 +532,9 @@ const Resolver = struct {
                 try self.resolveExprList(c.args);
             },
             .method_call => |mc| {
-                try self.resolveExpr(mc.receiver);
+                if (try self.resolveAssociated(mc.receiver, mc.receiver, mc.method)) {
+                    self.ast.exprs.items[eid.index()].kind = .{ .call = .{ .callee = mc.receiver, .type_args = mc.type_args, .args = mc.args } };
+                } else try self.resolveExpr(mc.receiver);
                 try self.resolveTypeList(mc.type_args);
                 try self.resolveExprList(mc.args);
             },
