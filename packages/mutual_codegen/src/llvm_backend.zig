@@ -66,7 +66,14 @@ const FnEmitter = struct {
     str_count: *u32,
     drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
     tmp: u32 = 0,
+    /// Allocas a statement needs; spliced into the entry block so a loop does not grow the stack.
+    entry: std.ArrayList(u8) = .empty,
 
+    /// Declares an intrinsic once per module (`sig` is `<ret> @<name>(<params>)`).
+    fn declare(self: *FnEmitter, name: []const u8, sig: []const u8) !void {
+        if (std.mem.indexOf(u8, self.strings.items, try std.fmt.allocPrint(self.a, "@{s}(", .{name})) != null) return;
+        try self.strings.print(self.gpa, "declare {s} nounwind\n", .{sig});
+    }
     fn ta(self: *const FnEmitter) *types.TypeArena {
         return self.mmod.type_arena;
     }
@@ -300,31 +307,25 @@ const FnEmitter = struct {
     }
 
     fn emitBinary(self: *FnEmitter, op: nir.BinOp, it: types.IntType, t: []const u8, lhs: []const u8, rhs: []const u8) ![]const u8 {
-        const ext: []const u8 = if (it.signed) "sext" else "zext";
         switch (op) {
-            .add, .sub, .mul, .add_sat, .sub_sat => {
-                const wide: u32 = 2 * @as(u32, it.bits) + 1;
-                const inst: []const u8 = switch (op) {
-                    .add, .add_sat => "add",
-                    .sub, .sub_sat => "sub",
+            // LLVM's overflow and saturation intrinsics, not arithmetic on a wider integer: an `i129`
+            // makes arm64 -O0 fall back to another instruction selector, whose by-value aggregate
+            // ABI then disagrees with the rest of the module.
+            .add, .sub, .mul => {
+                const name = try std.fmt.allocPrint(self.a, "llvm.{s}{s}.with.overflow.{s}", .{ if (it.signed) "s" else "u", switch (op) {
+                    .add => "add",
+                    .sub => "sub",
                     else => "mul",
-                };
-                const wa = try self.val("{s} {s} {s} to i{d}", .{ ext, t, lhs, wide });
-                const wb = try self.val("{s} {s} {s} to i{d}", .{ ext, t, rhs, wide });
-                const full = try self.val("{s} i{d} {s}, {s}", .{ inst, wide, wa, wb });
-                if (op == .add_sat or op == .sub_sat) {
-                    const lim: i128 = @as(i128, 1) << @intCast(it.bits - @as(u16, @intFromBool(it.signed)));
-                    const min: i128 = if (it.signed) -lim else 0;
-                    const lo = try self.val("icmp slt i{d} {s}, {d}", .{ wide, full, min });
-                    const hi = try self.val("icmp sgt i{d} {s}, {d}", .{ wide, full, lim - 1 });
-                    const low = try self.val("select i1 {s}, i{d} {d}, i{d} {s}", .{ lo, wide, min, wide, full });
-                    const cl = try self.val("select i1 {s}, i{d} {d}, i{d} {s}", .{ hi, wide, lim - 1, wide, low });
-                    return self.val("trunc i{d} {s} to {s}", .{ wide, cl, t });
-                }
-                const r = try self.val("trunc i{d} {s} to {s}", .{ wide, full, t });
-                const back = try self.val("{s} {s} {s} to i{d}", .{ ext, t, r, wide });
-                try self.trapIf(try self.val("icmp ne i{d} {s}, {s}", .{ wide, full, back }));
-                return r;
+                }, t });
+                try self.declare(name, try std.fmt.allocPrint(self.a, "{{ {s}, i1 }} @{s}({s}, {s})", .{ t, name, t, t }));
+                const pair = try self.val("call {{ {s}, i1 }} @{s}({s} {s}, {s} {s})", .{ t, name, t, lhs, t, rhs });
+                try self.trapIf(try self.val("extractvalue {{ {s}, i1 }} {s}, 1", .{ t, pair }));
+                return self.val("extractvalue {{ {s}, i1 }} {s}, 0", .{ t, pair });
+            },
+            .add_sat, .sub_sat => {
+                const name = try std.fmt.allocPrint(self.a, "llvm.{s}{s}.sat.{s}", .{ if (it.signed) "s" else "u", if (op == .add_sat) "add" else "sub", t });
+                try self.declare(name, try std.fmt.allocPrint(self.a, "{s} @{s}({s}, {s})", .{ t, name, t, t }));
+                return self.val("call {s} @{s}({s} {s}, {s} {s})", .{ t, name, t, lhs, t, rhs });
             },
             .div, .rem => {
                 try self.trapIf(try self.val("icmp eq {s} {s}, 0", .{ t, rhs }));
@@ -361,6 +362,17 @@ const FnEmitter = struct {
 
     fn emitCall(self: *FnEmitter, cmf: *const mono.MonoFn, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
         var abuf: std.ArrayList(u8) = .empty;
+        // An aggregate result comes back through memory: the caller's own return slot under `become`
+        // (the result types are equal), else a fresh slot read after the call.
+        const by_ptr = try retByPtr(self.a, self.ta(), cmf);
+        var slot: []const u8 = "%ret";
+        if (by_ptr and !is_tail) {
+            slot = try std.fmt.allocPrint(self.a, "%rs{d}", .{self.tmp});
+            self.tmp += 1;
+            const sa = mono.computeSizeAlign(self.ta(), cmf.nir_fn.ret_type);
+            try self.entry.print(self.a, "  {s} = alloca [{d} x i8], align {d}\n", .{ slot, sa.size, sa.align_b });
+        }
+        if (by_ptr) try abuf.print(self.a, "ptr {s}", .{slot});
         for (args, 0..) |op, i| {
             if (i < cmf.param_is_zst.len and cmf.param_is_zst[i]) continue;
             const pt = cmf.nir_fn.param(i).ty;
@@ -368,14 +380,19 @@ const FnEmitter = struct {
             if (abuf.items.len > 0) try abuf.appendSlice(self.a, ", ");
             try abuf.print(self.a, "{s} {s}", .{ try self.ty(pt), v });
         }
-        const prefix = if (is_tail) "musttail call" else "call";
-        if (cmf.ret_is_zst) {
-            try self.out("  {s} void @{s}({s})\n", .{ prefix, cmf.mangled_name, abuf.items });
-            if (is_tail) try self.out("  ret void\n", .{});
+        // `become` between bodies is `musttail` under `tailcc`, which lets the two signatures differ.
+        // ponytail: `become` into an `extern` body has no guarantee (C convention); a plain tail call.
+        const tc = usesTailcc(self.mmod, cmf);
+        const prefix = if (is_tail and tc) "musttail call tailcc" else if (is_tail) "tail call" else if (tc) "call tailcc" else "call";
+        const callee = try symbol(self.a, self.mmod, cmf);
+        if (cmf.ret_is_zst or by_ptr) {
+            try self.out("  {s} void @{s}({s})\n", .{ prefix, callee, abuf.items });
+            if (is_tail) return self.out("  ret void\n", .{});
+            if (by_ptr) try self.write(cmf.nir_fn.ret_type, try self.load(cmf.nir_fn.ret_type, slot), (try self.addr(dest.?)).ptr);
             return;
         }
         const rty = try self.ty(cmf.nir_fn.ret_type);
-        const r = try self.val("{s} {s} @{s}({s})", .{ prefix, rty, cmf.mangled_name, abuf.items });
+        const r = try self.val("{s} {s} @{s}({s})", .{ prefix, rty, callee, abuf.items });
         if (is_tail) return self.out("  ret {s} {s}\n", .{ rty, r });
         try self.write(cmf.nir_fn.ret_type, r, (try self.addr(dest.?)).ptr);
     }
@@ -521,6 +538,10 @@ const FnEmitter = struct {
             },
             .return_val => |rv| {
                 if (self.mf.ret_is_zst or rv == null) return self.out("  ret void\n", .{});
+                if (try retByPtr(self.a, self.ta(), self.mf)) {
+                    try self.store(self.f.ret_type, try self.operand(rv.?, self.f.ret_type), "%ret");
+                    return self.out("  ret void\n", .{});
+                }
                 try self.out("  ret {s} {s}\n", .{ try self.ty(self.f.ret_type), try self.operand(rv.?, self.f.ret_type) });
             },
             .tail_call => |tc| if (tc.callee == .direct) try self.emitCall(&self.mmod.fns.items[tc.callee.direct.index()], tc.args, null, true) else return error.UnsupportedNative,
@@ -576,22 +597,70 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
     return w.ok;
 }
 
+/// A body that makes or receives a `become` uses `tailcc`, under which `musttail` holds whatever
+/// the two signatures. Other bodies keep the C convention: LLVM's -O0 code for `tailcc` passes
+/// byte-array arguments on the stack wrongly. An entry point in the set keeps its C name and
+/// convention through a shim around the `tailcc` body.
+/// ponytail: a linear scan per query; precompute the set if modules grow large.
+fn usesTailcc(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
+    if (!mf.nir_fn.has_body) return false;
+    if (hasBecome(mf.nir_fn)) return true;
+    for (mmod.fns.items) |*other| for (other.nir_fn.blocks) |blk| if (blk.terminator.kind == .tail_call) {
+        const tc = blk.terminator.kind.tail_call;
+        if (tc.callee == .direct and &mmod.fns.items[tc.callee.direct.index()] == mf) return true;
+    };
+    return false;
+}
+
+fn hasBecome(f: *const nir.NirFn) bool {
+    return for (f.blocks) |blk| (if (blk.terminator.kind == .tail_call) break true) else false;
+}
+
+fn isEntry(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
+    return usesTailcc(mmod, mf) and (std.mem.eql(u8, mf.mangled_name, "main") or std.mem.eql(u8, mf.mangled_name, ".mutual.main"));
+}
+
+/// Does a body return its result through a `%ret` pointer? Aggregates do: LLVM cannot keep a
+/// `musttail` whose by-value aggregate result it has to demote to memory itself.
+fn retByPtr(a: std.mem.Allocator, ta: *const types.TypeArena, mf: *const mono.MonoFn) !bool {
+    if (!mf.nir_fn.has_body or mf.ret_is_zst) return false;
+    return (try llvmTypeStr(a, ta, mf.nir_fn.ret_type))[0] == '[';
+}
+
+fn symbol(a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn) ![]const u8 {
+    return if (isEntry(mmod, mf)) std.fmt.allocPrint(a, "{s}.tc", .{mf.mangled_name}) else mf.mangled_name;
+}
+
 fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void)) !void {
     const f = mf.nir_fn;
     const ta = mmod.type_arena;
     const rty = if (mf.ret_is_zst) "void" else try llvmTypeStr(a, ta, f.ret_type);
-    try buf.print(gpa, "{s} {s} @{s}(", .{ if (f.has_body) "define" else "declare", rty, mf.mangled_name });
-    var emitted: usize = 0;
+    const by_ptr = try retByPtr(a, ta, mf);
+    var params: std.ArrayList(u8) = .empty;
+    var args: std.ArrayList(u8) = .empty;
     for (0..f.param_count) |pi| {
         if (mf.param_is_zst[pi]) continue;
-        if (emitted > 0) try buf.appendSlice(gpa, ", ");
-        emitted += 1;
+        if (params.items.len > 0) {
+            try params.appendSlice(a, ", ");
+            try args.appendSlice(a, ", ");
+        }
         const pty = try llvmTypeStr(a, ta, f.param(pi).ty);
         const no_alias = mf.param_noalias[pi] and std.mem.eql(u8, pty, "ptr");
-        try buf.print(gpa, "{s} {s}%p{d}", .{ pty, if (no_alias) "noalias " else "", pi });
+        try params.print(a, "{s} {s}%p{d}", .{ pty, if (no_alias) "noalias " else "", pi });
+        try args.print(a, "{s} %p{d}", .{ pty, pi });
     }
+    if (isEntry(mmod, mf)) {
+        const call = try std.fmt.allocPrint(a, "call tailcc {s} @{s}.tc({s}{s}{s})", .{ if (by_ptr) "void" else rty, mf.mangled_name, if (by_ptr) "ptr %r.slot" else "", if (by_ptr and args.items.len > 0) ", " else "", args.items });
+        if (by_ptr) {
+            try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n  %r.slot = alloca {s}\n  {s}\n  %r = load {s}, ptr %r.slot\n  ret {s} %r\n}}\n\n", .{ rty, mf.mangled_name, params.items, rty, call, rty, rty });
+        } else if (mf.ret_is_zst) {
+            try buf.print(gpa, "define void @{s}({s}) nounwind {{\n  {s}\n  ret void\n}}\n\n", .{ mf.mangled_name, params.items, call });
+        } else try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n  %r = {s}\n  ret {s} %r\n}}\n\n", .{ rty, mf.mangled_name, params.items, call, rty });
+    }
+    try buf.print(gpa, "{s} {s}{s} @{s}({s}{s}{s}", .{ if (f.has_body) "define" else "declare", if (usesTailcc(mmod, mf)) "tailcc " else "", if (by_ptr) "void" else rty, try symbol(a, mmod, mf), if (by_ptr) "ptr noalias %ret" else "", if (by_ptr and params.items.len > 0) ", " else "", params.items });
     var reads_arg = false;
-    var writes_arg = false;
+    // A result returned through `%ret` is a write to argument memory.
+    var writes_arg = by_ptr;
     for (f.locals[0..f.param_count]) |l| switch (l.pass_mode) {
         .shared_view => reads_arg = true,
         .mut_view, .out_view => writes_arg = true,
@@ -627,6 +696,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         }
         try buf.appendSlice(gpa, "  br label %bb0\n");
     }
+    const entry_at = buf.items.len - (if (f.blocks.len > 0) "  br label %bb0\n".len else 0);
     for (f.blocks) |blk| {
         try buf.print(gpa, "bb{d}:\n", .{blk.id.index()});
         for (blk.stmts) |st| {
@@ -635,6 +705,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         }
         try em.emitTerminator(blk.terminator);
     }
+    try buf.insertSlice(gpa, entry_at, em.entry.items);
     try buf.appendSlice(gpa, "}\n\n");
 }
 

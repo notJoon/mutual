@@ -1246,7 +1246,7 @@ test "invariants: wrapping/saturating ops, loops, early return, drop strategies,
     const ir = cu.llvm_art.?.ir_text;
     try std.testing.expect(std.mem.indexOf(u8, ir, "define i32 @with_mut_and_zst(ptr noalias %p0) nounwind") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "define i8 @sat_wrap(i8 %p0, i8 %p1) nounwind") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ir, "trunc i17") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "@llvm.uadd.sat.i8") != null or std.mem.indexOf(u8, ir, "@llvm.sadd.sat.i8") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "musttail call") != null);
 }
 

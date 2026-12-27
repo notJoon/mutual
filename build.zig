@@ -48,6 +48,9 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/generic_nested_array.mt", "5200100\n" },
         .{ "tests/soundness/must_output/generic_nested_tuple.mt", "9400300\n" },
         .{ "tests/soundness/must_output/generic_nested_option.mt", "7042\n" },
+        .{ "tests/soundness/must_output/become_agg_args.mt", "1000\n" },
+        .{ "tests/soundness/must_output/become_agg_ret.mt", "1007\n" },
+        .{ "tests/soundness/must_output/o0_aggregate_abi.mt", "18\n" },
         .{ "tests/soundness/must_output/trait_dispatch.mt", "214\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
@@ -60,13 +63,22 @@ pub fn build(b: *std.Build) void {
         emit.addArg("emit-llvm");
         emit.addFileArg(b.path(case[0]));
         emit.addArg("--standalone");
-        const cc = b.addSystemCommand(&.{ "clang", "-O2", "-Wno-override-module", "-x", "ir" });
-        cc.addFileArg(emit.captureStdOut(.{}));
-        cc.addArg("-o");
-        const native = std.Build.Step.Run.create(b, b.fmt("execute {s} natively", .{case[0]}));
-        native.addFileArg(cc.addOutputFileArg("program"));
-        native.expectStdOutEqual(case[1]);
-        parity.dependOn(&native.step);
+        // The driver turns the LLVM verifier off for IR input; `-cc1` keeps it, so invalid IR
+        // (a `musttail` LLVM cannot honour, a type mismatch) fails here instead of miscompiling.
+        const verify = b.addSystemCommand(&.{ "clang", "-cc1", "-Wno-override-module", "-emit-llvm-bc", "-x", "ir", "-o", "/dev/null" });
+        verify.addFileArg(emit.captureStdOut(.{}));
+        verify.expectExitCode(0);
+        parity.dependOn(&verify.step);
+        // -O0 too: it takes other instruction selectors and calling-convention paths than -O2.
+        for ([_][]const u8{ "-O0", "-O2" }) |opt| {
+            const cc = b.addSystemCommand(&.{ "clang", opt, "-Wno-override-module", "-x", "ir" });
+            cc.addFileArg(emit.captureStdOut(.{}));
+            cc.addArg("-o");
+            const native = std.Build.Step.Run.create(b, b.fmt("execute {s} natively at {s}", .{ case[0], opt }));
+            native.addFileArg(cc.addOutputFileArg("program"));
+            native.expectStdOutEqual(case[1]);
+            parity.dependOn(&native.step);
+        }
     }
 
     // Soundness regression corpus (from the audit): must_reject cases are grouped by the diagnostic
@@ -200,6 +212,9 @@ pub fn build(b: *std.Build) void {
         .{ "generic_nested_array", "5200100\n" },
         .{ "generic_nested_tuple", "9400300\n" },
         .{ "generic_nested_option", "7042\n" },
+        .{ "become_agg_args", "1000\n" },
+        .{ "become_agg_ret", "1007\n" },
+        .{ "o0_aggregate_abi", "18\n" },
         .{ "string_escapes", "10344\n" },
         .{ "closure_apply_capture", "42\n" },
         .{ "closure_two_types", "22\n" },
