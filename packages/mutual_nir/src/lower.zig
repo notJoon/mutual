@@ -177,17 +177,9 @@ const FnLowerer = struct {
         return id;
     }
 
-    fn emit(self: *FnLowerer, input: ir.Stmt) !void {
-        var stmt = input;
-        if (@import("builtin").mode != .debug and stmt.kind == .assign and stmt.kind.assign.rvalue == .binary) {
-            const op = &stmt.kind.assign.rvalue.binary.op;
-            op.* = switch (op.*) {
-                .add => .add_wrap,
-                .sub => .sub_wrap,
-                .mul => .mul_wrap,
-                else => op.*,
-            };
-        }
+    fn emit(self: *FnLowerer, stmt: ir.Stmt) !void {
+        // `+ - *` trap on overflow. How mutualc itself was built must not change a program's meaning.
+        // ponytail: no release mode for user programs yet; add a flag that maps these to `*_wrap`.
         if (self.blocks.items[self.cur_block].terminator == null) try self.blocks.items[self.cur_block].stmts.append(self.gpa, stmt);
     }
 
