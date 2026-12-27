@@ -2209,7 +2209,14 @@ const Checker = struct {
     }
 
     /// Access a pattern makes to the value it matches (a `match` scrutinee or a binding's initialiser).
-    fn capPattern(self: *Checker, ctx: *CapCtx, scrutinee: ast_mod.ExprId, pats: []const ast_mod.PatternId) !void {
+    fn capPattern(self: *Checker, ctx: *CapCtx, scrutinee: ast_mod.ExprId, pats: []const ast_mod.PatternId, is_let: bool) !void {
+        // A binding that destructures an owned non-Copy value consumes it (lowering moves it into a
+        // temporary first), whatever its binders copy: `Tok(v: v) = t` uses `t` up.
+        if (is_let and pats.len == 1 and !self.patHasBorrow(pats[0], false) and !self.out.type_arena.isCopy(self.unifier.resolveMono(self.out.expr_types[scrutinee.index()]))) switch (self.ast.patterns.items[pats[0].index()].kind) {
+            .tuple, .struct_pat, .variant_tuple => return self.capPlace(ctx, scrutinee, .value),
+            .path => if (self.out.type_arena.isLinear(self.unifier.resolveMono(self.out.expr_types[scrutinee.index()]))) return self.capPlace(ctx, scrutinee, .value),
+            else => {},
+        };
         var borrows = false;
         var excl = false;
         var moves = false;
@@ -2285,7 +2292,7 @@ const Checker = struct {
                 const pats = try self.gpa.alloc(ast_mod.PatternId, me.arms.len);
                 defer self.gpa.free(pats);
                 for (me.arms, pats) |arm, *p| p.* = arm.pattern;
-                try self.capPattern(ctx, me.scrutinee, pats);
+                try self.capPattern(ctx, me.scrutinee, pats, false);
                 for (me.arms) |arm| {
                     if (arm.guard) |g| try self.capExpr(ctx, g);
                     try self.capExpr(ctx, arm.body);
@@ -2293,7 +2300,7 @@ const Checker = struct {
             },
             .block => |b| {
                 for (b.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
-                    .let_stmt => |ls| if (ls.init) |ie| try self.capPattern(ctx, ie, &.{ls.pattern}),
+                    .let_stmt => |ls| if (ls.init) |ie| try self.capPattern(ctx, ie, &.{ls.pattern}, true),
                     .expr_stmt => |es| try self.capExpr(ctx, es.expr),
                     .item_stmt => {},
                 };

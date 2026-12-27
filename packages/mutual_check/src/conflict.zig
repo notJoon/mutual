@@ -342,6 +342,12 @@ fn checkOriginVarReturnBounds(gpa: std.mem.Allocator, f: *const nir.NirFn, ro: n
     while (it.next()) |lid| {
         if (outlivesFrame(origin_res.loans[lid])) continue;
         const slot = origin_res.loans[lid].slot orelse return diags.addError(gpa, .dangling_return_view, span, "returned view originates from local stack place and would dangle", .{});
+        // Rule 37: whoever calls a closure through a bound does not keep its environment borrowed.
+        if (f.in_bound and f.env != .none and slot == .param_deref and slot.param_deref.param == 0) {
+            const flds = slot.param_deref.fields;
+            if (flds.len == 0 or flds[0] >= f.env_views.len or !f.env_views[flds[0]])
+                return diags.addError(gpa, .closure_capture_error, span, "a closure passed as a callable bound, `dyn` or `fn` cannot return a borrow of what it captured by value (rule 37)", .{});
+        }
         if (f.declared_bounds.has_from_clause) {
             for (f.declared_bounds.from_slots) |be| if (be.slot.contains(slot)) break else {} else return diags.addError(gpa, .origin_bound_violation, span, "returned view origin escapes declared `from` upper bound", .{});
         }

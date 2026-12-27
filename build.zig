@@ -195,6 +195,35 @@ pub fn build(b: *std.Build) void {
         .{ "box_receiver", "42\n" },
         .{ "box_wildcard_drop", "10\n" },
         .{ "string_escapes", "10344\n" },
+        .{ "closure_apply_capture", "42\n" },
+        .{ "closure_two_types", "22\n" },
+        .{ "closure_mut_local", "9\n" },
+        .{ "closure_mut_generic", "2\n" },
+        .{ "closure_move_copy", "0\n" },
+        .{ "closure_mut_view_capture", "6\n" },
+        .{ "closure_once_box", "12\n" },
+        .{ "closure_once_never_called", "3\n" },
+        .{ "closure_nested", "41\n" },
+        .{ "closure_body_local", "14\n" },
+        .{ "closure_as_fn_ptr", "84\n" },
+        .{ "closure_move_struct", "7\n" },
+        .{ "closure_generic_owner", "5\n" },
+        .{ "closure_once_env_drop", "10\n" },
+        .{ "closure_body_local_box", "9\n" },
+        .{ "closure_shared_view", "17\n" },
+        .{ "closure_generic_nested", "42\n" },
+        .{ "closure_generic_two_instances", "42\n" },
+        .{ "fn_item_value", "42\n" },
+        .{ "fn_linear_through_ptr", "42\n" },
+        .{ "fn_pick_returned", "10\n" },
+        .{ "fn_recursion_via_value", "385\n" },
+        .{ "fn_ptr_to_generic", "43\n" },
+        .{ "become_fn_ptr_tramp", "12502500\n" },
+        .{ "dyn_shared_ref", "42\n" },
+        .{ "dyn_mut_ref", "6\n" },
+        .{ "dyn_box_escape", "42\n" },
+        .{ "dyn_box_fn_ptr", "42\n" },
+        .{ "dyn_box_once", "9\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
@@ -242,7 +271,12 @@ pub fn build(b: *std.Build) void {
         .{
             "closure_capture_error",
             \\extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain extra/ty_q2_guard_drop
-            \\extra/bo_q2f_with_leak extra/ty_q2_cb_direct extra/ty_q2_cb_stash
+            \\extra/bo_q2f_with_leak extra/ty_q2_cb_direct extra/ty_q2_cb_stash extra/bo_q2e_capture_to_capture
+            \\closure/ret_env_borrow_bound closure/capturing_to_fn_ptr closure/mut_closure_to_shared_dyn
+        },
+        .{
+            "borrow_conflict",
+            \\closure/mut_call_needs_mut closure/once_through_view
         },
         .{
             "escape_violation",
@@ -250,7 +284,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "linear_not_consumed",
-            \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3 extra/fc_uninit_linear_unconsumed
+            \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3 extra/fc_uninit_linear_unconsumed closure/linear_capture_dropped
         },
         .{
             "mut_ref_uninit_on_return",
@@ -270,7 +304,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "trait_not_implemented",
-            \\extra/ty_q4_mods
+            \\extra/ty_q4_mods closure/linear_capture_discard_bound closure/linear_capture_dyn closure/linear_capture_dyn_ref
         },
         .{
             "type_mismatch",
@@ -278,6 +312,7 @@ pub fn build(b: *std.Build) void {
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
             \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
             \\extra/fc_binder_mix_linear extra/fc_literal_as_bool extra/fc_literal_as_struct extra/fc_rule3_bare_view_arg extra/fc_array_repeat_not_copy extra/fc_array_repeat_len extra/fc_widen_lossy extra/fc_conversion_unannotated extra/fc_literal_unsettled extra/fc_str_index extra/fc_bytes_not_str
+            \\extra/ty_q1_linear_erase2 extra/ty_q1_linear_param closure/bare_arrow_param closure/become_closure closure/generic_fn_value_uninferred
         },
         .{
             "use_of_moved_value",
@@ -312,16 +347,12 @@ pub fn build(b: *std.Build) void {
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.
     inline for (.{
         .{
-            "borrow_conflict",
-            \\extra/bo_q2e_capture_to_capture
-        },
-        .{
             "escape_violation",
             \\extra/ty_q4_deep
         },
         .{
             "linear_not_consumed",
-            \\extra/ow_q4_static_linear extra/ty_q1_linear_erase2 extra/ty_q1_linear_param
+            \\extra/ow_q4_static_linear
         },
         .{
             "type_mismatch",

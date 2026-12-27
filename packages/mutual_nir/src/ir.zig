@@ -217,6 +217,11 @@ pub const NirFn = struct {
     /// A closure body: how it receives its environment (parameter 0), `none` when it captures nothing.
     env: enum { none, shared, exclusive, owned } = .none,
     is_closure_body: bool = false,
+    /// The closure is placed where only a callable bound, `dyn` or `fn` type is known, so callers cannot
+    /// see its body: it must not return a borrow of its own environment (rule 37). `env_views[i]`: field
+    /// `i` of the environment holds a capture by view (what it points to lives outside the closure).
+    in_bound: bool = false,
+    env_views: []const bool = &.{},
     locals: []NirLocal = &.{},
     blocks: []BasicBlock = &.{},
     succ_csr: Csr(u32) = .{},

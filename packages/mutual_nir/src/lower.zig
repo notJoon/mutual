@@ -1273,6 +1273,10 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
             };
             const env = try l.addLocal(.empty, ci.env_type, true, 0, false, fn_info.span);
             first = 1;
+            out.in_bound = ci.in_bound;
+            const views = try mod.arena.allocator().alloc(bool, ci.modes.len);
+            for (ci.modes, views) |m, *v| v.* = m == .by_ref or m == .by_mut;
+            out.env_views = views;
             // A capture is field `i` of the environment, behind the environment view unless the body owns it;
             // a capture held by view is reached through that view.
             const entries = typed.closure_captures.get(cid) orelse &.{};
