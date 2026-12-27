@@ -29,6 +29,8 @@ class G:
         self.mono = bool(os.environ.get("GEN_MONO"))
         self.mono_defs = {}
         self.insts = {}
+        self.cl_depth = 0
+        self.no_closures = bool(os.environ.get("GEN_NO_CLOSURE"))
 
     def fresh(self, p="v"):
         self.n += 1
@@ -296,6 +298,8 @@ class G:
             e = self.call(t, env, pre, d)
             if e:
                 return e
+        if r < 0.78 and not self.no_closures and self.cl_depth < 2:
+            return self.closure_expr(t, env, pre, d)
         if k == "int":
             return self.int_expr(t, env, pre, d)
         if k == "bool":
@@ -514,6 +518,93 @@ class G:
             else:
                 args.append(self.expr(p, env, pre, d + 1))
         return f"{name}(" + ", ".join(args) + ")"
+
+    # ---------- closures, function values, dyn ----------
+    def closure_body(self, t, env, d):
+        """A closure body of type t over env, with its hoisted lets inside."""
+        self.cl_depth += 1
+        pl = []
+        e = self.expr(t, env, pl, d + 1)
+        self.cl_depth -= 1
+        # Through a typed local: a closure's result type comes from its body, and a bare literal
+        # would default to another integer type.
+        r = self.hoist(pl, t, e)
+        return "{ " + "; ".join(pl + [r]) + " }"
+
+    def closure_expr(self, t, env, pre, d):
+        """A value of Copy type t computed through a closure, a fn value or a dyn callable; every
+        form is a block, so the closure and its borrows end with it."""
+        T = self.ts(t)
+        pt = self.scalar()
+        PT = self.ts(pt)
+        q = self.fresh("q")
+        plain = [(n, vt) for n, vt in env if n.isidentifier()]
+        copies = [(n, vt) for n, vt in plain if self.is_copy(vt)]
+        arg = lambda: self.hoist(pre, pt, self.expr(pt, env, pre, d + 1))
+        k = self.r.randrange(12)
+        if k == 0:  # static call, captures by copy or by shared view
+            c = self.fresh("c")
+            body = self.closure_body(t, plain + [(q, pt)], d)
+            return f"{{ {c} = ({q}: {PT}) -> {body}; (if {self.cond(env, pre, d + 1)} {{ {c}({arg()}) }} else {{ {c}({arg()}) }}) }}"
+        if k == 1:  # move closure (copies only: a moved Box would be used again by main's hash)
+            c = self.fresh("c")
+            return f"{{ {c} = move ({q}: {PT}) -> {self.closure_body(t, copies + [(q, pt)], d)}; {c}({arg()}) }}"
+        if k == 2:  # mutable capture
+            acc, c = self.fresh("acc"), self.fresh("c")
+            init = self.hoist(pre, t, self.expr(t, env, pre, d + 1))
+            body = self.closure_body(t, plain + [(q, pt), (acc, t)], d)
+            return f"{{ mut {acc}: {T} = {init}; mut {c} = ({q}: {PT}) -> {{ {acc} := {body} }}; {c}({arg()}); {c}({arg()}); {acc} }}"
+        if k == 3:  # captureless closure as a fn pointer
+            f = self.fresh("fp")
+            return f"{{ {f}: fn ({PT} -> {T}) = ({q}: {PT}) -> {self.closure_body(t, [(q, pt)], d)}; {f}({arg()}) }}"
+        if k == 4:  # a named function as a value
+            cs = [h for h in self.helpers if h[2] == t and all(p[0] != "ref" for p in h[1]) and not (len(h[1]) == 1 and h[1][0][0] == "tup")]
+            if cs:
+                name, ps, _ = self.r.choice(cs)
+                f = self.fresh("fv")
+                sig = "()" if not ps else self.ts(ps[0]) if len(ps) == 1 else "(" + ", ".join(self.ts(x) for x in ps) + ")"
+                args = ", ".join(self.hoist(pre, x, self.expr(x, env, pre, d + 1)) for x in ps)
+                return f"{{ {f}: fn ({sig} -> {T}) = {name}; {f}({args}) }}"
+            k = 5
+        if k == 5:  # &dyn
+            h, c = self.fresh("dyn_"), self.fresh("c")
+            self.fns.append(f"fn {h}(f: &dyn ({PT} -> {T}), a: {PT}) -> {T} = f(a)")
+            return f"{{ {c} = ({q}: {PT}) -> {self.closure_body(t, plain + [(q, pt)], d)}; {h}(&{c}, {arg()}) }}"
+        if k == 6:  # &mut dyn
+            h, acc, c = self.fresh("dynm_"), self.fresh("acc"), self.fresh("c")
+            self.fns.append(f"fn {h}(f: &mut dyn (mut {PT} -> {T}), a: {PT}, b: {PT}) -> {T} {{ _ = f(a); f(b) }}")
+            init = self.hoist(pre, t, self.expr(t, env, pre, d + 1))
+            body = self.closure_body(t, plain + [(q, pt), (acc, t)], d)
+            return f"{{ mut {acc}: {T} = {init}; mut {c} = ({q}: {PT}) -> {{ {acc} := {body}; {acc} }}; {h}(&mut {c}, {arg()}, {arg()}) }}"
+        if k == 7:  # Box<dyn> that escapes
+            h = self.fresh("dynb_")
+            self.fns.append(f"fn {h}(f: Box<dyn (({PT} -> {T}) + Escape)>, a: {PT}) -> {T} = f(a)")
+            return f"{h}(box(move ({q}: {PT}) -> {self.closure_body(t, copies + [(q, pt)], d)}), {arg()})"
+        if k == 8:  # Box<dyn once> owning a Box
+            h, bx = self.fresh("dyno_"), self.fresh("bx")
+            self.fns.append(f"fn {h}(f: Box<dyn ((once () -> {T}) + Escape)>) -> {T} = f()")
+            init = self.hoist(pre, t, self.expr(t, env, pre, d + 1))
+            return f"{{ {bx}: Box<{T}> = box({init}); {h}(box(move () -> unbox({bx}))) }}"
+        if k == 9:  # bounded type parameter
+            h, c = self.fresh("gap_"), self.fresh("c")
+            if self.r.random() < 0.5:
+                self.fns.append(f"fn {h}<f: ({PT} -> {T})>(g: f, a: {PT}) -> {T} = g(a)")
+                return f"{{ {c} = ({q}: {PT}) -> {self.closure_body(t, plain + [(q, pt)], d)}; {h}({c}, {arg()}) }}"
+            self.fns.append(f"fn {h}<f: ({PT} -> {T})>(g: &f, a: {PT}) -> {T} = g(a)")
+            return f"{{ {c} = ({q}: {PT}) -> {self.closure_body(t, plain + [(q, pt)], d)}; {h}(&{c}, {arg()}) }}"
+        if k == 10:  # once through a bounded type parameter, owning a Box
+            h, bx = self.fresh("gon_"), self.fresh("bx")
+            self.fns.append(f"fn {h}<f: (once () -> {T})>(g: f) -> {T} = g()")
+            init = self.hoist(pre, t, self.expr(t, env, pre, d + 1))
+            return f"{{ {bx}: Box<{T}> = box({init}); {h}(() -> unbox({bx})) }}"
+        # `become` through a fn pointer
+        tr, lp, stepf = self.fresh("tr_"), self.fresh("lpv_"), self.fresh("st_")
+        spre = []
+        step = self.hoist(spre, t, self.expr(t, [("acc", t)], spre))
+        self.fns.append(f"fn {stepf}(acc: {T}) -> {T} {{\n  " + ";\n  ".join(spre + [step]) + "\n}")
+        self.fns.append(f"fn {tr}(f: fn ((u32, {T}) -> {T}), n: u32, acc: {T}) -> {T} {{ become f(n, acc) }}")
+        self.fns.append(f"fn {lp}(n: u32, acc: {T}) -> {T} {{ if n == 0 {{ acc }} else {{ become {tr}({lp}, n - 1, {stepf}(acc)) }} }}")
+        return f"{lp}({self.r.randint(0, 5)}, {self.hoist(pre, t, self.expr(t, env, pre, d + 1))})"
 
     # ---------- statements / functions ----------
     def block(self, env, ret, nstmts, is_main=False):

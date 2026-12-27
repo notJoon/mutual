@@ -99,6 +99,8 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/closure_generic_callee_forms.mt", "67\n" },
         .{ "tests/soundness/must_output/dyn_box_factory.mt", "31\n" },
         .{ "tests/soundness/must_output/become_many_args.mt", "17235\n" },
+        .{ "tests/soundness/must_output/dyn_in_aggregates.mt", "207\n" },
+        .{ "tests/soundness/must_output/dyn_reborrow.mt", "1069\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
         interp.addArgs(&.{"run"});
@@ -301,6 +303,8 @@ pub fn build(b: *std.Build) void {
         .{ "closure_generic_callee_forms", "67\n" },
         .{ "dyn_box_factory", "31\n" },
         .{ "become_many_args", "17235\n" },
+        .{ "dyn_in_aggregates", "207\n" },
+        .{ "dyn_reborrow", "1069\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
         run_case.setName(b.fmt("must_output {s}", .{case[0]}));
