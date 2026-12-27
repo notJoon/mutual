@@ -417,6 +417,17 @@ pub const TypeArena = struct {
         return if (m == .type_param and m.type_param.index < args.len) args[m.type_param.index] else ft;
     }
 
+    pub fn autoDerefInner(self: *const TypeArena, ty: MonoTypeId) ?MonoTypeId {
+        return switch (self.getMono(ty)) {
+            .ref_ty => |r| r.inner,
+            .named => |n| switch (self.getTypeDef(n.def).builtin) {
+                .box_ty, .mmio_ty => if (n.args.len > 0) n.args[0] else null,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
     pub fn passModeOf(self: *const TypeArena, id: MonoTypeId) PassMode {
         return switch (self.getMono(id)) {
             .ref_ty => |r| switch (r.kind) {

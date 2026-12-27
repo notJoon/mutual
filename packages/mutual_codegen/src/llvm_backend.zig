@@ -717,7 +717,10 @@ const FnEmitter = struct {
                 if (self.size(dty) == 0) return;
                 const d = try self.addr(as.dest);
                 switch (as.rvalue) {
-                    .use => |op| try self.write(dty, try self.operand(op, dty), d.ptr),
+                    .use => |op| {
+                        const v = try self.operand(op, dty);
+                        if (self.f.isGuardBinder(as.dest)) try self.store(dty, v, d.ptr) else try self.write(dty, v, d.ptr);
+                    },
                     .binary => |b| {
                         const lv = try self.operand(b.lhs, b.operand_ty);
                         const rv = try self.operand(b.rhs, b.operand_ty);

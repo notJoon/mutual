@@ -154,7 +154,7 @@ pub const BinaryOp = enum {
 
 pub const MatchArm = struct { pattern: PatternId, guard: ?ExprId = null, body: ExprId, span: Span };
 pub const StructFieldInit = struct { name: SymbolId, value: ExprId, span: Span };
-pub const ClosureParam = struct { name: SymbolId, ty: ?TypeExprId = null, span: Span };
+pub const ClosureParam = struct { pattern: PatternId, ty: ?TypeExprId = null };
 
 pub const Expr = struct {
     argument_label: ?SymbolId = null,

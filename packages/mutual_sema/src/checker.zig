@@ -59,6 +59,10 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
         };
     }
     for (out.expr_types) |*ty| ty.* = try c.unifier.resolveDeep(ty.*);
+    inline for (.{ &out.implicit_borrows, &out.receiver_borrows }) |borrows| {
+        var values = borrows.valueIterator();
+        while (values.next()) |ty| ty.* = try c.unifier.resolveDeep(ty.*);
+    }
     for (out.local_types) |*ty| ty.* = try c.unifier.resolveDeep(ty.*);
     // Closure bodies are lowered as functions numbered after the module's own.
     for (out.type_arena.closures.items, 0..) |*ci, i| {
@@ -1042,7 +1046,8 @@ const Checker = struct {
         defer self.gpa.free(pmonos);
         for (cl.params, 0..) |cp, i| {
             pmonos[i] = if (cp.ty) |ct| try self.lowerTypeExpr(ct) else if (expected_fn != null and i < expected_fn.?.params.len) expected_fn.?.params[i] else try self.unifier.freshVar();
-            self.bindLocalAt(cp.name, cp.span.start, pmonos[i]);
+            try self.bindPatternType(cp.pattern, pmonos[i]);
+            try self.checkIrrefutable(cp.pattern, pmonos[i]);
         }
         // The body is its own return and loop context: `return` targets the closure, `break` cannot leave it.
         const outer_ret = self.cur_fn_ret;
@@ -1745,10 +1750,9 @@ const Checker = struct {
             if (f.param_types.len > 0) {
                 const exp_recv = try self.unifier.substMono(f.param_types[0], subst);
                 const exp_ty = self.out.type_arena.getMono(self.unifier.resolveMono(exp_recv));
-                const act_ty = self.out.type_arena.getMono(rv.ty);
                 if (exp_ty == .ref_ty and exp_ty.ref_ty.kind != .out) {
                     if (exp_ty.ref_ty.kind == .exclusive and !self.writableBase(rv.expr)) try self.err(.borrow_conflict, span, "mutating method call requires a writable receiver", .{});
-                    if (act_ty != .ref_ty or (exp_ty.ref_ty.kind == .exclusive and act_ty.ref_ty.kind != .exclusive)) try self.out.receiver_borrows.put(self.gpa, eid, exp_recv);
+                    try self.out.receiver_borrows.put(self.gpa, eid, exp_recv);
                     try self.unifyOrErr(rv.stripped, exp_ty.ref_ty.inner, .type_mismatch, span, "method receiver type mismatch");
                 } else try self.unifyOrErr(rv.ty, exp_recv, .type_mismatch, span, "method receiver type mismatch");
             }
@@ -1799,6 +1803,7 @@ const Checker = struct {
                 for (mc.args) |a| _ = try self.inferMono(a);
                 try self.err(.type_mismatch, span, "`push` takes exactly one argument", .{});
             } else try self.checkMono(mc.args[0], sm.named.args[0]);
+            try self.out.receiver_borrows.put(self.gpa, eid, try self.addRef(.exclusive, stripped));
             if (!self.writableBase(mc.receiver)) try self.err(.borrow_conflict, span, "push requires a writable receiver", .{});
             return .unit;
         }
@@ -2005,14 +2010,7 @@ const Checker = struct {
 
     fn stripRefAndMmio(self: *const Checker, ty: MonoTypeId) MonoTypeId {
         var cur = self.unifier.resolveMono(ty);
-        for (0..8) |_| switch (self.out.type_arena.getMono(cur)) {
-            .ref_ty => |r| cur = self.unifier.resolveMono(r.inner),
-            .named => |n| {
-                const bk = self.out.type_arena.getTypeDef(n.def).builtin;
-                if ((bk == .mmio_ty or bk == .box_ty) and n.args.len >= 1) cur = self.unifier.resolveMono(n.args[0]) else return cur;
-            },
-            else => return cur,
-        };
+        for (0..8) |_| cur = self.unifier.resolveMono(self.out.type_arena.autoDerefInner(cur) orelse return cur);
         return cur;
     }
 

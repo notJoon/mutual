@@ -73,8 +73,9 @@ pub const CompileUnit = struct {
             for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
                 st.name = try self.interner.intern(gpa, ".mutual.printf");
             };
+            const main = self.mainId().?;
             for (self.mono_mod.?.fns.items) |*f| {
-                if (std.mem.eql(u8, f.mangled_name, "main")) f.mangled_name = ".mutual.main";
+                if (f.source_fn == main) f.mangled_name = ".mutual.main";
                 if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
             }
         }
@@ -85,15 +86,26 @@ pub const CompileUnit = struct {
         };
     }
 
+    fn mainId(self: *const CompileUnit) ?types.FnId {
+        const ast = &self.ast.?;
+        for (ast.top_level_items.items) |id| {
+            const item = ast.items.items[id.index()];
+            if (item.kind == .fn_decl and std.mem.eql(u8, self.interner.resolve(item.kind.fn_decl.name), "main"))
+                return self.typed.?.def_to_fn.get(self.resolved.?.item_def[id.index()]);
+        }
+        return null;
+    }
+
     fn checkExecutable(self: *CompileUnit, gpa: std.mem.Allocator, file: base.FileId, output: Output) !void {
         const ast = &self.ast.?;
         const resolved = &self.resolved.?;
         const typed = &self.typed.?;
         var valid_main = false;
-        for (typed.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) {
+        if (self.mainId()) |id| {
+            const f = typed.getFn(id);
             const ret = typed.type_arena.getMono(f.ret_type);
             valid_main = f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and (ret == .int_ty or ret == .bool_ty or ret == .unit);
-        };
+        }
         if ((output == .interpreter or output == .oracle or output == .standalone) and !valid_main)
             try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
         for (ast.items.items) |item| if (item.kind == .static_decl) if (item.kind.static_decl.init) |v| switch (ast.exprs.items[v.index()].kind) {
@@ -130,8 +142,7 @@ pub const CompileUnit = struct {
     }
 
     pub fn mainType(self: *const CompileUnit) types.MonoType {
-        for (self.typed.?.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) return self.typed.?.type_arena.getMono(f.ret_type);
-        unreachable;
+        return self.typed.?.type_arena.getMono(self.typed.?.getFn(self.mainId().?).ret_type);
     }
 
     /// What native code cannot do yet, decided per instance (a generic comparison needs its `t`).
@@ -162,22 +173,19 @@ pub const CompileUnit = struct {
 
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {
         const mod = &(self.nir_mod orelse return error.MissingNir);
-        const fid: types.FnId = for (mod.fns.items) |*f| {
-            if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) break f.id;
-        } else return error.MissingMain;
-        _ = fid;
+        const fid = self.mainId() orelse return error.MissingMain;
         // Run the monomorphised instances, like native code: a `t: Ord` comparison needs to know `t`.
         const mm = &(self.mono_mod orelse return error.MissingNir);
         var view = mod.*;
         view.fns = .empty;
         defer view.fns.deinit(gpa);
-        var main_i: usize = 0;
+        var main_i: ?types.FnId = null;
         for (mm.fns.items, 0..) |mf, i| {
             try view.fns.append(gpa, mf.nir_fn.*);
-            if (std.mem.eql(u8, mf.mangled_name, "main")) main_i = i;
+            if (mf.source_fn == fid) main_i = @fromBackingInt(@intCast(i));
         }
         var vm = try interp.Interpreter.init(gpa, &view, fuel);
         defer vm.deinit();
-        return vm.runFunction(@fromBackingInt(@intCast(main_i)), &.{});
+        return vm.runFunction(main_i orelse return error.MissingMain, &.{});
     }
 };

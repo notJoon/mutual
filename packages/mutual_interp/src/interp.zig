@@ -511,7 +511,7 @@ pub const Interpreter = struct {
         try self.checkDynamic(addr, through, true);
         const slot = try self.resolveAddr(addr);
         // Overwriting an owned value drops it first (`:=` on a Box releases the old cell).
-        self.release(slot.*);
+        if (!self.mod.getFn(self.frames.items[fi].fn_id).isGuardBinder(p)) self.release(slot.*);
         slot.* = val;
     }
 

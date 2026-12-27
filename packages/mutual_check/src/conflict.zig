@@ -130,8 +130,10 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = stmt.span, .interner = interner, .diags = diags };
             switch (stmt.kind) {
                 .activate_two_phase => |lid| {
-                    for (origin_res.loans) |loan| if (loan.kind == .concrete and loan.kind.concrete.two_phase_local == lid)
-                        try checkAccess(gpa, mod, f, loan.kind.concrete.place, .exclusive_borrow, live_loans, origin_res, reserved, loan.kind.concrete.creation_point, stmt.span, interner, diags);
+                    // The reserved place comes from the borrow itself: one made through a view has no
+                    // concrete loan of its own, but activating it is still an exclusive use of that place.
+                    if (reservedBorrow(f, lid)) |rb|
+                        try checkAccess(gpa, mod, f, rb.place, .exclusive_borrow, live_loans, origin_res, reserved, rb.point, stmt.span, interner, diags);
                     reserved.set(lid.index());
                 },
                 .assign => |a| {
@@ -306,6 +308,16 @@ fn conflictingLoan(gpa: std.mem.Allocator, place: nir.Place, access: AccessKind,
         const is_read = access == .read or access == .shared_borrow;
         if (if (c.borrow_kind == .shared) !is_read else (!is_read or !is_res)) return c.borrow_kind;
     }
+    return null;
+}
+
+/// The two-phase borrow that reserved `lid`, and where it was made.
+fn reservedBorrow(f: *const nir.NirFn, lid: nir.NirLocalId) ?struct { place: nir.Place, point: nir.StmtPoint } {
+    for (f.blocks) |blk| for (blk.stmts) |st| if (st.kind == .assign) {
+        const a = st.kind.assign;
+        if (a.rvalue == .borrow and a.rvalue.borrow.two_phase and a.dest.root == .local and a.dest.projs.len == 0 and a.dest.root.local == lid)
+            return .{ .place = a.rvalue.borrow.place, .point = st.point };
+    };
     return null;
 }
 

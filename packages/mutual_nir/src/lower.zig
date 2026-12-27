@@ -50,10 +50,6 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
         const ptys = try mod.arena.allocator().alloc(MonoTypeId, ci.param_types.len + @intFromBool(has_env));
         if (has_env) ptys[0] = ci.env_type;
         @memcpy(ptys[@intFromBool(has_env)..], ci.param_types);
-        const plocals = try mod.arena.allocator().alloc(resolve.LocalId, cl.params.len);
-        for (cl.params, plocals) |cp, *pl| pl.* = for (resolved.locals.items) |li| {
-            if (li.name == cp.name and li.span.start == cp.span.start and li.span.end == cp.span.end) break li.id;
-        } else return error.MissingClosureParam;
         fi.id = ci.body;
         fi.span = ast.exprs.items[eid.index()].span;
         fi.is_pub = false;
@@ -61,11 +57,11 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
         fi.is_method = false;
         fi.dispatch = false;
         fi.param_types = ptys;
-        fi.param_locals = plocals;
+        fi.param_locals = &.{};
         fi.ret_type = ci.ret_type;
         fi.declared_bounds = .{};
         fi.body = cl.body;
-        try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, ci.id, &call_edges));
+        try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, eid, &call_edges));
     }
     mod.call_graph_csr = try Csr(u32).buildFromEdges(gpa, mod.fns.items.len, call_edges.items);
     mod.dispatch = try dispatchTable(mod.arena.allocator(), ast, resolved, typed);
@@ -171,9 +167,14 @@ const FnLowerer = struct {
         return id;
     }
 
+    fn ownsTemp(self: *const FnLowerer, id: ir.NirLocalId) bool {
+        const l = self.locals.items[id.index()];
+        return l.usage != .copy and l.pass_mode == .owned;
+    }
+
     fn allocTemp(self: *FnLowerer, ty: MonoTypeId, span: Span) !ir.NirLocalId {
         const id = try self.addLocal(.empty, ty, false, 0, true, span);
-        if (self.locals.items[id.index()].usage == .linear and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, id);
+        if (self.ownsTemp(id) and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, id);
         return id;
     }
 
@@ -275,19 +276,14 @@ const FnLowerer = struct {
                 else => return null,
             },
             .field => |f| {
-                const base_p = try self.lowerPlaceOrStage(f.base);
+                const access = try self.autoDerefs(f.base);
+                const base_p = access.place;
                 var list: std.ArrayList(ir.Projection) = .empty;
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
-                const bty = self.typed.expr_types[f.base.index()];
-                // `b.f` on a view or a Box names the same place as `(*b).f`.
-                const is_box = self.isBox(bty);
-                if (self.autoDerefs(bty)) try list.append(self.gpa, .deref);
-                const fidx = self.findFieldIndex(bty, f.name);
+                const fidx = self.findFieldIndex(access.ty, f.name);
                 try list.append(self.gpa, .{ .field = .{ .index = fidx } });
-                var cont = self.typed.type_arena.getMono(bty);
-                if (cont == .ref_ty) cont = self.typed.type_arena.getMono(cont.ref_ty.inner);
-                if (is_box and cont.named.args.len >= 1) cont = self.typed.type_arena.getMono(cont.named.args[0]);
+                const cont = self.typed.type_arena.getMono(access.ty);
                 if (cont == .named) for (0..self.typed.type_arena.getTypeDef(cont.named.def).fields.len) |i| {
                     list.items[list.items.len - 1] = .{ .field = .{ .index = @intCast(i) } };
                     const cand = ir.Place{ .root = base_p.root, .projs = list.items };
@@ -298,8 +294,7 @@ const FnLowerer = struct {
             },
             .index => |ix| {
                 const idx = try self.stageVal(try self.lowerExpr(ix.idx), self.typed.expr_types[ix.idx.index()], true, self.ast.exprs.items[ix.idx.index()].span);
-                var base_p = try self.lowerPlaceOrStage(ix.base);
-                if (self.autoDerefs(self.typed.expr_types[ix.base.index()])) base_p = try self.appendProj(base_p, .deref);
+                const base_p = (try self.autoDerefs(ix.base)).place;
                 return try self.appendProj(base_p, .{ .index = idx });
             },
             .unary => |u| {
@@ -311,13 +306,14 @@ const FnLowerer = struct {
         }
     }
 
-    fn isBox(self: *const FnLowerer, ty: MonoTypeId) bool {
-        const m = self.typed.type_arena.getMono(ty);
-        return m == .named and self.typed.type_arena.getTypeDef(m.named.def).builtin == .box_ty;
-    }
-    /// `x.f` and `x[i]` look through one view or Box, as the checker types them.
-    fn autoDerefs(self: *const FnLowerer, ty: MonoTypeId) bool {
-        return self.typed.type_arena.getMono(ty) == .ref_ty or self.isBox(ty);
+    fn autoDerefs(self: *FnLowerer, eid: ast_mod.ExprId) !struct { place: ir.Place, ty: MonoTypeId } {
+        var place = try self.lowerPlaceOrStage(eid);
+        var ty = self.typed.expr_types[eid.index()];
+        for (0..8) |_| {
+            ty = self.typed.type_arena.autoDerefInner(ty) orelse break;
+            place = try self.appendProj(place, .deref);
+        }
+        return .{ .place = place, .ty = ty };
     }
 
     /// A binding of this function, or a capture of the closure body being lowered.
@@ -326,8 +322,8 @@ const FnLowerer = struct {
         return self.captures.get(lid);
     }
 
-    /// Type of the value a `let` initialiser yields (the borrowed type when sema inserted an implicit borrow).
-    fn letInitType(self: *const FnLowerer, eid: ast_mod.ExprId) MonoTypeId {
+    /// Type of the lowered operand (the borrowed type when sema inserted an implicit borrow).
+    fn valueType(self: *const FnLowerer, eid: ast_mod.ExprId) MonoTypeId {
         return self.typed.implicit_borrows.get(eid) orelse self.typed.expr_types[eid.index()];
     }
 
@@ -362,7 +358,7 @@ const FnLowerer = struct {
 
     fn snapshotScalar(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
         const op = try self.lowerExpr(eid);
-        const ty = self.typed.expr_types[eid.index()];
+        const ty = self.valueType(eid);
         const m = self.typed.type_arena.getMono(ty);
         return if (op == .copy and (m == .int_ty or m == .bool_ty)) .{ .copy = ir.Place.local(try self.stageVal(op, ty, true, self.ast.exprs.items[eid.index()].span)) } else op;
     }
@@ -372,9 +368,9 @@ const FnLowerer = struct {
     fn lowerArg(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Operand {
         const op = try self.snapshotScalar(eid);
         // Passing a view on keeps its identity (an `&out` parameter stays the caller's slot).
-        if (self.typed.type_arena.getMono(self.typed.expr_types[eid.index()]) == .ref_ty) return op;
+        if (self.typed.type_arena.getMono(self.valueType(eid)) == .ref_ty) return op;
         if (op != .move or (op.move.root == .local and op.move.projs.len == 0 and self.locals.items[op.move.root.local.index()].name == .empty)) return op;
-        return .{ .move = ir.Place.local(try self.stageVal(op, self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span)) };
+        return .{ .move = ir.Place.local(try self.stageVal(op, self.valueType(eid), true, self.ast.exprs.items[eid.index()].span)) };
     }
 
     fn lowerBorrow(self: *FnLowerer, place: ir.Place, ty: MonoTypeId, kind: ir.BorrowKind, span: Span) !ir.Operand {
@@ -431,7 +427,7 @@ const FnLowerer = struct {
             const orig_ty = self.typed.expr_types[eid.index()];
             var p = (try self.lowerPlace(eid)) orelse blk: {
                 const tmp = try self.stageVal(try self.lowerExprInner(eid), orig_ty, true, expr.span);
-                if (self.scopes.items.len > 0 and self.locals.items[tmp.index()].usage != .linear) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                if (self.scopes.items.len > 0 and !self.ownsTemp(tmp)) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
                 break :blk ir.Place.local(tmp);
             };
             if (self.typed.type_arena.passModeOf(orig_ty) == .mut_view) p = try self.appendProj(p, .deref);
@@ -625,13 +621,13 @@ const FnLowerer = struct {
             .block => |blk| {
                 try self.pushScope();
                 for (blk.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
-                    .let_stmt => |ls| try self.lowerPatternBind(ls.pattern, if (ls.init) |ie| try self.lowerExpr(ie) else null, if (ls.init) |ie| self.letInitType(ie) else null, false, self.ast.stmts.items[sid.index()].span),
+                    .let_stmt => |ls| try self.lowerPatternBind(ls.pattern, if (ls.init) |ie| try self.lowerExpr(ie) else null, if (ls.init) |ie| self.valueType(ie) else null, false, self.ast.stmts.items[sid.index()].span),
                     .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
                     .item_stmt => {},
                 };
                 const res_tmp = try self.stageVal(if (blk.tail) |t| try self.lowerExpr(t) else .{ .constant = .unit }, ty, false, expr.span);
                 try self.popScope(expr.span);
-                if (self.locals.items[res_tmp.index()].usage == .linear and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, res_tmp);
+                if (self.ownsTemp(res_tmp) and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, res_tmp);
                 return self.operandForPlace(ir.Place.local(res_tmp), ty);
             },
             .if_expr => |ife| {
@@ -772,12 +768,12 @@ const FnLowerer = struct {
                         args[i] = raw;
                         continue;
                     }
-                    const staged = try self.stageVal(raw, self.typed.expr_types[a.index()], false, expr.span);
+                    const staged = try self.stageVal(raw, self.valueType(a), false, expr.span);
                     // The staged copy of an `&out` borrow still fills the borrowed place.
                     if (raw.place()) |p| if (p.root == .local and p.projs.len == 0) {
                         self.locals.items[staged.index()].out_target = self.locals.items[p.root.local.index()].out_target;
                     };
-                    args[i] = self.operandForPlace(ir.Place.local(staged), self.typed.expr_types[a.index()]);
+                    args[i] = self.operandForPlace(ir.Place.local(staged), self.valueType(a));
                 }
                 try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(be) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args) } } });
@@ -902,7 +898,7 @@ const FnLowerer = struct {
             const arg_ty = self.typed.expr_types[a.index()];
             if (named_fn != null and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
                 if (try self.lowerPlace(a)) |p| {
-                    arg_ops[i] = try self.lowerBorrow(.{ .root = p.root, .projs = &.{.deref} }, arg_ty, .exclusive, arg.span);
+                    arg_ops[i] = try self.lowerBorrow(try self.appendProj(p, .deref), arg_ty, .exclusive, arg.span);
                     continue;
                 }
             }
@@ -930,11 +926,8 @@ const FnLowerer = struct {
         const m_read = target == null and std.mem.eql(u8, mname, "read");
         const m_push = target == null and std.mem.eql(u8, mname, "push");
         const m_write = target == null and std.mem.eql(u8, mname, "write");
-        var recv_place = try self.lowerPlace(mc.receiver);
-        if (recv_place != null and (m_read or m_write) and self.typed.type_arena.getMono(self.typed.expr_types[mc.receiver.index()]) == .ref_ty)
-            recv_place = try self.appendProj(recv_place.?, .deref);
         if (m_len or m_read) {
-            const p = recv_place orelse return .{ .constant = .{ .int = 0 } };
+            const p = (try self.autoDerefs(mc.receiver)).place;
             const dest = try self.allocTemp(if (m_len) MonoTypeId.usize_ty else ty, span);
             try self.emitAssign(ir.Place.local(dest), if (m_len) .{ .len_of = p } else .{ .mmio_read = p }, .none, span);
             return .{ .copy = ir.Place.local(dest) };
@@ -942,25 +935,18 @@ const FnLowerer = struct {
         var reserved: ?ir.NirLocalId = null;
         var args: std.ArrayList(ir.Operand) = .empty;
         defer args.deinit(self.gpa);
-        const tmode: ?types.PassMode = if (target) |fid| (if (self.typed.getFn(fid).param_types.len > 0) self.typed.type_arena.passModeOf(self.typed.getFn(fid).param_types[0]) else null) else null;
-        if (recv_place) |rp0| {
-            const rty = self.typed.expr_types[mc.receiver.index()];
-            const rmode = self.typed.type_arena.passModeOf(rty);
-            // A view receiver through a Box (`b.step()`) views the boxed value, `*b`.
-            const rm = self.typed.type_arena.getMono(rty);
-            const via_box = tmode != null and tmode != .owned and rm == .named and self.typed.type_arena.getTypeDef(rm.named.def).builtin == .box_ty;
-            const rp = if (via_box) try self.appendProj(rp0, .deref) else rp0;
-            if (m_push or m_write or tmode == .mut_view) {
-                if (rmode == .mut_view and tmode == .mut_view and rp.projs.len == 0) {
-                    try args.append(self.gpa, try self.lowerBorrow(try self.dupPlace(rp.root, &.{.deref}), rty, .exclusive, span));
-                } else {
-                    const btmp = try self.emitViewBorrowTemp(rp, .exclusive, true, self.typed.receiver_borrows.get(eid) orelse rty, span);
-                    reserved = btmp;
-                    try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
-                }
-            } else if (tmode == .shared_view and rmode != .shared_view) {
-                try args.append(self.gpa, try self.lowerBorrow(if (rmode == .mut_view) try self.dupPlace(rp.root, &.{.deref}) else rp, self.typed.receiver_borrows.get(eid) orelse rty, .shared, span));
-            } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
+        if (self.typed.receiver_borrows.get(eid)) |ref_ty| {
+            const rp = (try self.autoDerefs(mc.receiver)).place;
+            if (self.typed.type_arena.passModeOf(ref_ty) == .mut_view) {
+                const btmp = try self.emitViewBorrowTemp(rp, .exclusive, true, ref_ty, span);
+                reserved = btmp;
+                try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
+            } else try args.append(self.gpa, try self.lowerBorrow(rp, ref_ty, .shared, span));
+        } else if (m_push or m_write) {
+            // Builtin mutators have no typed receiver borrow; they still take the receiver exclusively.
+            const btmp = try self.emitViewBorrowTemp((try self.autoDerefs(mc.receiver)).place, .exclusive, true, self.typed.expr_types[mc.receiver.index()], span);
+            reserved = btmp;
+            try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
         } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
 
         for (mc.args) |a| try args.append(self.gpa, try self.lowerArg(a));
@@ -1196,7 +1182,7 @@ const FnLowerer = struct {
                     if (pb.staged != null) try self.addFieldPath(cp);
                     try self.lowerPatternBind(e, self.compOp(init_op.?, cp, cty), cty, peek, span);
                 }
-                if (owes) if (pb.staged) |tmp| try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
             },
             .struct_pat => |sp| {
                 const pb = try self.patternBase(pid, init_op, ty, peek, span);
@@ -1224,7 +1210,7 @@ const FnLowerer = struct {
                         if (li.name == f.name and li.span.start == f.span.start) try self.bindLocal(rlid, f.name, false, fop, peek, f.span, span);
                     };
                 }
-                if (owes) if (pb.staged) |tmp| try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
             },
         }
     }
@@ -1246,7 +1232,7 @@ fn forTermTargets(term: *ir.Terminator, ctx: anytype, comptime cb: anytype) !voi
 }
 
 /// `closure`: `fn_info` describes that closure's body, whose parameter 0 is its environment when it captures.
-fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner, mod: *ir.NirModule, fn_info: sema.TypedFnInfo, closure: ?types.ClosureId, call_edges: *std.ArrayList(Csr(u32).Edge)) !ir.NirFn {
+fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner, mod: *ir.NirModule, fn_info: sema.TypedFnInfo, closure: ?ast_mod.ExprId, call_edges: *std.ArrayList(Csr(u32).Edge)) !ir.NirFn {
     var out: ir.NirFn = .{
         .id = fn_info.id,
         .name = fn_info.name,
@@ -1264,7 +1250,8 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     defer l.deinit();
 
     var first: usize = 0;
-    if (closure) |cid| {
+    if (closure) |eid| {
+        const cid = typed.expr_closure.get(eid).?;
         const ci = typed.type_arena.getClosure(cid);
         out.is_closure_body = true;
         if (ci.env_type != .unit) {
@@ -1297,7 +1284,16 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         const pi = i + first;
         try l.resolve_to_nir.put(gpa, rlid, try l.addLocal(li.name, if (pi < fn_info.param_types.len) fn_info.param_types[pi] else MonoTypeId.unit, true, @intCast(pi), li.is_mut, li.span));
     }
-    l.n_params = fn_info.param_locals.len + first;
+    if (closure) |eid| for (ast.exprs.items[eid.index()].kind.closure.params, first..) |cp, pi| {
+        const pat = ast.patterns.items[cp.pattern.index()];
+        const lid = try l.addLocal(.empty, fn_info.param_types[pi], true, @intCast(pi), true, pat.span);
+        if (pat.kind == .ident) {
+            l.locals.items[lid.index()].name = pat.kind.ident.name;
+            l.locals.items[lid.index()].is_mut = pat.kind.ident.is_mut;
+            try l.resolve_to_nir.put(gpa, resolved.pat_res[cp.pattern.index()].local, lid);
+        }
+    };
+    l.n_params = l.locals.items.len;
     const body_eid = fn_info.body orelse {
         out.locals = try l.locals.toOwnedSlice(gpa);
         out.origin_var_count = l.next_origin;
@@ -1306,6 +1302,12 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
 
     _ = try l.newBlock();
     try l.pushScope();
+    if (closure) |eid| for (ast.exprs.items[eid.index()].kind.closure.params, first..) |cp, pi| {
+        const pat = ast.patterns.items[cp.pattern.index()];
+        if (pat.kind == .ident) continue;
+        const ty = fn_info.param_types[pi];
+        try l.lowerPatternBind(cp.pattern, l.operandForPlace(ir.Place.local(ir.NirLocalId.from(pi)), ty), ty, false, pat.span);
+    };
     const res_op = try l.lowerExpr(body_eid);
     if (l.blocks.items[l.cur_block].terminator == null) {
         _ = try l.emitReturn(res_op, false, fn_info.span);

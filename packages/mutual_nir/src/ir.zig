@@ -237,6 +237,10 @@ pub const NirFn = struct {
         self.pred_csr.deinit(gpa);
     }
 
+    pub fn isGuardBinder(self: *const NirFn, p: Place) bool {
+        return p.root == .local and p.projs.len == 0 and self.getLocal(p.root.local).guard_binder;
+    }
+
     pub fn getLocal(self: *const NirFn, id: NirLocalId) *const NirLocal {
         return &self.locals[id.index()];
     }

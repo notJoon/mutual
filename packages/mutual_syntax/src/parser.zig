@@ -664,9 +664,7 @@ const Parser = struct {
     }
 
     fn parseClosureParamOpt(self: *Parser) ParseError!?ast_mod.ClosureParam {
-        const sp = self.peek().span;
-        const kind = self.ast.patterns.items[(try self.parsePattern()).index()].kind;
-        return .{ .span = sp, .name = if (kind == .ident) kind.ident.name else .empty, .ty = if (self.eat(.colon)) try self.parseTypeExpr() else null };
+        return .{ .pattern = try self.parsePattern(), .ty = if (self.eat(.colon)) try self.parseTypeExpr() else null };
     }
 
     fn parseExpr(self: *Parser) ParseError!ast_mod.ExprId {

@@ -513,10 +513,9 @@ const Resolver = struct {
             .closure => |cl| {
                 try self.pushScope();
                 defer self.popScope();
-                for (cl.params, 0..) |cp, pi| {
+                for (cl.params) |cp| {
                     if (cp.ty) |ct| try self.resolveTypeExpr(ct);
-                    // Not `is_param`: that marks the enclosing function's own parameters.
-                    try self.define("values", cp.name, .{ .local = try self.addLocal(cp.name, false, false, @intCast(pi), cp.span) }, cp.span, true);
+                    try self.resolvePattern(cp.pattern);
                 }
                 if (cl.ret_type) |rt| try self.resolveTypeExpr(rt);
                 try self.resolveExpr(cl.body);

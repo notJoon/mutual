@@ -111,7 +111,7 @@ pub fn viewOriginVar(f: *const nir.NirFn, place: nir.Place, end: usize) nir.Orig
     return l.origin_var;
 }
 
-const Project = struct { src: u32, dest: u32, path: []const nir.Projection, point: nir.StmtPoint, kind: ?nir.BorrowKind = null, widened: bool = false, disjoint_comp: ?u16 = null };
+const Project = struct { src: u32, dest: u32, path: []const nir.Projection, point: nir.StmtPoint, kind: ?nir.BorrowKind = null, widened: bool = false, disjoint_comp: ?u16 = null, two_phase_local: ?nir.NirLocalId = null };
 
 fn contentOfRoot(cv: []const nir.OriginVarId, place: nir.Place) nir.OriginVarId {
     return if (place.root == .local) cv[place.root.local.index()] else .none;
@@ -217,7 +217,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         if (dest_o != .none) for (vd.idx[0..vd.n], 0..) |d, level| {
                             const li = place.root.local.index();
                             const src: nir.OriginVarId = if (level > 0) cv[li] else if (d == 0 and active[li] != .none) active[li] else viewOriginVar(f, place, d);
-                            if (src != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = place.projs[d + 1 ..], .point = stmt.point, .kind = kind });
+                            if (src != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = place.projs[d + 1 ..], .point = stmt.point, .kind = kind, .two_phase_local = if (two_phase and a.dest.root == .local) a.dest.root.local else null });
                         };
                         // What the new view can reach through its pointee.
                         if (place.root == .local) {
@@ -366,7 +366,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                 }
                 const id: LoanId = @intCast(loans.items.len);
                 try gop.value_ptr.append(alloc, id);
-                try loans.append(gpa, .{ .id = id, .widened = widened, .disjoint_tag = dtag, .kind = .{ .concrete = .{ .place = place, .creation_point = pr.point, .borrow_kind = kind } } });
+                try loans.append(gpa, .{ .id = id, .widened = widened, .disjoint_tag = dtag, .kind = .{ .concrete = .{ .place = place, .creation_point = pr.point, .borrow_kind = kind, .two_phase_local = pr.two_phase_local } } });
                 try loans.items[id].parents.append(alloc, parent.id);
                 try seeds.append(gpa, .{ .origin = pr.dest, .loan = id });
             }
