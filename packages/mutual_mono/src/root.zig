@@ -8,6 +8,7 @@ pub const MonoModule = mono.MonoModule;
 pub const computeSizeAlign = mono.computeSizeAlign;
 pub const isFat = mono.isFat;
 pub const fieldAt = mono.fieldAt;
+pub const argOf = mono.argOf;
 pub const monomorphize = mono.monomorphize;
 
 test {

@@ -34,10 +34,20 @@ pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner
     }
     if (mmod.checked.nir_mod.statics.items.len > 0) try buf.appendSlice(gpa, "\n");
     var str_count: u32 = 0;
+    var drops: std.AutoArrayHashMapUnmanaged(MonoTypeId, void) = .empty;
+    defer drops.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
     for (mmod.fns.items) |*mf| {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &str_count);
+        _ = arena.reset(.retain_capacity);
+        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &str_count, &drops);
+    }
+    // Drop glue for every type a function released; glue can ask for more (a Box's contents).
+    var i: usize = 0;
+    while (i < drops.count()) : (i += 1) {
+        _ = arena.reset(.retain_capacity);
+        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops };
+        try em.emitDropGlue(drops.keys()[i]);
     }
     try buf.appendSlice(gpa, strings.items);
     return .{ .ir_text = try buf.toOwnedSlice(gpa) };
@@ -59,6 +69,7 @@ const FnEmitter = struct {
     buf: *std.ArrayList(u8),
     strings: *std.ArrayList(u8),
     str_count: *u32,
+    drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
     tmp: u32 = 0,
 
     fn ta(self: *const FnEmitter) *const types.TypeArena {
@@ -96,6 +107,87 @@ const FnEmitter = struct {
     }
     fn load(self: *FnEmitter, t: MonoTypeId, ptr: []const u8) ![]const u8 {
         return self.val("load {s}, ptr {s}", .{ try self.ty(t), ptr });
+    }
+
+    /// Does a value of this type own a Box (so dropping it frees something)?
+    fn needsDrop(self: *const FnEmitter, t: MonoTypeId) bool {
+        return switch (self.ta().getMono(t)) {
+            .array => |arr| arr.len > 0 and self.needsDrop(arr.elem),
+            .tuple => |es| for (es) |e| (if (self.needsDrop(e)) break true) else false,
+            .named => |n| blk: {
+                const td = self.ta().getTypeDef(n.def);
+                if (td.builtin == .box_ty) break :blk true;
+                if (td.builtin != .none and td.builtin != .option_ty and td.builtin != .result_ty) break :blk false;
+                for (td.fields) |f| if (self.needsDrop(mono.argOf(self.ta(), f.ty, n.args))) break :blk true;
+                for (td.variants) |v| for (v.fields) |f| if (self.needsDrop(mono.argOf(self.ta(), f.ty, n.args))) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+    /// Frees what the value at `ptr` owns. A moved-from or never-written place holds zeros, which own nothing.
+    fn release(self: *FnEmitter, t: MonoTypeId, ptr: []const u8) !void {
+        if (!self.needsDrop(t)) return;
+        try self.drops.put(self.gpa, t, {});
+        try self.out("  call void @mutual.drop.{d}(ptr {s})\n", .{ @backingInt(t), ptr });
+    }
+    /// Marks the place empty: what it owned now belongs elsewhere (or was freed).
+    fn zero(self: *FnEmitter, t: MonoTypeId, ptr: []const u8) !void {
+        if (!self.needsDrop(t)) return;
+        const lt = try self.ty(t);
+        try self.out("  store {s} {s}, ptr {s}\n", .{ lt, if (std.mem.eql(u8, lt, "ptr")) "null" else "zeroinitializer", ptr });
+    }
+    /// Overwriting a place drops what it held first, as in the interpreter.
+    fn write(self: *FnEmitter, t: MonoTypeId, v: []const u8, ptr: []const u8) !void {
+        try self.release(t, ptr);
+        try self.store(t, v, ptr);
+    }
+
+    fn emitDropGlue(self: *FnEmitter, t: MonoTypeId) !void {
+        try self.out("define internal void @mutual.drop.{d}(ptr %p) nounwind {{\nentry:\n", .{@backingInt(t)});
+        switch (self.ta().getMono(t)) {
+            .array => |arr| {
+                // A loop over the elements.
+                const id = self.tmp;
+                self.tmp += 1;
+                try self.out("  br label %loop{d}\nloop{d}:\n  %i{d} = phi i64 [ 0, %entry ], [ %n{d}, %loop{d} ]\n", .{ id, id, id, id, id });
+                const off = try self.val("mul i64 %i{d}, {d}", .{ id, self.size(arr.elem) });
+                try self.release(arr.elem, try self.val("getelementptr i8, ptr %p, i64 {s}", .{off}));
+                try self.out("  %n{d} = add i64 %i{d}, 1\n", .{ id, id });
+                try self.out("  br i1 {s}, label %done{d}, label %loop{d}\ndone{d}:\n", .{ try self.val("icmp eq i64 %n{d}, {d}", .{ id, arr.len }), id, id, id });
+            },
+            .tuple => |es| for (0..es.len) |i| {
+                const fi = mono.fieldAt(self.ta(), t, 0, @intCast(i)).?;
+                try self.release(fi.ty, try self.gep("%p", fi.offset));
+            },
+            .named => |n| {
+                const td = self.ta().getTypeDef(n.def);
+                if (td.builtin == .box_ty) {
+                    const b = try self.load(t, "%p");
+                    try self.out("  br i1 {s}, label %done, label %live\nlive:\n", .{try self.val("icmp eq ptr {s}, null", .{b})});
+                    try self.release(n.args[0], b);
+                    try self.out("  call void @free(ptr {s})\n  br label %done\ndone:\n", .{b});
+                } else if (td.kind == .enum_def) {
+                    try self.out("  switch i32 {s}, label %done [\n", .{try self.load(.u32_ty, "%p")});
+                    for (0..td.variants.len) |v| try self.out("    i32 {d}, label %v{d}\n", .{ v, v });
+                    try self.out("  ]\n", .{});
+                    for (td.variants, 0..) |vd, v| {
+                        try self.out("v{d}:\n", .{v});
+                        for (0..vd.fields.len) |i| {
+                            const fi = mono.fieldAt(self.ta(), t, @intCast(v), @intCast(i)).?;
+                            try self.release(fi.ty, try self.gep("%p", fi.offset));
+                        }
+                        try self.out("  br label %done\n", .{});
+                    }
+                    try self.out("done:\n", .{});
+                } else for (0..td.fields.len) |i| {
+                    const fi = mono.fieldAt(self.ta(), t, 0, @intCast(i)).?;
+                    try self.release(fi.ty, try self.gep("%p", fi.offset));
+                }
+            },
+            else => {},
+        }
+        try self.out("  ret void\n}}\n\n", .{});
     }
 
     /// Element count of an array type, as an LLVM operand.
@@ -210,7 +302,9 @@ const FnEmitter = struct {
                     const target = try self.load(a.ty, a.ptr);
                     return self.fatOf(.{ .ptr = target, .ty = self.pointee(a.ty) });
                 }
-                return self.load(want, a.ptr);
+                const v = try self.load(want, a.ptr);
+                if (op == .move) try self.zero(a.ty, a.ptr);
+                return v;
             },
         };
     }
@@ -301,24 +395,27 @@ const FnEmitter = struct {
         const rty = try self.ty(cmf.nir_fn.ret_type);
         const r = try self.val("{s} {s} @{s}({s})", .{ prefix, rty, cmf.mangled_name, abuf.items });
         if (is_tail) return self.out("  ret {s} {s}\n", .{ rty, r });
-        try self.store(cmf.nir_fn.ret_type, r, (try self.addr(dest.?)).ptr);
+        try self.write(cmf.nir_fn.ret_type, r, (try self.addr(dest.?)).ptr);
     }
 
+    /// Reads every field first (a field may move out of the destination), then drops what the
+    /// destination held, then fills it.
     fn emitAggregate(self: *FnEmitter, ag: anytype, d: Addr) !void {
-        switch (self.ta().getMono(d.ty)) {
-            .array => |arr| for (ag.fields, 0..) |op, i| try self.store(arr.elem, try self.operand(op, arr.elem), try self.gep(d.ptr, @as(u64, i) * self.size(arr.elem))),
-            .named => |n| {
-                if (self.ta().getTypeDef(n.def).kind == .enum_def) try self.out("  store i32 {d}, ptr {s}\n", .{ ag.variant_index, d.ptr });
-                for (ag.fields, 0..) |op, i| {
-                    const fi = mono.fieldAt(self.ta(), d.ty, ag.variant_index, @intCast(i)) orelse return error.UnsupportedNative;
-                    try self.store(fi.ty, try self.operand(op, fi.ty), try self.gep(d.ptr, fi.offset));
-                }
-            },
-            else => for (ag.fields, 0..) |op, i| {
-                const fi = mono.fieldAt(self.ta(), d.ty, 0, @intCast(i)) orelse return error.UnsupportedNative;
-                try self.store(fi.ty, try self.operand(op, fi.ty), try self.gep(d.ptr, fi.offset));
-            },
+        const Field = struct { ty: MonoTypeId, v: []const u8, off: u64 };
+        const fields = try self.a.alloc(Field, ag.fields.len);
+        const arr = self.ta().getMono(d.ty);
+        for (ag.fields, fields, 0..) |op, *fl, i| {
+            if (arr == .array) {
+                fl.* = .{ .ty = arr.array.elem, .v = undefined, .off = @as(u64, i) * self.size(arr.array.elem) };
+            } else {
+                const fi = mono.fieldAt(self.ta(), d.ty, ag.variant_index, @intCast(i)) orelse return error.UnsupportedNative;
+                fl.* = .{ .ty = fi.ty, .v = undefined, .off = fi.offset };
+            }
+            fl.v = try self.operand(op, fl.ty);
         }
+        try self.release(d.ty, d.ptr);
+        if (arr == .named and self.ta().getTypeDef(arr.named.def).kind == .enum_def) try self.out("  store i32 {d}, ptr {s}\n", .{ ag.variant_index, d.ptr });
+        for (fields) |fl| try self.store(fl.ty, fl.v, try self.gep(d.ptr, fl.off));
     }
 
     fn emitConvert(self: *FnEmitter, ik: nir.IntrinsicKind, arg: nir.Operand, dest: nir.Place) !void {
@@ -350,7 +447,7 @@ const FnEmitter = struct {
                 if (self.size(dty) == 0) return;
                 const d = try self.addr(as.dest);
                 switch (as.rvalue) {
-                    .use => |op| try self.store(dty, try self.operand(op, dty), d.ptr),
+                    .use => |op| try self.write(dty, try self.operand(op, dty), d.ptr),
                     .binary => |b| {
                         const lv = try self.operand(b.lhs, b.operand_ty);
                         const rv = try self.operand(b.rhs, b.operand_ty);
@@ -362,6 +459,11 @@ const FnEmitter = struct {
                     },
                     inline .borrow, .reborrow => |br| {
                         const src = try self.addr(br.place);
+                        // `&out π` destroys what π held; the callee fills it.
+                        if (br.kind == .out) {
+                            try self.release(src.ty, src.ptr);
+                            try self.zero(src.ty, src.ptr);
+                        }
                         try self.store(dty, if (mono.isFat(self.ta(), dty)) try self.fatOf(src) else src.ptr, d.ptr);
                     },
                     .aggregate => |ag| try self.emitAggregate(ag, d),
@@ -369,7 +471,7 @@ const FnEmitter = struct {
                         const inner = self.pointee(dty);
                         const p = try self.val("call ptr @malloc(i64 {d})", .{@max(1, self.size(inner))});
                         try self.store(inner, try self.operand(bn.inner, inner), p);
-                        try self.store(dty, p, d.ptr);
+                        try self.write(dty, p, d.ptr);
                     },
                     .len_of => |lp| {
                         var src = try self.addr(lp);
@@ -402,11 +504,21 @@ const FnEmitter = struct {
             .box_unbox => |bu| {
                 const p = try self.load(self.f.locals[bu.src.index()].ty, try std.fmt.allocPrint(self.a, "%slot_{d}", .{bu.src.index()}));
                 const dt = self.f.locals[bu.dest.index()].ty;
-                if (self.size(dt) > 0) try self.store(dt, try self.load(dt, p), try std.fmt.allocPrint(self.a, "%slot_{d}", .{bu.dest.index()}));
+                if (self.size(dt) > 0) try self.write(dt, try self.load(dt, p), try std.fmt.allocPrint(self.a, "%slot_{d}", .{bu.dest.index()}));
                 try self.out("  call void @free(ptr {s})\n", .{p});
+                try self.zero(self.f.locals[bu.src.index()].ty, try std.fmt.allocPrint(self.a, "%slot_{d}", .{bu.src.index()}));
             },
-            // ponytail: a dropped Box is not freed (no drop glue yet); only `unbox` frees.
-            .drop, .scope_end, .activate_two_phase, .nop => {},
+            // A local leaving scope drops what it still owns (a view parameter owns nothing).
+            inline .drop, .scope_end => |x, tag| {
+                const lid = if (tag == .drop) x.local else x;
+                const l = self.f.locals[lid.index()];
+                if (!(l.is_param and l.pass_mode != .owned)) {
+                    const slot = try std.fmt.allocPrint(self.a, "%slot_{d}", .{lid.index()});
+                    try self.release(l.ty, slot);
+                    try self.zero(l.ty, slot);
+                }
+            },
+            .activate_two_phase, .nop => {},
         }
     }
 
@@ -481,7 +593,7 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
     return w.ok;
 }
 
-fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32) !void {
+fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void)) !void {
     const f = mf.nir_fn;
     const ta = mmod.type_arena;
     const rty = if (mf.ret_is_zst) "void" else try llvmTypeStr(a, ta, f.ret_type);
@@ -502,7 +614,10 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         .mut_view, .out_view => writes_arg = true,
         .owned => {},
     };
-    const known = f.has_body and derefsOnlyPtrArgs(mmod, f);
+    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .str_count = str_count, .drops = drops };
+    // Drop glue frees memory, which no `memory(...)` claim covers.
+    const owns_box = for (f.locals) |l| (if (em.needsDrop(l.ty)) break true) else false;
+    const known = f.has_body and !owns_box and derefsOnlyPtrArgs(mmod, f);
     const mem_attr: []const u8 = if (writes_arg or !known) "" else if (mf.is_pure and reads_arg) " memory(argmem: read)" else if (mf.is_pure) " memory(none)" else if (mf.is_readonly) " memory(read)" else "";
     if (!f.has_body) return buf.print(gpa, ") nounwind\n\n", .{});
     try buf.print(gpa, ") nounwind{s} {{\n", .{mem_attr});
@@ -517,11 +632,15 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
             }
             const lty = try llvmTypeStr(a, ta, l.ty);
             try buf.print(gpa, "  %slot_{d} = alloca {s}, align {d}\n", .{ li, lty, sa.align_b });
-            if (l.is_param and !mf.param_is_zst[l.param_index]) try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ lty, l.param_index, li });
+            if (l.is_param and !mf.param_is_zst[l.param_index]) {
+                try buf.print(gpa, "  store {s} %p{d}, ptr %slot_{d}\n", .{ lty, l.param_index, li });
+            } else if (em.needsDrop(l.ty)) {
+                // An owning slot starts empty, so the first write drops nothing.
+                try buf.print(gpa, "  store {s} {s}, ptr %slot_{d}\n", .{ lty, if (std.mem.eql(u8, lty, "ptr")) "null" else "zeroinitializer", li });
+            }
         }
         try buf.appendSlice(gpa, "  br label %bb0\n");
     }
-    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .str_count = str_count };
     for (f.blocks) |blk| {
         try buf.print(gpa, "bb{d}:\n", .{blk.id.index()});
         for (blk.stmts) |st| {

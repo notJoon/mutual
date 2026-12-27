@@ -901,9 +901,11 @@ const FnLowerer = struct {
 
     /// Does matching `pid` against a value of type `ty` leave a possibly-linear component unbound?
     /// Nested struct and variant patterns stage their own value and answer for themselves.
+    /// Does matching `pid` leave an owned component behind in the scrutinee (a `_` over a Box)?
+    /// Then the staged scrutinee has to leave scope, which drops or demands it.
     fn patOwes(self: *const FnLowerer, pid: ast_mod.PatternId, ty: ?MonoTypeId) bool {
         switch (self.ast.patterns.items[pid.index()].kind) {
-            .wildcard, .path => return if (ty) |t| self.typed.type_arena.isLinear(t) else true,
+            .wildcard, .path => return if (ty) |t| !self.typed.type_arena.isCopy(t) else true,
             .tuple => |elems| {
                 for (elems, 0..) |e, i| if (self.patOwes(e, self.compTy(ty, null, i))) return true;
                 return false;
