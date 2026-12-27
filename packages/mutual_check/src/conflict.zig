@@ -58,7 +58,17 @@ const Scope = struct {
 };
 
 pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, live_res: *const liveness_mod.LivenessResult, summaries: []const types.FnSummary, interner: *const base.Interner, diags: *DiagnosticBag) !void {
-    _ = summaries;
+    // A disjoint content split may reborrow the iterator to obtain the next piece.
+    var splits = try BitSet.initEmpty(gpa, f.locals.len);
+    defer splits.deinit(gpa);
+    for (f.blocks) |blk| for (blk.stmts) |st| if (st.kind == .call and st.kind.call.callee == .direct) {
+        const call = st.kind.call;
+        for (summaries[call.callee.direct.index()].ret.items) |ret| {
+            if (!ret.disjoint or ret.slot != .content or ret.slot.content >= call.args.len) continue;
+            const arg = call.args[ret.slot.content].place() orelse continue;
+            if (arg.root == .local and arg.projs.len == 0) splits.set(arg.root.local.index());
+        }
+    };
     const vc = live_res.viewCount();
     var live_views = try BitSet.initEmpty(gpa, vc);
     defer live_views.deinit(gpa);
@@ -101,14 +111,12 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         }
 
         fn argument(c: @This(), op: nir.Operand) !void {
-            try c.go(op);
-            const p = op.place() orelse return;
-            const arena = c.mod.type_arena orelse return;
-            if (p.root != .local) return;
-            const inner = mutRefInner(c.mod, c.f, p) orelse return;
-            if (arena.isViewKind(inner)) try checkViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
+            try c.accessOperand(op, true);
         }
         fn go(c: @This(), op: nir.Operand) !void {
+            try c.accessOperand(op, false);
+        }
+        fn accessOperand(c: @This(), op: nir.Operand, is_argument: bool) !void {
             const p = op.place() orelse return;
             const moved_view = op == .move and p.root == .local and c.f.getLocal(p.root.local).is_view and movesView(c.mod, c.f, p);
             // Moving a whole view is a read of the local; moving a view out of a field of one (`h.r`)
@@ -124,7 +132,12 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 projs[p.projs.len] = .deref;
                 try checkAccess(c.gpa, c.mod, c.f, .{ .root = p.root, .projs = projs }, .write, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
             }
-            if (moved_view and !field_mut_ref and (p.projs.len > 0 or c.f.getLocal(p.root.local).name != .empty)) try checkViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
+            const hands_over_view = if (is_argument and p.root == .local and c.mod.type_arena != null) blk: {
+                const arena = c.mod.type_arena.?;
+                const ty = c.mod.placeType(arena, c.f, p);
+                break :blk arena.isViewKind(ty) and arena.passModeOf(ty) != .shared_view;
+            } else false;
+            if ((moved_view and !field_mut_ref) or hands_over_view) try checkViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
         }
     };
 
@@ -163,6 +176,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 .activate_two_phase => |lid| {
                     // The reserved place comes from the borrow itself: one made through a view has no
                     // concrete loan of its own, but activating it is still an exclusive use of that place.
+                    if (splits.isSet(lid.index())) excludeSplitPieces(origin_res, lid, &live_loans);
                     if (borrows[lid.index()]) |rb|
                         try checkAccess(gpa, mod, f, rb.place, .exclusive_borrow, live_loans, origin_res, reserved, rb.point, stmt.span, interner, diags);
                     reserved.set(lid.index());
@@ -177,6 +191,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                         const dest_local: ?nir.NirLocalId = if (a.dest.root == .local and a.dest.projs.len == 0) a.dest.root.local else null;
                         computeLiveLoans(f, origin_res, live_res, live_views, dest_local, &borrow_loans);
                         scope.filter(origin_res, stmt.point, &borrow_loans);
+                        if (dest_local) |id| if (splits.isSet(id.index())) excludeSplitPieces(origin_res, id, &borrow_loans);
                     }
                     switch (a.rvalue) {
                         .borrow => |br| if (br.two_phase and a.dest.root == .local) reserved.unset(a.dest.root.local.index()) else try checkAccess(gpa, mod, f, br.place, if (br.kind == .shared) .shared_borrow else .exclusive_borrow, borrow_loans, origin_res, reserved, null, stmt.span, interner, diags),
@@ -186,7 +201,15 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                     }
                 },
                 .call => |c| {
-                    for (c.args) |op| try ctx.argument(op);
+                    for (c.args) |op| {
+                        var arg_ctx = ctx;
+                        if (op.place()) |p| if (p.root == .local and splits.isSet(p.root.local.index())) {
+                            borrow_loans.copyFrom(live_loans);
+                            excludeSplitPieces(origin_res, p.root.local, &borrow_loans);
+                            arg_ctx.live_loans = borrow_loans;
+                        };
+                        try arg_ctx.argument(op);
+                    }
                     // Calling a function value reads it, a `mut` call uses it exclusively, a `once` call moves it.
                     if (c.callee == .value) switch (c.callee.value.kind) {
                         .fn_shared => try OpCtx.go(ctx, .{ .copy = c.callee.value.place }),
@@ -209,6 +232,16 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             if (step == .after) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
         }
     }
+}
+
+fn excludeSplitPieces(origins: *const origin_mod.OriginResult, local: nir.NirLocalId, live: *BitSet) void {
+    const contents = origins.content_vars[local.index()];
+    if (contents == .none) return;
+    const roots = origins.origin_mat.row(contents.index());
+    var it = live.iterator();
+    while (it.next()) |id| if (origins.loans[id].disjoint_tag) |tag| {
+        if (roots.isSet(tag.root_loan)) live.unset(id);
+    };
 }
 
 fn computeLiveLoans(f: *const nir.NirFn, origin_res: *const origin_mod.OriginResult, live_res: *const liveness_mod.LivenessResult, live_views: BitSet, exclude: ?nir.NirLocalId, out: *BitSet) void {

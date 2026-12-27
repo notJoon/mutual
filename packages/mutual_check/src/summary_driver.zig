@@ -130,6 +130,12 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
         var live_res = try liveness_mod.analyzeLiveness(gpa, f);
         defer live_res.deinit(gpa);
         try conflict_mod.checkConflicts(gpa, mod, f, &origin_res, &live_res, summaries, interner, diags);
+        // Rule 37 also covers writes through aliases and helper calls.
+        if (f.is_closure_body and f.env != .none) for (origin_res.inferred_flow.items) |flow| {
+            if (flow.to != .content or flow.to.content != 0 or flow.from.eql(flow.to)) continue;
+            try diags.addError(gpa, .closure_capture_error, f.span, "a closure cannot store a view into its captures (rule 37)", .{});
+            break;
+        };
         if (f.is_pub) try checkPubFlow(gpa, f, &summaries[fi], &origin_res, diags);
         var avail: ?struct { pt: nir.StmtPoint, local: nir.NirLocalId } = null;
         for (f.blocks) |blk| for (blk.stmts) |st| switch (st.kind) {

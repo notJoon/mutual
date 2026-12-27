@@ -258,6 +258,7 @@ const Resolver = struct {
             inline .struct_decl, .enum_decl, .trait_decl, .impl_decl, .type_alias => |decl, tag| {
                 try self.pushScope();
                 defer self.popScope();
+                self.out.defs.items[def_id.index()].generic_owner = self.next_generic_owner;
                 try self.bindGenerics(decl.generic_params, 0);
                 const prev_base = self.generic_base;
                 defer self.generic_base = prev_base;
@@ -322,8 +323,17 @@ const Resolver = struct {
         for (eids) |e| try self.resolveExpr(e);
     }
 
+    fn deferredName(self: *Resolver, name: []const u8, span: Span) !bool {
+        for ([_][]const u8{ "Send", "Share", "IrqLock", "Mutex", "Atomic", "UnsafeCell", "Move", "Mmio", "Reg", "Vec", "Allocator" }) |feature| if (std.mem.eql(u8, feature, name)) {
+            try self.diags.addError(self.gpa, .unsupported_feature, span, "deferred to v0.2: {s}", .{name});
+            return true;
+        };
+        return false;
+    }
+
     fn resolveTypeBound(self: *Resolver, b: ast_mod.TypeBound) !void {
         if (b.path.len > 1) try self.diags.addError(self.gpa, .unresolved_name, b.span, "unresolved bound path", .{});
+        if (b.path.len == 1 and self.lookup("types", b.path[0]) == null) _ = try self.deferredName(self.interner.resolve(b.path[0]), b.span);
         try self.resolveTypeList(b.args);
         if (b.fn_params) |fps| try self.resolveTypeList(fps);
         if (b.fn_ret) |fr| try self.resolveTypeExpr(fr);
@@ -396,7 +406,7 @@ const Resolver = struct {
                 if (n.path.len == 0) return;
                 if (n.path.len > 1) return self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type path", .{});
                 const txt = self.interner.resolve(n.path[0]);
-                if (isStandardIntTypeName(txt)) self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] } else if (self.lookup("types", n.path[0])) |res| self.out.type_res[tid.index()] = res else try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
+                if (isStandardIntTypeName(txt)) self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] } else if (self.lookup("types", n.path[0])) |res| self.out.type_res[tid.index()] = res else if (!try self.deferredName(txt, te.span)) try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
             },
         }
     }

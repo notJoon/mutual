@@ -10,7 +10,6 @@ pub const check = pipeline.check;
 pub const interp = pipeline.interp;
 pub const mono = pipeline.mono;
 pub const codegen = pipeline.codegen;
-pub const link = pipeline.link;
 pub const CompileUnit = pipeline.CompileUnit;
 
 test {

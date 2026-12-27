@@ -17,6 +17,7 @@ pub const TypeProps = type_algebra.TypeProps;
 pub const FnTraitKind = type_algebra.FnTraitKind;
 pub const CallableKind = type_algebra.CallableKind;
 pub const StructLayout = type_algebra.StructLayout;
+pub const TraitBound = type_algebra.TraitBound;
 pub const GenericParamDef = type_algebra.GenericParamDef;
 pub const CallableBound = type_algebra.CallableBound;
 pub const FieldDef = type_algebra.FieldDef;
@@ -27,6 +28,7 @@ pub const BuiltinTypeKind = type_algebra.BuiltinTypeKind;
 pub const ClosureInfo = type_algebra.ClosureInfo;
 pub const CaptureMode = type_algebra.CaptureMode;
 pub const MonoType = type_algebra.MonoType;
+pub const TypeEnv = type_algebra.TypeEnv;
 pub const TypeArena = type_algebra.TypeArena;
 
 pub const OriginSlot = summary.OriginSlot;

@@ -1,5 +1,6 @@
 fn main() -> u32 {
     n: usize = 3
-    a = [1; n]
+    v: u32 = 1
+    a = [v; n]
     0
 }

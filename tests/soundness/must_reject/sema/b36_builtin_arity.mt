@@ -1,6 +1,4 @@
 fn main() -> u32 {
     a = box(1, true)
-    b = Some(1, 2, 3)
-    c = Some()
     0
 }

@@ -200,7 +200,7 @@ test "v0.1.0: pub boundary uses declared from contract (conservative when omitte
 
 test "v0.1.0: disjoint split allows simultaneous mutation of pieces while blocking parent access" {
     const defs =
-        \\extern fn split_pair(s: &mut u32) -> (&mut u32, &mut u32) from disjoint *s
+        \\extern fn split_pair(s: &mut u32) -> (&mut u32, &mut u32) from disjoint s
         \\
     ;
     // Simultaneous mutation of disjoint components `a` and `b` MUST PASS!
@@ -225,8 +225,22 @@ test "v0.1.0: disjoint split allows simultaneous mutation of pieces while blocki
 
     // Safe function cannot declare `from disjoint` without `unsafe`:
     try expectDiagnostic(
-        \\fn bad_safe(x: &mut u32) -> (&mut u32, &mut u32) from disjoint *x { (x, x) }
+        \\fn bad_safe(x: &mut u32) -> (&mut u32, &mut u32) from disjoint x { (x, x) }
     , .unsafe_required);
+
+    // `from disjoint *it` splits contents of a view-kind pointee (`IterMut`):
+    try expectDiagnostic(
+        \\view type IterMut(rest: &mut [u32])
+        \\extern fn next_mut(it: &mut IterMut) -> Option<&mut u32> from disjoint *it
+        \\fn ok_iter(it: &mut IterMut) -> u32 {
+        \\    a = unsafe { next_mut(&mut *it) }
+        \\    b = unsafe { next_mut(&mut *it) }
+        \\    match (a, b) {
+        \\        (Some(p), Some(q)) -> { *p := 1; *q := 2; *p + *q }
+        \\        _ -> 0
+        \\    }
+        \\}
+    , null);
 }
 
 test "v0.1.0: safe exclusive reborrow through &mut cannot escape with from *b" {
@@ -507,7 +521,7 @@ test "scalar programs reject invalid operand types, guards, patterns and literal
         "fn main() -> bool = 1 and 2",
         "fn main() -> bool = true + false",
         "fn main() -> u32 = match 1 { true -> 1; _ -> 0 }",
-        "fn main() -> u32 = match 1 { 1 if 7 -> 1; _ -> 0 }",
+        "fn f(x: u32) -> u32 = match x { 1 if 7 -> 1; _ -> 0 }",
         "fn small(x: u8) -> bool = match x { 256 -> true; _ -> false }",
         "fn main() -> u8 = 256",
         "fn main() -> i8 = -129",
@@ -996,7 +1010,7 @@ test "regression #7: capturing or mut/once closures cannot unify with fn pointer
 
 test "regression #9: non-move mutating closure captures view and prevents escape or aliasing" {
     try expectDiagnostic(
-        \\fn bad() -> Box<dyn (mut u32 -> u32)> {
+        \\fn bad() -> Box<dyn ((mut u32 -> u32) + Escape)> {
         \\    mut n: u32 = 0
         \\    box(x -> { n += x; n })
         \\}
@@ -1059,7 +1073,7 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     , .private_field_in_from);
 
     try expectDiagnostic(
-        \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint *s
+        \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint s
         \\fn ok_nested(s: &mut [u32]) {
         \\    (a, b) = unsafe { split(&mut s) }
         \\    (a1, a2) = unsafe { split(&mut a) }
@@ -1070,7 +1084,7 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     , null);
 
     try expectDiagnostic(
-        \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint *s
+        \\extern fn split(s: &mut [u32]) -> (&mut [u32], &mut [u32]) from disjoint s
         \\fn bad_nested(s: &mut [u32]) {
         \\    (a, b) = unsafe { split(&mut s) }
         \\    (a1, a2) = unsafe { split(&mut a) }
@@ -1117,7 +1131,7 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
     // Polymorphic recursion rejected in Stage 7 mono
     try expectDiagnostic(
         \\fn poly_rec<t>(x: t) -> u32 { poly_rec(box(x)) }
-        \\fn main() -> u32 { poly_rec(1) }
+        \\fn main() -> u32 { x: u32 = 1; poly_rec(x) }
     , .polymorphic_recursion_requires_dyn);
 
     // Overlapping trait instance rejected
@@ -1287,4 +1301,60 @@ test "memory attributes require direct non-trapping parameter reads" {
         "@.mutual.fn.global() nounwind {",
         "@.mutual.fn.checked(i32 %p0) nounwind {",
     }) |sig| try std.testing.expect(std.mem.indexOf(u8, ir, sig) != null);
+}
+
+test "codegen: vtable owned thunk must not over-read unpadded env buffer" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "vtable_small.mt",
+        \\type One(a: u8)
+        \\fn main() -> u32 {
+        \\    s = One(a: 7)
+        \\    f: Box<dyn ((once () -> u32) + Escape)> = box(() -> { One(a) = s; widen(a) })
+        \\    f()
+        \\}
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    const ir = cu.llvm_art.?.ir_text;
+    // A 1-byte owned capture is allocated with malloc(1), so the vtable thunk must not load
+    // an 8-byte word array `[1 x i64]` directly from `%env`.
+    try std.testing.expect(std.mem.indexOf(u8, ir, "load [1 x i64], ptr %env") == null);
+}
+
+test "codegen: entry shim return slot specifies alignment" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "entry_align.mt",
+        \\fn main() -> (u64, u64) = (1, 2)
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    const ir = cu.llvm_art.?.ir_text;
+    try std.testing.expect(std.mem.indexOf(u8, ir, "%r.slot = alloca [16 x i8], align 8") != null);
+}
+
+test "check: try operator on Result<u32, u32> returning Result<&u32, u32> does not false-positive" {
+    try expectDiagnostic(
+        \\fn pick(x: &u32, r: Result<u32, u32>) -> Result<&u32, u32> {
+        \\    _ = r?
+        \\    Ok(x)
+        \\}
+        \\fn main() -> u32 {
+        \\    x: u32 = 42
+        \\    match pick(&x, Err(7)) { Ok(p) -> *p; Err(e) -> e }
+        \\}
+    , null);
+}
+
+test "check: enum payload move out of owned variant checks linear overwrite" {
+    try expectDiagnostic(
+        \\linear type Tok(v: u32)
+        \\type Wrap = Hold(Tok) | Empty
+        \\fn bad() -> u32 {
+        \\    mut w = Hold(Tok(v: 1))
+        \\    w := Empty
+        \\    0
+        \\}
+    , .linear_not_consumed);
 }

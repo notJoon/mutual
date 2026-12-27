@@ -7,6 +7,7 @@ fn main() -> i32 {
         if i == 5 { break }
         n += i
     }
-    for i in 2..2 { n := 99 }
+    z: i32 = 2
+    for i in z..z { n := 99 }
     n
 }

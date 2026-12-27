@@ -245,12 +245,12 @@ pub const Interpreter = struct {
                 const sv = self.frames.items[fi].slots[lid.index()];
                 if (l.is_param and l.pass_mode == .out_view) {
                     if (sv != .ref_val or (try self.resolveAddr(sv.ref_val.target)).hasHole()) return error.DynamicUninitializedRead;
-                } else if (l.usage == .linear and self.owesLinear(sv, l.ty)) return error.DynamicLinearLeak;
+                } else if (!l.guard_binder and l.usage == .linear and self.owesLinear(sv, l.ty)) return error.DynamicLinearLeak;
                 const addr = MemAddr{ .frame_id = fid, .slot = @backingInt(lid) };
                 for (self.live.items) |id| if (self.borrows.items[id].target.overlaps(addr)) {
                     self.borrows.items[id].expired_target = true;
                 };
-                if (!(l.is_param and l.pass_mode != .owned)) self.release(sv);
+                if (!l.guard_binder and !(l.is_param and l.pass_mode != .owned)) self.release(sv);
                 self.frames.items[fi].slots[lid.index()] = .uninit;
             },
             .box_unbox => |bu| {

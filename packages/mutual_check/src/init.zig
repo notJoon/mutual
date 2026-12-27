@@ -197,8 +197,6 @@ pub fn analyzeInit(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const 
 }
 
 fn applyCallOutInit(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, summaries: []const FnSummary, callee: nir.CallCallee, args: []const nir.Operand, cm: *BitSet, cy: *BitSet) void {
-    if (callee != .direct) return;
-    const sum = &summaries[callee.direct.index()];
     const Ctx = struct {
         fn mark(ps: []const nir.Place, o: usize, fun: *const nir.NirFn, as: []const nir.Operand, out_param: usize, m: *BitSet, y: *BitSet) void {
             if (out_param >= as.len) return;
@@ -207,6 +205,11 @@ fn applyCallOutInit(paths: []const nir.Place, off: usize, mod: *const nir.NirMod
             updatePlace(ps, o, fun, target, m, y, true);
         }
     };
+    if (callee == .value) {
+        for (callee.value.param_modes, 0..) |mode, pi| if (mode == .out_view) Ctx.mark(paths, off, f, args, pi, cm, cy);
+    }
+    if (callee != .direct) return;
+    const sum = &summaries[callee.direct.index()];
     // While a recursive callee's `init` is still ⊤ it promises every `&out` parameter.
     if (sum.init_is_top) {
         const cf = mod.getFn(callee.direct);
@@ -250,24 +253,27 @@ fn isPointeeLeaf(f: *const nir.NirFn, p: nir.Place) bool {
 /// A move may leave a hole behind a view only directly behind a `&mut` parameter, whose
 /// refill is checked on every return. Any other view (`&T`, a local `&mut`, a view held in a
 /// field, a view reached through another view) and any indexed element must stay whole.
-/// Derefs of an owned `Box` are not views.
-fn moveThroughViewOk(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place) bool {
-    const arena = mod.type_arena orelse return true;
-    var through_view = false;
-    for (place.projs, 0..) |pr, i| switch (pr) {
-        .index => if (through_view) return false,
-        .field => {},
-        .deref => {
-            const rp = mod.resolvePlace(arena, f, .{ .root = place.root, .projs = place.projs[0..i] }) orelse return false;
-            const m = arena.getMono(rp.ty);
-            if (m == .named and arena.getTypeDef(m.named.def).builtin == .box_ty) continue;
-            if (i != 0 or place.root != .local or m != .ref_ty or m.ref_ty.kind != .exclusive) return false;
-            const l = f.getLocal(place.root.local);
-            if (!l.is_param or l.pass_mode != .mut_view) return false;
-            through_view = true;
-        },
-    };
-    return true;
+/// Consuming a whole Box has its own unbox instruction.
+fn moveError(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Place) ?base.DiagCode {
+    const arena = mod.type_arena orelse return null;
+    var cur = nir.ir.ResolvedPlace{ .ty = mod.rootType(f, place) };
+    var borrowed = false;
+    for (place.projs, 0..) |pr, i| {
+        if (pr == .index) return if (borrowed) .borrow_conflict else .use_of_moved_value;
+        if (pr == .deref) {
+            const m = arena.getMono(cur.ty);
+            if (m == .named and arena.getTypeDef(m.named.def).builtin == .box_ty) {
+                if (i + 1 < place.projs.len) return if (borrowed) .borrow_conflict else .use_of_moved_value;
+            } else {
+                if (i != 0 or place.root != .local or m != .ref_ty or m.ref_ty.kind != .exclusive) return .borrow_conflict;
+                const l = f.getLocal(place.root.local);
+                if (!l.is_param or l.pass_mode != .mut_view) return .borrow_conflict;
+                borrowed = true;
+            }
+        }
+        cur = nir.ir.stepProjection(arena, cur, pr) orelse return .borrow_conflict;
+    }
+    return null;
 }
 
 fn placeName(f: *const nir.NirFn, place: nir.Place) base.SymbolId {
@@ -283,8 +289,8 @@ fn placeName(f: *const nir.NirFn, place: nir.Place) base.SymbolId {
 
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
-    if (op == .move) if (diags) |db| if (!moveThroughViewOk(mod, f, place))
-        try db.addError(gpa, .borrow_conflict, span, "cannot move out through a view; only a `&mut` parameter can be moved out of directly, and it must be refilled before returning", .{});
+    if (op == .move) if (diags) |db| if (moveError(mod, f, place)) |code|
+        try db.addError(gpa, code, span, "{s}", .{if (code == .use_of_moved_value) "cannot move an indexed element or part of a Box" else "only a mutable view parameter can be moved out of directly"});
     // A bare `&out` parameter may be forwarded before its target is initialised.
     if (place.root == .local and place.projs.len == 0 and f.getLocal(place.root.local).is_param and f.getLocal(place.root.local).pass_mode == .out_view) return;
     var ok = cm.isSet(rootIdx(place, lc));
@@ -497,10 +503,9 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 for (c.args) |a| try OpCtx.go(ctx, a);
                 if (calleeOperand(mod, f, c.callee)) |cop| try OpCtx.go(ctx, cop);
                 // Forwarding an `&out` parameter to a callee `&out` slot overwrites its target too.
-                if (c.callee == .direct) for (c.args, 0..) |a, ai| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
+                for (c.args) |a| if (a.place()) |ap| if (ap.root == .local and ap.projs.len == 0) {
                     const al = f.getLocal(ap.root.local);
-                    const cf = mod.getFn(c.callee.direct);
-                    if (al.is_param and al.pass_mode == .out_view and ai < cf.param_count and cf.param(ai).pass_mode == .out_view)
+                    if (al.is_param and al.pass_mode == .out_view)
                         try checkWrite(gpa, paths, off, mod, f, .{ .root = ap.root, .projs = &.{.deref} }, cm.*, cy.*, stmt.span, intr, diags);
                 };
                 applyCallOutInit(paths, off, mod, f, summaries, c.callee, c.args, cm, cy);
@@ -514,7 +519,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                if (diags) |db| if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view)) if (linearOwed(paths, off, mod, f, lid, cy.*)) |owed| {
+                if (diags) |db| if (!l.guard_binder and l.usage == .linear and !(l.is_param and l.pass_mode == .out_view)) if (linearOwed(paths, off, mod, f, lid, cy.*)) |owed| {
                     const name = placeName(f, owed);
                     try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (name != .empty) intr.?.resolve(name) else "<temporary>"});
                 };

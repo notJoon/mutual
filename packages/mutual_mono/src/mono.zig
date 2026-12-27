@@ -42,24 +42,7 @@ pub const MonoModule = struct {
 
 pub const SizeAlign = struct { size: u32, align_b: u32, bits: u16 = 0 };
 
-/// The type arguments in force while looking inside a generic type: a field's type parameter `i`
-/// means `args[i]`, read in the enclosing environment `outer`. Layout never builds new types, so it
-/// sees through any nesting (`[t; 2]`, `Option<t>`) of an instance's arguments.
-const Env = struct { args: []const types.MonoTypeId, outer: ?*const Env = null };
-
-/// `ty` with its outermost type parameters looked up, and the environment its own parts are read in.
-fn resolve(arena: *const types.TypeArena, ty: types.MonoTypeId, env: ?*const Env) struct { ty: types.MonoTypeId, env: ?*const Env } {
-    var t = ty;
-    var e = env;
-    while (arena.getMono(t) == .type_param) {
-        const cur = e orelse break;
-        const i = arena.getMono(t).type_param.index;
-        if (i >= cur.args.len) break;
-        t = cur.args[i];
-        e = cur.outer;
-    }
-    return .{ .ty = t, .env = e };
-}
+const Env = types.TypeEnv;
 
 /// A `&[T]`/`&str` (or `*const [T]`) is a pointer and a length; every other view is one pointer.
 pub fn isFat(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
@@ -71,7 +54,7 @@ fn isFatIn(arena: *const types.TypeArena, ty: types.MonoTypeId, env: ?*const Env
         .raw_ptr => |p| p.inner,
         else => return false,
     };
-    return switch (arena.getMono(resolve(arena, inner, env).ty)) {
+    return switch (arena.getMono(Env.resolve(arena, inner, env).ty)) {
         .slice, .str_ty => true,
         else => false,
     };
@@ -86,7 +69,7 @@ pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) Siz
 }
 
 fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const Env) SizeAlign {
-    const r = resolve(arena, ty0, env0);
+    const r = Env.resolve(arena, ty0, env0);
     const ty = r.ty;
     const env = r.env;
     return switch (arena.getMono(ty)) {
@@ -94,7 +77,7 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
         .bool_ty => .{ .size = 1, .align_b = 1, .bits = 1 },
         .char_ty => .{ .size = 4, .align_b = 4, .bits = 32 },
         .str_ty, .slice => .{ .size = 16, .align_b = 8, .bits = 128 },
-        .ref_ty, .raw_ptr => if (isFatIn(arena, ty, env) or isDynPtr(arena, ty)) .{ .size = 16, .align_b = 8, .bits = 128 } else .{ .size = 8, .align_b = 8, .bits = 64 },
+        .ref_ty, .raw_ptr => if (isFatIn(arena, ty, env) or isDynPtrIn(arena, ty, env)) .{ .size = 16, .align_b = 8, .bits = 128 } else .{ .size = 8, .align_b = 8, .bits = 64 },
         .int_ty => |it| blk: {
             const bytes: u32 = (@as(u32, it.bits) + 7) / 8;
             break :blk .{ .size = bytes, .align_b = if (bytes <= 1) 1 else if (bytes <= 2) 2 else if (bytes <= 4) 4 else 8, .bits = it.bits };
@@ -106,9 +89,9 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
         .tuple => |es| seqLayout(arena, es, env, es.len).whole,
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
-            if (isDynPtr(arena, ty)) break :blk .{ .size = 16, .align_b = 8, .bits = 128 };
+            if (isDynPtrIn(arena, ty, env)) break :blk .{ .size = 16, .align_b = 8, .bits = 128 };
             if (td.builtin == .box_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
-            const inner: Env = .{ .args = n.args, .outer = env };
+            const inner: Env = .{ .owner = td.generic_owner, .args = n.args, .outer = env };
             if (td.kind == .enum_def) break :blk enumColumn(arena, td, &inner, null).whole;
             break :blk seqLayout(arena, td.fields, &inner, td.fields.len).whole;
         },
@@ -116,7 +99,7 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
         // A closure is laid out like a tuple of its environment fields, read in the owner's arguments.
         .closure => |c| blk: {
             const inner: Env = .{ .args = c.args, .outer = env };
-            break :blk seqLayout(arena, arena.getClosure(c.id).field_types, &inner, arena.getClosure(c.id).field_types.len).whole;
+            break :blk seqLayout(arena, arena.getClosure(c.id).field_types, if (c.args.len == 0) env else &inner, arena.getClosure(c.id).field_types.len).whole;
         },
         // Only a `dyn` itself (never stored by value: it is always behind a pointer) and type
         // parameters, which code generation refuses (`hasTypeParam`), reach this.
@@ -126,12 +109,15 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
 
 /// `&dyn F`, `&mut dyn F` or `Box<dyn F>`: an environment pointer and a vtable pointer.
 pub fn isDynPtr(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
+    return isDynPtrIn(arena, ty, null);
+}
+fn isDynPtrIn(arena: *const types.TypeArena, ty: types.MonoTypeId, env: ?*const Env) bool {
     const inner = switch (arena.getMono(ty)) {
         .ref_ty => |r| r.inner,
         .named => |n| if (arena.getTypeDef(n.def).builtin == .box_ty and n.args.len == 1) n.args[0] else return false,
         else => return false,
     };
-    const m = arena.getMono(inner);
+    const m = arena.getMono(Env.resolve(arena, inner, env).ty);
     return m == .fn_mono and m.fn_mono.callable == .dyn_fn;
 }
 
@@ -140,19 +126,19 @@ pub fn ownsBox(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
     return ownsBoxIn(arena, ty, null);
 }
 fn ownsBoxIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const Env) bool {
-    const r = resolve(arena, ty0, env0);
+    const r = Env.resolve(arena, ty0, env0);
     return switch (arena.getMono(r.ty)) {
         .array => |arr| arr.len > 0 and ownsBoxIn(arena, arr.elem, r.env),
         .tuple => |es| for (es) |e| (if (ownsBoxIn(arena, e, r.env)) break true) else false,
         .closure => |c| blk: {
             const inner: Env = .{ .args = c.args, .outer = r.env };
-            break :blk for (arena.getClosure(c.id).field_types) |e| (if (ownsBoxIn(arena, e, &inner)) break true) else false;
+            break :blk for (arena.getClosure(c.id).field_types) |e| (if (ownsBoxIn(arena, e, if (c.args.len == 0) r.env else &inner)) break true) else false;
         },
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
             if (td.builtin == .box_ty) break :blk true;
             if (td.builtin != .none and td.builtin != .option_ty and td.builtin != .result_ty) break :blk false;
-            const inner: Env = .{ .args = n.args, .outer = r.env };
+            const inner: Env = .{ .owner = td.generic_owner, .args = n.args, .outer = r.env };
             for (td.fields) |f| if (ownsBoxIn(arena, f.ty, &inner)) break :blk true;
             for (td.variants) |v| for (v.fields) |f| if (ownsBoxIn(arena, f.ty, &inner)) break :blk true;
             break :blk false;
@@ -226,11 +212,11 @@ pub fn fieldAt(arena: *types.TypeArena, gpa: std.mem.Allocator, ty: types.MonoTy
             const fts = arena.getClosure(c.id).field_types;
             if (index >= fts.len) return null;
             const env: Env = .{ .args = c.args };
-            return .{ .ty = try substArgs(arena, gpa, fts[index], c.args), .offset = seqLayout(arena, fts, &env, index).offset };
+            return .{ .ty = try substArgs(arena, gpa, fts[index], c.args), .offset = seqLayout(arena, fts, if (c.args.len == 0) null else &env, index).offset };
         },
         .named => |n| {
             const td = arena.getTypeDef(n.def);
-            const env: Env = .{ .args = n.args };
+            const env: Env = .{ .owner = td.generic_owner, .args = n.args };
             const map = try gpa.alloc(types.SubstEntry, n.args.len);
             defer gpa.free(map);
             for (n.args, map, 0..) |a, *m, i| m.* = .{ .idx = @intCast(i), .repl = a };
@@ -251,7 +237,7 @@ pub fn substArgs(arena: *types.TypeArena, gpa: std.mem.Allocator, ty: types.Mono
     const map = try gpa.alloc(types.SubstEntry, args.len);
     defer gpa.free(map);
     for (args, map, 0..) |a, *m, i| m.* = .{ .idx = @intCast(i), .repl = a };
-    return arena.substitute(gpa, ty, map, &.{});
+    return arena.substituteInstance(gpa, ty, map);
 }
 
 fn alignUp(v: u32, a: u32) u32 {
@@ -330,8 +316,19 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         const subst = try arena.alloc(types.SubstEntry, item.args.len);
         for (item.args, 0..) |arg, i| subst[i] = .{ .idx = @intCast(i), .repl = arg };
         f.locals = try arena.dupe(nir.NirLocal, src.locals);
-        for (f.locals) |*l| l.ty = try ta.substituteInstance(gpa, l.ty, subst);
+        // Forwarding through another generic can first reveal an unsized argument here.
+        for (f.locals) |*l| {
+            l.ty = try ta.substituteInstance(gpa, l.ty, subst);
+            if (subst.len != 0 and !ta.propsOf(l.ty).sized) {
+                try diags.addError(gpa, .type_mismatch, l.span, "unsized type requires a pointer", .{});
+                return out;
+            }
+        }
         f.ret_type = try ta.substituteInstance(gpa, f.ret_type, subst);
+        if (subst.len != 0 and !ta.propsOf(f.ret_type).sized) {
+            try diags.addError(gpa, .type_mismatch, f.span, "unsized return type requires a pointer", .{});
+            return out;
+        }
         f.blocks = try arena.dupe(nir.BasicBlock, src.blocks);
         for (f.blocks) |*bb| {
             bb.stmts = try arena.dupe(nir.Stmt, bb.stmts);
@@ -365,7 +362,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         for (checked.cell_reuses) |cr| if (cr.fn_id == f.id) try reuse_pts.append(gpa, cr.box_new_point);
         const mem = inspectMemEffects(f);
         const name = interner.resolve(f.name);
-        const is_entry = item.source == main;
+        const is_entry = item.source == main and item.args.len == 0;
         try out.fns.append(gpa, .{
             .source_fn = item.source,
             .is_entry = is_entry,
@@ -383,7 +380,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
             .ret_is_zst = computeSizeAlign(ta, f.ret_type).size == 0,
             .cell_reuse_points = try reuse_pts.toOwnedSlice(gpa),
             .type_args = item.args,
-            .tailcc = f.has_body and f.is_closure_body,
+            .tailcc = f.has_body and (f.is_closure_body or is_entry),
         });
     }
     // Which bodies `become` touches, and which can be called through a value.

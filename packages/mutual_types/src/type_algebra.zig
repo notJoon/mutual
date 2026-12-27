@@ -83,6 +83,7 @@ pub const TypeDefKind = enum(u8) { struct_def, enum_def };
 pub const BuiltinTypeKind = enum(u8) { none, box_ty, option_ty, result_ty };
 
 pub const TypeProps = packed struct {
+    sized: bool = true,
     copy: bool = false,
     discard: bool = true,
     escape: bool = true,
@@ -98,20 +99,21 @@ pub const TypeProps = packed struct {
         return !self.escape;
     }
     pub fn combineField(self: TypeProps, f: TypeProps) TypeProps {
-        return .{ .copy = self.copy and f.copy, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
+        return .{ .copy = self.copy and f.copy, .sized = self.sized and f.sized, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
     }
     pub fn combineNoCopy(self: TypeProps, f: TypeProps) TypeProps {
-        return .{ .copy = false, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
+        return .{ .copy = false, .sized = self.sized and f.sized, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
     }
 };
 
 pub const CallableBound = struct { kind: FnTraitKind, params: []const MonoTypeId, ret: MonoTypeId };
-/// `trait_bounds` names the traits (user traits and `Ord`) an argument must implement.
-pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, require_copy: bool = false, callable_bound: ?CallableBound = null, trait_bounds: []const SymbolId = &.{} };
+pub const TraitBound = struct { name: SymbolId, args: []const MonoTypeId };
+pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, require_copy: bool = false, callable_bound: ?CallableBound = null, trait_bounds: []const TraitBound = &.{} };
 pub const FieldDef = struct { is_pub: bool = true, name: SymbolId, ty: MonoTypeId };
 pub const VariantDef = struct { name: SymbolId, fields: []const FieldDef };
 
 pub const TypeDef = struct {
+    generic_owner: ?u32 = null,
     id: TypeDefId,
     name: SymbolId,
     kind: TypeDefKind,
@@ -179,6 +181,26 @@ pub const MonoType = union(enum) {
 };
 
 pub const SubstEntry = struct { idx: u32, repl: MonoTypeId };
+
+/// Arguments are interpreted in the parent environment. A function instance
+/// uses a single index space for method and enclosing parameters.
+pub const TypeEnv = struct {
+    owner: ?u32 = null,
+    args: []const MonoTypeId,
+    outer: ?*const TypeEnv = null,
+
+    pub fn resolve(arena: *const TypeArena, ty: MonoTypeId, env: ?*const TypeEnv) struct { ty: MonoTypeId, env: ?*const TypeEnv } {
+        var t = ty;
+        var e = env;
+        while (arena.getMono(t) == .type_param) {
+            const cur = e orelse break;
+            const p = arena.getMono(t).type_param;
+            if ((cur.owner == null or cur.owner == p.owner) and p.index < cur.args.len) t = cur.args[p.index];
+            e = cur.outer;
+        }
+        return .{ .ty = t, .env = e };
+    }
+};
 
 pub const TypeArena = struct {
     monos: std.ArrayList(MonoType) = .empty,
@@ -272,6 +294,7 @@ pub const TypeArena = struct {
             .named => |n| n.def == b.named.def and self.sameTypes(n.args, b.named.args),
             .fn_mono => |f| f.is_unsafe == b.fn_mono.is_unsafe and f.kind == b.fn_mono.kind and f.callable == b.fn_mono.callable and f.escape == b.fn_mono.escape and self.sameTypes(f.params, b.fn_mono.params) and self.sameMono(f.ret, b.fn_mono.ret),
             .tuple => |es| self.sameTypes(es, b.tuple),
+            .type_param => |p| p.owner == b.type_param.owner and p.index == b.type_param.index,
             .closure => |c| c.id == b.closure.id and self.sameTypes(c.args, b.closure.args),
             else => std.meta.eql(a, b),
         };
@@ -285,7 +308,7 @@ pub const TypeArena = struct {
             slot.* = ty;
             return true;
         }
-        if (pat == ty) return true;
+        if (pat == ty and binds.len == 0) return true;
         const t = ta.getMono(ty);
         if (std.meta.activeTag(p) != std.meta.activeTag(t)) return false;
         return switch (p) {
@@ -358,6 +381,29 @@ pub const TypeArena = struct {
         return copy.id;
     }
 
+    // Unsized arguments are valid only where every occurrence is behind indirection.
+    pub fn needsSizedArg(self: *const TypeArena, def: *const TypeDef, index: usize) bool {
+        if (def.builtin == .box_ty) return false;
+        for (def.fields) |field| if (self.containsValueParam(field.ty, index)) return true;
+        for (def.variants) |v| for (v.fields) |field| if (self.containsValueParam(field.ty, index)) return true;
+        return false;
+    }
+
+    fn containsValueParam(self: *const TypeArena, ty: MonoTypeId, index: usize) bool {
+        return switch (self.getMono(ty)) {
+            .type_param => |p| p.index == index,
+            .array => |ar| self.containsValueParam(ar.elem, index),
+            .slice => |e| self.containsValueParam(e, index),
+            .tuple => |es| for (es) |e| {
+                if (self.containsValueParam(e, index)) break true;
+            } else false,
+            .named => |n| self.getTypeDef(n.def).builtin != .box_ty and for (n.args) |arg| {
+                if (self.containsValueParam(arg, index)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     pub fn propsOf(self: *const TypeArena, id: MonoTypeId) TypeProps {
         return self.propsIn(null, id);
     }
@@ -373,13 +419,18 @@ pub const TypeArena = struct {
             stack = &here;
         }
         return switch (self.getMono(id)) {
-            .unit, .never, .bool_ty, .char_ty, .str_ty, .int_ty, .err_ty, .raw_ptr => TypeProps.all_copy,
+            .unit, .never, .bool_ty, .char_ty, .int_ty, .err_ty, .raw_ptr => TypeProps.all_copy,
+            .str_ty => .{ .copy = true, .sized = false },
             .ref_ty => |r| switch (r.kind) {
                 .shared => .{ .copy = true, .escape = false },
                 .exclusive => .{ .escape = false },
                 .out => .{ .discard = false, .escape = false },
             },
-            .slice => |e| self.propsIn(stack, e),
+            .slice => |e| blk: {
+                var p = self.propsIn(stack, e);
+                p.sized = false;
+                break :blk p;
+            },
             .array => |a| self.propsIn(stack, a.elem),
             .tuple => |es| blk: {
                 var p = TypeProps.all_copy;
@@ -387,7 +438,7 @@ pub const TypeArena = struct {
                 break :blk p;
             },
             // Only a function pointer is known to capture nothing; any other callable may hold views of its environment.
-            .fn_mono => |f| .{ .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr or f.escape },
+            .fn_mono => |f| .{ .sized = f.callable != .dyn_fn, .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr or f.escape },
             .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape },
             .type_var => .{},
             // The environment's fields, with the owner's type arguments put in.
@@ -401,6 +452,7 @@ pub const TypeArena = struct {
                 var p: TypeProps = .{ .copy = def.derive_copy and !def.is_linear, .discard = !def.is_linear, .escape = !def.is_view };
                 if (def.builtin == .box_ty) {
                     for (n.args) |a| p = p.combineNoCopy(self.propsIn(stack, a));
+                    p.sized = true;
                     break :blk p;
                 }
                 // A field that is just a type parameter contributes through the matching argument below.
@@ -411,8 +463,9 @@ pub const TypeArena = struct {
                 for (def.variants) |v| for (v.fields) |f| if (self.getMono(f.ty) != .type_param) {
                     p = p.combineField(self.propsIn(stack, f.ty));
                 };
-                for (n.args) |a| {
+                for (n.args, 0..) |a, i| {
                     const ap = self.propsIn(stack, a);
+                    if (!ap.sized and self.needsSizedArg(def, i)) p.sized = false;
                     p.discard = p.discard and ap.discard;
                     p.escape = p.escape and ap.escape;
                     p.copy = p.copy and ap.copy;
@@ -474,4 +527,17 @@ test "TypeArena derives Copy/Affine/Linear, Escape, and standard integer widths"
     try std.testing.expect(arena.isLinear(try arena.addMono(gpa, .{ .named = .{ .def = irq_def, .args = &.{} } })));
     try std.testing.expect(IntType.parseName("u8") != null and IntType.parseName("i16") != null and IntType.parseName("u64") != null and IntType.parseName("usize") != null);
     try std.testing.expect(IntType.parseName("u3") == null and IntType.parseName("i12") == null);
+}
+
+test "type arguments resolve in the declaring owner and then the outer environment" {
+    const gpa = std.testing.allocator;
+    var arena = try TypeArena.init(gpa);
+    defer arena.deinit(gpa);
+    const p = try arena.addMono(gpa, .{ .type_param = .{ .owner = 1, .index = 0, .name = .empty } });
+    const q = try arena.addMono(gpa, .{ .type_param = .{ .owner = 2, .index = 0, .name = .empty } });
+    const outer = TypeEnv{ .owner = 1, .args = &.{.u64_ty} };
+    const inner = TypeEnv{ .owner = 2, .args = &.{p}, .outer = &outer };
+    try std.testing.expectEqual(MonoTypeId.u64_ty, TypeEnv.resolve(&arena, q, &inner).ty);
+    const shadow = TypeEnv{ .owner = 2, .args = &.{.u8_ty}, .outer = &outer };
+    try std.testing.expectEqual(MonoTypeId.u64_ty, TypeEnv.resolve(&arena, p, &shadow).ty);
 }

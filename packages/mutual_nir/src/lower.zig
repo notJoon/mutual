@@ -93,7 +93,7 @@ fn dispatchTable(arena: std.mem.Allocator, ast: *const Ast, resolved: *const Res
 }
 
 const RawBlock = struct { stmts: std.ArrayList(ir.Stmt) = .empty, terminator: ?ir.Terminator = null };
-const ScopeFrame = struct { locals: std.ArrayList(ir.NirLocalId) = .empty };
+const ScopeFrame = struct { statement: bool = false, locals: std.ArrayList(ir.NirLocalId) = .empty };
 
 const FnLowerer = struct {
     gpa: std.mem.Allocator,
@@ -237,7 +237,7 @@ const FnLowerer = struct {
     }
 
     fn emitLocalExit(self: *FnLowerer, lid: ir.NirLocalId, span: Span) !void {
-        if (self.locals.items[lid.index()].usage == .affine) try self.emit(.{ .span = span, .kind = .{ .drop = .{ .local = lid } } });
+        if (!self.locals.items[lid.index()].guard_binder and self.locals.items[lid.index()].usage == .affine) try self.emit(.{ .span = span, .kind = .{ .drop = .{ .local = lid } } });
         try self.emit(.{ .span = span, .kind = .{ .scope_end = lid } });
     }
     fn emitScopeExit(self: *FnLowerer, idx: usize, span: Span) !void {
@@ -354,7 +354,16 @@ const FnLowerer = struct {
     /// expression is not dropped and a linear temporary is still owed at scope end.
     fn lowerPlaceOrStage(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!ir.Place {
         if (try self.lowerPlace(eid)) |p| return p;
-        return ir.Place.local(try self.stageVal(try self.lowerExpr(eid), self.typed.expr_types[eid.index()], true, self.ast.exprs.items[eid.index()].span));
+        const ty = self.typed.expr_types[eid.index()];
+        const tmp = try self.stageVal(try self.lowerExpr(eid), ty, false, self.ast.exprs.items[eid.index()].span);
+        // A nested reference initializer (&&x) stores its inner reference with the binding.
+        const depth = self.scopes.items.len - 1;
+        const kind = self.ast.exprs.items[eid.index()].kind;
+        if (self.scopes.items[depth].statement and kind == .unary and kind.unary.op == .ref_shared)
+            try self.scopes.items[depth - 1].locals.append(self.gpa, tmp)
+        else
+            try self.trackInScope(tmp);
+        return ir.Place.local(tmp);
     }
 
     fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, fname: SymbolId) u16 {
@@ -523,7 +532,7 @@ const FnLowerer = struct {
                         .ref_out => .out,
                         else => unreachable,
                     };
-                    var place = (try self.lowerPlace(u.operand)) orelse ir.Place.local(try self.stageVal(try self.lowerExpr(u.operand), self.typed.expr_types[u.operand.index()], true, expr.span));
+                    var place = try self.lowerPlaceOrStage(u.operand);
                     if (self.typed.mut_reborrow_exprs.contains(eid)) place = try self.appendProj(place, .deref);
                     return self.lowerBorrow(place, ty, bk, expr.span);
                 },
@@ -667,11 +676,25 @@ const FnLowerer = struct {
             },
             .block => |blk| {
                 try self.pushScope();
-                for (blk.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
-                    .let_stmt => |ls| try self.lowerPatternBind(ls.pattern, if (ls.init) |ie| try self.lowerExpr(ie) else null, if (ls.init) |ie| self.valueType(ie) else null, false, self.ast.stmts.items[sid.index()].span),
-                    .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
-                    .item_stmt => {},
-                };
+                for (blk.stmts) |sid| {
+                    const stmt = self.ast.stmts.items[sid.index()];
+                    try self.scopes.append(self.gpa, .{ .statement = true });
+                    switch (stmt.kind) {
+                        .let_stmt => |ls| {
+                            const init = if (ls.init) |ie| try self.lowerExpr(ie) else null;
+                            // Only the pattern bindings survive the initializer statement.
+                            const depth = self.scopes.items.len - 1;
+                            const before = self.scopes.items[depth].locals.items.len;
+                            try self.lowerPatternBind(ls.pattern, init, if (ls.init) |ie| self.valueType(ie) else null, false, stmt.span);
+                            const scope = &self.scopes.items[depth];
+                            try self.scopes.items[depth - 1].locals.appendSlice(self.gpa, scope.locals.items[before..]);
+                            scope.locals.shrinkRetainingCapacity(before);
+                        },
+                        .expr_stmt => |es| _ = try self.lowerExpr(es.expr),
+                        .item_stmt => {},
+                    }
+                    try self.popScope(stmt.span);
+                }
                 const res_tmp = try self.stageVal(if (blk.tail) |t| try self.lowerExpr(t) else .{ .constant = .unit }, ty, false, expr.span);
                 try self.popScope(expr.span);
                 if (self.ownsTemp(res_tmp)) try self.trackInScope(res_tmp);
@@ -734,6 +757,8 @@ const FnLowerer = struct {
                         self.gotoBb(next, arm.span);
                         self.cur_block = body_bb;
                         if (hold) |h| try self.emitAssignLocal(try self.allocTemp(self.typed.guard_refs.get(eid).?, arm.span), .{ .use = .{ .copy = h.place().? } }, arm.span);
+                        try self.popScope(arm.span);
+                        try self.pushScope();
                     }
                     try self.lowerPatternBind(arm.pattern, scr, scr_ty, false, arm.span);
                     try self.emitAssignLocal(dest, .{ .use = try self.lowerExpr(arm.body) }, arm.span);
@@ -803,7 +828,7 @@ const FnLowerer = struct {
                         const m = self.typed.type_arena.getMono(cty);
                         if (m != .fn_mono or m.fn_mono.callable != .fn_ptr) break :blk null;
                         const fv = try self.lowerExpr(c.callee);
-                        break :blk ir.CallCallee{ .value = .{ .place = ir.Place.local(try self.stageVal(fv, cty, false, expr.span)), .kind = m.fn_mono.kind } };
+                        break :blk try self.indirectCallee(ir.Place.local(try self.stageVal(fv, cty, false, expr.span)), cty);
                     },
                 };
                 const callee = callee_opt orelse {
@@ -867,18 +892,23 @@ const FnLowerer = struct {
             };
             return .{ .callee = .{ .direct = ci.body }, .env = env };
         }
-        return .{ .callee = .{ .value = .{ .place = p, .kind = self.calleeKind(cty) } } };
+        return .{ .callee = try self.indirectCallee(p, cty) };
     }
 
-    /// How a call uses the function value it goes through (rule 33): from its type, or its bound for a type parameter.
-    fn calleeKind(self: *const FnLowerer, ty: MonoTypeId) types.FnTraitKind {
+    fn indirectCallee(self: *FnLowerer, p: ir.Place, ty: MonoTypeId) !ir.CallCallee {
         const arena = &self.typed.type_arena;
-        return switch (arena.getMono(ty)) {
-            .closure => |c| arena.getClosure(c.id).kind,
-            .fn_mono => |f| f.kind,
-            .type_param => |tp| if (tp.index < self.fn_info.generic_params.len) (if (self.fn_info.generic_params[tp.index].callable_bound) |cb| cb.kind else .fn_shared) else .fn_shared,
-            else => .fn_shared,
+        const kind: types.FnTraitKind, const params: []const MonoTypeId = switch (arena.getMono(ty)) {
+            .fn_mono => |f| .{ f.kind, f.params },
+            .type_param => |tp| blk: {
+                if (tp.index >= self.fn_info.generic_params.len) return error.UnsupportedOperand;
+                const bound = self.fn_info.generic_params[tp.index].callable_bound orelse return error.UnsupportedOperand;
+                break :blk .{ bound.kind, bound.params };
+            },
+            else => return error.UnsupportedOperand,
         };
+        const modes = try self.mod.arena.allocator().alloc(types.PassMode, params.len);
+        for (modes, params) |*mode, param| mode.* = arena.passModeOf(param);
+        return .{ .value = .{ .place = p, .kind = kind, .param_modes = modes } };
     }
 
     fn emitCallStmt(self: *FnLowerer, eid: ast_mod.ExprId, callee: ir.CallCallee, args: []const ir.Operand, ty: MonoTypeId, span: Span) !ir.NirLocalId {
@@ -1178,7 +1208,8 @@ const FnLowerer = struct {
         const lty = self.typed.local_types[rlid.index()];
         const nlid = try self.addLocal(name, lty, false, 0, is_mut, local_span);
         try self.resolve_to_nir.put(self.gpa, rlid, nlid);
-        if (peek) self.locals.items[nlid.index()].guard_binder = true else try self.trackInScope(nlid);
+        self.locals.items[nlid.index()].guard_binder = peek;
+        try self.trackInScope(nlid);
         const op = init_op orelse return;
         try self.emitAssignLocal(nlid, .{ .use = if (op.place()) |p| (if (peek) ir.Operand{ .copy = p } else self.operandForPlace(p, lty)) else op }, bind_span);
     }
@@ -1367,7 +1398,17 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         // Collect borrows before splitting reassignment origins, regardless of statement order.
         for (blk.stmts.items) |st| if (st.kind == .assign and st.kind.assign.rvalue == .borrow) {
             const place = st.kind.assign.rvalue.borrow.place;
-            if (place.projs.len == 0 and place.root == .local) l.locals.items[place.root.local.index()].address_taken = true;
+            if (place.root != .local) continue;
+            const root = &l.locals.items[place.root.local.index()];
+            const arena = &l.typed.type_arena;
+            var cur = ir.ResolvedPlace{ .ty = root.ty };
+            for (place.projs) |pr| {
+                if (pr == .deref and arena.getMono(cur.ty) == .ref_ty) break;
+                cur = ir.stepProjection(arena, cur, pr) orelse {
+                    root.address_taken = true;
+                    break;
+                };
+            } else root.address_taken = true;
         };
         var t = blk.terminator orelse ir.Terminator{ .kind = .abort };
         const Ctx = struct {

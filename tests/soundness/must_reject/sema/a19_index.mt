@@ -1,4 +1,4 @@
-fn main() -> bool {
+fn main() -> u32 {
     x: u32 = 1
-    x[true]
+    x[0]
 }

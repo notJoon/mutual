@@ -46,14 +46,12 @@ pub const PlaceRoot = union(enum) {
 
 pub const Projection = union(enum) {
     /// `variant` names the enum variant whose payload holds the field (0 for structs and tuples).
-    /// Only code generation reads it: analyses treat a payload field like any other field.
     field: struct { index: u16, variant: u16 = 0 },
     /// The local holding the index value. Analyses treat every index as the same element.
     index: NirLocalId,
     deref,
     pub fn eql(a: Projection, b: Projection) bool {
         if (a == .index and b == .index) return true;
-        if (a == .field and b == .field) return a.field.index == b.field.index;
         return std.meta.eql(a, b);
     }
 };
@@ -162,7 +160,7 @@ pub const CallCallee = union(enum) {
     /// a type parameter with an arrow bound). `kind` is how the call uses the value (rule 33): `fn_shared`
     /// reads it, `fn_mut` uses it exclusively, `fn_once` consumes it. The value itself says what runs: a
     /// `fn_ref` or a closure aggregate (whose `body` monomorphisation resolved).
-    value: struct { place: Place, kind: types.FnTraitKind },
+    value: struct { place: Place, kind: types.FnTraitKind, param_modes: []const types.PassMode = &.{} },
     intrinsic: IntrinsicKind,
 
     /// The local holding the function value being called, if the call goes through one.
@@ -260,46 +258,37 @@ pub fn derefType(arena: *const types.TypeArena, ty: MonoTypeId) ?MonoTypeId {
 
 pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: Projection) ?ResolvedPlace {
     var ty = cur.ty;
-    var args = cur.type_args;
-    return switch (proj) {
-        .deref => switch (arena.getMono(ty)) {
-            .ref_ty => |r| .{ .ty = r.inner, .type_args = args },
-            .raw_ptr => |p| .{ .ty = p.inner, .type_args = args },
-            else => .{ .ty = derefType(arena, ty) orelse return null },
+    const outer = types.TypeEnv{ .args = cur.type_args };
+    var inner = types.TypeEnv{ .args = &.{}, .outer = &outer };
+    const field_ty = switch (proj) {
+        .deref => derefType(arena, ty) orelse return null,
+        .index => switch (arena.getMono(ty)) {
+            .slice => |e| e,
+            .array => |a| a.elem,
+            else => return null,
         },
         .field => |fd| blk: {
-            const fi = fd.index;
-            while (arena.autoDerefInner(ty)) |inner| {
-                if (arena.getMono(ty) == .named) args = &.{};
-                ty = inner;
-            }
+            while (arena.autoDerefInner(ty)) |t| ty = types.TypeEnv.resolve(arena, t, &outer).ty;
             switch (arena.getMono(ty)) {
-                .tuple => |es| break :blk if (fi < es.len) .{ .ty = es[fi], .type_args = args } else null,
-                // A closure's environment is laid out like a tuple of its capture fields.
+                .tuple => |es| break :blk if (fd.index < es.len) es[fd.index] else return null,
                 .closure => |c| {
+                    inner.args = c.args;
                     const fts = arena.getClosure(c.id).field_types;
-                    break :blk if (fi < fts.len) .{ .ty = arena.closureArg(fts[fi], c.args), .type_args = c.args } else null;
+                    break :blk if (fd.index < fts.len) fts[fd.index] else return null;
                 },
                 .named => |n| {
                     const td = arena.getTypeDef(n.def);
-                    if (fi >= td.fields.len) break :blk null;
-                    var ft = td.fields[fi].ty;
-                    var fa = n.args;
-                    if (arena.getMono(ft) == .type_param and arena.getMono(ft).type_param.index < fa.len) {
-                        ft = fa[arena.getMono(ft).type_param.index];
-                        fa = &.{};
-                    }
-                    break :blk .{ .ty = ft, .type_args = fa };
+                    inner.owner = td.generic_owner;
+                    inner.args = n.args;
+                    const fields = if (td.kind == .enum_def) (if (fd.variant < td.variants.len) td.variants[fd.variant].fields else return null) else td.fields;
+                    break :blk if (fd.index < fields.len) fields[fd.index].ty else return null;
                 },
-                else => break :blk null,
+                else => return null,
             }
         },
-        .index => switch (arena.getMono(ty)) {
-            .slice => |e| .{ .ty = e, .type_args = args },
-            .array => |a| .{ .ty = a.elem, .type_args = args },
-            else => null,
-        },
     };
+    const r = types.TypeEnv.resolve(arena, field_ty, if (inner.args.len == 0) &outer else &inner);
+    return .{ .ty = r.ty, .type_args = if (r.env) |env| env.args else &.{} };
 }
 
 /// A trait method declaration and the instance methods monomorphisation may call in its place.

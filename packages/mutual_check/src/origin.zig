@@ -222,8 +222,12 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         };
                         // What the new view can reach through its pointee.
                         if (place.root == .local) {
-                            try linkBoth(gpa, &edges, dest_c, cv[place.root.local.index()]);
-                            if (vd.n == 0) try linkBoth(gpa, &edges, dest_c, viewOriginVar(f, place, place.projs.len));
+                            const contents = cv[place.root.local.index()];
+                            const direct = if (vd.n == 0) viewOriginVar(f, place, place.projs.len) else .none;
+                            for ([_]nir.OriginVarId{ contents, direct }) |src| {
+                                try addEdge(gpa, &edges, src, dest_c);
+                                if (kind != .shared) try addEdge(gpa, &edges, dest_c, src);
+                            }
                         }
                     },
                     .use => |op| if (valueMayBeView(mod, f, op)) {
@@ -288,8 +292,13 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                             if (to != dest_o) try addEdge(gpa, &edges, to, dest_o);
                         }
                     };
-                    // Whatever the result is derived from, it can reach what that argument reaches.
-                    for (csum.ret.items) |re| if (slotParam(re.slot) < c.args.len) if (c.args[slotParam(re.slot)].place()) |ap| try linkBoth(gpa, &edges, dest_c, contentOfRoot(cv, ap));
+                    // A split can write back through its piece without retaining the other pieces.
+                    for (csum.ret.items) |re| if (slotParam(re.slot) < c.args.len) {
+                        const ap = c.args[slotParam(re.slot)].place() orelse continue;
+                        const source = contentOfRoot(cv, ap);
+                        try addEdge(gpa, &edges, dest_c, source);
+                        if (!re.disjoint or re.slot != .content) try addEdge(gpa, &edges, source, dest_c);
+                    };
                     try applyFlow(gpa, &edges, f, cv, active, c.args, csum);
                 } else try opaqueCallFlow(gpa, &edges, f, cv, active, c.callee, c.args, dest_o, dest_c, comps);
             },
@@ -416,7 +425,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
         if (returnOrigin(f, cv, blk.terminator)) |ro| try addRetFromRow(gpa, &origin_mat, loans.items, ro.index(), null, &inferred_ret);
     }
     for (0..f.param_count) |pi| {
-        if (cv[pi] == .none) continue;
+        if (cv[pi] == .none or f.param(pi).pass_mode == .shared_view) continue;
         var it = origin_mat.row(cv[pi].index()).iterator();
         while (it.next()) |lid| if (lid != param_deref_pseudo[pi]) if (loans.items[lid].slot) |from_slot| {
             const pair = FlowPair{ .from = from_slot, .to = .{ .content = @intCast(pi) } };
@@ -457,7 +466,7 @@ fn applyFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *c
 
 /// A call with no summary (function value or intrinsic). Everything visible at the call — each view argument,
 /// what it reaches, and the callee value with its captures — may reach the result, may be stored into the
-/// contents of any *other* argument, and (arguments only) into the callee's captures.
+/// contents of another argument. Rule 37 forbids stores into captures.
 fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), f: *const nir.NirFn, cv: []const nir.OriginVarId, active: []const nir.OriginVarId, callee: nir.CallCallee, args: []const nir.Operand, dest_o: nir.OriginVarId, dest_c: nir.OriginVarId, comps: []const nir.OriginVarId) !void {
     const callee_l = callee.local(f);
     const callee_o: nir.OriginVarId = if (callee_l) |l| originOfOperand(f, cv, active, .{ .copy = nir.Place.local(l) }) orelse .none else .none;
@@ -471,7 +480,7 @@ fn opaqueCallFlow(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), 
         const sc: nir.OriginVarId = if (sa.place()) |sp| contentOfRoot(cv, sp) else .none;
         try addEdge(gpa, edges, dest_c, sc);
         for ([_]nir.OriginVarId{ so, sc }) |src| {
-            for ([_]nir.OriginVarId{ dest_o, dest_c, callee_c }) |to| try addEdge(gpa, edges, src, to);
+            for ([_]nir.OriginVarId{ dest_o, dest_c }) |to| try addEdge(gpa, edges, src, to);
             for (comps) |co| try addEdge(gpa, edges, src, co);
             for (args, 0..) |da, di| if (si != di) if (da.place()) |dp| try addEdge(gpa, edges, src, contentOfRoot(cv, dp));
         }

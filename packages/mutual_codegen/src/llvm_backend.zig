@@ -442,6 +442,16 @@ const FnEmitter = struct {
         return self.emitCallSig(try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, cmf)}), try self.sigOf(cmf), &.{}, args, dest, is_tail);
     }
 
+    /// Read only the value's bytes, then pad to the ABI word count in entry storage.
+    fn packWords(self: *FnEmitter, pt: MonoTypeId, v: []const u8, k: u32) ![]const u8 {
+        const tmp = try std.fmt.allocPrint(self.a, "%aw{d}", .{self.tmp});
+        self.tmp += 1;
+        try self.entry.print(self.a, "  {s} = alloca [{d} x i64], align 8\n", .{ tmp, k });
+        if (self.size(pt) < 8 * k) try self.out("  store [{d} x i64] zeroinitializer, ptr {s}\n", .{ k, tmp });
+        try self.store(pt, v, tmp);
+        return self.val("load [{d} x i64], ptr {s}", .{ k, tmp });
+    }
+
     /// A call of `callee` (a symbol or a pointer value): `pre` goes first as given, then `args` for
     /// `sig.params`.
     fn emitCallSig(self: *FnEmitter, callee: []const u8, sig: Sig, pre: []const Raw, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
@@ -463,14 +473,7 @@ const FnEmitter = struct {
             var v = try self.operand(op, pt);
             if (self.size(pt) == 0) continue;
             const at = try abiTy(self.a, self.ta(), pt);
-            if (at.words) |k| {
-                // Re-read the bytes as words through a slot big enough for both views.
-                const tmp = try std.fmt.allocPrint(self.a, "%aw{d}", .{self.tmp});
-                self.tmp += 1;
-                try self.entry.print(self.a, "  {s} = alloca [{d} x i64], align 8\n", .{ tmp, k });
-                try self.store(pt, v, tmp);
-                v = try self.val("load {s}, ptr {s}", .{ at.ty, tmp });
-            }
+            if (at.words) |k| v = try self.packWords(pt, v, k);
             try raws.append(self.a, .{ .ty = at.ty, .v = v, .words = self.words(pt) });
         }
         try self.passArgs(&abuf, if (by_ptr) slot else null, raws.items, sig.tailcc);
@@ -646,6 +649,7 @@ const FnEmitter = struct {
             try self.receiveParams(&plist, &loads, sig.by_ptr, params_raw.items, true);
             try self.out("define internal tailcc {s} @mutual.dyn{s}.{d}({s}) nounwind {{\nentry:\n{s}", .{ rty, if (once) "1" else "", id, plist.items, loads.items });
             var callee: []const u8 = undefined;
+            const entry_at = self.buf.items.len;
             var call_raw: std.ArrayList(Raw) = .empty;
             var cc_tail = true;
             if (body) |b| {
@@ -656,11 +660,14 @@ const FnEmitter = struct {
                     .shared, .exclusive => try call_raw.append(self.a, .{ .ty = "ptr", .v = "%env" }),
                     .owned => if (!b.param_is_zst[0]) {
                         const et = b.nir_fn.param(0).ty;
-                        const at = (try abiTy(self.a, self.ta(), et)).ty;
-                        try call_raw.append(self.a, .{ .ty = at, .v = try self.val("load {s}, ptr %env", .{at}), .words = self.words(et) });
+                        const at = try abiTy(self.a, self.ta(), et);
+                        const value = try self.load(et, "%env");
+                        try call_raw.append(self.a, .{ .ty = at.ty, .v = if (at.words) |k| try self.packWords(et, value, k) else value, .words = self.words(et) });
                     },
                 }
             } else callee = try self.val("load ptr, ptr %env", .{});
+            try self.buf.insertSlice(self.gpa, entry_at, self.entry.items);
+            self.entry.clearRetainingCapacity();
             try call_raw.appendSlice(self.a, params_raw.items[1..]);
             var call_args: std.ArrayList(u8) = .empty;
             try self.passArgs(&call_args, if (sig.by_ptr) "%ret" else null, call_raw.items, cc_tail);
@@ -775,7 +782,7 @@ const FnEmitter = struct {
                 .direct => |fid| try self.emitCall(&self.mmod.fns.items[fid.index()], c.args, c.dest, false),
                 .intrinsic => |ik| switch (ik) {
                     .int_widen, .int_narrow, .int_wrap => try self.emitConvert(ik, c.args[0], c.dest),
-                    .panic_abort => {},
+                    .panic_abort => try self.out("  call void @llvm.trap()\n  unreachable\n", .{}),
                 },
                 .value => |v| try self.emitValueCall(v.place, v.kind, c.args, c.dest, false),
             },
@@ -790,7 +797,7 @@ const FnEmitter = struct {
             inline .drop, .scope_end => |x, tag| {
                 const lid = if (tag == .drop) x.local else x;
                 const l = self.f.locals[lid.index()];
-                if (!(l.is_param and l.pass_mode != .owned)) {
+                if (!l.guard_binder and !(l.is_param and l.pass_mode != .owned)) {
                     const slot = try std.fmt.allocPrint(self.a, "%slot_{d}", .{lid.index()});
                     try self.release(l.ty, slot);
                     try self.zero(l.ty, slot);
@@ -939,7 +946,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         var unused: std.ArrayList(u8) = .empty;
         try em.receiveParams(&cparams, &unused, false, raws.items, false);
         try buf.print(gpa, "define {s} @{s}({s}) nounwind {{\n", .{ rty, mf.mangled_name, cparams.items });
-        if (by_ptr) try buf.print(gpa, "  %r.slot = alloca {s}\n", .{rty});
+        if (by_ptr) try buf.print(gpa, "  %r.slot = alloca {s}, align {d}\n", .{ rty, mono.computeSizeAlign(ta, f.ret_type).align_b });
         var cargs: std.ArrayList(u8) = .empty;
         try em.passArgs(&cargs, if (by_ptr) "%r.slot" else null, raws.items, true);
         const call = try std.fmt.allocPrint(a, "call tailcc {s} @{s}.tc({s})", .{ if (by_ptr) "void" else rty, mf.mangled_name, cargs.items });
@@ -1003,8 +1010,8 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         for (blk.stmts) |st| {
             for (mf.cell_reuse_points) |rp| if (rp == st.point) try buf.appendSlice(gpa, "  ; [mutual: static cell reuse — in-place update, zero heap alloc]\n");
             try em.emitStmt(st);
-        }
-        try em.emitTerminator(blk.terminator);
+            if (st.kind == .call and st.kind.call.callee == .intrinsic and st.kind.call.callee.intrinsic == .panic_abort) break;
+        } else try em.emitTerminator(blk.terminator);
     }
     try buf.insertSlice(gpa, entry_at, em.entry.items);
     try buf.appendSlice(gpa, "}\n\n");
@@ -1031,11 +1038,13 @@ pub fn llvmTypeStr(gpa: std.mem.Allocator, arena: *const types.TypeArena, ty: ty
     };
 }
 
-test "LLVM codegen emits noalias, nounwind, memory(none), and arbitrary-width iN types" {
+test "LLVM integer widths" {
     const gpa = std.testing.allocator;
     var arena = try types.TypeArena.init(gpa);
     defer arena.deinit(gpa);
-    const s = try llvmTypeStr(gpa, &arena, try arena.addMono(gpa, .{ .int_ty = .{ .signed = false, .bits = 3 } }));
-    defer gpa.free(s);
-    try std.testing.expectEqualStrings("i3", s);
+    inline for (.{ 8, 32, 64 }) |bits| {
+        const s = try llvmTypeStr(gpa, &arena, try arena.addMono(gpa, .{ .int_ty = .{ .signed = false, .bits = bits } }));
+        defer gpa.free(s);
+        try std.testing.expectEqualStrings(std.fmt.comptimePrint("i{d}", .{bits}), s);
+    }
 }

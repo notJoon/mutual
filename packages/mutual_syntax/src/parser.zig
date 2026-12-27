@@ -127,9 +127,6 @@ const Parser = struct {
         self.advance();
         const name = self.text(t);
         if (std.mem.eql(u8, name, "Self") or std.mem.eql(u8, name, "self")) try self.err(t.span, "use an explicit type parameter and receiver name", .{});
-        if (std.ascii.isUpper(name[0])) for ([_][]const u8{ "Send", "Share", "IrqLock", "Mutex", "Atomic", "UnsafeCell", "Move", "Mmio", "Reg", "Vec", "Allocator" }) |feature| {
-            if (std.mem.eql(u8, name, feature)) try self.deferred(t.span, name);
-        };
         return try self.interner.intern(self.gpa, name);
     }
 
