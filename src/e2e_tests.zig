@@ -521,7 +521,7 @@ test "scalar programs reject invalid operand types, guards, patterns and literal
 test "execution targets diagnose unsupported syntax before lowering" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{
-        "fn main() -> u32 { unused: [u32; 2] = [1, 2]; 0 }",
+        "fn main() -> u32 { a = [1, 2]; mut s: u32 = 0; for x in a { s += x }; s }",
         "fn main(n: u32) -> u32 = n",
         "extern fn get() -> u32; fn main() -> u32 = unsafe { get() }",
     }) |source| {

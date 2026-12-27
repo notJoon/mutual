@@ -252,16 +252,16 @@ const FnLowerer = struct {
                 const is_box = self.typed.type_arena.getMono(bty) == .named and self.typed.type_arena.getTypeDef(self.typed.type_arena.getMono(bty).named.def).builtin == .box_ty;
                 if (self.typed.type_arena.getMono(bty) == .ref_ty or is_box) try list.append(self.gpa, .deref);
                 const fidx = self.findFieldIndex(bty, f.name);
-                try list.append(self.gpa, .{ .field = fidx });
+                try list.append(self.gpa, .{ .field = .{ .index = fidx } });
                 var cont = self.typed.type_arena.getMono(bty);
                 if (cont == .ref_ty) cont = self.typed.type_arena.getMono(cont.ref_ty.inner);
                 if (is_box and cont.named.args.len >= 1) cont = self.typed.type_arena.getMono(cont.named.args[0]);
                 if (cont == .named) for (0..self.typed.type_arena.getTypeDef(cont.named.def).fields.len) |i| {
-                    list.items[list.items.len - 1] = .{ .field = @intCast(i) };
+                    list.items[list.items.len - 1] = .{ .field = .{ .index = @intCast(i) } };
                     const cand = ir.Place{ .root = base_p.root, .projs = list.items };
                     for (self.field_paths.items) |k| if (k.eql(cand)) break else {} else try self.field_paths.append(self.gpa, try self.dupPlace(cand.root, cand.projs));
                 };
-                list.items[list.items.len - 1] = .{ .field = fidx };
+                list.items[list.items.len - 1] = .{ .field = .{ .index = fidx } };
                 return try self.dupPlace(base_p.root, list.items);
             },
             .index => |ix| {
@@ -1002,7 +1002,7 @@ const FnLowerer = struct {
         const ta = &self.typed.type_arena;
         const cty = self.compTy(ty, variant, i) orelse return;
         const parent = if (ta.getMono(ty) == .ref_ty) try self.appendProj(place, .deref) else place;
-        const cp = try self.appendProj(parent, .{ .field = @intCast(i) });
+        const cp = try self.appendProj(parent, .{ .field = .{ .index = @intCast(i), .variant = variant orelse 0 } });
         if (try self.headValues(sub)) |vals| {
             const is_ref = ta.getMono(cty) == .ref_ty;
             const dp = if (is_ref) try self.appendProj(cp, .deref) else cp;
@@ -1070,7 +1070,7 @@ const FnLowerer = struct {
                 const bp = parent.place() orelse return;
                 for (elems, 0..) |e, i| {
                     const cty = self.compTy(ty, null, i);
-                    try self.lowerPatternBind(e, self.compOp(parent, try self.appendProj(bp, .{ .field = @intCast(i) }), cty), cty, peek, span);
+                    try self.lowerPatternBind(e, self.compOp(parent, try self.appendProj(bp, .{ .field = .{ .index = @intCast(i) } }), cty), cty, peek, span);
                 }
             },
             .variant_tuple => |vt| {
@@ -1081,7 +1081,7 @@ const FnLowerer = struct {
                     const cty = self.compTy(ty, variant, i);
                     owes = owes or self.patOwes(e, cty);
                     const bp = pb.place orelse continue;
-                    const cp = try self.appendProj(bp, .{ .field = @intCast(i) });
+                    const cp = try self.appendProj(bp, .{ .field = .{ .index = @intCast(i), .variant = variant orelse 0 } });
                     if (pb.staged != null) try self.addFieldPath(cp);
                     try self.lowerPatternBind(e, self.compOp(init_op.?, cp, cty), cty, peek, span);
                 }
@@ -1101,7 +1101,7 @@ const FnLowerer = struct {
                     const idx = if (ty) |t| self.findFieldIndex(t, f.name) else 0;
                     const cty = self.compTy(ty, null, idx);
                     const fop: ?ir.Operand = if (pb.place) |bp| blk: {
-                        const cp = try self.appendProj(bp, .{ .field = idx });
+                        const cp = try self.appendProj(bp, .{ .field = .{ .index = idx } });
                         if (pb.staged != null) try self.addFieldPath(cp);
                         break :blk self.compOp(init_op.?, cp, cty);
                     } else null;

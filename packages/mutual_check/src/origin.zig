@@ -106,8 +106,8 @@ pub fn viewDerefs(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.Pla
 /// Origin of the view stored at `place.projs[0..end]`, where that prefix contains no view deref.
 pub fn viewOriginVar(f: *const nir.NirFn, place: nir.Place, end: usize) nir.OriginVarId {
     const l = f.getLocal(place.root.local);
-    if (end >= 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
-        return l.component_origins[place.projs[0].field];
+    if (end >= 1 and place.projs[0] == .field and place.projs[0].field.index < l.component_origins.len and l.component_origins[place.projs[0].field.index] != .none)
+        return l.component_origins[place.projs[0].field.index];
     return l.origin_var;
 }
 
@@ -436,7 +436,7 @@ fn emitRetOriginFlow(gpa: std.mem.Allocator, alloc: std.mem.Allocator, f: *const
         if (d.param >= args.len) return;
         const src = originOfOperand(f, cv, active, args[d.param]) orelse return;
         const path = try alloc.alloc(nir.Projection, d.fields.len);
-        for (path, d.fields) |*proj, fld| proj.* = .{ .field = fld };
+        for (path, d.fields) |*proj, fld| proj.* = .{ .field = .{ .index = fld } };
         try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = path, .point = point, .widened = d.widened, .disjoint_comp = dcomp });
     } else if (originOfArgSlot(f, cv, active, args, slot)) |ao| {
         if (dcomp != null) try projects.append(gpa, .{ .src = @backingInt(ao), .dest = @backingInt(dest_o), .path = &.{}, .point = point, .disjoint_comp = dcomp }) else try addEdge(gpa, edges, ao, dest_o);
@@ -491,8 +491,8 @@ pub fn originOfOperand(f: *const nir.NirFn, cv: []const nir.OriginVarId, active:
     const l = f.getLocal(place.root.local);
     const c = cv[place.root.local.index()];
     if (c != .none) for (place.projs) |pr| if (pr == .deref) return c;
-    if (place.projs.len >= 1 and place.projs[0] == .field and place.projs[0].field < l.component_origins.len and l.component_origins[place.projs[0].field] != .none)
-        return l.component_origins[place.projs[0].field];
+    if (place.projs.len >= 1 and place.projs[0] == .field and place.projs[0].field.index < l.component_origins.len and l.component_origins[place.projs[0].field.index] != .none)
+        return l.component_origins[place.projs[0].field.index];
     if (active) |ao| if (ao[place.root.local.index()] != .none) return ao[place.root.local.index()];
     return if (l.origin_var != .none) l.origin_var else null;
 }
@@ -549,7 +549,7 @@ pub fn slotOfLoan(alloc: std.mem.Allocator, mod: *const nir.NirModule, f: *const
             var n: usize = 0;
             while (n < suf.len and suf[n] == .field) n += 1;
             const fields = try alloc.alloc(u16, n);
-            for (fields, suf[0..n]) |*fld, proj| fld.* = proj.field;
+            for (fields, suf[0..n]) |*fld, proj| fld.* = proj.field.index;
             var slot = OriginSlot.pointee(l.param_index, fields);
             slot.param_deref.widened = loan.widened or n < suf.len;
             break :blk slot;
@@ -560,7 +560,7 @@ pub fn slotOfLoan(alloc: std.mem.Allocator, mod: *const nir.NirModule, f: *const
 test "substitute a returned field through a parameter reborrow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const header = try projectPlace(arena.allocator(), .{ .id = 0, .kind = .{ .pseudo = .{ .param = 1 } } }, &.{.{ .field = 2 }});
-    const title = try projectPlace(arena.allocator(), .{ .id = 1, .kind = .{ .concrete = .{ .place = header, .borrow_kind = .shared, .creation_point = 1 } } }, &.{.{ .field = 3 }});
-    try std.testing.expect(title.eql(.{ .root = .{ .local = nir.NirLocalId.from(1) }, .projs = &.{ .deref, .{ .field = 2 }, .{ .field = 3 } } }));
+    const header = try projectPlace(arena.allocator(), .{ .id = 0, .kind = .{ .pseudo = .{ .param = 1 } } }, &.{.{ .field = .{ .index = 2 } }});
+    const title = try projectPlace(arena.allocator(), .{ .id = 1, .kind = .{ .concrete = .{ .place = header, .borrow_kind = .shared, .creation_point = 1 } } }, &.{.{ .field = .{ .index = 3 } }});
+    try std.testing.expect(title.eql(.{ .root = .{ .local = nir.NirLocalId.from(1) }, .projs = &.{ .deref, .{ .field = .{ .index = 2 } }, .{ .field = .{ .index = 3 } } } }));
 }

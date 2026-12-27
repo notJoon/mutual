@@ -39,6 +39,12 @@ pub fn build(b: *std.Build) void {
         .{ "tests/scalar/borrow_call.mt", "42\n" },
         .{ "tests/scalar/generic_ord.mt", "703\n" },
         .{ "tests/scalar/two_instances.mt", "7\n" },
+        .{ "examples/programs/diff.mt", "6065842034433838019\n" },
+        .{ "examples/programs/collections.mt", "1384144352\n" },
+        .{ "examples/programs/vm.mt", "798659706\n" },
+        .{ "examples/programs/json.mt", "535520970\n" },
+        .{ "tests/soundness/must_output/box_receiver.mt", "42\n" },
+        .{ "tests/soundness/must_output/trait_dispatch.mt", "214\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
         interp.addArgs(&.{"run"});

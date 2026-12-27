@@ -392,7 +392,7 @@ pub const Interpreter = struct {
             .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
         };
         for (p.projs) |proj| {
-            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field} }) else if (proj == .index) {
+            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u16, &.{ addr.fields, &.{proj.field.index} }) else if (proj == .index) {
                 const iv = self.frames.items[fi].slots[@backingInt(proj.index)];
                 if (iv != .int) return error.DynamicUninitializedRead;
                 const arr = (try self.resolveAddr(addr)).*;

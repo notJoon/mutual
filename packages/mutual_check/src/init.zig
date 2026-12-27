@@ -73,7 +73,7 @@ fn projectedMoves(gpa: std.mem.Allocator, scratch: std.mem.Allocator, mod: *cons
                 const rp = mod.resolvePlace(arena, f, .{ .root = mp.root, .projs = mp.projs[0..depth] }) orelse continue;
                 for (0..fieldCount(arena, rp.ty)) |fi| {
                     const projs = try scratch.dupe(nir.Projection, mp.projs[0 .. depth + 1]);
-                    projs[depth] = .{ .field = @intCast(fi) };
+                    projs[depth] = .{ .field = .{ .index = @intCast(fi) } };
                     const cand = nir.Place{ .root = mp.root, .projs = projs };
                     for (paths.items) |k| if (k.eql(cand)) break else {} else try paths.append(gpa, cand);
                 }

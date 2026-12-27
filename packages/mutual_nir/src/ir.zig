@@ -45,12 +45,15 @@ pub const PlaceRoot = union(enum) {
 };
 
 pub const Projection = union(enum) {
-    field: u16,
+    /// `variant` names the enum variant whose payload holds the field (0 for structs and tuples).
+    /// Only code generation reads it: analyses treat a payload field like any other field.
+    field: struct { index: u16, variant: u16 = 0 },
     /// The local holding the index value. Analyses treat every index as the same element.
     index: NirLocalId,
     deref,
     pub fn eql(a: Projection, b: Projection) bool {
         if (a == .index and b == .index) return true;
+        if (a == .field and b == .field) return a.field.index == b.field.index;
         return std.meta.eql(a, b);
     }
 };
@@ -251,7 +254,8 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
             .raw_ptr => |p| .{ .ty = p.inner, .type_args = args },
             else => .{ .ty = derefType(arena, ty) orelse return null },
         },
-        .field => |fi| blk: {
+        .field => |fd| blk: {
+            const fi = fd.index;
             while (true) switch (arena.getMono(ty)) {
                 .ref_ty => |r| ty = r.inner,
                 .named => |n| {
@@ -339,8 +343,8 @@ pub const NirModule = struct {
 
 test "Place prefix overlap semantics match design doc" {
     const x = Place.local(NirLocalId.from(0));
-    const xa = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 0 }} };
-    const xb = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = 1 }} };
+    const xa = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = .{ .index = 0 } }} };
+    const xb = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .field = .{ .index = 1 } }} };
     const xi = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .index = NirLocalId.from(2) }} };
     const xj = Place{ .root = .{ .local = NirLocalId.from(0) }, .projs = &.{.{ .index = NirLocalId.from(3) }} };
     const y = Place.local(NirLocalId.from(1));

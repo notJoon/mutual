@@ -67,7 +67,7 @@ pub const CompileUnit = struct {
         if (self.diags.hasErrors()) return;
         self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
         if (self.diags.hasErrors() or output == .interpreter or output == .oracle) return;
-        try self.checkNativeInstances(gpa);
+        if (output != .analysis) try self.checkNativeInstances(gpa);
         if (self.diags.hasErrors()) return;
         if (output == .standalone) {
             for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
@@ -78,14 +78,17 @@ pub const CompileUnit = struct {
                 if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
             }
         }
-        self.llvm_art = try codegen.emitLlvmIr(gpa, &self.mono_mod.?, &self.interner);
+        self.llvm_art = codegen.emitLlvmIr(gpa, &self.mono_mod.?, &self.interner) catch |e| switch (e) {
+            // `check` also emits IR for the tests that read it; a program native code cannot run still checks.
+            error.UnsupportedNative => if (output == .analysis) null else return self.diags.addError(gpa, .unsupported_feature, .{ .file = fid }, "this program uses something native code does not implement yet", .{}),
+            else => return e,
+        };
     }
 
     fn checkExecutable(self: *CompileUnit, gpa: std.mem.Allocator, file: base.FileId, output: Output) !void {
         const ast = &self.ast.?;
         const resolved = &self.resolved.?;
         const typed = &self.typed.?;
-        const native = output != .interpreter and output != .oracle;
         var valid_main = false;
         for (typed.fns.items) |f| if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) {
             const ret = typed.type_arena.getMono(f.ret_type);
@@ -103,14 +106,13 @@ pub const CompileUnit = struct {
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
                 .try_op, .for_expr, .closure => false,
-                .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => !native,
-                .method_call => |mc| !native and (typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len")),
+                .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => true,
+                .method_call => |mc| typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
                 .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
                     else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
-                        .int_ty, .bool_ty => true,
-                        .char_ty => !native,
+                        .int_ty, .bool_ty, .char_ty => true,
                         // Decided per instance after monomorphisation (`checkNativeInstances`).
                         .type_param => true,
                         else => false,
@@ -118,15 +120,10 @@ pub const CompileUnit = struct {
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
-                    // The interpreter runs every callable builtin; native code only `panic`.
-                    if (cr == .builtin) break :blk cr.builtin == .panic_fn or !native;
+                    if (cr == .builtin) break :blk true;
                     if (cr != .def) break :blk false;
-                    const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
+                    const fid = typed.def_to_fn.get(cr.def) orelse break :blk true;
                     break :blk typed.getFn(fid).body != null or typed.getFn(fid).dispatch;
-                },
-                .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) {
-                    .int_ty, .bool_ty => true,
-                    else => !native,
                 },
                 else => true,
             };
@@ -140,15 +137,31 @@ pub const CompileUnit = struct {
         unreachable;
     }
 
-    /// Native code compares only integers and `bool`; a generic comparison is checked per instance.
+    /// What native code cannot do yet, decided per instance (a generic comparison needs its `t`).
     fn checkNativeInstances(self: *CompileUnit, gpa: std.mem.Allocator) !void {
         const ta = &self.typed.?.type_arena;
-        for (self.mono_mod.?.fns.items) |mf| for (mf.nir_fn.blocks) |bb| for (bb.stmts) |st| {
-            if (st.kind != .assign or st.kind.assign.rvalue != .binary) continue;
-            switch (ta.getMono(st.kind.assign.rvalue.binary.operand_ty)) {
-                .int_ty, .bool_ty => {},
-                else => try self.diags.addError(gpa, .unsupported_feature, st.span, "this comparison is not implemented for native code", .{}),
+        for (self.mono_mod.?.fns.items) |mf| for (mf.nir_fn.blocks) |bb| {
+            for (bb.stmts) |st| {
+                const what: ?[]const u8 = switch (st.kind) {
+                    .assign => |a| switch (a.rvalue) {
+                        .binary => |b| switch (ta.getMono(b.operand_ty)) {
+                            .int_ty, .bool_ty, .char_ty => null,
+                            else => "this comparison",
+                        },
+                        .aggregate => |ag| if (ag.is_closure) "a closure" else null,
+                        else => null,
+                    },
+                    .call => |c| switch (c.callee) {
+                        .direct => null,
+                        .intrinsic => |ik| if (ik == .vec_push) "`Vec`" else null,
+                        else => "a call through a function value",
+                    },
+                    else => null,
+                };
+                if (what) |w| try self.diags.addError(gpa, .unsupported_feature, st.span, "{s} is not implemented for native code", .{w});
             }
+            if (bb.terminator.kind == .tail_call and bb.terminator.kind.tail_call.callee != .direct)
+                try self.diags.addError(gpa, .unsupported_feature, bb.terminator.span, "a call through a function value is not implemented for native code", .{});
         };
     }
 

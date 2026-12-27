@@ -56,38 +56,116 @@ pub const MonoModule = struct {
     }
 };
 
-pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) struct { size: u32, align_b: u32, bits: u16 } {
+pub const SizeAlign = struct { size: u32, align_b: u32, bits: u16 = 0 };
+
+/// A `&[T]`/`&str` (or `*const [T]`) is a pointer and a length; every other view is one pointer.
+pub fn isFat(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
+    const inner = switch (arena.getMono(ty)) {
+        .ref_ty => |r| r.inner,
+        .raw_ptr => |p| p.inner,
+        else => return false,
+    };
+    return switch (arena.getMono(inner)) {
+        .slice, .str_ty => true,
+        else => false,
+    };
+}
+
+/// A field's declared type with the containing type's arguments put in.
+/// ponytail: only a bare type parameter is substituted (as in `stepProjection`); `[t; 4]` would need `TypeArena.substitute`.
+pub fn argOf(arena: *const types.TypeArena, fty: types.MonoTypeId, args: []const types.MonoTypeId) types.MonoTypeId {
+    const m = arena.getMono(fty);
+    return if (m == .type_param and m.type_param.index < args.len) args[m.type_param.index] else fty;
+}
+
+/// Byte layout of every value type; code generation lays memory out by it and nothing else.
+/// Structs and tuples keep declaration order. An enum is a `u32` tag, then one column per payload
+/// position: payload field `i` sits at the same offset in every variant, so a place reaches it
+/// without first asking which variant is active.
+pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) SizeAlign {
     return switch (arena.getMono(ty)) {
-        .unit, .never => .{ .size = 0, .align_b = 1, .bits = 0 },
+        .unit, .never => .{ .size = 0, .align_b = 1 },
         .bool_ty => .{ .size = 1, .align_b = 1, .bits = 1 },
         .char_ty => .{ .size = 4, .align_b = 4, .bits = 32 },
         .str_ty, .slice => .{ .size = 16, .align_b = 8, .bits = 128 },
+        .ref_ty, .raw_ptr => if (isFat(arena, ty)) .{ .size = 16, .align_b = 8, .bits = 128 } else .{ .size = 8, .align_b = 8, .bits = 64 },
         .int_ty => |it| blk: {
             const bytes: u32 = (@as(u32, it.bits) + 7) / 8;
             break :blk .{ .size = bytes, .align_b = if (bytes <= 1) 1 else if (bytes <= 2) 2 else if (bytes <= 4) 4 else 8, .bits = it.bits };
         },
         .array => |a| blk: {
             const e = computeSizeAlign(arena, a.elem);
-            break :blk .{ .size = e.size * @as(u32, @intCast(a.len)), .align_b = e.align_b, .bits = 0 };
+            break :blk .{ .size = e.size * @as(u32, @intCast(a.len)), .align_b = e.align_b };
         },
+        .tuple => |es| seqLayout(arena, es, &.{}, es.len).whole,
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
             if (td.builtin == .box_ty or td.builtin == .mmio_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             if (td.builtin == .vec_ty) break :blk .{ .size = 24, .align_b = 8, .bits = 192 };
             if (td.builtin == .reg_ty and n.args.len >= 1) break :blk computeSizeAlign(arena, n.args[0]);
-            if (td.kind == .enum_def) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
-            if (td.fields.len == 0 and td.variants.len == 0) break :blk .{ .size = 0, .align_b = 1, .bits = 0 };
-            var total: u32 = 0;
-            var max_a: u32 = 1;
-            for (td.fields) |f| {
-                const sa = computeSizeAlign(arena, f.ty);
-                max_a = @max(max_a, sa.align_b);
-                total = alignUp(total, sa.align_b) + sa.size;
-            }
-            break :blk .{ .size = alignUp(total, max_a), .align_b = max_a, .bits = 0 };
+            if (td.kind == .enum_def) break :blk enumColumn(arena, td, n.args, null).whole;
+            break :blk seqLayout(arena, td.fields, n.args, td.fields.len).whole;
         },
         else => .{ .size = 8, .align_b = 8, .bits = 64 },
     };
+}
+
+const Placed = struct { whole: SizeAlign, offset: u32 = 0 };
+
+/// Lays out tuple elements or struct fields in order; `offset` is that of element `upto`.
+fn seqLayout(arena: *const types.TypeArena, tys: anytype, args: []const types.MonoTypeId, upto: usize) Placed {
+    var off: u32 = 0;
+    var max_a: u32 = 1;
+    var at: u32 = 0;
+    for (tys, 0..) |item, i| {
+        const t = if (@TypeOf(item) == types.FieldDef) item.ty else item;
+        const sa = computeSizeAlign(arena, argOf(arena, t, args));
+        max_a = @max(max_a, sa.align_b);
+        off = alignUp(off, sa.align_b);
+        if (i == upto) at = off;
+        off += sa.size;
+    }
+    return .{ .whole = .{ .size = alignUp(off, max_a), .align_b = max_a }, .offset = at };
+}
+
+/// The enum layout, and the offset of payload column `col` when given.
+fn enumColumn(arena: *const types.TypeArena, td: *const types.TypeDef, args: []const types.MonoTypeId, col: ?usize) Placed {
+    var cols: usize = 0;
+    for (td.variants) |v| cols = @max(cols, v.fields.len);
+    var off: u32 = 4;
+    var max_a: u32 = 4;
+    var at: u32 = 0;
+    for (0..cols) |c| {
+        var size: u32 = 0;
+        var al: u32 = 1;
+        for (td.variants) |v| if (c < v.fields.len) {
+            const sa = computeSizeAlign(arena, argOf(arena, v.fields[c].ty, args));
+            size = @max(size, sa.size);
+            al = @max(al, sa.align_b);
+        };
+        max_a = @max(max_a, al);
+        off = alignUp(off, al);
+        if (col != null and col.? == c) at = off;
+        off += size;
+    }
+    return .{ .whole = .{ .size = alignUp(off, max_a), .align_b = max_a }, .offset = at };
+}
+
+/// Type and byte offset of field `index` (of `variant`, for an enum) inside a value of type `ty`.
+pub fn fieldAt(arena: *const types.TypeArena, ty: types.MonoTypeId, variant: u16, index: u16) ?struct { ty: types.MonoTypeId, offset: u32 } {
+    switch (arena.getMono(ty)) {
+        .tuple => |es| return if (index < es.len) .{ .ty = es[index], .offset = seqLayout(arena, es, &.{}, index).offset } else null,
+        .named => |n| {
+            const td = arena.getTypeDef(n.def);
+            if (td.kind == .enum_def) {
+                if (variant >= td.variants.len or index >= td.variants[variant].fields.len) return null;
+                return .{ .ty = argOf(arena, td.variants[variant].fields[index].ty, n.args), .offset = enumColumn(arena, td, n.args, index).offset };
+            }
+            if (index >= td.fields.len) return null;
+            return .{ .ty = argOf(arena, td.fields[index].ty, n.args), .offset = seqLayout(arena, td.fields, n.args, index).offset };
+        },
+        else => return null,
+    }
 }
 
 fn alignUp(v: u32, a: u32) u32 {
