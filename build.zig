@@ -185,6 +185,7 @@ pub fn build(b: *std.Build) void {
         .{ "trait_self_dispatch", "10\n" },
         .{ "generic_eq", "11\n" },
         .{ "struct_ctor_call", "35\n" },
+        .{ "box_receiver", "42\n" },
         .{ "string_escapes", "10344\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);

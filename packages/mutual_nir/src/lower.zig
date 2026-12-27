@@ -835,9 +835,13 @@ const FnLowerer = struct {
         var args: std.ArrayList(ir.Operand) = .empty;
         defer args.deinit(self.gpa);
         const tmode: ?types.PassMode = if (target) |fid| (if (self.typed.getFn(fid).param_types.len > 0) self.typed.type_arena.passModeOf(self.typed.getFn(fid).param_types[0]) else null) else null;
-        if (recv_place) |rp| {
+        if (recv_place) |rp0| {
             const rty = self.typed.expr_types[mc.receiver.index()];
             const rmode = self.typed.type_arena.passModeOf(rty);
+            // A view receiver through a Box (`b.step()`) views the boxed value, `*b`.
+            const rm = self.typed.type_arena.getMono(rty);
+            const via_box = tmode != null and tmode != .owned and rm == .named and self.typed.type_arena.getTypeDef(rm.named.def).builtin == .box_ty;
+            const rp = if (via_box) try self.appendProj(rp0, .deref) else rp0;
             if (m_push or m_write or tmode == .mut_view) {
                 if (rmode == .mut_view and tmode == .mut_view and rp.projs.len == 0) {
                     try args.append(self.gpa, try self.lowerBorrow(try self.dupPlace(rp.root, &.{.deref}), rty, .exclusive, span));
