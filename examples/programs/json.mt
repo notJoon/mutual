@@ -349,9 +349,8 @@ fn kind_code(k: ErrKind) -> u64 {
 }
 
 fn collect_stats(j: &Json, src: &[u8], st: &out Stats) {
-    mut stats = Stats(nodes: 0, pos_sum: 0, neg_sum: 0, max_depth: 0, hash: 0)
-    walk(j, src, false, 1, &mut stats)
-    *st := stats
+    *st := Stats(nodes: 0, pos_sum: 0, neg_sum: 0, max_depth: 0, hash: 0)
+    walk(j, src, false, 1, &mut *st)
 }
 
 fn summarize(j: &Json, src: &[u8], h: u64) -> u64 {

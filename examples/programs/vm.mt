@@ -13,7 +13,6 @@ copy type Fault =
     | StackOverflow | StackUnderflow | BadJump | BadSlot
     | CallOverflow | CallUnderflow | OutOfSteps
 
-type Pop = Popped(u64) | Underflow
 copy type Step = Next | Stop(u64) | Trap(Fault)
 copy type Outcome = Done(u64) | Failed(Fault, usize)
 
@@ -23,13 +22,11 @@ pub type CallFrames(pub entries: [Frame; 16], depth: usize)
 type Control(pc: usize, steps: u64)
 type Vm(stack: Stack, frames: CallFrames, ctrl: Control)
 
-fn blank() -> Frame = Frame(0, [0; 4])
-
 -- &out guarantees a fully initialized VM on every normal return.
 fn init_vm(vm: &out Vm) {
     *vm := Vm(
         stack: Stack([0; 16], 0),
-        frames: CallFrames([blank(); 16], 0),
+        frames: CallFrames([Frame(0, [0; 4]); 16], 0),
         ctrl: Control(0, 0),
     )
 }
@@ -38,24 +35,17 @@ pub fn current_frame(frames: &CallFrames) -> &Frame from frames.entries {
     &frames.entries[frames.depth]
 }
 
-trait StackOps<a> {
-    fn push(stack: &mut a, v: u64) -> Step
-    fn pop(stack: &mut a) -> Pop
+fn push(stack: &mut Stack, v: u64) -> Step {
+    if stack.sp >= 16 { return Trap(StackOverflow) }
+    stack.data[stack.sp] := v
+    stack.sp += 1
+    Next
 }
 
-instance StackOps<Stack> {
-    fn push(stack: &mut Stack, v: u64) -> Step {
-        if stack.sp >= 16 { return Trap(StackOverflow) }
-        stack.data[stack.sp] := v
-        stack.sp += 1
-        Next
-    }
-
-    fn pop(stack: &mut Stack) -> Pop {
-        if stack.sp == 0 { return Underflow }
-        stack.sp -= 1
-        Popped(stack.data[stack.sp])
-    }
+fn pop(stack: &mut Stack) -> Option<u64> {
+    if stack.sp == 0 { return None }
+    stack.sp -= 1
+    Some(stack.data[stack.sp])
 }
 
 fn apply(op: Instr, a: u64, b: u64) -> u64 {
@@ -63,8 +53,8 @@ fn apply(op: Instr, a: u64, b: u64) -> u64 {
 }
 
 fn binary(stack: &mut Stack, op: Instr) -> Step {
-    b = match stack.pop() { Popped(v) -> v; Underflow -> return Trap(StackUnderflow) }
-    a = match stack.pop() { Popped(v) -> v; Underflow -> return Trap(StackUnderflow) }
+    b = match stack.pop() { Some(v) -> v; None -> return Trap(StackUnderflow) }
+    a = match stack.pop() { Some(v) -> v; None -> return Trap(StackUnderflow) }
     stack.push(apply(op, a, b))
 }
 
@@ -81,8 +71,8 @@ fn exec(vm: &mut Vm, ins: Instr, len: usize) -> Step {
         Add | Sub | Mul | Lt -> binary(&mut vm.stack, ins)
         Jmp(t) -> jump(&mut vm.ctrl, t, len)
         Jz(t) -> match vm.stack.pop() {
-            Underflow -> Trap(StackUnderflow)
-            Popped(c) -> if c == 0 { jump(&mut vm.ctrl, t, len) } else { Next }
+            None -> Trap(StackUnderflow)
+            Some(c) -> if c == 0 { jump(&mut vm.ctrl, t, len) } else { Next }
         }
         Load(s) -> {
             if s >= 4 { return Trap(BadSlot) }
@@ -94,8 +84,8 @@ fn exec(vm: &mut Vm, ins: Instr, len: usize) -> Step {
         Store(s) -> {
             if s >= 4 { return Trap(BadSlot) }
             match vm.stack.pop() {
-                Underflow -> Trap(StackUnderflow)
-                Popped(v) -> {
+                None -> Trap(StackUnderflow)
+                Some(v) -> {
                     vm.frames.entries[vm.frames.depth].slots[s] := v
                     Next
                 }
@@ -116,8 +106,8 @@ fn exec(vm: &mut Vm, ins: Instr, len: usize) -> Step {
             Next
         }
         Halt -> match vm.stack.pop() {
-            Underflow -> Trap(StackUnderflow)
-            Popped(top) -> Stop(top)
+            None -> Trap(StackUnderflow)
+            Some(top) -> Stop(top)
         }
         Nop -> Next
     }
@@ -144,18 +134,16 @@ fn is_nop(i: Instr) -> bool {
     match i { Nop -> true; _ -> false }
 }
 
-type Target = JumpTo(usize) | NoTarget
-
-fn target_of(i: Instr) -> Target {
-    match i { Jmp(t) -> JumpTo(t); Jz(t) -> JumpTo(t); Call(t) -> JumpTo(t); _ -> NoTarget }
+fn target_of(i: Instr) -> Option<usize> {
+    match i { Jmp(t) -> Some(t); Jz(t) -> Some(t); Call(t) -> Some(t); _ -> None }
 }
 
 fn is_target(code: &[Instr], at: usize) -> bool {
     mut i: usize = 0
     while i < code.len() {
         match target_of(code[i]) {
-            JumpTo(t) -> if t == at { return true }
-            NoTarget -> {}
+            Some(t) -> if t == at { return true }
+            None -> {}
         }
         i += 1
     }
@@ -248,8 +236,8 @@ fn compact(code: &mut [Instr]) -> usize {
     mut i: usize = 0
     while i < code.len() {
         match target_of(code[i]) {
-            JumpTo(t) -> { code[i] := with_target(code[i], relocate(code, t)) }
-            NoTarget -> {}
+            Some(t) -> { code[i] := with_target(code[i], relocate(code, t)) }
+            None -> {}
         }
         i += 1
     }

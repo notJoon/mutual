@@ -7,11 +7,11 @@
 -- limits: each file has at most 12 lines, a script at most 24 ops
 copy type Op = Keep(id: u32) | Insert(id: u32) | Delete(id: u32)
 
-pub type Script(ops: [Op; 24], len: usize)
+type Script(ops: [Op; 24], len: usize)
 
-pub type Table(cells: [u32; 169], rows: usize, width: usize)
+type Table(cells: [u32; 169], rows: usize, width: usize)
 
-pub type DiffJob(pub table: Table, pub script: Script)
+pub type DiffJob(pub table: Table, script: Script)
 
 type Stats(distance: u32, inserts: u32, deletes: u32, keeps: u32, hunks: u32)
 
@@ -59,15 +59,9 @@ fn fill_table(a: &[u32], b: &[u32], t: &mut Table) {
     }
 }
 
-trait EditSink<t> {
-    fn push_op(s: &mut t, op: Op)
-}
-
-instance EditSink<Script> {
-    fn push_op(s: &mut Script, op: Op) {
-        s.ops[s.len] := op
-        s.len += 1
-    }
+fn push_op(s: &mut Script, op: Op) {
+    s.ops[s.len] := op
+    s.len += 1
 }
 
 -- walk the suffix table forwards; on ties delete before insert
