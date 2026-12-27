@@ -330,10 +330,10 @@ test "v0.1.0: method receivers and mutable closures auto-borrow; named args rest
 
     // Mutable closure call `f(x)` works on `mut f`, rejected on immutable `f`
     try expectDiagnostic(
-        \\fn apply(mut f: mut u32 -> u32, x: u32) -> u32 = f(x)
+        \\fn apply<g: mut u32 -> u32>(mut f: g, x: u32) -> u32 = f(x)
     , null);
     try expectDiagnostic(
-        \\fn apply_bad(f: mut u32 -> u32, x: u32) -> u32 = f(x)
+        \\fn apply_bad<g: mut u32 -> u32>(f: g, x: u32) -> u32 = f(x)
     , .borrow_conflict);
 
     // Explicit turbofish `::<&mut u32>` works seamlessly
@@ -1011,7 +1011,7 @@ test "regression #8: IrqLock/Mutex/Atomic propagate Escape, Share, and Linear" {
 
 test "regression #9: non-move mutating closure captures view and prevents escape or aliasing" {
     try expectDiagnostic(
-        \\fn bad() -> Box<mut u32 -> u32> {
+        \\fn bad() -> Box<dyn (mut u32 -> u32)> {
         \\    mut n: u32 = 0
         \\    box(x -> { n += x; n })
         \\}

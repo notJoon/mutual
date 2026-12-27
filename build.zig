@@ -77,17 +77,17 @@ pub fn build(b: *std.Build) void {
             \\check/a07_closure_ret_capture check/b14_move_out_shared check/b14b_move_out_shared_deref
             \\check/b19_holder_field_reborrow check/c16_field_content check/c17_store_field
             \\check/d04_tail_flow check/d05_become_indirect check/d20_box_deref_field check/e02c
-            \\check/g06_closure_flow check/h01_holder_reborrow_live check/h02_double_deref check/h03_ref_ref
+            \\check/h01_holder_reborrow_live check/h02_double_deref check/h03_ref_ref
             \\check/i03_two_phase_move design/p01_viewofview design/p04_move_through_local_mut
-            \\design/p13_view_param_move design/q11_mut_view_of_view design/r01_closure_flow
+            \\design/p13_view_param_move design/q11_mut_view_of_view
         },
         .{
             "closure_capture_error",
-            \\design/r13_closure_dangle
+            \\check/g06_closure_flow design/r01_closure_flow
         },
         .{
             "dangling_return_view",
-            \\check/b01_copy_view_param check/c24_indirect_param_capture
+            \\check/b01_copy_view_param check/c24_indirect_param_capture design/r13_closure_dangle
         },
         .{
             "escape_violation",
@@ -223,13 +223,13 @@ pub fn build(b: *std.Build) void {
             "borrow_conflict",
             \\extra/bo_a_write_through_field_view extra/bo_q5a_loop_same_point extra/bo_q5g_move_holder_into_call extra/bo_q1b_id_content extra/bo_q1c_tuple_content
             \\extra/bo_q1d_struct_content extra/bo_q1f_struct_rr extra/bo_q1h_struct3
-            \\extra/bo_q2a_owned_holder_flow extra/bo_q2f_with_leak extra/bo_q5b_arg_order
+            \\extra/bo_q2a_owned_holder_flow extra/bo_q5b_arg_order
             \\extra/bo_q5h_move_holder_local extra/ow_q1_index_move extra/ow_q2_out_twice
             \\extra/ow_q6_box_shared_move
             \\extra/ow_q7_static_mutborrow extra/ow_q7_static_write extra/rb_bad1_three_level
             \\extra/rb_bad2_nested_holder extra/rb_bad3_moved_twice extra/rb_bad4_holder_write
             \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
-            \\extra/ri_bad2_shared_move extra/ty_q2_cb_direct extra/ty_q2_cb_stash
+            \\extra/ri_bad2_shared_move
             \\extra/ty_q8_move_shared extra/ty_x_once_twice extra/fc_pub_out_flow_write
             \\extra/fc_field_mut_handover extra/fc_field_mut_handover_param extra/fc_nested_view_handover
             \\extra/fc_borrow_binder_conflict extra/fc_borrow_binder_return extra/fc_borrow_binder_box_write
@@ -240,8 +240,9 @@ pub fn build(b: *std.Build) void {
             \\extra/bo_q3h_shared_outer
         },
         .{
-            "dangling_return_view",
+            "closure_capture_error",
             \\extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain extra/ty_q2_guard_drop
+            \\extra/bo_q2f_with_leak extra/ty_q2_cb_direct extra/ty_q2_cb_stash
         },
         .{
             "escape_violation",

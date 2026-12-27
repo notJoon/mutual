@@ -152,7 +152,15 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                         else => {},
                     }
                 },
-                .call => |c| for (c.args) |op| try OpCtx.go(ctx, op),
+                .call => |c| {
+                    for (c.args) |op| try OpCtx.go(ctx, op);
+                    // Calling a function value reads it, a `mut` call uses it exclusively, a `once` call moves it.
+                    if (c.callee == .value) switch (c.callee.value.kind) {
+                        .fn_shared => try OpCtx.go(ctx, .{ .copy = c.callee.value.place }),
+                        .fn_mut => try checkAccess(gpa, mod, f, c.callee.value.place, .exclusive_borrow, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
+                        .fn_once => try OpCtx.go(ctx, .{ .move = c.callee.value.place }),
+                    };
+                },
                 .drop => |dr| try checkAccess(gpa, mod, f, nir.Place.local(dr.local), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags),
                 .scope_end => |lid| if (!(f.getLocal(lid).is_param and f.getLocal(lid).is_view))
                     try checkAccess(gpa, mod, f, nir.Place.local(lid), .scope_end, live_loans, origin_res, reserved, null, stmt.span, interner, diags),

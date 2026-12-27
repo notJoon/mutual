@@ -388,17 +388,10 @@ fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f
 
 /// Calling a function value reads it, and calling a `once` one consumes it.
 fn calleeOperand(mod: *const nir.NirModule, f: *const nir.NirFn, callee: nir.CallCallee) ?nir.Operand {
-    const cl = callee.local(f) orelse return null;
-    return if (isOnceCallable(mod, f, cl)) .{ .move = nir.Place.local(cl) } else .{ .copy = nir.Place.local(cl) };
-}
-
-fn isOnceCallable(mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId) bool {
-    const arena = mod.type_arena orelse return false;
-    return switch (arena.getMono(f.getLocal(lid).ty)) {
-        .closure => |cid| arena.getClosure(cid).kind == .fn_once,
-        .fn_mono => |fm| fm.kind == .fn_once,
-        else => false,
-    };
+    _ = mod;
+    _ = f;
+    if (callee != .value) return null;
+    return if (callee.value.kind == .fn_once) .{ .move = callee.value.place } else .{ .copy = callee.value.place };
 }
 
 /// Storing into `dest` (by `:=` or by handing it out as `&out`) must not bury a linear value it may still hold.

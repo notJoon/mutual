@@ -74,24 +74,17 @@ pub const Unifier = struct {
             self.vars.items[ma.type_var.index()] = b;
             return;
         }
-        if (mb == .type_var or (ma == .closure and mb == .fn_mono)) return self.unifyMono(b, a);
-        if (ma == .fn_mono and mb == .closure) {
-            const c = self.arena.getClosure(mb.closure);
-            const ok_kind = switch (ma.fn_mono.kind) {
-                .fn_once => true,
-                .fn_mut => c.kind != .fn_once,
-                .fn_shared => c.kind == .fn_shared,
-            };
-            if ((ma.fn_mono.callable == .fn_ptr and (c.captures_view or c.capture_types.len > 0)) or !ok_kind) return error.TypeMismatch;
-            try self.unifySlices(ma.fn_mono.params, c.param_types);
-            return self.unifyMono(ma.fn_mono.ret, c.ret_type);
-        }
+        // A closure never unifies with a `fn` pointer or `dyn`: sema converts it explicitly (`coercions`).
+        if (mb == .type_var) return self.unifyMono(b, a);
         if (std.meta.activeTag(ma) != std.meta.activeTag(mb)) return error.TypeMismatch;
         switch (ma) {
             .unit, .bool_ty, .char_ty, .str_ty => {},
             .int_ty => |ia| if (!ia.eql(mb.int_ty)) return error.TypeMismatch,
             .type_param => |pa| if (pa.owner != mb.type_param.owner or pa.index != mb.type_param.index) return error.TypeMismatch,
-            .closure => |cid| if (cid != mb.closure) return error.TypeMismatch,
+            .closure => |ca| {
+                if (ca.id != mb.closure.id) return error.TypeMismatch;
+                try self.unifySlices(ca.args, mb.closure.args);
+            },
             .named => |na| {
                 if (na.def != mb.named.def) return error.TypeMismatch;
                 try self.unifySlices(na.args, mb.named.args);
@@ -112,7 +105,7 @@ pub const Unifier = struct {
             .tuple => |ta| try self.unifySlices(ta, mb.tuple),
             .fn_mono => |fa| {
                 const fb = mb.fn_mono;
-                if (fa.is_unsafe != fb.is_unsafe or fa.kind != fb.kind or fa.callable != fb.callable) return error.TypeMismatch;
+                if (fa.is_unsafe != fb.is_unsafe or fa.kind != fb.kind or fa.callable != fb.callable or fa.escape != fb.escape) return error.TypeMismatch;
                 try self.unifySlices(fa.params, fb.params);
                 try self.unifyMono(fa.ret, fb.ret);
             },

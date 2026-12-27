@@ -126,14 +126,28 @@ pub const TypeDef = struct {
     builtin: BuiltinTypeKind = .none,
 };
 
+/// How a closure holds one captured binding (grammar rule 35): a copy, a shared or exclusive view, or the value itself.
+pub const CaptureMode = enum(u8) { copy, by_ref, by_mut, by_value };
+
 pub const ClosureInfo = struct {
     id: ClosureId,
     kind: FnTraitKind,
     is_move: bool,
-    captures_view: bool,
     param_types: []const MonoTypeId,
     ret_type: MonoTypeId,
+    /// One entry per capture: the captured binding's type, how it is held, and the environment field's
+    /// type (`T` for a copy or a value, `&T` / `&mut T` for a view). The environment is laid out like a
+    /// tuple of `field_types`; its types mention the owner function's type parameters.
     capture_types: []const MonoTypeId,
+    modes: []const CaptureMode = &.{},
+    field_types: []const MonoTypeId = &.{},
+    /// The function whose body contains the closure; closure types carry its type arguments.
+    owner: FnId = .none,
+    /// The closure's body, lowered as a function of its own (appended after the module's functions).
+    body: FnId = .none,
+    /// Placed where a callable bound, `dyn` or `fn` is expected: callers know only the bound, so
+    /// the body's flows are restricted (rule 37).
+    in_bound: bool = false,
 };
 
 pub const MonoType = union(enum) {
@@ -155,8 +169,11 @@ pub const MonoType = union(enum) {
     slice: MonoTypeId,
     array: struct { elem: MonoTypeId, len: u64 },
     tuple: []const MonoTypeId,
-    fn_mono: struct { is_unsafe: bool = false, kind: FnTraitKind = .fn_shared, callable: CallableKind = .fn_ptr, params: []const MonoTypeId, ret: MonoTypeId },
-    closure: ClosureId,
+    /// `escape`: a `dyn` written with `+ Escape` (rule 24); a `fn` pointer is always Escape.
+    fn_mono: struct { is_unsafe: bool = false, kind: FnTraitKind = .fn_shared, callable: CallableKind = .fn_ptr, escape: bool = false, params: []const MonoTypeId, ret: MonoTypeId },
+    /// `args` are the owner function's type arguments: one closure expression in a generic function is
+    /// a distinct type (and body instance) per instance of that function.
+    closure: struct { id: ClosureId, args: []const MonoTypeId = &.{} },
 };
 
 pub const SubstEntry = struct { idx: u32, repl: MonoTypeId };
@@ -189,6 +206,16 @@ pub const TypeArena = struct {
     }
 
     pub fn substitute(self: *TypeArena, gpa: std.mem.Allocator, id: MonoTypeId, map: []const SubstEntry, bindings: []const ?MonoTypeId) error{OutOfMemory}!MonoTypeId {
+        return self.substituteImpl(gpa, id, map, bindings, false);
+    }
+
+    /// Substitution inside an instance of a generic function: a closure type of that function (still
+    /// without type arguments, as sema and lowering leave it) also takes the instance's arguments.
+    pub fn substituteInstance(self: *TypeArena, gpa: std.mem.Allocator, id: MonoTypeId, map: []const SubstEntry) error{OutOfMemory}!MonoTypeId {
+        return self.substituteImpl(gpa, id, map, &.{}, true);
+    }
+
+    fn substituteImpl(self: *TypeArena, gpa: std.mem.Allocator, id: MonoTypeId, map: []const SubstEntry, bindings: []const ?MonoTypeId, fill: bool) error{OutOfMemory}!MonoTypeId {
         if (map.len == 0 and bindings.len == 0) return id;
         var ty = self.getMono(id);
         switch (ty) {
@@ -196,25 +223,34 @@ pub const TypeArena = struct {
                 for (map) |s| if (p.index == s.idx) return s.repl;
                 return id;
             },
-            .type_var => |v| return if (v.index() < bindings.len and bindings[v.index()] != null) self.substitute(gpa, bindings[v.index()].?, map, bindings) else id,
-            inline .ref_ty, .raw_ptr => |*r| r.inner = try self.substitute(gpa, r.inner, map, bindings),
-            .array => |*a| a.elem = try self.substitute(gpa, a.elem, map, bindings),
-            .slice => |*e| e.* = try self.substitute(gpa, e.*, map, bindings),
-            .named => |*n| n.args = try self.substituteList(gpa, n.args, map, bindings),
-            .tuple => |*es| es.* = try self.substituteList(gpa, es.*, map, bindings),
+            .type_var => |v| return if (v.index() < bindings.len and bindings[v.index()] != null) self.substituteImpl(gpa, bindings[v.index()].?, map, bindings, fill) else id,
+            inline .ref_ty, .raw_ptr => |*r| r.inner = try self.substituteImpl(gpa, r.inner, map, bindings, fill),
+            .array => |*a| a.elem = try self.substituteImpl(gpa, a.elem, map, bindings, fill),
+            .slice => |*e| e.* = try self.substituteImpl(gpa, e.*, map, bindings, fill),
+            .named => |*n| n.args = try self.substituteList(gpa, n.args, map, bindings, fill),
+            .tuple => |*es| es.* = try self.substituteList(gpa, es.*, map, bindings, fill),
             .fn_mono => |*f| {
-                f.params = try self.substituteList(gpa, f.params, map, bindings);
-                f.ret = try self.substitute(gpa, f.ret, map, bindings);
+                f.params = try self.substituteList(gpa, f.params, map, bindings, fill);
+                f.ret = try self.substituteImpl(gpa, f.ret, map, bindings, fill);
             },
+            .closure => |*c| if (c.args.len > 0) {
+                c.args = try self.substituteList(gpa, c.args, map, bindings, fill);
+            } else if (fill and map.len > 0) {
+                const args = try self.slice_arena.allocator().alloc(MonoTypeId, map.len);
+                for (map) |e| if (e.idx < args.len) {
+                    args[e.idx] = e.repl;
+                };
+                c.args = args;
+            } else return id,
             else => return id,
         }
         return if (std.meta.eql(self.getMono(id), ty)) id else self.addMono(gpa, ty);
     }
 
-    fn substituteList(self: *TypeArena, gpa: std.mem.Allocator, ids: []const MonoTypeId, map: []const SubstEntry, bindings: []const ?MonoTypeId) ![]const MonoTypeId {
+    fn substituteList(self: *TypeArena, gpa: std.mem.Allocator, ids: []const MonoTypeId, map: []const SubstEntry, bindings: []const ?MonoTypeId, fill: bool) error{OutOfMemory}![]const MonoTypeId {
         var next: ?[]MonoTypeId = null;
         for (ids, 0..) |id, i| {
-            const ty = try self.substitute(gpa, id, map, bindings);
+            const ty = try self.substituteImpl(gpa, id, map, bindings, fill);
             if (ty != id and next == null) next = try self.slice_arena.allocator().dupe(MonoTypeId, ids);
             if (next) |copy| copy[i] = ty;
         }
@@ -232,8 +268,9 @@ pub const TypeArena = struct {
             .array => |ar| ar.len == b.array.len and self.sameMono(ar.elem, b.array.elem),
             .slice => |e| self.sameMono(e, b.slice),
             .named => |n| n.def == b.named.def and self.sameTypes(n.args, b.named.args),
-            .fn_mono => |f| f.is_unsafe == b.fn_mono.is_unsafe and f.kind == b.fn_mono.kind and f.callable == b.fn_mono.callable and self.sameTypes(f.params, b.fn_mono.params) and self.sameMono(f.ret, b.fn_mono.ret),
+            .fn_mono => |f| f.is_unsafe == b.fn_mono.is_unsafe and f.kind == b.fn_mono.kind and f.callable == b.fn_mono.callable and f.escape == b.fn_mono.escape and self.sameTypes(f.params, b.fn_mono.params) and self.sameMono(f.ret, b.fn_mono.ret),
             .tuple => |es| self.sameTypes(es, b.tuple),
+            .closure => |c| c.id == b.closure.id and self.sameTypes(c.args, b.closure.args),
             else => std.meta.eql(a, b),
         };
     }
@@ -324,13 +361,13 @@ pub const TypeArena = struct {
                 break :blk p;
             },
             // Only a function pointer is known to capture nothing; any other callable may hold views of its environment.
-            .fn_mono => |f| .{ .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr },
+            .fn_mono => |f| .{ .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr or f.escape },
             .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape, .send = tp.send, .share = tp.share },
             .type_var => .{},
-            .closure => |cid| blk: {
-                const c = self.getClosure(cid);
-                var p: TypeProps = .{ .escape = !c.captures_view };
-                for (c.capture_types) |ct| p = p.combineNoCopy(self.propsOfDepthIn(stack, ct, depth + 1));
+            // The environment's fields, with the owner's type arguments put in.
+            .closure => |c| blk: {
+                var p: TypeProps = .{};
+                for (self.getClosure(c.id).field_types) |ft| p = p.combineNoCopy(self.propsOfDepthIn(stack, self.closureArg(ft, c.args), depth + 1));
                 break :blk p;
             },
             .named => |n| blk: {
@@ -369,6 +406,13 @@ pub const TypeArena = struct {
                 break :blk p;
             },
         };
+    }
+
+    /// A closure environment field type with a bare owner type parameter replaced by its argument.
+    /// ponytail: a parameter nested in a field type (`&t`) keeps its bounds' props; mono substitutes fully.
+    pub fn closureArg(self: *const TypeArena, ft: MonoTypeId, args: []const MonoTypeId) MonoTypeId {
+        const m = self.getMono(ft);
+        return if (m == .type_param and m.type_param.index < args.len) args[m.type_param.index] else ft;
     }
 
     pub fn passModeOf(self: *const TypeArena, id: MonoTypeId) PassMode {

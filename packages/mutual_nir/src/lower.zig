@@ -652,9 +652,10 @@ const FnLowerer = struct {
                 defer caps.deinit(self.gpa);
                 if (self.typed.expr_closure.get(eid)) |cid| if (self.typed.closure_captures.get(cid)) |entries| for (entries) |ce| {
                     if (self.resolve_to_nir.get(ce.local)) |nlid| {
-                        if (!cl.is_move and (ce.mutated or (!ce.moved and !self.typed.type_arena.isCopy(ce.ty)))) {
-                            const btmp = try self.emitViewBorrowTemp(ir.Place.local(nlid), if (ce.mutated) .exclusive else .shared, false, ty, expr.span);
-                            try caps.append(self.gpa, if (ce.mutated) .{ .move = ir.Place.local(btmp) } else .{ .copy = ir.Place.local(btmp) });
+                        _ = cl;
+                        if (ce.mode == .by_ref or ce.mode == .by_mut) {
+                            const btmp = try self.emitViewBorrowTemp(ir.Place.local(nlid), if (ce.mode == .by_mut) .exclusive else .shared, false, ty, expr.span);
+                            try caps.append(self.gpa, if (ce.mode == .by_mut) .{ .move = ir.Place.local(btmp) } else .{ .copy = ir.Place.local(btmp) });
                         } else try caps.append(self.gpa, self.operandForPlace(ir.Place.local(nlid), ce.ty));
                     }
                 };
@@ -693,7 +694,7 @@ const FnLowerer = struct {
                     // The function value is staged like an argument: its own local ends with the frame.
                     .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| blk: {
                         const cty = self.typed.expr_types[c.callee.index()];
-                        break :blk ir.CallCallee{ .indirect_local = try self.stageVal(self.operandForPlace(ir.Place.local(nlid), cty), cty, false, expr.span) };
+                        break :blk ir.CallCallee{ .value = .{ .place = ir.Place.local(try self.stageVal(self.operandForPlace(ir.Place.local(nlid), cty), cty, false, expr.span)), .kind = self.calleeKind(cty) } };
                     } else null,
                     else => null,
                 };
@@ -722,6 +723,17 @@ const FnLowerer = struct {
                 return .{ .constant = .unit };
             },
         }
+    }
+
+    /// How a call uses the function value it goes through (rule 33): from its type, or its bound for a type parameter.
+    fn calleeKind(self: *const FnLowerer, ty: MonoTypeId) types.FnTraitKind {
+        const arena = &self.typed.type_arena;
+        return switch (arena.getMono(ty)) {
+            .closure => |c| arena.getClosure(c.id).kind,
+            .fn_mono => |f| f.kind,
+            .type_param => |tp| if (tp.index < self.fn_info.generic_params.len) (if (self.fn_info.generic_params[tp.index].callable_bound) |cb| cb.kind else .fn_shared) else .fn_shared,
+            else => .fn_shared,
+        };
     }
 
     fn emitCallStmt(self: *FnLowerer, eid: ast_mod.ExprId, callee: ir.CallCallee, args: []const ir.Operand, ty: MonoTypeId, span: Span) !ir.NirLocalId {
@@ -782,8 +794,7 @@ const FnLowerer = struct {
                 try self.addCallEdge(fid);
             },
             .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| {
-                const nl = self.locals.items[nlid.index()];
-                callee = if (nl.is_param) .{ .indirect_param = nl.param_index } else .{ .indirect_local = nlid };
+                callee = .{ .value = .{ .place = ir.Place.local(nlid), .kind = self.calleeKind(self.typed.expr_types[c.callee.index()]) } };
             },
             else => {},
         }

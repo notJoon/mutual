@@ -25,6 +25,7 @@ pub const TypeDefKind = type_algebra.TypeDefKind;
 pub const TypeDef = type_algebra.TypeDef;
 pub const BuiltinTypeKind = type_algebra.BuiltinTypeKind;
 pub const ClosureInfo = type_algebra.ClosureInfo;
+pub const CaptureMode = type_algebra.CaptureMode;
 pub const MonoType = type_algebra.MonoType;
 pub const TypeArena = type_algebra.TypeArena;
 

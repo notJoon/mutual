@@ -318,6 +318,10 @@ const Resolver = struct {
                 if (!b.relaxed and std.mem.eql(u8, n, "Send")) res.type_param.send = true;
                 if (!b.relaxed and std.mem.eql(u8, n, "Share")) res.type_param.share = true;
             };
+            // Rule 24: a variable with an arrow bound is `Discard + Move` by default; storing it needs `+ Escape`.
+            for (gp.bounds) |b| if (b.fn_params != null) {
+                res.type_param.allow_non_escape = for (gp.bounds) |e| (if (!e.relaxed and e.path.len > 0 and std.mem.eql(u8, self.interner.resolve(e.path[0]), "Escape")) break false) else true;
+            };
             try self.define("types", gp.name, res, gp.span, true);
             for (gp.bounds) |b| try self.resolveTypeBound(b);
         }
@@ -511,7 +515,8 @@ const Resolver = struct {
                 defer self.popScope();
                 for (cl.params, 0..) |cp, pi| {
                     if (cp.ty) |ct| try self.resolveTypeExpr(ct);
-                    try self.define("values", cp.name, .{ .local = try self.addLocal(cp.name, false, true, @intCast(pi), cp.span) }, cp.span, true);
+                    // Not `is_param`: that marks the enclosing function's own parameters.
+                    try self.define("values", cp.name, .{ .local = try self.addLocal(cp.name, false, false, @intCast(pi), cp.span) }, cp.span, true);
                 }
                 if (cl.ret_type) |rt| try self.resolveTypeExpr(rt);
                 try self.resolveExpr(cl.body);

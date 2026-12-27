@@ -156,15 +156,18 @@ pub const Rvalue = union(enum) {
 pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write, int_widen, int_narrow, int_wrap };
 pub const CallCallee = union(enum) {
     direct: FnId,
-    indirect_param: u16,
-    indirect_local: NirLocalId,
+    /// A call through a function value kept at `place` (a `fn` pointer, a `dyn`, or a value whose type is
+    /// a type parameter with an arrow bound). `kind` is how the call uses the value (rule 33): `fn_shared`
+    /// reads it, `fn_mut` uses it exclusively, `fn_once` consumes it. When monomorphisation finds the value
+    /// is a closure, `target` is that closure's body instance.
+    value: struct { place: Place, kind: types.FnTraitKind, target: FnId = .none },
     intrinsic: IntrinsicKind,
 
     /// The local holding the function value being called, if the call goes through one.
     pub fn local(self: CallCallee, f: *const NirFn) ?NirLocalId {
+        _ = f;
         return switch (self) {
-            .indirect_local => |l| l,
-            .indirect_param => |pi| f.param(pi).id,
+            .value => |v| if (v.place.root == .local) v.place.root.local else null,
             .direct, .intrinsic => null,
         };
     }

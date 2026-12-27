@@ -33,7 +33,7 @@ pub const TypedFnInfo = struct {
 pub const TypedStaticInfo = struct { id: StaticId, def_id: DefId, name: base.SymbolId, span: base.Span, is_pub: bool = false, ty: MonoTypeId = .unit, init: ?ExprId = null };
 /// One `instance Trait<Target>`; `target` may mention the instance's own type parameters.
 pub const TraitImplInfo = struct { trait: base.SymbolId, target: types.MonoTypeId, generics: []const types.GenericParamDef = &.{}, impl_def: DefId, span: base.Span };
-pub const CaptureEntry = struct { local: LocalId, ty: MonoTypeId, mutated: bool, moved: bool };
+pub const CaptureEntry = struct { local: LocalId, ty: MonoTypeId, mode: types.CaptureMode };
 
 pub const TypedModule = struct {
     type_arena: types.TypeArena,
@@ -48,6 +48,9 @@ pub const TypedModule = struct {
     call_type_args: std.AutoHashMapUnmanaged(ExprId, []MonoTypeId) = .empty,
     expr_closure: std.AutoHashMapUnmanaged(ExprId, types.ClosureId) = .empty,
     closure_captures: std.AutoHashMapUnmanaged(types.ClosureId, []const CaptureEntry) = .empty,
+    /// An expression whose value is converted to the recorded type: a captureless closure to a `fn` pointer,
+    /// or `&C`/`&mut C`/`Box<C>` of a callable `C` to the same pointer to `dyn`.
+    coercions: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     fns: std.ArrayList(TypedFnInfo) = .empty,
     statics: std.ArrayList(TypedStaticInfo) = .empty,
     trait_impls: std.ArrayList(TraitImplInfo) = .empty,
@@ -69,6 +72,7 @@ pub const TypedModule = struct {
         self.mut_reborrow_exprs.deinit(gpa);
         self.method_targets.deinit(gpa);
         self.closure_captures.deinit(gpa);
+        self.coercions.deinit(gpa);
         self.fns.deinit(gpa);
         self.statics.deinit(gpa);
         self.trait_impls.deinit(gpa);

@@ -332,8 +332,9 @@ const Checker = struct {
                 for (f.params) |p| if (self.hasTypeVar(p)) return true;
                 return self.hasTypeVar(f.ret);
             },
-            .closure => |id| {
-                const ci = self.out.type_arena.getClosure(id);
+            .closure => |c| {
+                for (c.args) |a| if (self.hasTypeVar(a)) return true;
+                const ci = self.out.type_arena.getClosure(c.id);
                 for (ci.param_types) |p| if (self.hasTypeVar(self.unifier.resolveMono(p))) return true;
                 return self.hasTypeVar(self.unifier.resolveMono(ci.ret_type));
             },
@@ -702,7 +703,7 @@ const Checker = struct {
                 for (f.params, b.fn_mono.params) |x, y| if (!self.typesOverlap(x, y, both)) return false;
                 return self.typesOverlap(f.ret, b.fn_mono.ret, both);
             },
-            .closure => |c| return c == b.closure,
+            .closure => |c| return c.id == b.closure.id,
             .type_var => return false,
             else => return true,
         }
@@ -797,8 +798,10 @@ const Checker = struct {
                 ret = f.ret;
                 kind = f.kind;
             },
-            .closure => |id| {
-                const ci = self.out.type_arena.getClosure(id);
+            .closure => |c| {
+                // Callers see only the bound, so the body is held to rule 37.
+                self.out.type_arena.closures.items[c.id.index()].in_bound = true;
+                const ci = self.out.type_arena.getClosure(c.id);
                 params = ci.param_types;
                 ret = ci.ret_type;
                 kind = ci.kind;
@@ -924,6 +927,8 @@ const Checker = struct {
                     try traits.append(self.gpa, b.path[0]);
                 } else if (!is(bn, "Discard") and !is(bn, "Escape")) try self.err(.unresolved_name, gp.span, "unknown trait `{s}` in bound", .{bn});
             };
+            // Rule 24: an arrow-bounded variable is not Escape unless `+ Escape` is written.
+            if (def.callable_bound != null) def.require_escape = for (gp.bounds) |b| (if (!b.relaxed and b.path.len > 0 and std.mem.eql(u8, self.interner.resolve(b.path[0]), "Escape")) break true) else false;
             def.trait_bounds = try self.out.type_arena.dupeSlice(SymbolId, traits.items);
             list[i] = def;
         }
@@ -931,7 +936,8 @@ const Checker = struct {
     }
 
     fn lowerCallableBoundsMono(self: *Checker, bounds: []const ast_mod.TypeBound, callable: types.CallableKind) anyerror!MonoTypeId {
-        for (bounds) |b| if (try self.lowerCallableBound(b)) |cb| return self.addMono(.{ .fn_mono = .{ .kind = cb.kind, .callable = callable, .params = cb.params, .ret = cb.ret } });
+        const escape = for (bounds) |b| (if (!b.relaxed and b.path.len > 0 and std.mem.eql(u8, self.interner.resolve(b.path[0]), "Escape")) break true) else false;
+        for (bounds) |b| if (try self.lowerCallableBound(b)) |cb| return self.addMono(.{ .fn_mono = .{ .kind = cb.kind, .callable = callable, .escape = escape, .params = cb.params, .ret = cb.ret } });
         // ponytail: a non-callable `dyn Trait` has no representation and nothing coerces to it, so each
         // occurrence is a distinct opaque, non-Escape type: it can be named in a signature but no value
         // has it. Replace with a real trait-object type when `dyn` is designed.
@@ -952,7 +958,11 @@ const Checker = struct {
             .never => .never,
             .int_arg => .err_ty,
             .erased_fn => |bs| self.lowerCallableBoundsMono(bs, .fn_ptr),
-            .impl_trait => |it| self.lowerCallableBoundsMono(it.bounds, .impl_fn),
+            // Rule 32: an arrow is a bound, never a type of its own.
+            .impl_trait => blk: {
+                try self.err(.type_mismatch, self.ast.types.items[tid.index()].span, "a bare arrow is a bound, not a type (rule 32); use a type parameter `<f: a -> b>`, `fn (a -> b)` or `dyn (a -> b)`", .{});
+                break :blk .err_ty;
+            },
             .dyn_trait => |dt| self.lowerCallableBoundsMono(dt.bounds, .dyn_fn),
             .ref_ty => |r| self.addRef(switch (r.kind) {
                 .shared => .shared,
@@ -1047,7 +1057,11 @@ const Checker = struct {
         if (expr.kind == .tuple_lit and exp_ty == .tuple and exp_ty.tuple.len == expr.kind.tuple_lit.len) for (expr.kind.tuple_lit, exp_ty.tuple) |e, t| {
             if (self.out.type_arena.getMono(t) == .int_ty) self.contextualizeLiterals(e, t);
         };
-        if (expr.kind == .closure and exp_ty == .fn_mono) return self.unifyOrErr(try self.checkClosure(eid, expr.kind.closure, exp_ty.fn_mono), expected, .closure_capture_error, expr.span, "closure capture mode does not satisfy expected function type");
+        if (expr.kind == .closure and exp_ty == .fn_mono) {
+            const ct = try self.checkClosure(eid, expr.kind.closure, exp_ty.fn_mono);
+            if (!try self.coerceCallable(eid, ct, expected)) try self.err(.closure_capture_error, expr.span, "closure capture mode does not satisfy expected function type", .{});
+            return;
+        }
         if (expr.kind == .int_lit and exp_ty == .int_ty) {
             self.out.expr_types[eid.index()] = expected;
             return;
@@ -1055,8 +1069,14 @@ const Checker = struct {
         if (expr.kind == .struct_lit or expr.kind == .call) self.result_hint = if (exp_ty == .ref_ty) exp_ty.ref_ty.inner else expected;
         const actual = try self.inferMono(eid);
         if (actual == .err_ty or expected == .err_ty or actual == .never) return;
+        if (try self.coerceCallable(eid, actual, expected)) return;
         if (may_borrow and exp_ty == .ref_ty and exp_ty.ref_ty.kind == .shared) {
             const act_ty = self.out.type_arena.getMono(actual);
+            // `take(c)` for a `&dyn` parameter borrows `c`, then converts the view.
+            if (self.callableOf(actual) != null and self.out.type_arena.getMono(self.unifier.resolveMono(exp_ty.ref_ty.inner)) == .fn_mono) {
+                const r = try self.addRef(.shared, actual);
+                if (try self.coerceCallable(eid, r, expected)) return self.out.implicit_borrows.put(self.gpa, eid, r);
+            }
             // Grammar rule 2: whether to borrow is decided by the argument's own outermost type, so it must be known.
             if (act_ty == .type_var) return self.err(.type_mismatch, expr.span, "type annotation needed: cannot decide whether to borrow this argument", .{});
             if (act_ty == .ref_ty and act_ty.ref_ty.kind == .exclusive) {
@@ -1075,6 +1095,66 @@ const Checker = struct {
             }
         }
         try self.unifyOrErr(actual, expected, .type_mismatch, expr.span, "type mismatch in expression");
+    }
+
+    const CallableSig = struct { kind: types.FnTraitKind, params: []const MonoTypeId, ret: MonoTypeId, captures: bool, discard: bool, escape: bool };
+
+    /// The signature of a value that can be converted to a `fn` pointer or `dyn`: a closure or a `fn` pointer.
+    fn callableOf(self: *const Checker, ty_in: MonoTypeId) ?CallableSig {
+        const ty = self.unifier.resolveMono(ty_in);
+        const p = self.out.type_arena.propsOf(ty);
+        return switch (self.out.type_arena.getMono(ty)) {
+            .closure => |c| blk: {
+                const ci = self.out.type_arena.getClosure(c.id);
+                break :blk .{ .kind = ci.kind, .params = ci.param_types, .ret = ci.ret_type, .captures = ci.capture_types.len > 0, .discard = p.discard, .escape = p.escape };
+            },
+            .fn_mono => |f| if (f.callable == .fn_ptr and !f.is_unsafe) .{ .kind = f.kind, .params = f.params, .ret = f.ret, .captures = false, .discard = true, .escape = true } else null,
+            else => null,
+        };
+    }
+
+    /// Records the conversion of `actual` to `expected` when one applies: a captureless closure to `fn (..)`,
+    /// or `&C`/`&mut C`/`Box<C>` to the same pointer to `dyn (..)` (rules 36, 39). False when none applies.
+    fn coerceCallable(self: *Checker, eid: ast_mod.ExprId, actual_in: MonoTypeId, expected_in: MonoTypeId) !bool {
+        const arena = &self.out.type_arena;
+        const actual = self.unifier.resolveMono(actual_in);
+        const expected = self.unifier.resolveMono(expected_in);
+        const am = arena.getMono(actual);
+        const em = arena.getMono(expected);
+        const span = self.ast.exprs.items[eid.index()].span;
+        var src: MonoTypeId = actual;
+        var target: @FieldType(types.MonoType, "fn_mono") = undefined;
+        if (em == .fn_mono and em.fn_mono.callable == .fn_ptr and am == .closure) {
+            target = em.fn_mono;
+        } else if (em == .ref_ty and am == .ref_ty and em.ref_ty.kind == am.ref_ty.kind and arena.getMono(self.unifier.resolveMono(em.ref_ty.inner)) == .fn_mono) {
+            target = arena.getMono(self.unifier.resolveMono(em.ref_ty.inner)).fn_mono;
+            src = am.ref_ty.inner;
+        } else if (em == .named and am == .named and em.named.def == am.named.def and arena.getTypeDef(em.named.def).builtin == .box_ty and em.named.args.len == 1 and am.named.args.len == 1 and arena.getMono(self.unifier.resolveMono(em.named.args[0])) == .fn_mono) {
+            target = arena.getMono(self.unifier.resolveMono(em.named.args[0])).fn_mono;
+            src = am.named.args[0];
+        } else return false;
+        if (target.callable != .dyn_fn and em != .fn_mono) return false;
+        const sig = self.callableOf(src) orelse return false;
+        if (target.callable == .fn_ptr and sig.captures) {
+            try self.err(.closure_capture_error, span, "only a closure that captures nothing converts to a `fn` pointer", .{});
+            return true;
+        }
+        if (@backingInt(sig.kind) > @backingInt(target.kind)) {
+            try self.err(.closure_capture_error, span, "callable needs more than the target allows (`mut` or `once` where a shared function is required)", .{});
+            return true;
+        }
+        if (target.callable == .dyn_fn and !sig.discard) try self.err(.trait_not_implemented, span, "a closure holding a non-Discard value cannot be put in a `dyn` (rule 36)", .{});
+        if (target.callable == .dyn_fn and target.escape and !sig.escape) try self.err(.escape_violation, span, "a `dyn ... + Escape` cannot hold a closure that captures views", .{});
+        const msg = "callable does not match the expected signature";
+        if (sig.params.len != target.params.len) {
+            try self.err(.type_mismatch, span, msg, .{});
+            return true;
+        }
+        for (sig.params, target.params) |a, b| try self.unifyOrErr(a, b, .type_mismatch, span, msg);
+        try self.unifyOrErr(sig.ret, target.ret, .type_mismatch, span, msg);
+        if (arena.getMono(self.unifier.resolveMono(src)) == .closure and target.callable == .dyn_fn) arena.closures.items[arena.getMono(self.unifier.resolveMono(src)).closure.id.index()].in_bound = true;
+        try self.out.coercions.put(self.gpa, eid, expected);
+        return true;
     }
 
     fn exprName(self: *const Checker, eid: ast_mod.ExprId) []const u8 {
@@ -1825,7 +1905,20 @@ const Checker = struct {
             else => {},
         }
         try self.rejectNamedArgs(c.args);
-        const callee = self.out.type_arena.getMono(try self.inferMono(c.callee));
+        // A callable reached through a view or a Box is called in place (rule 33, rule 39).
+        var callee_ty = self.unifier.resolveMono(try self.inferMono(c.callee));
+        var via_view: ?types.RefKind = null;
+        for (0..4) |_| switch (self.out.type_arena.getMono(callee_ty)) {
+            .ref_ty => |r| {
+                via_view = if (via_view == .shared) .shared else r.kind;
+                callee_ty = self.unifier.resolveMono(r.inner);
+            },
+            .named => |n| if (self.out.type_arena.getTypeDef(n.def).builtin == .box_ty and n.args.len == 1) {
+                callee_ty = self.unifier.resolveMono(n.args[0]);
+            } else break,
+            else => break,
+        };
+        const callee = self.out.type_arena.getMono(callee_ty);
         var params: []const MonoTypeId = &.{};
         var ret: MonoTypeId = .err_ty;
         var kind: types.FnTraitKind = .fn_shared;
@@ -1847,17 +1940,20 @@ const Checker = struct {
                 kind = f.kind;
                 is_unsafe = f.is_unsafe;
             },
-            .closure => |id| {
-                const ci = self.out.type_arena.getClosure(id);
+            .closure => |cc| {
+                const ci = self.out.type_arena.getClosure(cc.id);
                 params = ci.param_types;
                 ret = ci.ret_type;
                 kind = ci.kind;
             },
+            .err_ty => return .err_ty,
             else => {
+                for (c.args) |a| _ = try self.inferMono(a);
                 try self.err(.type_mismatch, span, "expected callable value", .{});
                 return .err_ty;
             },
         }
+        if (kind == .fn_once and via_view != null) try self.err(.borrow_conflict, span, "a `once` function value is consumed by its call and cannot be called through a view", .{});
         if (kind == .fn_mut and !self.writableBase(c.callee)) try self.err(.borrow_conflict, span, "calling `mut` function value requires a mutable binding or `&mut` view", .{});
         if (is_unsafe and !self.in_unsafe) try self.err(.unsafe_required, span, "unsafe function call requires unsafe block", .{});
         if (c.args.len != params.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
@@ -1967,54 +2063,290 @@ const Checker = struct {
         }
     }
 
-    fn analyzeClosure(self: *Checker, eid: ast_mod.ExprId, cl: anytype, param_monos: []const MonoTypeId, ret_mono: MonoTypeId) anyerror!MonoTypeId {
-        const Ctx = struct {
-            cl_params: []const ast_mod.ClosureParam,
-            out: std.ArrayList(tir.CaptureEntry) = .empty,
-            fn visit(ctx: *@This(), c: *Checker, id: ast_mod.ExprId) !void {
-                switch (c.ast.exprs.items[id.index()].kind) {
-                    .path => if (c.resolved.expr_res[id.index()] == .local) {
-                        const lid = c.resolved.expr_res[id.index()].local;
-                        const li = c.resolved.getLocal(lid);
-                        for (ctx.cl_params) |cp| if (cp.name == li.name and cp.span.start == li.span.start) return;
-                        for (ctx.out.items) |cap| if (cap.local == lid) return;
-                        const ty = c.unifier.resolveMono(c.out.local_types[lid.index()]);
-                        try ctx.out.append(c.gpa, .{ .local = lid, .ty = ty, .mutated = false, .moved = !c.out.type_arena.isCopy(ty) });
-                    },
-                    .unary => |u| if (u.op == .ref_mut and c.resolved.expr_res[u.operand.index()] == .local) {
-                        for (ctx.out.items) |*cap| if (cap.local == c.resolved.expr_res[u.operand.index()].local) {
-                            cap.mutated = true;
-                            cap.moved = false;
-                        };
-                    },
-                    .binary => |b| switch (b.op) {
-                        .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => if (c.resolved.expr_res[b.lhs.index()] == .local) {
-                            for (ctx.out.items) |*cap| if (cap.local == c.resolved.expr_res[b.lhs.index()].local) {
-                                cap.mutated = true;
-                            };
-                        },
-                        else => {},
-                    },
-                    else => {},
-                }
-            }
+    /// How the body of one closure uses each binding it captures.
+    const CapUse = struct { local: LocalId, read: bool = false, mut_: bool = false, through: bool = false, move: bool = false, store: ?Span = null };
+    const CapAcc = enum { value, read, mut_, write, through };
+    const CapCtx = struct { span: Span, uses: std.ArrayList(CapUse) = .empty };
+
+    fn capRecord(self: *Checker, ctx: *CapCtx, lid: LocalId, acc: CapAcc, span: Span) !void {
+        const li = self.resolved.getLocal(lid);
+        // Declared inside the closure (its parameters, its own bindings): not a capture.
+        if (li.span.start >= ctx.span.start and li.span.start < ctx.span.end) return;
+        const u = for (ctx.uses.items) |*u| {
+            if (u.local == lid) break u;
+        } else blk: {
+            try ctx.uses.append(self.gpa, .{ .local = lid });
+            break :blk &ctx.uses.items[ctx.uses.items.len - 1];
         };
-        var ctx: Ctx = .{ .cl_params = cl.params };
-        defer ctx.out.deinit(self.gpa);
-        try walkExpr(self, cl.body, &ctx, true, Ctx.visit);
-        var kind: types.FnTraitKind = .fn_shared;
-        var captures_view = false;
-        const cap_tys = try self.gpa.alloc(MonoTypeId, ctx.out.items.len);
-        defer self.gpa.free(cap_tys);
-        for (ctx.out.items, 0..) |cap, i| {
-            cap_tys[i] = cap.ty;
-            if (!self.out.type_arena.propsOf(cap.ty).escape or (!cl.is_move and (cap.mutated or (!cap.moved and !self.out.type_arena.isCopy(cap.ty))))) captures_view = true;
-            if (cap.moved or (cl.is_move and !self.out.type_arena.isCopy(cap.ty))) kind = .fn_once else if (cap.mutated and kind != .fn_once) kind = .fn_mut;
+        switch (acc) {
+            .read => u.read = true,
+            .value => if (self.out.type_arena.isCopy(self.unifier.resolveMono(self.out.local_types[lid.index()]))) {
+                u.read = true;
+            } else {
+                u.move = true;
+            },
+            .mut_ => u.mut_ = true,
+            .write => {
+                u.mut_ = true;
+                u.store = u.store orelse span;
+            },
+            .through => u.through = true,
         }
-        const cid = try self.out.type_arena.addClosure(self.gpa, .{ .id = @fromBackingInt(@intCast(0)), .kind = kind, .is_move = cl.is_move, .captures_view = captures_view, .param_types = try self.out.type_arena.dupeSlice(MonoTypeId, param_monos), .ret_type = ret_mono, .capture_types = try self.out.type_arena.dupeSlice(MonoTypeId, cap_tys) });
+    }
+
+    /// The access a place expression makes to its root binding, given the access made to the place.
+    fn capPlace(self: *Checker, ctx: *CapCtx, eid: ast_mod.ExprId, acc: CapAcc) anyerror!void {
+        const e = self.ast.exprs.items[eid.index()];
+        const arena = &self.out.type_arena;
+        switch (e.kind) {
+            .path => if (self.resolved.expr_res[eid.index()] == .local) try self.capRecord(ctx, self.resolved.expr_res[eid.index()].local, acc, e.span),
+            .field, .index, .unary => {
+                const base_e = switch (e.kind) {
+                    .field => |f| f.base,
+                    .index => |ix| blk: {
+                        try self.capExpr(ctx, ix.idx);
+                        break :blk ix.base;
+                    },
+                    .unary => |u| if (u.op == .deref) u.operand else return self.capExpr(ctx, eid),
+                    else => unreachable,
+                };
+                const bt = arena.getMono(self.unifier.resolveMono(self.out.expr_types[base_e.index()]));
+                switch (bt) {
+                    // Through a view the base is only read; a write needs its exclusive authority.
+                    .ref_ty => |r| try self.capPlace(ctx, base_e, if ((acc == .mut_ or acc == .write or acc == .through) and r.kind != .shared) .through else .read),
+                    .raw_ptr => try self.capPlace(ctx, base_e, .read),
+                    // Owned storage (a field, an element, a Box's content): the same access to the base,
+                    // except that copying a Copy part out only reads it.
+                    else => try self.capPlace(ctx, base_e, if (acc == .value and arena.isCopy(self.unifier.resolveMono(self.out.expr_types[eid.index()]))) .read else if (acc == .write) .mut_ else acc),
+                }
+            },
+            else => try self.capExpr(ctx, eid),
+        }
+    }
+
+    fn capCalleeKind(self: *Checker, callee: ast_mod.ExprId) types.FnTraitKind {
+        var ty = self.unifier.resolveMono(self.out.expr_types[callee.index()]);
+        for (0..4) |_| switch (self.out.type_arena.getMono(ty)) {
+            .ref_ty => |r| ty = self.unifier.resolveMono(r.inner),
+            else => break,
+        };
+        return switch (self.out.type_arena.getMono(ty)) {
+            .closure => |c| self.out.type_arena.getClosure(c.id).kind,
+            .fn_mono => |f| f.kind,
+            .type_param => |tp| blk: {
+                for (self.boundsOf(tp)) |b| if (b.fn_params != null) break :blk if (b.path.len > 0 and std.mem.eql(u8, self.interner.resolve(b.path[0]), "FnMut")) .fn_mut else if (b.path.len > 0 and std.mem.eql(u8, self.interner.resolve(b.path[0]), "FnOnce")) .fn_once else .fn_shared;
+                break :blk .fn_shared;
+            },
+            else => .fn_shared,
+        };
+    }
+
+    fn patHasBorrow(self: *const Checker, pid: ast_mod.PatternId, exclusive: bool) bool {
+        return switch (self.ast.patterns.items[pid.index()].kind) {
+            .borrow => |b| !exclusive or b.exclusive,
+            .tuple => |es| for (es) |x| (if (self.patHasBorrow(x, exclusive)) break true) else false,
+            .variant_tuple => |vt| for (vt.elems) |x| (if (self.patHasBorrow(x, exclusive)) break true) else false,
+            .struct_pat => |sp| for (sp.fields) |f| (if (f.pattern) |sub| if (self.patHasBorrow(sub, exclusive)) break true) else false,
+            .alternatives => |alts| for (alts) |x| (if (self.patHasBorrow(x, exclusive)) break true) else false,
+            else => false,
+        };
+    }
+
+    fn patMoves(self: *const Checker, pid: ast_mod.PatternId) bool {
+        const res = self.resolved.pat_res[pid.index()];
+        return switch (self.ast.patterns.items[pid.index()].kind) {
+            .ident => res == .local and !self.out.type_arena.isCopy(self.unifier.resolveMono(self.out.local_types[res.local.index()])),
+            .tuple => |es| for (es) |x| (if (self.patMoves(x)) break true) else false,
+            .variant_tuple => |vt| for (vt.elems) |x| (if (self.patMoves(x)) break true) else false,
+            .struct_pat => |sp| for (sp.fields) |f| {
+                const sub = f.pattern orelse break true;
+                if (self.patMoves(sub)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// Access a pattern makes to the value it matches (a `match` scrutinee or a binding's initialiser).
+    fn capPattern(self: *Checker, ctx: *CapCtx, scrutinee: ast_mod.ExprId, pats: []const ast_mod.PatternId) !void {
+        var borrows = false;
+        var excl = false;
+        var moves = false;
+        var all_wild = true;
+        for (pats) |pid| {
+            borrows = borrows or self.patHasBorrow(pid, false);
+            excl = excl or self.patHasBorrow(pid, true);
+            moves = moves or self.patMoves(pid);
+            if (self.ast.patterns.items[pid.index()].kind != .wildcard) all_wild = false;
+        }
+        if (excl) return self.capPlace(ctx, scrutinee, .mut_);
+        if (borrows or all_wild or !moves) return self.capPlace(ctx, scrutinee, .read);
+        try self.capPlace(ctx, scrutinee, .value);
+    }
+
+    /// A value context: what lowering does to each sub-expression of `eid`.
+    fn capExpr(self: *Checker, ctx: *CapCtx, eid: ast_mod.ExprId) anyerror!void {
+        const e = self.ast.exprs.items[eid.index()];
+        if (self.out.implicit_borrows.contains(eid)) return self.capPlace(ctx, eid, .read);
+        switch (e.kind) {
+            .path, .field, .index => try self.capPlace(ctx, eid, .value),
+            .unary => |u| switch (u.op) {
+                .deref => try self.capPlace(ctx, eid, .value),
+                .ref_shared => try self.capPlace(ctx, u.operand, .read),
+                .ref_mut => try self.capPlace(ctx, u.operand, if (self.out.mut_reborrow_exprs.contains(eid)) .through else .mut_),
+                .ref_out => try self.capPlace(ctx, u.operand, .write),
+                else => try self.capExpr(ctx, u.operand),
+            },
+            .binary => |b| switch (b.op) {
+                .assign => {
+                    try self.capExpr(ctx, b.rhs);
+                    try self.capPlace(ctx, b.lhs, .write);
+                },
+                .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => {
+                    try self.capExpr(ctx, b.rhs);
+                    try self.capPlace(ctx, b.lhs, .write);
+                },
+                .eq, .ne, .lt, .le, .gt, .ge => {
+                    try self.capPlace(ctx, b.lhs, .read);
+                    try self.capPlace(ctx, b.rhs, .read);
+                },
+                else => {
+                    try self.capExpr(ctx, b.lhs);
+                    try self.capExpr(ctx, b.rhs);
+                },
+            },
+            .call => |c| {
+                switch (self.resolved.expr_res[c.callee.index()]) {
+                    .builtin, .def => {},
+                    else => try self.capPlace(ctx, c.callee, switch (self.capCalleeKind(c.callee)) {
+                        .fn_shared => .read,
+                        .fn_mut => .mut_,
+                        .fn_once => .value,
+                    }),
+                }
+                for (c.args) |a| try self.capExpr(ctx, a);
+            },
+            .method_call => |mc| {
+                const target = self.out.method_targets.get(eid);
+                const name = self.interner.resolve(mc.method);
+                const mode: ?types.PassMode = if (target) |fid| (if (self.out.getFn(fid).param_types.len > 0) self.out.type_arena.passModeOf(self.out.getFn(fid).param_types[0]) else null) else null;
+                const acc: CapAcc = if (self.out.receiver_borrows.get(eid)) |rb|
+                    (if (self.out.type_arena.passModeOf(rb) == .mut_view) .mut_ else .read)
+                else if (target == null and (std.mem.eql(u8, name, "push") or std.mem.eql(u8, name, "write")))
+                    .mut_
+                else if (target == null or mode == .shared_view)
+                    .read
+                else if (mode == .mut_view) .mut_ else .value;
+                try self.capPlace(ctx, mc.receiver, acc);
+                for (mc.args) |a| try self.capExpr(ctx, a);
+            },
+            .match_expr => |me| {
+                const pats = try self.gpa.alloc(ast_mod.PatternId, me.arms.len);
+                defer self.gpa.free(pats);
+                for (me.arms, pats) |arm, *p| p.* = arm.pattern;
+                try self.capPattern(ctx, me.scrutinee, pats);
+                for (me.arms) |arm| {
+                    if (arm.guard) |g| try self.capExpr(ctx, g);
+                    try self.capExpr(ctx, arm.body);
+                }
+            },
+            .block => |b| {
+                for (b.stmts) |sid| switch (self.ast.stmts.items[sid.index()].kind) {
+                    .let_stmt => |ls| if (ls.init) |ie| try self.capPattern(ctx, ie, &.{ls.pattern}),
+                    .expr_stmt => |es| try self.capExpr(ctx, es.expr),
+                    .item_stmt => {},
+                };
+                if (b.tail) |t| try self.capExpr(ctx, t);
+            },
+            .if_expr => |ife| {
+                try self.capExpr(ctx, ife.cond);
+                try self.capExpr(ctx, ife.then_branch);
+                if (ife.else_branch) |eb| try self.capExpr(ctx, eb);
+            },
+            .while_expr => |we| {
+                try self.capExpr(ctx, we.cond);
+                try self.capExpr(ctx, we.body);
+            },
+            .for_expr => |fe| {
+                try self.capExpr(ctx, fe.iter);
+                try self.capExpr(ctx, fe.body);
+            },
+            .struct_lit => |sl| for (sl.fields) |fld| try self.capExpr(ctx, fld.value),
+            .tuple_lit, .array_lit => |es| for (es) |x| try self.capExpr(ctx, x),
+            .array_repeat => |ar| try self.capExpr(ctx, ar.elem),
+            // An inner closure uses each binding it captures the way it holds it.
+            .closure => if (self.out.expr_closure.get(eid)) |cid| if (self.out.closure_captures.get(cid)) |caps| for (caps) |cap| {
+                try self.capRecord(ctx, cap.local, switch (cap.mode) {
+                    .copy, .by_ref => .read,
+                    .by_mut => .mut_,
+                    .by_value => .value,
+                }, e.span);
+            },
+            .unsafe_block, .loop_expr, .try_op, .become_expr => |x| try self.capExpr(ctx, x),
+            .return_expr, .break_expr => |rv| if (rv) |x| try self.capExpr(ctx, x),
+            .ascribe => |asc| try self.capExpr(ctx, asc.expr),
+            else => {},
+        }
+    }
+
+    /// Infers how the closure holds each capture (rule 35) and its kind (rule 34).
+    fn analyzeClosure(self: *Checker, eid: ast_mod.ExprId, cl: anytype, param_monos: []const MonoTypeId, ret_mono: MonoTypeId) anyerror!MonoTypeId {
+        var ctx: CapCtx = .{ .span = self.ast.exprs.items[eid.index()].span };
+        defer ctx.uses.deinit(self.gpa);
+        try self.capExpr(&ctx, cl.body);
+        const arena = &self.out.type_arena;
+        var kind: types.FnTraitKind = .fn_shared;
+        const n = ctx.uses.items.len;
+        const caps = try self.out.arena.allocator().alloc(tir.CaptureEntry, n);
+        const cap_tys = try self.gpa.alloc(MonoTypeId, n);
+        defer self.gpa.free(cap_tys);
+        const modes = try self.gpa.alloc(types.CaptureMode, n);
+        defer self.gpa.free(modes);
+        const fields = try self.gpa.alloc(MonoTypeId, n);
+        defer self.gpa.free(fields);
+        for (ctx.uses.items, 0..) |u, i| {
+            const li = self.resolved.getLocal(u.local);
+            const ty = self.unifier.resolveMono(self.out.local_types[u.local.index()]);
+            const props = arena.propsOf(ty);
+            // Rule 37: a captured view-kind binding is never stored to and never held by `&mut`.
+            if (u.store) |sp| if (props.isViewKind()) try self.err(.closure_capture_error, sp, "a closure cannot store into the captured view `{s}` (rule 37)", .{self.interner.resolve(li.name)});
+            const mode: types.CaptureMode = if (cl.is_move or u.move)
+                .by_value
+            else if (!li.is_mut and props.copy)
+                .copy
+            else if (props.isViewKind() and (u.mut_ or u.through))
+                .by_value
+            else if (u.mut_)
+                .by_mut
+            else
+                .by_ref;
+            cap_tys[i] = ty;
+            modes[i] = mode;
+            fields[i] = switch (mode) {
+                .copy, .by_value => ty,
+                .by_ref => try self.addRef(.shared, ty),
+                .by_mut => try self.addRef(.exclusive, ty),
+            };
+            caps[i] = .{ .local = u.local, .ty = ty, .mode = mode };
+            // Rule 34 (and 36: a held non-Discard value has to be consumed, so the closure runs once).
+            if (u.move or (mode == .by_value and !props.discard)) {
+                kind = .fn_once;
+            } else if ((u.mut_ or u.through) and kind == .fn_shared) kind = .fn_mut;
+        }
+        const cid = try arena.addClosure(self.gpa, .{
+            .id = @fromBackingInt(@intCast(0)),
+            .kind = kind,
+            .is_move = cl.is_move,
+            .param_types = try arena.dupeSlice(MonoTypeId, param_monos),
+            .ret_type = ret_mono,
+            .capture_types = try arena.dupeSlice(MonoTypeId, cap_tys),
+            .modes = try arena.dupeSlice(types.CaptureMode, modes),
+            .field_types = try arena.dupeSlice(MonoTypeId, fields),
+            .owner = self.out.def_to_fn.get(self.cur_fn_def) orelse .none,
+        });
         try self.out.expr_closure.put(self.gpa, eid, cid);
-        try self.out.closure_captures.put(self.gpa, cid, try self.out.arena.allocator().dupe(tir.CaptureEntry, ctx.out.items));
-        const cm = try self.addMono(.{ .closure = cid });
+        try self.out.closure_captures.put(self.gpa, cid, caps);
+        // No type arguments yet: monomorphisation puts in the owner instance's (`TypeArena.substituteInstance`).
+        const cm = try self.addMono(.{ .closure = .{ .id = cid } });
         self.out.expr_types[eid.index()] = cm;
         return cm;
     }
