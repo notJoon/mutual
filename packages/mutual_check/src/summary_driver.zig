@@ -35,7 +35,7 @@ pub const CheckedNirModule = struct {
 /// The contract callers assume for a function whose body they do not look into (`pub` or bodyless).
 /// Default `flow`: any view argument, and what it reaches, may be stored into the contents of any *other*
 /// argument that can be written through (`&mut`/`&out` of a view-kind type, or a by-value view such as a closure).
-/// A function never stores loans on an argument into that same argument; `checkPubFlow` holds bodies to this.
+/// A function never stores loans on an argument into that same argument; `checkPublicContract` holds bodies to this.
 fn initDeclaredContractSummary(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, sum: *FnSummary) !void {
     if (f.declared_bounds.has_from_clause) {
         for (f.declared_bounds.from_slots) |e| _ = try sum.addRetOrigin(gpa, e);
@@ -57,11 +57,15 @@ fn initDeclaredContractSummary(gpa: std.mem.Allocator, mod: *const nir.NirModule
     }
 }
 
-/// A `pub` body is not inferred, so it must stay within the contract its callers assume.
-fn checkPubFlow(gpa: std.mem.Allocator, f: *const nir.NirFn, sum: *const FnSummary, res: *const origin_mod.OriginResult, diags: *base.DiagnosticBag) !void {
+/// Public functions and instances expose only declared origins. Explicit `from` and
+/// definite `&out` initialization are checked at each return, including tail calls.
+fn checkPublicContract(gpa: std.mem.Allocator, f: *const nir.NirFn, sum: *const FnSummary, res: *const origin_mod.OriginResult, diags: *base.DiagnosticBag) !void {
+    if (!f.declared_bounds.has_from_clause) for (res.inferred_ret.items) |origin| {
+        for (sum.ret.items) |d| if (d.slot.contains(origin.slot)) break else {} else return diags.addError(gpa, .origin_bound_violation, f.span, "returned view exceeds the signature's origin bound", .{});
+    };
     for (res.inferred_flow.items) |p| {
         if (p.from == .content and p.from.content == p.to.content) continue;
-        for (sum.flow.items) |d| if (d.to.eql(p.to) and d.from.contains(p.from)) break else {} else return diags.addError(gpa, .origin_bound_violation, f.span, "`pub` function stores a view into a parameter's contents that its signature does not allow", .{});
+        for (sum.flow.items) |d| if (d.to.eql(p.to) and d.from.contains(p.from)) break else {} else return diags.addError(gpa, .origin_bound_violation, f.span, "function stores a view into a parameter's contents that its signature does not allow", .{});
     }
 }
 
@@ -136,7 +140,7 @@ pub fn checkModule(gpa: std.mem.Allocator, mod: *const nir.NirModule, interner: 
             try diags.addError(gpa, .closure_capture_error, f.span, "a closure cannot store a view into its captures (rule 37)", .{});
             break;
         };
-        if (f.is_pub) try checkPubFlow(gpa, f, &summaries[fi], &origin_res, diags);
+        if (f.is_pub) try checkPublicContract(gpa, f, &summaries[fi], &origin_res, diags);
         var avail: ?struct { pt: nir.StmtPoint, local: nir.NirLocalId } = null;
         for (f.blocks) |blk| for (blk.stmts) |st| switch (st.kind) {
             .box_unbox => |bu| avail = .{ .pt = st.point, .local = bu.src },

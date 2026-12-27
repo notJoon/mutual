@@ -42,6 +42,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(parity);
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "tests/soundness/must_output/try_tail_box.mt", "42\n" },
+        .{ "tests/soundness/must_output/poly_inner_dot.mt", "7\n" },
+        .{ "tests/soundness/must_output/poly_inner_fn.mt", "7\n" },
+        .{ "tests/soundness/must_output/boxed_generic_dot.mt", "42\n" },
+        .{ "tests/soundness/must_output/boxed_generic_fn.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_copy_view.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_view_layer.mt", "42\n" },
+        .{ "tests/soundness/must_output/tail_mut_view.mt", "42\n" },
+        .{ "tests/soundness/must_output/tail_trait_view.mt", "42\n" },
+        .{ "tests/soundness/must_output/c_var_named.mt", "42\n" },
+        .{ "tests/soundness/must_output/variant_named_order.mt", "42\n" },
         .{ "tests/soundness/must_output/trait_free.mt", "3\n" },
         .{ "tests/soundness/must_output/unit_eq.mt", "true\n" },
         .{ "tests/soundness/must_output/range_mut_value.mt", "6\n" },
@@ -246,6 +256,12 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    const tail_method = b.addRunArtifact(exe);
+    tail_method.addArg("emit-llvm");
+    tail_method.addFileArg(b.path("tests/soundness/must_output/tail_trait_view.mt"));
+    tail_method.expectStdOutMatch("musttail call");
+    test_step.dependOn(&tail_method.step);
+
     const large = b.addRunArtifact(exe);
     large.addArg("run");
     large.addFileArg(b.path("tests/soundness/must_output/large_index.mt"));
@@ -269,6 +285,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "unresolved_name",
+            \\sema/relaxed_owned_nonview_dot sema/dot_owned_box sema/dot_owned_view
             \\frontend/p25a frontend/p25g frontend/s16a
             \\sema/a06_unknown_method sema/c05_self sema/c07_method_on_tp
         },
@@ -278,11 +295,13 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "syntax_error",
+            \\frontend/variant_pattern_mixed frontend/struct_pattern_mixed
             \\frontend/s04a frontend/trait_self frontend/trait_zero frontend/trait_receiver frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13g
             \\sema/b35_break sema/b35_continue extra/rs_bad9_break_in_closure
         },
         .{
             "borrow_conflict",
+            \\check/trait check/trait_func check/flow_trait check/flow_trait_free check/become_dot check/tail_trait
             \\check/p08a check/p08ctl check/p08f
             \\check/shared_auto_field check/shared_auto_index check/shared_auto_receiver check/holder_mut_arg check/holder_mut_receiver sema/range_mut_borrow
             \\check/p07c check/p08b check/p08c check/p09a check/p09ctl check/p10a check/p10ctl check/p11_0 check/p11_1 check/p11_ctrl_diff check/p16b check/p16c
@@ -351,10 +370,12 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "origin_bound_violation",
+            \\check/self_flow_trait check/self_flow_bound check/self_flow_via_helper check/self_flow_other
             \\extra/fc_instance_breaks_from check/g02_pub_self_flow extra/bo_q3h_shared_outer
         },
         .{
             "out_param_uninit",
+            \\check/trait_out_uninit
             \\check/a10_out_index extra/out_rebind extra/fc_become_out_forward_partial
         },
         .{
@@ -369,6 +390,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\sema/c_mixed sema/variant_mixed
             \\sema/generic_method_return sema/generic_method_order
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
             \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant

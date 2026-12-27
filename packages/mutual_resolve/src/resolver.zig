@@ -479,13 +479,6 @@ const Resolver = struct {
                 try self.resolveTypeList(mc.type_args);
                 try self.resolveExprList(mc.args);
             },
-            .struct_lit => |sl| {
-                if (sl.path.len > 0) {
-                    if (self.lookup("types", sl.path[0])) |res| self.out.expr_res[eid.index()] = res else try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved struct `{s}`", .{self.interner.resolve(sl.path[0])});
-                }
-                try self.resolveTypeList(sl.type_args);
-                for (sl.fields) |f| try self.resolveExpr(f.value);
-            },
             .tuple_lit, .array_lit => |es| try self.resolveExprList(es),
             .array_repeat => |ar| {
                 try self.resolveExpr(ar.elem);
@@ -591,7 +584,7 @@ const Resolver = struct {
                 for (vt.elems) |e| try self.resolveSubpattern(first, e);
             },
             .struct_pat => |sp| {
-                if (sp.path.len > 0) if (self.lookup("types", sp.path[0])) |res| {
+                if (sp.path.len > 0) if (self.variantPath(sp.path)) |res| {
                     self.out.pat_res[pid.index()] = res;
                 };
                 for (sp.fields) |f| if (f.pattern) |sub| try self.resolveSubpattern(first, sub) else try self.bindPatLocal(first, null, f.name, false, f.span);

@@ -80,7 +80,7 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
         const expr = ast.exprs.items[e.key_ptr.index()];
         const fid: ?FnId = switch (expr.kind) {
             .call => |call| if (resolved.expr_res[call.callee.index()] == .def) out.def_to_fn.get(resolved.expr_res[call.callee.index()].def) else null,
-            .method_call => out.method_targets.get(e.key_ptr.*),
+            .method_call => if (out.method_targets.get(e.key_ptr.*)) |target| target.id else null,
             .path => if (resolved.expr_res[e.key_ptr.index()] == .def) out.def_to_fn.get(resolved.expr_res[e.key_ptr.index()].def) else null,
             else => null,
         };
@@ -614,7 +614,6 @@ const Checker = struct {
                 try walkExpr(c, mc.receiver, ctx, post, visit);
                 for (mc.args) |a| try walkExpr(c, a, ctx, post, visit);
             },
-            .struct_lit => |sl| for (sl.fields) |fld| try walkExpr(c, fld.value, ctx, post, visit),
             .tuple_lit, .array_lit => |es| for (es) |e| try walkExpr(c, e, ctx, post, visit),
             .array_repeat => |ar| try walkExpr(c, ar.elem, ctx, post, visit),
             .unary => |u| try walkExpr(c, u.operand, ctx, post, visit),
@@ -777,10 +776,10 @@ const Checker = struct {
             };
             if (!same) try self.err(.type_mismatch, fi.span, msg, .{name});
             // Callers through a bound assume the trait's `from`, so the instance's body is checked against it.
-            // (Without one, the trait's contract allows any view parameter, which every inferred summary meets.)
             if (self.traitMethodFn(td.name, tm.name)) |dfid| {
                 const decl = self.out.fns.items[dfid.index()].declared_bounds;
                 const inst = &self.out.fns.items[fi.id.index()];
+                inst.trait_method = dfid;
                 if (!inst.declared_bounds.has_from_clause) {
                     inst.declared_bounds = decl;
                 } else if (decl.has_from_clause) for (inst.declared_bounds.from_slots) |e| {
@@ -1211,7 +1210,7 @@ const Checker = struct {
             self.out.expr_types[eid.index()] = expected;
             return;
         }
-        if (expr.kind == .struct_lit or expr.kind == .call) self.result_hint = if (exp_ty == .ref_ty) exp_ty.ref_ty.inner else expected;
+        if (expr.kind == .call or expr.kind == .method_call) self.result_hint = if (exp_ty == .ref_ty) exp_ty.ref_ty.inner else expected;
         const actual = try self.inferMono(eid);
         if (actual == .err_ty or expected == .err_ty or actual == .never) return;
         if (try self.coerceCallable(eid, actual, expected)) return;
@@ -1460,6 +1459,8 @@ const Checker = struct {
         defer self.gpa.free(seen);
         @memset(seen, false);
         for (vals, names, 0..) |v, name, pos| {
+            if ((name == null) != (names[0] == null))
+                try self.err(.type_mismatch, span, "cannot mix named and positional constructor arguments", .{});
             const fi: ?usize = if (name) |nm| for (flds, 0..) |fd, j| {
                 if (fd.name == nm) break j;
             } else null else if (pos < flds.len) pos else null;
@@ -1696,26 +1697,7 @@ const Checker = struct {
                 break :blk if (self.elemTypeOf(bty)) |el| el else try self.notA(bty, expr.span, "cannot index a value that is not an array or slice");
             },
             .call => |c| try self.inferCall(eid, c, hint),
-            .method_call => |mc| try self.inferMethodCall(eid, mc),
-            .struct_lit => |sl| blk: {
-                if (self.resolved.expr_res[eid.index()] == .def) if (self.out.def_to_typedef.get(self.resolved.expr_res[eid.index()].def)) |td_id| {
-                    const names = try self.gpa.alloc(?SymbolId, sl.fields.len);
-                    defer self.gpa.free(names);
-                    const vals = try self.gpa.alloc(ast_mod.ExprId, sl.fields.len);
-                    defer self.gpa.free(vals);
-                    for (sl.fields, names, vals) |f, *n, *v| {
-                        n.* = f.name;
-                        v.* = f.value;
-                    }
-                    const nt = try self.freshNamed(td_id, sl.type_args);
-                    if (hint) |h| self.unifier.unifyMono(nt, h) catch {};
-                    try self.checkCtorArgs(nt, self.out.type_arena.getTypeDef(td_id).fields, names, vals, expr.span);
-                    break :blk nt;
-                };
-                for (sl.fields) |f| _ = try self.inferMono(f.value);
-                try self.err(.unresolved_name, expr.span, "struct literal does not name a struct type", .{});
-                break :blk .err_ty;
-            },
+            .method_call => |mc| try self.inferMethodCall(eid, mc, hint),
             .tuple_lit => |es| blk: {
                 const ts = try self.gpa.alloc(MonoTypeId, es.len);
                 defer self.gpa.free(ts);
@@ -1863,7 +1845,10 @@ const Checker = struct {
                 try self.unifyOrErr(try self.inferMono(be), self.cur_fn_ret, .type_mismatch, expr.span, "`become` tail call return type mismatch");
                 // Rule 40: the target is a function known statically or a `fn` pointer, never a closure,
                 // a `dyn` or a value whose type is only bounded by an arrow.
-                if (self.ast.exprs.items[be.index()].kind == .call) {
+                if (self.out.method_targets.get(be)) |target| {
+                    const method = self.out.getFn(target.id);
+                    if (method.is_extern and method.body == null) try self.err(.type_mismatch, expr.span, "become requires a function body", .{});
+                } else if (self.ast.exprs.items[be.index()].kind == .call) {
                     const callee = self.ast.exprs.items[be.index()].kind.call.callee;
                     const named = self.resolved.expr_res[callee.index()] == .def and self.out.def_to_fn.get(self.resolved.expr_res[callee.index()].def) != null;
                     if (named) {
@@ -1887,7 +1872,7 @@ const Checker = struct {
         for (args) |a| if (self.ast.exprs.items[a.index()].argument_label != null) try self.err(.invalid_named_argument, self.ast.exprs.items[a.index()].span, "named arguments are only allowed in struct or variant constructors", .{});
     }
 
-    fn checkDirectCall(self: *Checker, eid: ast_mod.ExprId, fid: FnId, explicit: []const ast_mod.TypeExprId, args: []const ast_mod.ExprId, recv_opt: ?struct { expr: ast_mod.ExprId, ty: MonoTypeId, stripped: MonoTypeId }, hint: ?MonoTypeId, span: Span) anyerror!MonoTypeId {
+    fn checkDirectCall(self: *Checker, eid: ast_mod.ExprId, fid: FnId, explicit: []const ast_mod.TypeExprId, args: []const ast_mod.ExprId, recv_opt: ?struct { ty: MonoTypeId, writable: bool }, hint: ?MonoTypeId, span: Span) anyerror!MonoTypeId {
         const f = self.out.getFn(fid);
         if (f.is_extern and !self.in_unsafe) try self.err(.unsafe_required, span, "calling unsafe or extern function `{s}` requires `unsafe` block", .{self.interner.resolve(f.name)});
         const subst = try self.gpa.alloc(unify_mod.SubstEntry, f.generic_params.len);
@@ -1910,11 +1895,11 @@ const Checker = struct {
         if (recv_opt) |rv| {
             if (f.param_types.len > 0) {
                 const exp_recv = try self.unifier.substMono(f.param_types[0], subst);
-                const exp_ty = self.out.type_arena.getMono(self.unifier.resolveMono(exp_recv));
+                const exp_ty = self.out.type_arena.getMono(f.param_types[0]);
                 if (exp_ty == .ref_ty and exp_ty.ref_ty.kind != .out) {
-                    if (exp_ty.ref_ty.kind == .exclusive and !self.writableAutoBase(rv.expr)) try self.err(.borrow_conflict, span, "mutating method call requires a writable receiver", .{});
+                    if (exp_ty.ref_ty.kind == .exclusive and !rv.writable) try self.err(.borrow_conflict, span, "mutating method call requires a writable receiver", .{});
                     try self.out.receiver_borrows.put(self.gpa, eid, exp_recv);
-                    try self.unifyOrErr(rv.stripped, exp_ty.ref_ty.inner, .type_mismatch, span, "method receiver type mismatch");
+                    try self.unifyOrErr(rv.ty, self.out.type_arena.getMono(exp_recv).ref_ty.inner, .type_mismatch, span, "method receiver type mismatch");
                 } else try self.unifyOrErr(rv.ty, exp_recv, .type_mismatch, span, "method receiver type mismatch");
             }
         }
@@ -1947,52 +1932,78 @@ const Checker = struct {
         return self.unifier.resolveMono(try self.unifier.substMono(f.ret_type, subst));
     }
 
-    fn inferMethodCall(self: *Checker, eid: ast_mod.ExprId, mc: anytype) anyerror!MonoTypeId {
+    fn inferMethodCall(self: *Checker, eid: ast_mod.ExprId, mc: anytype, hint: ?MonoTypeId) anyerror!MonoTypeId {
         const span = self.ast.exprs.items[eid.index()].span;
         try self.rejectNamedArgs(mc.args);
         const recv_ty = self.unifier.resolveMono(try self.inferMono(mc.receiver));
         const mname = self.interner.resolve(mc.method);
-        const stripped = try self.unifier.resolveDeep(self.autoDeref(recv_ty));
-        const sm = self.out.type_arena.getMono(stripped);
-        if (std.mem.eql(u8, mname, "len") and (sm == .str_ty or sm == .slice or sm == .array)) {
-            for (mc.args) |a| _ = try self.inferMono(a);
-            if (mc.args.len != 0) try self.err(.type_mismatch, span, "`len` takes no arguments", .{});
-            return .usize_ty;
-        }
-        // Instance methods whose receiver parameter can be this receiver type; exactly one may apply.
-        var matched: ?FnId = null;
-        var n_matched: usize = 0;
-        for (self.out.fns.items) |fi| if (fi.is_method and fi.name == mc.method and fi.param_types.len > 0) {
-            const bindings = try self.gpa.alloc(?MonoTypeId, fi.generic_params.len);
-            defer self.gpa.free(bindings);
-            @memset(bindings, null);
-            if (!self.out.type_arena.matchTarget(self.autoDeref(fi.param_types[0]), stripped, bindings)) continue;
-            // Infer all trait arguments from the declaration before selecting a multi-argument instance.
-            const parent = self.resolved.getDef(fi.def_id).parent_def;
-            const candidate = for (self.out.trait_impls.items) |im| {
-                if (im.impl_def == parent and im.args.len > 1) break self.traitMethodFn(im.trait, mc.method) orelse fi.id;
-            } else fi.id;
-            if (matched == candidate) continue;
-            if (matched == null) matched = candidate;
-            n_matched += 1;
-        };
-        if (n_matched > 1) {
-            for (mc.args) |a| _ = try self.inferMono(a);
-            try self.err(.type_mismatch, span, "ambiguous method `{s}`: more than one instance provides it for this receiver", .{mname});
-            return .err_ty;
-        }
-        if (matched == null and sm == .type_param) matched = self.boundMethod(sm.type_param, mc.method);
-        if (matched == null) for (self.out.fns.items) |fi| if (!fi.is_method and !fi.dispatch and fi.name == mc.method and fi.param_types.len == mc.args.len + 1) {
-            matched = fi.id;
-            break;
-        };
-        if (matched) |fid| {
-            try self.out.method_targets.put(self.gpa, eid, fid);
-            return self.checkDirectCall(eid, fid, mc.type_args, mc.args, .{ .expr = mc.receiver, .ty = recv_ty, .stripped = stripped }, null, span);
+        const arena = &self.out.type_arena;
+        var layer = try self.unifier.resolveDeep(recv_ty);
+        var depth: usize = 0;
+        var shared = false;
+        var boxed = false;
+        while (true) : (depth += 1) {
+            const m = arena.getMono(layer);
+            if (std.mem.eql(u8, mname, "len") and (m == .str_ty or m == .slice or m == .array)) {
+                for (mc.args) |a| _ = try self.inferMono(a);
+                if (mc.args.len != 0) try self.err(.type_mismatch, span, "`len` takes no arguments", .{});
+                return .usize_ty;
+            }
+            const bound = if (m == .type_param) self.boundMethod(m.type_param, mc.method) else null;
+            var matched: ?FnId = null;
+            for (self.out.fns.items) |fi| {
+                if (fi.name != mc.method or fi.param_types.len == 0) continue;
+                if (fi.dispatch and bound != fi.id) continue;
+                if (!fi.is_method and fi.param_types.len != mc.args.len + 1) continue;
+                // Only a view written in the declaration requests an automatic borrow.
+                const candidate = if (fi.is_method) fi.trait_method orelse continue else fi.id;
+                const decl = self.out.getFn(candidate);
+                if (decl.param_types.len == 0) continue;
+                const first = arena.getMono(decl.param_types[0]);
+                const borrow = first == .ref_ty and first.ref_ty.kind != .out;
+                if (!borrow and (boxed or (depth != 0 and !arena.isCopy(layer)))) continue;
+                const param = arena.getMono(fi.param_types[0]);
+                const pat = if (borrow and param == .ref_ty) param.ref_ty.inner else fi.param_types[0];
+                if (!try self.matchesReceiver(fi, pat, layer)) continue;
+                if (matched) |prev| {
+                    // A multi-argument trait selects its instance after checking the remaining arguments.
+                    if (prev == candidate and decl.dispatch) {
+                        const trait = self.resolved.getDef(self.resolved.getDef(decl.def_id).parent_def);
+                        if (bound == candidate or self.ast.items.items[trait.ast_item.index()].kind.trait_decl.generic_params.len > 1) continue;
+                    }
+                    try self.err(.type_mismatch, span, "ambiguous method `{s}` for this receiver", .{mname});
+                    return .err_ty;
+                }
+                matched = candidate;
+            }
+            if (matched) |fid| {
+                try self.out.method_targets.put(self.gpa, eid, .{ .id = fid, .derefs = depth });
+                const writable = if (depth == 0) self.writablePlace(mc.receiver) else !shared and self.writableBase(mc.receiver);
+                return self.checkDirectCall(eid, fid, mc.type_args, mc.args, .{ .ty = layer, .writable = writable }, hint, span);
+            }
+            if (m == .ref_ty and m.ref_ty.kind == .out) break;
+            layer = arena.autoDerefInner(layer) orelse break;
+            shared = shared or (m == .ref_ty and m.ref_ty.kind == .shared);
+            boxed = boxed or m == .named;
         }
         for (mc.args) |a| _ = try self.inferMono(a);
-        if (recv_ty != .err_ty) try self.err(if (self.out.type_arena.getMono(stripped) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
+        if (recv_ty != .err_ty) try self.err(if (arena.getMono(layer) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
         return .err_ty;
+    }
+
+    fn matchesReceiver(self: *Checker, fi: tir.TypedFnInfo, pattern: MonoTypeId, layer: MonoTypeId) !bool {
+        const bindings = try self.gpa.alloc(?MonoTypeId, fi.generic_params.len);
+        defer self.gpa.free(bindings);
+        @memset(bindings, null);
+        const arena = &self.out.type_arena;
+        if (!arena.matchTarget(pattern, layer, bindings)) return false;
+        // A generic bound can force another dereference. The final call checks all bounds.
+        if (bindings.len == 0 or arena.autoDerefInner(layer) == null) return true;
+        const actuals = try self.gpa.alloc(MonoTypeId, bindings.len);
+        defer self.gpa.free(actuals);
+        for (bindings, actuals) |b, *a| a.* = b orelse .err_ty;
+        for (fi.generic_params, actuals) |gp, a| if (!try self.boundsHold(gp, a, actuals)) return false;
+        return true;
     }
 
     /// A method call on a type parameter goes to the method's declaration in one of the parameter's trait bounds.
@@ -2439,7 +2450,7 @@ const Checker = struct {
             .method_call => |mc| {
                 const target = self.out.method_targets.get(eid);
                 const name = self.interner.resolve(mc.method);
-                const mode: ?types.PassMode = if (target) |fid| (if (self.out.getFn(fid).param_types.len > 0) self.out.type_arena.passModeOf(self.out.getFn(fid).param_types[0]) else null) else null;
+                const mode: ?types.PassMode = if (target) |t| self.out.type_arena.passModeOf(self.out.getFn(t.id).param_types[0]) else null;
                 const acc: CapAcc = if (self.out.receiver_borrows.get(eid)) |rb|
                     (if (self.out.type_arena.passModeOf(rb) == .mut_view) .mut_ else .read)
                 else if (target == null and (std.mem.eql(u8, name, "push") or std.mem.eql(u8, name, "write")))
@@ -2481,7 +2492,6 @@ const Checker = struct {
                 try self.capExpr(ctx, fe.iter);
                 try self.capExpr(ctx, fe.body);
             },
-            .struct_lit => |sl| for (sl.fields) |fld| try self.capExpr(ctx, fld.value),
             .tuple_lit, .array_lit => |es| for (es) |x| try self.capExpr(ctx, x),
             .array_repeat => |ar| try self.capExpr(ctx, ar.elem),
             // An inner closure uses each binding it captures the way it holds it.

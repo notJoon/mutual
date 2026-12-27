@@ -202,6 +202,7 @@ pub const NirFn = struct {
     id: FnId,
     name: SymbolId,
     span: Span,
+    /// Rule 51 public boundary, including instance methods.
     is_pub: bool = false,
     is_extern: bool = false,
     has_body: bool = false,

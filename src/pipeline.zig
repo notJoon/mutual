@@ -110,7 +110,7 @@ pub const CompileUnit = struct {
             try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
-                .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => true,
+                .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .field => true,
                 .method_call => |mc| typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
                 // A named function as a value needs a body to point at.
                 .path => resolved.expr_res[i] != .def or typed.def_to_fn.get(resolved.expr_res[i].def) == null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).body != null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).dispatch,

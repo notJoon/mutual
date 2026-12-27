@@ -20,6 +20,7 @@ pub const TypedFnInfo = struct {
     is_pub: bool = false,
     is_extern: bool = false,
     is_method: bool = false,
+    trait_method: ?FnId = null,
     /// A trait method declaration: callers through a bound reach it; monomorphisation calls the instance's method.
     dispatch: bool = false,
     generic_params: []const types.GenericParamDef = &.{},
@@ -45,7 +46,7 @@ pub const TypedModule = struct {
     /// `&Scrutinee` for a `match` with guards: the scrutinee is held shared while a guard runs.
     guard_refs: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     mut_reborrow_exprs: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
-    method_targets: std.AutoHashMapUnmanaged(ExprId, FnId) = .empty,
+    method_targets: std.AutoHashMapUnmanaged(ExprId, struct { id: FnId, derefs: usize }) = .empty,
     call_type_args: std.AutoHashMapUnmanaged(ExprId, []MonoTypeId) = .empty,
     expr_closure: std.AutoHashMapUnmanaged(ExprId, types.ClosureId) = .empty,
     closure_captures: std.AutoHashMapUnmanaged(types.ClosureId, []const CaptureEntry) = .empty,

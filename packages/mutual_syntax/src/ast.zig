@@ -149,7 +149,6 @@ pub const BinaryOp = enum {
 };
 
 pub const MatchArm = struct { pattern: PatternId, guard: ?ExprId = null, body: ExprId, span: Span };
-pub const StructFieldInit = struct { name: SymbolId, value: ExprId, span: Span };
 pub const ClosureParam = struct { pattern: PatternId, ty: ?TypeExprId = null };
 
 pub const Expr = struct {
@@ -172,7 +171,6 @@ pub const Expr = struct {
         index: struct { base: ExprId, idx: ExprId },
         call: struct { callee: ExprId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
         method_call: struct { receiver: ExprId, method: SymbolId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
-        struct_lit: struct { path: []const SymbolId, type_args: []const TypeExprId = &.{}, fields: []const StructFieldInit },
         tuple_lit: []const ExprId,
         array_lit: []const ExprId,
         /// `[x; N]`: `x` evaluated once and copied into each of the `N` elements.

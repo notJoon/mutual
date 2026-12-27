@@ -171,6 +171,11 @@ const Parser = struct {
         return try self.parseTypeExpr();
     }
     fn parsePatOpt(self: *Parser) ParseError!?ast_mod.PatternId {
+        if (self.isAt(.ident) and self.peekAt(1).kind == .colon) {
+            try self.err(self.peek().span, "cannot mix positional and named patterns", .{});
+            self.advance();
+            self.advance();
+        }
         return try self.parsePattern();
     }
     fn parseBoundOpt(self: *Parser) ParseError!?ast_mod.TypeBound {
@@ -232,12 +237,6 @@ const Parser = struct {
         const fname = if (named) (try self.parseIdent()).? else SymbolId.empty;
         if (named) self.advance();
         return .{ .is_pub = fp, .name = fname, .ty = try self.parseTypeExpr(), .span = sp };
-    }
-    fn parseFieldInitOpt(self: *Parser) ParseError!?ast_mod.StructFieldInit {
-        const sp = self.peek().span;
-        const fname = (try self.parseIdent()) orelse return null;
-        const val = if (self.eat(.colon)) try self.parseExpr() else try self.ast.addExpr(self.gpa, .{ .span = sp, .kind = .{ .path = try self.ast.dupe(SymbolId, &.{fname}) } });
-        return .{ .name = fname, .value = val, .span = sp };
     }
     fn parseEnumVariantOpt(self: *Parser) ParseError!?ast_mod.EnumVariant {
         if (self.isAt(.r_brace)) return null;
@@ -971,22 +970,7 @@ const Parser = struct {
                     self.advance();
                     try plist.append(self.gpa, (try self.parseIdent()).?);
                 }
-                const last = self.interner.resolve(plist.items[plist.items.len - 1]);
-                const upper = last.len > 0 and std.ascii.isUpper(last[0]);
                 const path = try self.ast.dupe(SymbolId, plist.items);
-                var targs: []const ast_mod.TypeExprId = &.{};
-                var is_named = false;
-                if (upper and self.isAt(.colon_colon)) {
-                    if (self.afterGroup(1, .lt, .gt)) |ag| if (self.peekAt(ag).kind == .l_paren and self.peekAt(ag + 1).kind == .ident and self.peekAt(ag + 2).kind == .colon) {
-                        self.advance();
-                        targs = try self.parseTypeArgs();
-                        is_named = true;
-                    };
-                } else if (upper and self.isAt(.l_paren) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon) is_named = true;
-                if (is_named) {
-                    self.advance();
-                    return self.mkExpr(t.span, .{ .struct_lit = .{ .path = path, .type_args = targs, .fields = try self.parseList(ast_mod.StructFieldInit, .r_paren, .comma, parseFieldInitOpt) } });
-                }
                 return self.mkExpr(t.span, .{ .path = path });
             },
             else => {
@@ -1040,6 +1024,8 @@ const Parser = struct {
                     break;
                 }
                 const fsp = self.peek().span;
+                if (!self.isAt(.ident) or self.peekAt(1).kind != .colon)
+                    try self.err(fsp, "cannot mix named and positional patterns", .{});
                 const fname = (try self.parseIdent()) orelse break;
                 try fields.append(self.gpa, .{ .name = fname, .pattern = if (self.eat(.colon)) try self.parsePattern() else null, .span = fsp });
                 if (!self.eat(.comma)) break;

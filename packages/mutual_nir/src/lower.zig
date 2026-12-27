@@ -304,7 +304,7 @@ const FnLowerer = struct {
                 var list: std.ArrayList(ir.Projection) = .empty;
                 defer list.deinit(self.gpa);
                 try list.appendSlice(self.gpa, base_p.projs);
-                const fidx = self.findFieldIndex(access.ty, f.name);
+                const fidx = self.findFieldIndex(access.ty, null, f.name);
                 try list.append(self.gpa, .{ .field = .{ .index = fidx } });
                 const cont = self.typed.type_arena.getMono(access.ty);
                 if (cont == .named) for (0..self.typed.type_arena.getTypeDef(cont.named.def).fields.len) |i| {
@@ -366,15 +366,17 @@ const FnLowerer = struct {
         return ir.Place.local(tmp);
     }
 
-    fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, fname: SymbolId) u16 {
+    fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, variant: ?u16, fname: SymbolId) u16 {
         var cur = base_ty;
         const arena = &self.typed.type_arena;
         for (0..4) |_| {
             cur = arena.autoDerefInner(cur) orelse {
                 const m = arena.getMono(cur);
-                if (m == .named) for (arena.getTypeDef(m.named.def).fields, 0..) |fd, i| {
+                if (m != .named) return 0;
+                const td = arena.getTypeDef(m.named.def);
+                for (if (variant) |v| td.variants[v].fields else td.fields, 0..) |fd, i| {
                     if (fd.name == fname) return @intCast(i);
-                };
+                }
                 return 0;
             };
         }
@@ -650,13 +652,6 @@ const FnLowerer = struct {
             },
             .call => |c| return self.lowerCall(eid, c, ty, expr.span),
             .method_call => |mc| return self.lowerMethodCall(eid, mc, ty, expr.span),
-            .struct_lit => |sl| {
-                const fields = try self.gpa.alloc(ir.Operand, sl.fields.len);
-                defer self.gpa.free(fields);
-                for (sl.fields) |f| fields[self.findFieldIndex(ty, f.name)] = try self.snapshotScalar(f.value);
-                const m = self.typed.type_arena.getMono(ty);
-                return self.emitAggregate(ty, if (m == .named) m.named.def else .none, 0, fields, self.typed.type_arena.isViewKind(ty), false, expr.span);
-            },
             .array_repeat => |ar| {
                 const m = self.typed.type_arena.getMono(ty);
                 const n: usize = if (m == .array) @intCast(m.array.len) else 0;
@@ -809,6 +804,10 @@ const FnLowerer = struct {
             },
             .become_expr => |be| {
                 const inner_e = self.ast.exprs.items[be.index()];
+                if (self.typed.method_targets.get(be)) |target| {
+                    try self.addCallEdge(target.id);
+                    return self.lowerCallArgs(be, .{ .direct = target.id }, null, inner_e.kind.method_call.args, .never, expr.span, true);
+                }
                 if (inner_e.kind != .call) {
                     _ = try self.emitReturn(try self.lowerExpr(be), true, expr.span);
                     return .{ .constant = .unit };
@@ -835,29 +834,7 @@ const FnLowerer = struct {
                     _ = try self.emitReturn(try self.lowerExpr(be), true, expr.span);
                     return .{ .constant = .unit };
                 };
-                const args = try self.gpa.alloc(ir.Operand, c.args.len);
-                defer self.gpa.free(args);
-                for (c.args, 0..) |a, i| {
-                    const raw = try self.lowerExpr(a);
-                    const is_vp = if (raw.place()) |p| p.root == .local and p.projs.len == 0 and self.locals.items[p.root.local.index()].is_param and self.locals.items[p.root.local.index()].pass_mode != .owned else true;
-                    if (is_vp) {
-                        args[i] = raw;
-                        continue;
-                    }
-                    const staged = try self.stageVal(raw, self.valueType(a), true, expr.span);
-                    // The staged copy of an `&out` borrow still fills the borrowed place.
-                    if (raw.place()) |p| if (p.root == .local and p.projs.len == 0) {
-                        self.locals.items[staged.index()].out_target = self.locals.items[p.root.local.index()].out_target;
-                    };
-                    args[i] = self.operandForPlace(ir.Place.local(staged), self.valueType(a));
-                }
-                // Only after every argument succeeds can owned values leave the frame's cleanup scope.
-                for (args) |arg| if (arg.place()) |p| {
-                    if (self.ownsTemp(p.root.local)) self.releaseTemp(p.root.local);
-                };
-                try self.emitAllScopesExit(expr.span);
-                self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(be) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args) } } });
-                return .{ .constant = .unit };
+                return self.lowerCallArgs(be, callee, null, c.args, .never, expr.span, true);
             },
         }
     }
@@ -960,7 +937,11 @@ const FnLowerer = struct {
         if (ctor) |vi| {
             const fields = try self.gpa.alloc(ir.Operand, c.args.len);
             defer self.gpa.free(fields);
-            for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);
+            for (c.args, 0..) |a, i| {
+                if (self.ast.exprs.items[a.index()].argument_label) |name| {
+                    fields[self.findFieldIndex(ty, self.variantOf(res), name)] = try self.snapshotScalar(a);
+                } else fields[i] = try self.lowerExpr(a);
+            }
             return self.emitAggregate(ty, .none, vi, fields, self.typed.type_arena.isViewKind(ty), false, span);
         }
         var callee: ir.CallCallee = .{ .intrinsic = .panic_abort };
@@ -974,28 +955,83 @@ const FnLowerer = struct {
             callee = vc.callee;
             env_arg = vc.env;
         }
-        const n_env = @intFromBool(env_arg != null);
-        const all_ops = try self.gpa.alloc(ir.Operand, c.args.len + n_env);
+        return self.lowerCallArgs(eid, callee, env_arg, c.args, ty, span, false);
+    }
+
+    fn tailArg(self: *FnLowerer, a: ast_mod.ExprId, span: Span) !ir.Operand {
+        const raw = try self.lowerExpr(a);
+        const p = raw.place() orelse return raw;
+        if (p.root == .local and p.projs.len == 0) {
+            const l = self.locals.items[p.root.local.index()];
+            if (l.is_param and l.pass_mode != .owned) return raw;
+        }
+        const staged = try self.stageVal(raw, self.valueType(a), true, span);
+        if (p.root == .local and p.projs.len == 0)
+            self.locals.items[staged.index()].out_target = self.locals.items[p.root.local.index()].out_target;
+        return self.operandForPlace(ir.Place.local(staged), self.valueType(a));
+    }
+
+    fn lowerCallArgs(self: *FnLowerer, eid: ast_mod.ExprId, callee: ir.CallCallee, env_arg: ?ir.Operand, args: []const ast_mod.ExprId, ty: MonoTypeId, span: Span, tail: bool) anyerror!ir.Operand {
+        const named = callee == .direct and callee.direct.index() < self.typed.fns.items.len;
+        const target = self.typed.method_targets.get(eid);
+        const offset: usize = @intFromBool(env_arg != null or target != null);
+        const all_ops = try self.gpa.alloc(ir.Operand, args.len + offset);
         defer self.gpa.free(all_ops);
         if (env_arg) |e| all_ops[0] = e;
-        const arg_ops = all_ops[n_env..];
-        for (c.args, 0..) |a, i| {
+        var reserved: ?ir.NirLocalId = null;
+        if (target) |t| {
+            const recv = self.ast.exprs.items[eid.index()].kind.method_call.receiver;
+            const borrow = self.typed.receiver_borrows.get(eid);
+            if (borrow == null and t.derefs == 0) {
+                all_ops[0] = if (tail) try self.tailArg(recv, span) else try self.lowerArg(recv);
+            } else {
+                var place = try self.lowerPlaceOrStage(recv);
+                var layer = self.typed.expr_types[recv.index()];
+                for (0..t.derefs) |_| {
+                    place = try self.appendProj(place, .deref);
+                    layer = self.typed.type_arena.autoDerefInner(layer).?;
+                }
+                if (borrow) |ref_ty| {
+                    if (self.typed.type_arena.passModeOf(ref_ty) == .mut_view) {
+                        reserved = try self.emitViewBorrowTemp(place, .exclusive, true, ref_ty, span);
+                        all_ops[0] = .{ .move = ir.Place.local(reserved.?) };
+                    } else all_ops[0] = try self.lowerBorrow(place, ref_ty, .shared, span);
+                } else all_ops[0] = .{ .copy = ir.Place.local(try self.stageVal(.{ .copy = place }, layer, true, span)) };
+            }
+        }
+        const arg_ops = all_ops[offset..];
+        for (args, arg_ops, offset..) |a, *op, i| {
+            if (tail) {
+                op.* = try self.tailArg(a, span);
+                continue;
+            }
             const arg = self.ast.exprs.items[a.index()];
             const arg_ty = self.typed.expr_types[a.index()];
-            if (named_fn != null and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
+            if (named and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
                 if (try self.lowerPlace(a)) |p| {
-                    arg_ops[i] = try self.lowerBorrow(try self.appendProj(p, .deref), arg_ty, .exclusive, arg.span);
+                    op.* = try self.lowerBorrow(try self.appendProj(p, .deref), arg_ty, .exclusive, arg.span);
                     continue;
                 }
             }
-            arg_ops[i] = try self.lowerArg(a);
+            op.* = try self.lowerArg(a);
+        }
+        if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
+        if (tail) {
+            // Only after every argument succeeds can owned values leave the frame's cleanup scope.
+            for (all_ops) |arg| if (arg.place()) |p| {
+                if (self.ownsTemp(p.root.local)) self.releaseTemp(p.root.local);
+            };
+            try self.emitAllScopesExit(span);
+            self.terminate(.{ .span = span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(eid) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, all_ops) } } });
+            return .{ .constant = .unit };
         }
         const dest = try self.emitCallStmt(eid, callee, all_ops, ty, span);
-        if (named_fn != null and self.typed.type_arena.propsOf(ty).escape) {
+        if (reserved) |btmp| if (self.typed.type_arena.propsOf(ty).escape) try self.emit(.{ .span = span, .kind = .{ .scope_end = btmp } });
+        if (named and self.typed.type_arena.propsOf(ty).escape) {
             for (self.typed.getFn(callee.direct).param_types) |param| {
                 const pt = self.typed.type_arena.getMono(param);
                 if (pt == .ref_ty and !self.typed.type_arena.propsOf(pt.ref_ty.inner).escape) break;
-            } else for (c.args, arg_ops) |arg, op| {
+            } else for (args, arg_ops) |arg, op| {
                 const ak = self.ast.exprs.items[arg.index()].kind;
                 if (ak != .unary or (ak.unary.op != .ref_shared and ak.unary.op != .ref_mut and ak.unary.op != .ref_out)) continue;
                 if (op.place()) |p| if (p.root == .local and p.projs.len == 0) try self.emit(.{ .span = span, .kind = .{ .scope_end = p.root.local } });
@@ -1015,26 +1051,8 @@ const FnLowerer = struct {
             try self.emitAssign(ir.Place.local(dest), .{ .len_of = p }, .none, span);
             return .{ .copy = ir.Place.local(dest) };
         }
-        var reserved: ?ir.NirLocalId = null;
-        var args: std.ArrayList(ir.Operand) = .empty;
-        defer args.deinit(self.gpa);
-        if (self.typed.receiver_borrows.get(eid)) |ref_ty| {
-            const rp = (try self.autoDerefs(mc.receiver)).place;
-            if (self.typed.type_arena.passModeOf(ref_ty) == .mut_view) {
-                const btmp = try self.emitViewBorrowTemp(rp, .exclusive, true, ref_ty, span);
-                reserved = btmp;
-                try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
-            } else try args.append(self.gpa, try self.lowerBorrow(rp, ref_ty, .shared, span));
-        } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
-
-        for (mc.args) |a| try args.append(self.gpa, try self.lowerArg(a));
-        if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
-
-        const callee: ir.CallCallee = .{ .direct = target.? };
-        try self.addCallEdge(target.?);
-        const dest = try self.emitCallStmt(eid, callee, args.items, ty, span);
-        if (reserved) |btmp| if (self.typed.type_arena.propsOf(ty).escape) try self.emit(.{ .span = span, .kind = .{ .scope_end = btmp } });
-        return self.operandForPlace(ir.Place.local(dest), ty);
+        try self.addCallEdge(target.?.id);
+        return self.lowerCallArgs(eid, .{ .direct = target.?.id }, null, mc.args, ty, span, false);
     }
 
     fn addFieldPath(self: *FnLowerer, p: ir.Place) !void {
@@ -1159,7 +1177,7 @@ const FnLowerer = struct {
         switch (self.ast.patterns.items[pid.index()].kind) {
             .tuple => |es| for (es, 0..) |e, i| try self.testComponent(e, place, ty, null, i, fail, span),
             .variant_tuple => |vt| for (vt.elems, 0..) |e, i| try self.testComponent(e, place, ty, variant, i, fail, span),
-            .struct_pat => |sp| for (sp.fields) |f| if (f.pattern) |sub| try self.testComponent(sub, place, ty, null, self.findFieldIndex(ty, f.name), fail, span),
+            .struct_pat => |sp| for (sp.fields) |f| if (f.pattern) |sub| try self.testComponent(sub, place, ty, variant, self.findFieldIndex(ty, variant, f.name), fail, span),
             else => {},
         }
     }
@@ -1255,20 +1273,24 @@ const FnLowerer = struct {
                 if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.trackInScope(tmp);
             },
             .struct_pat => |sp| {
+                const variant = self.variantOf(res);
                 const pb = try self.patternBase(pid, init_op, ty, peek, span);
                 var owes = false;
                 if (ty) |t| {
                     const arena = &self.typed.type_arena;
                     const inner = if (arena.getMono(t) == .ref_ty) arena.getMono(t).ref_ty.inner else t;
-                    if (arena.getMono(inner) == .named) for (arena.getTypeDef(arena.getMono(inner).named.def).fields, 0..) |fd, fi| {
-                        for (sp.fields) |f| if (f.name == fd.name) break else {} else owes = owes or arena.isLinear(self.compTy(ty, null, fi) orelse fd.ty);
-                    };
+                    if (arena.getMono(inner) == .named) {
+                        const td = arena.getTypeDef(arena.getMono(inner).named.def);
+                        for (if (variant) |v| td.variants[v].fields else td.fields, 0..) |fd, fi| {
+                            for (sp.fields) |f| if (f.name == fd.name) break else {} else owes = owes or arena.isLinear(self.compTy(ty, variant, fi) orelse fd.ty);
+                        }
+                    }
                 } else owes = true;
                 for (sp.fields) |f| {
-                    const idx = if (ty) |t| self.findFieldIndex(t, f.name) else 0;
-                    const cty = self.compTy(ty, null, idx);
+                    const idx = if (ty) |t| self.findFieldIndex(t, variant, f.name) else 0;
+                    const cty = self.compTy(ty, variant, idx);
                     const fop: ?ir.Operand = if (pb.place) |bp| blk: {
-                        const cp = try self.appendProj(bp, .{ .field = .{ .index = idx } });
+                        const cp = try self.appendProj(bp, .{ .field = .{ .index = idx, .variant = variant orelse 0 } });
                         if (pb.staged != null) try self.addFieldPath(cp);
                         break :blk self.compOp(init_op.?, cp, cty);
                     } else null;
@@ -1307,7 +1329,7 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         .id = fn_info.id,
         .name = fn_info.name,
         .span = fn_info.span,
-        .is_pub = fn_info.is_pub,
+        .is_pub = fn_info.is_pub or fn_info.is_method,
         .is_extern = fn_info.is_extern,
         .has_body = fn_info.body != null,
         .generic_param_count = @intCast(fn_info.generic_params.len),
