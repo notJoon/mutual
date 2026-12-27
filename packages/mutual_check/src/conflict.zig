@@ -175,8 +175,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 .box_unbox => |bu| {
                     // Rule 29: `*b` reads, writes and borrows in place; moving the contents out is `unbox(b)`.
                     if (bu.implicit) {
-                        const bl = f.getLocal(bu.src);
-                        try diags.addError(gpa, .use_of_moved_value, stmt.span, "cannot move the contents out of `*{s}`; use `unbox({s})`", .{ interner.resolve(bl.name), interner.resolve(bl.name) });
+                        try diags.addError(gpa, .use_of_moved_value, stmt.span, "cannot move out of a Box by dereferencing it; use `unbox`", .{});
                     }
                     try checkAccess(gpa, mod, f, nir.Place.local(bu.src), .move_or_drop, live_loans, origin_res, reserved, null, stmt.span, interner, diags);
                 },

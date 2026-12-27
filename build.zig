@@ -52,6 +52,8 @@ pub fn build(b: *std.Build) void {
         .{ "examples/programs/collections.mt", "1384144352\n" },
         .{ "examples/programs/vm.mt", "798659706\n" },
         .{ "examples/programs/json.mt", "535520970\n" },
+        .{ "tests/soundness/must_output/box_match_twice.mt", "8\n" },
+        .{ "tests/soundness/must_output/boxed_once_capture.mt", "5\n" },
         .{ "tests/soundness/must_output/autoderef_field.mt", "5\n" },
         .{ "tests/soundness/must_output/autoderef_box_field.mt", "5\n" },
         .{ "tests/soundness/must_output/field_shared_receiver.mt", "7\n" },
@@ -390,28 +392,36 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "closure_capture_error",
+            \\closure/inferred_view_store
+            \\closure/captured_view_field_store
             \\extra/ow_q7_closure_escape2 extra/ow_q7_closure_escape_plain extra/ty_q2_guard_drop
             \\extra/bo_q2f_with_leak extra/ty_q2_cb_direct extra/ty_q2_cb_stash extra/bo_q2e_capture_to_capture
             \\closure/ret_env_borrow_bound closure/capturing_to_fn_ptr closure/mut_closure_to_shared_dyn
         },
         .{
             "borrow_conflict",
+            \\extra/out_index
             \\closure/mut_call_needs_mut closure/once_through_view
         },
         .{
             "escape_violation",
+            \\extra/ty_q4_deep
             \\extra/ty_q1_static_arrow2 extra/ty_x_generic_type_bound
         },
         .{
             "linear_not_consumed",
+            \\extra/deep_linear
+            \\closure/linear_capture_sibling
             \\extra/ow_q4_closure_linear extra/ri_bad4_linear_wild3 extra/fc_uninit_linear_unconsumed closure/linear_capture_dropped
         },
         .{
             "mut_ref_uninit_on_return",
+            \\extra/rebind_mut_hole
             \\extra/ow_q1_reassign_param extra/ri_bad3_param_no_refill
         },
         .{
             "out_param_uninit",
+            \\extra/out_rebind
             \\extra/fc_become_out_forward_partial
         },
         .{
@@ -428,6 +438,9 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\extra/out_field
+            \\extra/never_fn
+            \\extra/never_ref
             \\extra/rs_bad10_opt extra/rs_bad1_ctor_nested extra/rs_bad2_generic_field
             \\extra/rs_bad3_enum_payload extra/rs_bad6_tp_cross extra/rs_bad7_if_branches extra/rs_bad8_arity
             \\extra/ty_q10_c extra/ty_q10_h extra/ty_q6_c extra/ty_q6_f extra/fc_assign_to_view
@@ -436,6 +449,11 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "use_of_moved_value",
+            \\extra/box_projected_move
+            \\extra/out_double_deref
+            \\extra/out_reborrow
+            \\closure/boxed_once_twice
+            \\closure/double_capture_move
             \\extra/fc_uninit_read_one_path extra/fc_box_deref_move extra/bo_q5e_move_view_then_reborrow extra/ow_q6_box_field_move extra/ow_q6_box_move_content
             \\extra/ow_q6_box_refill extra/ri_bad5_double_move_field extra/ri_bad6_arg_move_then_use
             \\extra/ty_x_once_arrow
@@ -466,10 +484,6 @@ pub fn build(b: *std.Build) void {
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.
     inline for (.{
-        .{
-            "escape_violation",
-            \\extra/ty_q4_deep
-        },
         .{
             "linear_not_consumed",
             \\extra/ow_q4_static_linear

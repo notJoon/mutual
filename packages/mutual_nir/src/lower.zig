@@ -474,15 +474,11 @@ const FnLowerer = struct {
                     return self.lowerBorrow(place, ty, bk, expr.span);
                 },
                 .deref => {
-                    // `*b` on a Box only gives the cell up when its content has to move out;
-                    // a Copy content is read in place and the Box stays usable.
-                    const op_m = self.typed.type_arena.getMono(self.typed.expr_types[u.operand.index()]);
+                    const arena = &self.typed.type_arena;
+                    const m = arena.getMono(self.typed.expr_types[u.operand.index()]);
+                    if (m == .named and arena.getTypeDef(m.named.def).builtin == .box_ty and !arena.isCopy(ty))
+                        return self.lowerUnbox(u.operand, ty, true, expr.span);
                     const p = (try self.lowerPlace(eid)) orelse return .{ .constant = .unit };
-                    if (op_m == .named and self.typed.type_arena.getTypeDef(op_m.named.def).builtin == .box_ty and p.root == .local and p.projs.len == 1 and !self.typed.type_arena.isCopy(ty)) {
-                        const dest = try self.allocTemp(ty, expr.span);
-                        try self.emit(.{ .span = expr.span, .kind = .{ .box_unbox = .{ .src = p.root.local, .dest = dest, .type_def = op_m.named.def, .implicit = true } } });
-                        return self.operandForPlace(ir.Place.local(dest), ty);
-                    }
                     return self.operandForPlace(p, ty);
                 },
                 .neg, .not => {
@@ -652,7 +648,12 @@ const FnLowerer = struct {
                     else => false,
                 };
                 const scr_place = if (in_place and !scalar) try self.lowerPlace(me.scrutinee) else null;
-                const scr = if (scr_place) |p| ir.Operand{ .move = p } else try self.snapshotScalar(me.scrutinee);
+                // Destructuring a linear value discharges it even when its payload is Copy.
+                const scr_ty = self.typed.expr_types[me.scrutinee.index()];
+                const scr: ir.Operand = if (scr_place) |p|
+                    if (self.typed.type_arena.isLinear(scr_ty)) .{ .move = p } else .{ .copy = p }
+                else
+                    try self.snapshotScalar(me.scrutinee);
                 const join_bb = try self.newBlock();
                 const dest = try self.allocTemp(ty, expr.span);
                 const discr = if (scr == .move) ir.Operand{ .copy = scr.move } else scr;
@@ -663,7 +664,6 @@ const FnLowerer = struct {
                     // Refutable sub-patterns (`S(R)`, `(1, _)`, `S(R | G)`) test their components too.
                     if (scr.place()) |sp| try self.emitSubTests(arm.pattern, sp, self.typed.expr_types[me.scrutinee.index()], next, arm.span);
                     try self.pushScope();
-                    const scr_ty = self.typed.expr_types[me.scrutinee.index()];
                     if (arm.guard) |guard| {
                         // The guard sees read-only copies; the arm only moves out of the scrutinee once it commits.
                         // The scrutinee is held by a shared borrow while the guard runs, so the guard cannot change it.
@@ -827,6 +827,14 @@ const FnLowerer = struct {
         return dest;
     }
 
+    fn lowerUnbox(self: *FnLowerer, arg: ast_mod.ExprId, ty: MonoTypeId, implicit: bool, span: Span) anyerror!ir.Operand {
+        const p = try self.lowerPlaceOrStage(arg);
+        const src = if (p.root == .local and p.projs.len == 0) p.root.local else try self.stageVal(.{ .move = p }, self.typed.expr_types[arg.index()], true, span);
+        const dest = try self.allocTemp(ty, span);
+        try self.emit(.{ .span = span, .kind = .{ .box_unbox = .{ .src = src, .dest = dest, .implicit = implicit } } });
+        return self.operandForPlace(ir.Place.local(dest), ty);
+    }
+
     fn lowerCall(self: *FnLowerer, eid: ast_mod.ExprId, c: anytype, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
         const res = self.resolved.expr_res[c.callee.index()];
         if (res == .builtin) switch (res.builtin) {
@@ -835,14 +843,7 @@ const FnLowerer = struct {
                 try self.emitAssign(ir.Place.local(dest), .{ .box_new = .{ .inner = if (c.args.len > 0) try self.lowerExpr(c.args[0]) else .{ .constant = .unit } } }, .none, span);
                 return .{ .move = ir.Place.local(dest) };
             },
-            .unbox_fn => if (c.args.len == 1) {
-                const p_opt = try self.lowerPlace(c.args[0]);
-                const aty = self.typed.expr_types[c.args[0].index()];
-                const src = if (p_opt != null and p_opt.?.root == .local and p_opt.?.projs.len == 0) p_opt.?.root.local else try self.stageVal(if (p_opt) |p| self.operandForPlace(p, aty) else try self.lowerExpr(c.args[0]), aty, true, span);
-                const dest = try self.allocTemp(ty, span);
-                try self.emit(.{ .span = span, .kind = .{ .box_unbox = .{ .src = src, .dest = dest } } });
-                return self.operandForPlace(ir.Place.local(dest), ty);
-            },
+            .unbox_fn => if (c.args.len == 1) return self.lowerUnbox(c.args[0], ty, false, span),
             .widen_fn, .narrow_fn, .wrap_fn => if (c.args.len == 1) {
                 const arg = try self.lowerExpr(c.args[0]);
                 const aty = self.typed.expr_types[c.args[0].index()];
@@ -1264,13 +1265,19 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
             // A capture is field `i` of the environment, behind the environment view unless the body owns it;
             // a capture held by view is reached through that view.
             const entries = typed.closure_captures.get(cid) orelse &.{};
+            const names = try mod.arena.allocator().alloc(SymbolId, entries.len);
+            out.env_names = names;
             for (entries, 0..) |ce, i| {
+                names[i] = resolved.getLocal(ce.local).name;
                 var projs: std.ArrayList(ir.Projection) = .empty;
                 defer projs.deinit(gpa);
                 if (out.env != .owned) try projs.append(gpa, .deref);
                 try projs.append(gpa, .{ .field = .{ .index = @intCast(i) } });
                 if (ce.mode == .by_ref or ce.mode == .by_mut) try projs.append(gpa, .deref);
-                try l.captures.put(gpa, ce.local, try l.dupPlace(.{ .local = env }, projs.items));
+                const place = try l.dupPlace(.{ .local = env }, projs.items);
+                try l.captures.put(gpa, ce.local, place);
+                // Name an owed capture even when the body never moves any field.
+                if (ce.mode == .by_value and typed.type_arena.isLinear(ce.ty)) try l.addFieldPath(place);
             }
         }
     }

@@ -33,6 +33,7 @@ fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId) usize {
     for (0..8) |_| switch (arena.getMono(cur)) {
         .ref_ty => |r| cur = r.inner,
         .tuple => |es| return es.len,
+        .closure => |c| return arena.getClosure(c.id).field_types.len,
         .named => |n| {
             const td = arena.getTypeDef(n.def);
             if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
@@ -267,6 +268,17 @@ fn moveThroughViewOk(mod: *const nir.NirModule, f: *const nir.NirFn, place: nir.
     return true;
 }
 
+fn placeName(f: *const nir.NirFn, place: nir.Place) base.SymbolId {
+    if (place.root != .local) return .empty;
+    const l = f.getLocal(place.root.local);
+    if (l.id.index() == 0 and f.env_names.len != 0) {
+        const field: usize = if (f.env == .owned) 0 else 1;
+        if (place.projs.len > field and place.projs[field] == .field)
+            return f.env_names[place.projs[field].field.index];
+    }
+    return l.name;
+}
+
 fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.NirModule, f: *const nir.NirFn, op: nir.Operand, cm: BitSet, lc: usize, span: base.Span, interner: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const place = op.place() orelse return;
     if (op == .move) if (diags) |db| if (!moveThroughViewOk(mod, f, place))
@@ -286,8 +298,10 @@ fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.Nir
         matched = true;
         ok = ok and set;
     };
-    if (!(ok and pointee_ok)) if (diags) |db| if (place.root == .local and f.getLocal(place.root.local).name != .empty)
-        try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(f.getLocal(place.root.local).name)});
+    if (!(ok and pointee_ok)) if (diags) |db| {
+        const name = placeName(f, place);
+        if (name != .empty) try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(name)});
+    };
 }
 
 fn updatePlace(paths: []const nir.Place, off: usize, f: *const nir.NirFn, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
@@ -337,19 +351,18 @@ fn applyMove(paths: []const nir.Place, off: usize, f: *const nir.NirFn, op: nir.
     updatePlace(paths, off, f, op.move, cm, cy, false);
 }
 
-fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: []const types.MonoTypeId, depth: u8) bool {
-    if (depth > 32) return false;
+fn isLinearWithArgs(arena: *const types.TypeArena, ty: types.MonoTypeId, targs: []const types.MonoTypeId) bool {
     return switch (arena.getMono(ty)) {
         .type_param => |tp| if (tp.index < targs.len) arena.isLinear(targs[tp.index]) else tp.allow_linear,
         .tuple => |es| blk: {
-            for (es) |e| if (isLinearWithArgs(arena, e, targs, depth + 1)) break :blk true;
+            for (es) |e| if (isLinearWithArgs(arena, e, targs)) break :blk true;
             break :blk false;
         },
-        .array => |a| isLinearWithArgs(arena, a.elem, targs, depth + 1),
-        .slice => |e| isLinearWithArgs(arena, e, targs, depth + 1),
+        .array => |a| isLinearWithArgs(arena, a.elem, targs),
+        .slice => |e| isLinearWithArgs(arena, e, targs),
         .named => |n| blk: {
             if (arena.getTypeDef(n.def).is_linear) break :blk true;
-            for (n.args) |a| if (isLinearWithArgs(arena, a, targs, depth + 1)) break :blk true;
+            for (n.args) |a| if (isLinearWithArgs(arena, a, targs)) break :blk true;
             break :blk arena.isLinear(ty);
         },
         else => arena.isLinear(ty),
@@ -369,21 +382,21 @@ fn placeMayInit(paths: []const nir.Place, off: usize, lc: usize, p: nir.Place, c
 /// Is a linear local still owed? With tracked leaves, a may-initialised leaf counts when its own
 /// type is linear (or unknown) or when it sits inside a declared-`linear` type, which is only
 /// discharged whole. A leftover Copy or affine component of a tuple is not an obligation.
-fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId, cy: BitSet) bool {
+fn linearOwed(paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, lid: nir.NirLocalId, cy: BitSet) ?nir.Place {
     var any = false;
     for (paths, 0..) |leaf, i| {
         if (!leaf.root.eql(nir.Place.local(lid).root)) continue;
         any = true;
         if (!cy.isSet(off + i)) continue;
-        const arena = mod.type_arena orelse return true;
+        const arena = mod.type_arena orelse return leaf;
         for (0..leaf.projs.len + 1) |depth| {
-            const rp = mod.resolvePlace(arena, f, .{ .root = leaf.root, .projs = leaf.projs[0..depth] }) orelse return true;
+            const rp = mod.resolvePlace(arena, f, .{ .root = leaf.root, .projs = leaf.projs[0..depth] }) orelse return leaf;
             const m = arena.getMono(rp.ty);
-            if (m == .named and arena.getTypeDef(m.named.def).is_linear) return true;
-            if (depth == leaf.projs.len and isLinearWithArgs(arena, rp.ty, rp.type_args, 0)) return true;
+            if (m == .named and arena.getTypeDef(m.named.def).is_linear) return leaf;
+            if (depth == leaf.projs.len and isLinearWithArgs(arena, rp.ty, rp.type_args)) return leaf;
         }
     }
-    return !any and cy.isSet(lid.index());
+    return if (!any and cy.isSet(lid.index())) nir.Place.local(lid) else null;
 }
 
 /// Calling a function value reads it, and calling a `once` one consumes it.
@@ -395,16 +408,38 @@ fn calleeOperand(mod: *const nir.NirModule, f: *const nir.NirFn, callee: nir.Cal
 }
 
 /// Storing into `dest` (by `:=` or by handing it out as `&out`) must not bury a linear value it may still hold.
-fn checkLinearOverwrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, dest: nir.Place, cy: BitSet, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
+fn checkWrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod: *const nir.NirModule, f: *const nir.NirFn, dest: nir.Place, cm: BitSet, cy: BitSet, span: base.Span, intr: ?*const base.Interner, diags: ?*base.DiagnosticBag) !void {
     const db = diags orelse return;
     if (dest.root != .local) return;
     const dl = f.getLocal(dest.root.local);
+    if (dl.is_param and dest.projs.len == 0) {
+        if (dl.pass_mode == .out_view)
+            try db.addError(gpa, .out_param_uninit, span, "cannot rebind an `&out` parameter", .{});
+        if (dl.pass_mode == .mut_view) for (paths, 0..) |p, pi| {
+            if (p.root.eql(dest.root) and isPointeeLeaf(f, p) and !cm.isSet(off + pi)) {
+                try db.addError(gpa, .mut_ref_uninit_on_return, span, "refill the target before reassigning `{s}`", .{intr.?.resolve(dl.name)});
+                break;
+            }
+        };
+    }
+    // Each dereference reads its pointer. Only the first can be the caller's empty slot.
+    for (dest.projs, 0..) |pr, i| {
+        if (pr != .deref) continue;
+        const ptr = nir.Place{ .root = dest.root, .projs = dest.projs[0..i] };
+        if (i == 0 and dl.pass_mode != .owned) {
+            if (dl.is_param and dl.pass_mode == .out_view) continue;
+            if (cm.isSet(dl.id.index())) continue;
+        } else if (placeMayInit(paths, off, f.locals.len, ptr, cm)) continue;
+        const name = placeName(f, ptr);
+        if (name != .empty) try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(name)});
+        break;
+    }
     if (dest.projs.len == 0) {
         if (dl.usage == .linear and cy.isSet(dl.id.index()) and dl.name != .empty)
             try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value `{s}`", .{intr.?.resolve(dl.name)});
     } else if (mod.type_arena) |arena| if (mod.resolvePlace(arena, f, dest)) |rp| {
-        if (isLinearWithArgs(arena, rp.ty, rp.type_args, 0) and placeMayInit(paths, off, f.locals.len, dest, cy))
-            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(dl.name)});
+        if (isLinearWithArgs(arena, rp.ty, rp.type_args) and placeMayInit(paths, off, f.locals.len, dest, cy))
+            try db.addError(gpa, .linear_not_consumed, span, "cannot overwrite live linear value through `{s}`", .{intr.?.resolve(placeName(f, dest))});
     };
 }
 
@@ -436,24 +471,21 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 try a.rvalue.forOperands(ctx, OpCtx.go);
                 switch (a.rvalue) {
                     // `&out p` hands the callee an empty slot, so it overwrites whatever `p` still holds.
-                    .borrow => |br| if (br.kind != .out) try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags) else try checkLinearOverwrite(gpa, paths, off, mod, f, br.place, cy.*, stmt.span, intr, diags),
-                    .reborrow => |rb| try checkOp(gpa, paths, mod, f, .{ .copy = nir.Place.local(rb.source_view) }, cm.*, lc, stmt.span, intr, diags),
+                    inline .borrow, .reborrow => |br| {
+                        if (br.kind != .out) {
+                            try checkOp(gpa, paths, mod, f, .{ .copy = br.place }, cm.*, lc, stmt.span, intr, diags);
+                        } else {
+                            if (diags) |db| for (br.place.projs) |pr| if (pr == .index) {
+                                try db.addError(gpa, .borrow_conflict, stmt.span, "an `&out` argument cannot contain an index (rule 21)", .{});
+                                break;
+                            };
+                            try checkWrite(gpa, paths, off, mod, f, br.place, cm.*, cy.*, stmt.span, intr, diags);
+                        }
+                    },
                     .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
                     else => {},
                 }
-                if (diags) |db| if (a.dest.root == .local) {
-                    const dl = f.getLocal(a.dest.root.local);
-                    // Storing behind a view or a Box needs the pointer itself; a hole in the pointee is what the store fills.
-                    // A Box has no bit of its own, so it counts as present while any part of it is
-                    // definitely initialised; a Box emptied field by field is treated as gone (strict).
-                    const first_deref = for (a.dest.projs, 0..) |pr, i| {
-                        if (pr == .deref) break i;
-                    } else null;
-                    const ptr_ok = if (first_deref) |i| (if (i == 0) (dl.is_param and dl.pass_mode == .out_view) or (if (dl.pass_mode == .mut_view or dl.pass_mode == .shared_view) cm.isSet(dl.id.index()) else placeMayInit(paths, off, lc, nir.Place.local(dl.id), cm.*)) else placeMayInit(paths, off, lc, .{ .root = a.dest.root, .projs = a.dest.projs[0..i] }, cm.*)) else true;
-                    if (!ptr_ok and dl.name != .empty)
-                        try db.addError(gpa, .use_of_moved_value, stmt.span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(dl.name)});
-                };
-                try checkLinearOverwrite(gpa, paths, off, mod, f, a.dest, cy.*, stmt.span, intr, diags);
+                try checkWrite(gpa, paths, off, mod, f, a.dest, cm.*, cy.*, stmt.span, intr, diags);
                 updatePlace(paths, off, f, a.dest, cm, cy, true);
             },
             .box_unbox => |bu| {
@@ -469,7 +501,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                     const al = f.getLocal(ap.root.local);
                     const cf = mod.getFn(c.callee.direct);
                     if (al.is_param and al.pass_mode == .out_view and ai < cf.param_count and cf.param(ai).pass_mode == .out_view)
-                        try checkLinearOverwrite(gpa, paths, off, mod, f, .{ .root = ap.root, .projs = &.{.deref} }, cy.*, stmt.span, intr, diags);
+                        try checkWrite(gpa, paths, off, mod, f, .{ .root = ap.root, .projs = &.{.deref} }, cm.*, cy.*, stmt.span, intr, diags);
                 };
                 applyCallOutInit(paths, off, mod, f, summaries, c.callee, c.args, cm, cy);
                 updatePlace(paths, off, f, c.dest, cm, cy, true);
@@ -482,8 +514,10 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
             },
             .scope_end => |lid| {
                 const l = f.getLocal(lid);
-                if (diags) |db| if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view) and linearOwed(paths, off, mod, f, lid, cy.*))
-                    try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (l.name != .empty) intr.?.resolve(l.name) else "<temporary>"});
+                if (diags) |db| if (l.usage == .linear and !(l.is_param and l.pass_mode == .out_view)) if (linearOwed(paths, off, mod, f, lid, cy.*)) |owed| {
+                    const name = placeName(f, owed);
+                    try db.addError(gpa, .linear_not_consumed, stmt.span, "linear value `{s}` leaves scope without being explicitly consumed", .{if (name != .empty) intr.?.resolve(name) else "<temporary>"});
+                };
                 if (!(l.is_param and (l.pass_mode == .mut_view or l.pass_mode == .out_view)))
                     updatePlace(paths, off, f, nir.Place.local(lid), cm, cy, false);
             },

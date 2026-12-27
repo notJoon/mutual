@@ -79,6 +79,9 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
     var cap_it = out.closure_captures.valueIterator();
     while (cap_it.next()) |entries| for (@constCast(entries.*)) |*e| {
         e.ty = try c.unifier.resolveDeep(e.ty);
+        // A later call can establish that an inferred capture contains a view.
+        if (e.store) |sp| if (out.type_arena.isViewKind(e.ty))
+            try c.err(.closure_capture_error, sp, "a closure cannot store into the captured view `{s}` (rule 37)", .{interner.resolve(resolved.getLocal(e.local).name)});
     };
     for (out.fns.items) |f| {
         for (f.param_types) |pt| try c.checkTypeArgs(pt, f.span);
@@ -442,7 +445,7 @@ const Checker = struct {
         const gparams = try self.lowerGenericParams(all_generics);
         const param_monos = try self.gpa.alloc(MonoTypeId, f.params.len);
         defer self.gpa.free(param_monos);
-        for (f.params, 0..) |p, i| param_monos[i] = try self.lowerTypeExpr(p.ty);
+        for (f.params, 0..) |p, i| param_monos[i] = try self.lowerParamType(p.ty);
         const ret_ty = if (f.ret_type) |rt| try self.lowerTypeExpr(rt) else MonoTypeId.unit;
 
         var param_locals: std.ArrayList(LocalId) = .empty;
@@ -617,7 +620,7 @@ const Checker = struct {
             for (self.ast.items.items[d.ast_item.index()].kind.trait_decl.methods) |tm| if (tm.body) |body| {
                 self.cur_fn_def = .none;
                 self.in_unsafe = false;
-                for (tm.params) |p| self.bindLocalAt(p.name, p.span.start, try self.lowerTypeExpr(p.ty));
+                for (tm.params) |p| self.bindLocalAt(p.name, p.span.start, try self.lowerParamType(p.ty));
                 self.cur_fn_ret = if (tm.ret_type) |rt| try self.lowerTypeExpr(rt) else .unit;
                 try self.checkMono(body, self.cur_fn_ret);
             };
@@ -641,7 +644,7 @@ const Checker = struct {
         self.cur_self_type = try self.traitSelf();
         defer self.cur_self_type = prev;
         const params = try self.out.arena.allocator().alloc(MonoTypeId, tm.params.len);
-        for (tm.params, params) |p, *pt| pt.* = try self.unifier.substMono(try self.lowerTypeExpr(p.ty), subst);
+        for (tm.params, params) |p, *pt| pt.* = try self.unifier.substMono(try self.lowerParamType(p.ty), subst);
         return .{ .params = params, .ret = if (tm.ret_type) |rt| try self.unifier.substMono(try self.lowerTypeExpr(rt), subst) else .unit };
     }
 
@@ -919,7 +922,7 @@ const Checker = struct {
     fn lowerCallableBound(self: *Checker, b: ast_mod.TypeBound) !?types.CallableBound {
         if (b.path.len == 0 or b.fn_params == null) return null;
         const n = self.interner.resolve(b.path[0]);
-        return .{ .kind = if (std.mem.eql(u8, n, "FnMut")) .fn_mut else if (std.mem.eql(u8, n, "FnOnce")) .fn_once else .fn_shared, .params = try self.lowerTypeList(b.fn_params.?), .ret = if (b.fn_ret) |fr| try self.lowerTypeExpr(fr) else .unit };
+        return .{ .kind = if (std.mem.eql(u8, n, "FnMut")) .fn_mut else if (std.mem.eql(u8, n, "FnOnce")) .fn_once else .fn_shared, .params = try self.lowerTypeList(b.fn_params.?, true), .ret = if (b.fn_ret) |fr| try self.lowerTypeExpr(fr) else .unit };
     }
 
     fn lowerGenericParams(self: *Checker, params: []const ast_mod.GenericParam) ![]const types.GenericParamDef {
@@ -970,10 +973,16 @@ const Checker = struct {
         return self.addMono(.{ .type_param = .{ .owner = builtin_owner - 2, .index = self.opaque_types, .name = if (bounds.len > 0 and bounds[0].path.len > 0) bounds[0].path[0] else .empty, .allow_non_escape = true } });
     }
 
-    fn lowerTypeList(self: *Checker, tids: []const ast_mod.TypeExprId) anyerror![]const MonoTypeId {
+    fn lowerParamType(self: *Checker, tid: ast_mod.TypeExprId) anyerror!MonoTypeId {
+        const k = self.ast.types.items[tid.index()].kind;
+        if (k == .ref_ty and k.ref_ty.kind == .out) return self.addRef(.out, try self.lowerTypeExpr(k.ref_ty.inner));
+        return self.lowerTypeExpr(tid);
+    }
+
+    fn lowerTypeList(self: *Checker, tids: []const ast_mod.TypeExprId, params: bool) anyerror![]const MonoTypeId {
         const list = try self.gpa.alloc(MonoTypeId, tids.len);
         defer self.gpa.free(list);
-        for (tids, 0..) |t, i| list[i] = try self.lowerTypeExpr(t);
+        for (tids, 0..) |t, i| list[i] = if (params) try self.lowerParamType(t) else try self.lowerTypeExpr(t);
         return self.out.type_arena.dupeSlice(MonoTypeId, list);
     }
 
@@ -992,15 +1001,18 @@ const Checker = struct {
             .ref_ty => |r| self.addRef(switch (r.kind) {
                 .shared => .shared,
                 .exclusive => .exclusive,
-                .out => .out,
+                .out => {
+                    try self.err(.type_mismatch, self.ast.types.items[tid.index()].span, "`&out` is only allowed on parameters (rule 21)", .{});
+                    return .err_ty;
+                },
             }, try self.lowerTypeExpr(r.inner)),
             .raw_ptr => |p| self.addMono(.{ .raw_ptr = .{ .is_mut = p.is_mut, .inner = try self.lowerTypeExpr(p.inner) } }),
             .slice => |s| self.addMono(.{ .slice = try self.lowerTypeExpr(s) }),
             .array => |a| self.addMono(.{ .array = .{ .elem = try self.lowerTypeExpr(a.elem), .len = if (self.ast.exprs.items[a.len.index()].kind == .int_lit) self.ast.exprs.items[a.len.index()].kind.int_lit else 0 } }),
-            .tuple => |es| self.addMono(.{ .tuple = try self.lowerTypeList(es) }),
-            .fn_ptr => |fp| self.addMono(.{ .fn_mono = .{ .kind = .fn_shared, .callable = .fn_ptr, .params = try self.lowerTypeList(fp.params), .ret = if (fp.ret) |r| try self.lowerTypeExpr(r) else .unit } }),
+            .tuple => |es| self.addMono(.{ .tuple = try self.lowerTypeList(es, false) }),
+            .fn_ptr => |fp| self.addMono(.{ .fn_mono = .{ .kind = .fn_shared, .callable = .fn_ptr, .params = try self.lowerTypeList(fp.params, true), .ret = if (fp.ret) |r| try self.lowerTypeExpr(r) else .unit } }),
             .named => |n| blk: {
-                const args = try self.lowerTypeList(n.args);
+                const args = try self.lowerTypeList(n.args, false);
                 break :blk switch (self.resolved.type_res[tid.index()]) {
                     .primitive_bool => .bool_ty,
                     .primitive_char => .char_ty,
@@ -1045,7 +1057,7 @@ const Checker = struct {
         const pmonos = try self.gpa.alloc(MonoTypeId, cl.params.len);
         defer self.gpa.free(pmonos);
         for (cl.params, 0..) |cp, i| {
-            pmonos[i] = if (cp.ty) |ct| try self.lowerTypeExpr(ct) else if (expected_fn != null and i < expected_fn.?.params.len) expected_fn.?.params[i] else try self.unifier.freshVar();
+            pmonos[i] = if (cp.ty) |ct| try self.lowerParamType(ct) else if (expected_fn != null and i < expected_fn.?.params.len) expected_fn.?.params[i] else try self.unifier.freshVar();
             try self.bindPatternType(cp.pattern, pmonos[i]);
             try self.checkIrrefutable(cp.pattern, pmonos[i]);
         }
@@ -1511,7 +1523,7 @@ const Checker = struct {
                             } else |_| {}
                         }
                         if (!self.writablePlace(b.lhs)) try self.err(.borrow_conflict, expr.span, "assignment requires a writable place", .{});
-                        if (rlt != .err_ty and rrt != .err_ty) try self.unifyOrErr(rlt, rrt, .type_mismatch, expr.span, "assignment type mismatch");
+                        if (rrt != .never) try self.unifyOrErr(rlt, rrt, .type_mismatch, expr.span, "assignment type mismatch");
                         break :blk2 .unit;
                     },
                     else => rlt,
@@ -1601,6 +1613,8 @@ const Checker = struct {
                                 bty = try self.inferMono(ie);
                             } else bty = try self.inferMono(ie);
                         }
+                        if (self.out.type_arena.passModeOf(self.unifier.resolveMono(bty)) == .out_view)
+                            try self.err(.type_mismatch, self.ast.patterns.items[ls.pattern.index()].span, "cannot bind an `&out` parameter to a local (rule 21)", .{});
                         try self.bindPatternType(ls.pattern, self.unifier.resolveMono(bty));
                         if (ls.init) |ie| try self.checkBorrowBinders(ls.pattern, ie);
                         try self.checkIrrefutable(ls.pattern, bty);
@@ -1617,7 +1631,8 @@ const Checker = struct {
                 break :blk try self.inferMono(b);
             },
             .if_expr => |ife| blk: {
-                try self.unifyOrErr(try self.inferMono(ife.cond), .bool_ty, .type_mismatch, expr.span, "`if` condition must be `bool`");
+                const cond = try self.inferMono(ife.cond);
+                if (cond != .never) try self.unifyOrErr(cond, .bool_ty, .type_mismatch, expr.span, "`if` condition must be `bool`");
                 const tt = try self.inferMono(ife.then_branch);
                 if (ife.else_branch) |eb| {
                     if (self.out.type_arena.getMono(tt) == .int_ty) self.contextualizeLiterals(eb, tt);
@@ -2165,7 +2180,7 @@ const Checker = struct {
                     .raw_ptr => try self.capPlace(ctx, base_e, .read),
                     // Owned storage (a field, an element, a Box's content): the same access to the base,
                     // except that copying a Copy part out only reads it.
-                    else => try self.capPlace(ctx, base_e, if (acc == .value and arena.isCopy(self.unifier.resolveMono(self.out.expr_types[eid.index()]))) .read else if (acc == .write) .mut_ else acc),
+                    else => try self.capPlace(ctx, base_e, if (acc == .value and arena.isCopy(self.unifier.resolveMono(self.out.expr_types[eid.index()]))) .read else acc),
                 }
             },
             else => try self.capExpr(ctx, eid),
@@ -2173,11 +2188,7 @@ const Checker = struct {
     }
 
     fn capCalleeKind(self: *Checker, callee: ast_mod.ExprId) types.FnTraitKind {
-        var ty = self.unifier.resolveMono(self.out.expr_types[callee.index()]);
-        for (0..4) |_| switch (self.out.type_arena.getMono(ty)) {
-            .ref_ty => |r| ty = self.unifier.resolveMono(r.inner),
-            else => break,
-        };
+        const ty = self.stripRefAndMmio(self.out.expr_types[callee.index()]);
         return switch (self.out.type_arena.getMono(ty)) {
             .closure => |c| self.out.type_arena.getClosure(c.id).kind,
             .fn_mono => |f| f.kind,
@@ -2362,8 +2373,8 @@ const Checker = struct {
             const li = self.resolved.getLocal(u.local);
             const ty = self.unifier.resolveMono(self.out.local_types[u.local.index()]);
             const props = arena.propsOf(ty);
-            // Rule 37: a captured view-kind binding is never stored to and never held by `&mut`.
-            if (u.store) |sp| if (props.isViewKind()) try self.err(.closure_capture_error, sp, "a closure cannot store into the captured view `{s}` (rule 37)", .{self.interner.resolve(li.name)});
+            if (arena.passModeOf(ty) == .out_view) try self.err(.closure_capture_error, ctx.span, "cannot capture an `&out` parameter (rule 21)", .{});
+            // Rule 37: a captured view-kind binding is never held by `&mut`.
             const mode: types.CaptureMode = if (cl.is_move or u.move)
                 .by_value
             else if (!li.is_mut and props.copy)
@@ -2381,7 +2392,7 @@ const Checker = struct {
                 .by_ref => try self.addRef(.shared, ty),
                 .by_mut => try self.addRef(.exclusive, ty),
             };
-            caps[i] = .{ .local = u.local, .ty = ty, .mode = mode };
+            caps[i] = .{ .local = u.local, .ty = ty, .mode = mode, .store = u.store };
             // Rule 34 (and 36: a held non-Discard value has to be consumed, so the closure runs once).
             if (u.move or (mode == .by_value and !props.discard)) {
                 kind = .fn_once;

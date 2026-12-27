@@ -68,7 +68,7 @@ pub const Unifier = struct {
         if (a == b) return;
         const ma = self.arena.getMono(a);
         const mb = self.arena.getMono(b);
-        if (ma == .err_ty or mb == .err_ty or ma == .never or mb == .never) return;
+        if (ma == .err_ty or mb == .err_ty) return;
         if (ma == .type_var) {
             if (self.occursIn(ma.type_var, b)) return error.OccursCheck;
             self.vars.items[ma.type_var.index()] = b;

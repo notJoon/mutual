@@ -222,6 +222,7 @@ pub const NirFn = struct {
     /// `i` of the environment holds a capture by view (what it points to lives outside the closure).
     in_bound: bool = false,
     env_views: []const bool = &.{},
+    env_names: []const SymbolId = &.{},
     locals: []NirLocal = &.{},
     blocks: []BasicBlock = &.{},
     succ_csr: Csr(u32) = .{},
