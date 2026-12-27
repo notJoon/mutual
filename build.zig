@@ -153,7 +153,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\check/autoderef_alias check/become_implicit_local check/implicit_borrow_origin
+            \\check/autoderef_alias check/become_implicit_local check/implicit_borrow_origin check/two_phase_through_view
             \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/e01_closure_shared_noncopy check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
             \\check/a04b_nested_view_write check/a05_move_through_local_mut check/a06_move_via_moved_param
             \\check/a07_closure_ret_capture check/b14_move_out_shared check/b14b_move_out_shared_deref

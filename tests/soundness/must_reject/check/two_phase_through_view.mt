@@ -1,0 +1,8 @@
+type S(a: u32, b: u32)
+fn bump(s: &mut S) { s.a := s.a + 1 }
+fn stale(v: &mut S) -> u32 {
+    first = &v.a
+    v.bump()
+    *first
+}
+fn main() -> u32 { mut s = S(a: 1, b: 2); stale(&mut s) }
