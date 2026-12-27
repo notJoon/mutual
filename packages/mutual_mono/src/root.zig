@@ -11,4 +11,5 @@ pub const monomorphize = mono.monomorphize;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("layout_test.zig");
 }

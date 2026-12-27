@@ -104,7 +104,8 @@ pub const Interpreter = struct {
         defer if (owned_args) |oa| self.gpa.free(oa);
         frames: while (true) {
             const f = self.mod.getFn(cur_fn);
-            if (!f.has_body or f.blocks.len == 0) return .unit;
+            // An `extern` body is not the interpreter's to run.
+            if (!f.has_body or f.blocks.len == 0) return error.UnsupportedOperation;
             const fid = self.next_frame_id;
             self.next_frame_id += 1;
             try self.frames.ensureUnusedCapacity(self.gpa, 1);
@@ -229,7 +230,7 @@ pub const Interpreter = struct {
                     .intrinsic => |ik| switch (ik) {
                         .panic_abort => return error.DynamicTrapAbort,
                         .int_widen, .int_narrow, .int_wrap => try self.convertInt(f, ik, c.args[0], c.dest, avals[0]),
-                        else => .unit,
+                        else => return error.UnsupportedOperation,
                     },
                     .value => |v| try self.callValue(fi, f, v.place, v.kind, avals),
                 };

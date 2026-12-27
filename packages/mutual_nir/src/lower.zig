@@ -507,7 +507,7 @@ const FnLowerer = struct {
                 switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => {
                         const rhs = try self.lowerExpr(b.rhs);
-                        const lp = (try self.lowerPlace(b.lhs)) orelse return .{ .constant = .unit };
+                        const lp = (try self.lowerPlace(b.lhs)) orelse return error.UnsupportedOperand;
                         if (b.op == .assign) {
                             const ssa: ir.OriginVarId = if (lp.projs.len == 0 and lp.root == .local and self.locals.items[lp.root.local.index()].is_view) blk: {
                                 const l = self.locals.items[lp.root.local.index()];
@@ -581,7 +581,7 @@ const FnLowerer = struct {
                     .bit_xor => .bit_xor,
                     .shl => .shl,
                     .shr => .shr,
-                    else => .add,
+                    else => return error.UnsupportedOperand,
                 };
                 try self.emitAssign(ir.Place.local(dest), .{ .binary = .{ .operand_ty = self.typed.expr_types[b.lhs.index()], .op = op, .lhs = lhs, .rhs = rhs } }, .none, expr.span);
                 return .{ .copy = ir.Place.local(dest) };

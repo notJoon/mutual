@@ -29,6 +29,15 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run the mutualc compiler CLI").dependOn(&run_cmd.step);
 
     const test_step = b.step("test", "Run all unit and end-to-end tests across all packages");
+
+    // Differential fuzzing (tools/fuzz): random programs, interpreter vs native -O0/-O2 plus the
+    // LLVM verifier. Not part of `test`; run before merging, more seeds nightly.
+    const fuzz = b.addSystemCommand(&.{ "python3", "tools/fuzz/fuzz.py", "--mutualc" });
+    fuzz.addArtifactArg(exe);
+    fuzz.addArgs(&.{ "--seeds", b.fmt("{d}", .{b.option(u32, "fuzz-seeds", "Programs per `zig build fuzz` (default 200)") orelse 200}) });
+    fuzz.addArgs(&.{ "--from", b.fmt("{d}", .{b.option(u32, "fuzz-from", "First fuzz seed (default 1)") orelse 1}) });
+    fuzz.has_side_effects = true;
+    b.step("fuzz", "Differential-fuzz the compiler (requires python3 and clang)").dependOn(&fuzz.step);
     const parity = b.step("test-native", "Compare interpreter and optimized native stdout (requires clang)");
     test_step.dependOn(parity);
     for ([_]struct { []const u8, []const u8 }{
@@ -55,6 +64,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/index_through_box_field.mt", "6\n" },
         .{ "tests/soundness/must_output/dup_or_pattern.mt", "1\n" },
         .{ "tests/soundness/must_output/dup_variant_or_pattern.mt", "1\n" },
+        .{ "tests/soundness/must_output/become_agg_param_o0.mt", "1\n" },
         .{ "tests/soundness/must_output/trait_dispatch.mt", "214\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
@@ -223,6 +233,7 @@ pub fn build(b: *std.Build) void {
         .{ "index_through_box_field", "6\n" },
         .{ "dup_or_pattern", "1\n" },
         .{ "dup_variant_or_pattern", "1\n" },
+        .{ "become_agg_param_o0", "1\n" },
         .{ "string_escapes", "10344\n" },
         .{ "closure_apply_capture", "42\n" },
         .{ "closure_two_types", "22\n" },

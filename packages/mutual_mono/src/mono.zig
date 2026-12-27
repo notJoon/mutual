@@ -108,6 +108,9 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
             if (td.kind == .enum_def) break :blk enumColumn(arena, td, &inner, null).whole;
             break :blk seqLayout(arena, td.fields, &inner, td.fields.len).whole;
         },
+        .fn_mono => .{ .size = 8, .align_b = 8, .bits = 64 },
+        // ponytail: closure and `dyn` layouts come with native closures; code generation refuses
+        // those and any surviving type parameter (`hasTypeParam`), so this guess never reaches memory.
         else => .{ .size = 8, .align_b = 8, .bits = 64 },
     };
 }
