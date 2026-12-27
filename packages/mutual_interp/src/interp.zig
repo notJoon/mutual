@@ -392,13 +392,12 @@ pub const Interpreter = struct {
                 const reserved = tag == .borrow and br.two_phase;
                 if (parent != null and br.kind != .shared and self.borrows.items[parent.?].kind == .shared) return error.DynamicAliasViolation;
                 if (!reserved) try self.checkDynamic(addr, parent, br.kind != .shared);
-                if ((try self.resolveAddr(addr)).hasHole() and br.kind != .out) return error.DynamicUninitializedRead;
                 // `&out π` destroys what π held; the callee has to fill it before anyone reads it.
                 if (br.kind == .out) {
-                    const slot = try self.resolveAddr(addr);
+                    const slot = try self.resolveForWrite(addr, f, br.place);
                     self.release(slot.*);
                     uninitLeaves(slot);
-                }
+                } else if ((try self.resolveAddr(addr)).hasHole()) return error.DynamicUninitializedRead;
                 const bid: u32 = @intCast(self.borrows.items.len);
                 self.pruneLive();
                 try self.live.append(self.gpa, bid);
@@ -417,7 +416,7 @@ pub const Interpreter = struct {
                 break :blk .{ .box_ptr = idx };
             },
             .len_of => |p| blk: {
-                var v = try self.readPlace(fi, p);
+                var v = try self.readPlaceShallow(fi, p);
                 while (v == .ref_val) v = (try self.resolveAddr(v.ref_val.target)).*;
                 break :blk if (v == .aggregate) .{ .int = v.aggregate.fields.len } else error.UnsupportedOperation;
             },
@@ -427,14 +426,10 @@ pub const Interpreter = struct {
     fn evalOp(self: *Interpreter, fi: usize, f: *const nir.NirFn, op: nir.Operand) InterpError!Value {
         return switch (op) {
             .constant => |c| if (c == .str_val) try self.stringValue(c.str_val) else constToValue(c),
-            .copy => |p| blk: {
-                const val = try self.readPlace(fi, p);
-                break :blk if (val.hasHole()) error.DynamicUninitializedRead else try self.dupe(val);
-            },
+            .copy => |p| self.dupe(try self.readPlace(fi, p)),
             // A move empties the place it reads, wherever that place resolves to.
             .move => |p| blk: {
                 const val = try self.readPlace(fi, p);
-                if (val.hasHole()) return error.DynamicUninitializedRead;
                 const is_copy = if (p.projs.len == 0 and p.root == .local) f.getLocal(p.root.local).usage == .copy else if (self.mod.type_arena) |arena| (if (self.mod.resolvePlace(arena, f, p)) |rp| arena.isCopy(rp.ty) else false) else false;
                 if (!is_copy) {
                     var through: ?u32 = null;
@@ -497,7 +492,52 @@ pub const Interpreter = struct {
         return value;
     }
 
-    fn readPlace(self: *Interpreter, fi: usize, p: nir.Place) InterpError!Value {
+    // In W<t> containing V<t>, V's arguments still refer to W's parameters.
+    const TypeEnv = struct { args: []const types.MonoTypeId, outer: ?*const TypeEnv };
+
+    fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId, path: []const nir.Projection, env: ?*const TypeEnv) ?usize {
+        const mono = arena.getMono(ty);
+        if (mono == .type_param) {
+            const scope = env orelse return null;
+            const index = mono.type_param.index;
+            if (index >= scope.args.len) return null;
+            return fieldCount(arena, scope.args[index], path, scope.outer);
+        }
+        if (mono == .named and (path.len == 0 or path[0] == .field)) {
+            const def = arena.getTypeDef(mono.named.def);
+            if (def.kind != .struct_def or def.builtin != .none) return null;
+            if (path.len == 0) return def.fields.len;
+            const index = path[0].field.index;
+            if (index >= def.fields.len) return null;
+            return fieldCount(arena, def.fields[index].ty, path[1..], &.{ .args = mono.named.args, .outer = env });
+        }
+        if (path.len == 0) return if (mono == .tuple) mono.tuple.len else null;
+        const next = nir.ir.stepProjection(arena, .{ .ty = ty }, path[0]) orelse return null;
+        return fieldCount(arena, next.ty, path[1..], env);
+    }
+
+    fn resolveForWrite(self: *Interpreter, addr: MemAddr, f: *const nir.NirFn, p: nir.Place) InterpError!*Value {
+        // Dereferences and indices require existing storage. Only trailing fields can create it.
+        var start = p.projs.len;
+        while (start > 0 and p.projs[start - 1] == .field) start -= 1;
+        var base_addr = addr;
+        base_addr.fields = addr.fields[0 .. addr.fields.len - (p.projs.len - start)];
+        var slot = try self.resolveAddr(base_addr);
+        for (p.projs[start..], start..) |proj, i| {
+            if (slot.* == .uninit) {
+                const arena = self.mod.type_arena orelse return error.DynamicUninitializedRead;
+                const count = fieldCount(arena, self.mod.rootType(f, p), p.projs[0..i], null) orelse return error.DynamicUninitializedRead;
+                const fields = try self.val_arena.allocator().alloc(Value, count);
+                @memset(fields, .uninit);
+                slot.* = .{ .aggregate = .{ .variant = 0, .fields = fields } };
+            }
+            if (slot.* != .aggregate or proj.field.index >= slot.aggregate.fields.len) return error.UnsupportedOperation;
+            slot = &slot.aggregate.fields[proj.field.index];
+        }
+        return slot;
+    }
+
+    fn readPlaceShallow(self: *Interpreter, fi: usize, p: nir.Place) InterpError!Value {
         var through: ?u32 = null;
         const addr = try self.addrOfPlace(fi, p, &through);
         try self.checkDynamic(addr, through, false);
@@ -507,14 +547,21 @@ pub const Interpreter = struct {
         return val;
     }
 
+    fn readPlace(self: *Interpreter, fi: usize, p: nir.Place) InterpError!Value {
+        const val = try self.readPlaceShallow(fi, p);
+        if (val.hasHole()) return error.DynamicUninitializedRead;
+        return val;
+    }
+
     fn writePlace(self: *Interpreter, fi: usize, p: nir.Place, val: Value) InterpError!void {
         var through: ?u32 = null;
         const addr = try self.addrOfPlace(fi, p, &through);
         if (through != null and self.borrows.items[through.?].kind == .shared) return error.DynamicAliasViolation;
         try self.checkDynamic(addr, through, true);
-        const slot = try self.resolveAddr(addr);
+        const f = self.mod.getFn(self.frames.items[fi].fn_id);
+        const slot = try self.resolveForWrite(addr, f, p);
         // Overwriting an owned value drops it first (`:=` on a Box releases the old cell).
-        if (!self.mod.getFn(self.frames.items[fi].fn_id).isGuardBinder(p)) self.release(slot.*);
+        if (!f.isGuardBinder(p)) self.release(slot.*);
         slot.* = val;
     }
 
@@ -651,4 +698,36 @@ test "NIR interpreter executes valid arithmetic and catches dynamic aliasing / l
     defer interp.deinit();
     try std.testing.expectEqual(@as(u64, 42), (try interp.runFunction(@fromBackingInt(@intCast(0)), &.{ .{ .int = 19 }, .{ .int = 23 } })).int);
     try std.testing.expectError(error.DynamicAliasViolation, interp.runFunction(@fromBackingInt(@intCast(1)), &.{}));
+}
+
+test "field writes leave tuple siblings unreadable until initialized" {
+    const gpa = std.testing.allocator;
+    var arena = try types.TypeArena.init(gpa);
+    defer arena.deinit(gpa);
+    const pair = try arena.addMono(gpa, .{ .tuple = &.{ .u64_ty, .u64_ty } });
+    var mod = nir.NirModule.init(gpa);
+    defer mod.deinit(gpa);
+    mod.type_arena = &arena;
+    const p = nir.Place.local(nir.NirLocalId.from(0));
+    const a = nir.Place{ .root = p.root, .projs = &.{.{ .field = .{ .index = 0 } }} };
+    const b = nir.Place{ .root = p.root, .projs = &.{.{ .field = .{ .index = 1 } }} };
+    try mod.fns.append(gpa, .{
+        .id = @fromBackingInt(0),
+        .name = .empty,
+        .span = base.Span.dummy,
+        .locals = try gpa.dupe(nir.NirLocal, &.{.{ .id = p.root.local, .name = .empty, .ty = pair, .usage = .copy, .is_view = false }}),
+    });
+    const f = mod.getFn(@fromBackingInt(0));
+    var interp = try Interpreter.init(gpa, &mod, 100);
+    defer interp.deinit();
+    try interp.frames.append(gpa, .{ .id = 1, .fn_id = f.id, .slots = try gpa.dupe(Value, &.{.uninit}) });
+
+    try interp.writePlace(0, a, .{ .int = 40 });
+    try std.testing.expectEqual(40, (try interp.readPlace(0, a)).int);
+    try std.testing.expectError(error.DynamicUninitializedRead, interp.readPlace(0, b));
+    try std.testing.expectError(error.DynamicUninitializedRead, interp.readPlace(0, p));
+    try std.testing.expectError(error.DynamicUninitializedRead, interp.evalRvalue(0, f, p, .{ .borrow = .{ .kind = .shared, .place = p } }));
+    try interp.writePlace(0, b, .{ .int = 2 });
+    const fields = (try interp.readPlace(0, p)).aggregate.fields;
+    try std.testing.expectEqual(42, fields[0].int + fields[1].int);
 }
