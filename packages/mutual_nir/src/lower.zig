@@ -33,7 +33,25 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
     defer call_edges.deinit(gpa);
     for (typed.fns.items) |fi| try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, &call_edges));
     mod.call_graph_csr = try Csr(u32).buildFromEdges(gpa, mod.fns.items.len, call_edges.items);
+    mod.dispatch = try dispatchTable(mod.arena.allocator(), ast, resolved, typed);
     return mod;
+}
+
+fn dispatchTable(arena: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule) ![]const ir.Dispatch {
+    var out: std.ArrayList(ir.Dispatch) = .empty;
+    for (typed.fns.items) |decl| if (decl.dispatch) {
+        const trait = resolved.getDef(resolved.getDef(decl.def_id).parent_def).name;
+        var cands: std.ArrayList(@typeInfo(@FieldType(ir.Dispatch, "cands")).pointer.child) = .empty;
+        for (typed.trait_impls.items) |ti| if (ti.trait == trait) for (typed.fns.items) |m| {
+            if (m.is_method and m.name == decl.name and resolved.getDef(m.def_id).parent_def == ti.impl_def)
+                try cands.append(arena, .{ .target = ti.target, .impl_params = @intCast(ti.generics.len), .method = m.id });
+        };
+        // The declaration's type parameters are the trait's, then the method's own.
+        const d = resolved.getDef(decl.def_id);
+        const own = ast.items.items[resolved.getDef(d.parent_def).ast_item.index()].kind.trait_decl.methods[d.sub_index].generic_params.len;
+        try out.append(arena, .{ .decl = decl.id, .trait_params = @intCast(decl.generic_params.len - own), .cands = cands.items });
+    };
+    return out.items;
 }
 
 const RawBlock = struct { stmts: std.ArrayList(ir.Stmt) = .empty, terminator: ?ir.Terminator = null };

@@ -96,11 +96,50 @@ fn alignUp(v: u32, a: u32) u32 {
 
 const Instance = struct { source: types.FnId, args: []const types.MonoTypeId, parent: ?usize };
 
-fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype, span: base.Span, diags: *base.DiagnosticBag) !bool {
+/// Does the instance target `pat` (whose type parameters are the instance's own) describe `ty`? Binds them.
+fn matchTarget(ta: *const types.TypeArena, pat: types.MonoTypeId, ty: types.MonoTypeId, binds: []?types.MonoTypeId) bool {
+    const p = ta.getMono(pat);
+    if (p == .type_param and p.type_param.index < binds.len) {
+        const slot = &binds[p.type_param.index];
+        if (slot.*) |b| return ta.sameTypes(&.{b}, &.{ty});
+        slot.* = ty;
+        return true;
+    }
+    if (pat == ty) return true;
+    const t = ta.getMono(ty);
+    if (std.meta.activeTag(p) != std.meta.activeTag(t)) return false;
+    return switch (p) {
+        .named => |n| n.def == t.named.def and n.args.len == t.named.args.len and for (n.args, t.named.args) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
+        .ref_ty => |r| r.kind == t.ref_ty.kind and matchTarget(ta, r.inner, t.ref_ty.inner, binds),
+        .slice => |e| matchTarget(ta, e, t.slice, binds),
+        .array => |a| a.len == t.array.len and matchTarget(ta, a.elem, t.array.elem, binds),
+        .tuple => |es| es.len == t.tuple.len and for (es, t.tuple) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
+        else => ta.sameTypes(&.{pat}, &.{ty}),
+    };
+}
+
+fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.NirModule, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype, span: base.Span, diags: *base.DiagnosticBag) !bool {
     if (call.callee != .direct) return true;
-    const source = call.callee.direct;
-    const args = try arena.alloc(types.MonoTypeId, call.type_args.len);
+    var source = call.callee.direct;
+    var args = try arena.alloc(types.MonoTypeId, call.type_args.len);
     for (call.type_args, args) |ty, *arg| arg.* = try ta.substitute(gpa, ty, subst, &.{});
+    // A call through a trait bound goes to the method of the instance for the now known receiver type.
+    for (mod.dispatch) |d| if (d.decl == source) {
+        const pick = for (d.cands) |c| {
+            const binds = try arena.alloc(?types.MonoTypeId, c.impl_params);
+            @memset(binds, null);
+            if (args.len > 0 and matchTarget(ta, c.target, args[0], binds)) break .{ c, binds };
+        } else {
+            try diags.addError(gpa, .trait_not_implemented, span, "no instance provides this trait method for the type it is called on", .{});
+            return false;
+        };
+        const inst_args = try arena.alloc(types.MonoTypeId, pick[1].len + (args.len - d.trait_params));
+        for (pick[1], inst_args[0..pick[1].len]) |b, *a| a.* = b orelse .unit;
+        @memcpy(inst_args[pick[1].len..], args[d.trait_params..]);
+        source = pick[0].method;
+        args = inst_args;
+        break;
+    };
     for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) {
         call.callee.direct = @fromBackingInt(@intCast(i));
         return true;
@@ -144,13 +183,13 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         for (f.blocks) |*bb| {
             bb.stmts = try arena.dupe(nir.Stmt, bb.stmts);
             for (bb.stmts) |*st| {
-                if (st.kind == .call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &st.kind.call, st.span, diags)) return out;
+                if (st.kind == .call and !try specializeCall(ta, gpa, checked.nir_mod, &queue, index, subst, arena, &st.kind.call, st.span, diags)) return out;
                 if (st.kind == .assign) switch (st.kind.assign.rvalue) {
                     inline .binary, .unary => |*op| op.operand_ty = try ta.substitute(gpa, op.operand_ty, subst, &.{}),
                     else => {},
                 };
             }
-            if (bb.terminator.kind == .tail_call and !try specializeCall(ta, gpa, &queue, index, subst, arena, &bb.terminator.kind.tail_call, bb.terminator.span, diags)) return out;
+            if (bb.terminator.kind == .tail_call and !try specializeCall(ta, gpa, checked.nir_mod, &queue, index, subst, arena, &bb.terminator.kind.tail_call, bb.terminator.span, diags)) return out;
             if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try ta.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
         }
 

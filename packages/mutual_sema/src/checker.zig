@@ -394,6 +394,17 @@ const Checker = struct {
                 self.cur_self_type = target;
                 defer self.cur_self_type = prev;
                 try self.registerFn(d.id, im.methods[d.sub_index], true, im.generic_params);
+            } else if (d.kind == .trait_method_def) {
+                const td = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.trait_decl;
+                const prev = self.cur_self_type;
+                self.cur_self_type = try self.traitSelf();
+                defer self.cur_self_type = prev;
+                // ponytail: a default body is not compiled; an instance must define every method it is called with.
+                var decl = td.methods[d.sub_index];
+                decl.body = null;
+                const self_param = [_]ast_mod.GenericParam{.{ .name = try self.interner.intern(self.gpa, "Self"), .span = td.span }};
+                try self.registerFn(d.id, decl, false, if (td.generic_params.len == 0) &self_param else td.generic_params);
+                self.out.fns.items[self.out.fns.items.len - 1].dispatch = true;
             }
         }
     }
@@ -640,6 +651,20 @@ const Checker = struct {
                 same = false;
             };
             if (!same) try self.err(.type_mismatch, fi.span, msg, .{name});
+            // Callers through a bound assume the trait's `from`, so the instance's body is checked against it.
+            // (Without one, the trait's contract allows any view parameter, which every inferred summary meets.)
+            if (self.traitMethodFn(td.name, tm.name)) |dfid| {
+                const decl = self.out.fns.items[dfid.index()].declared_bounds;
+                const inst = &self.out.fns.items[fi.id.index()];
+                if (!inst.declared_bounds.has_from_clause) {
+                    inst.declared_bounds = decl;
+                } else if (decl.has_from_clause) for (inst.declared_bounds.from_slots) |e| {
+                    for (decl.from_slots) |d| if (d.slot.contains(e.slot)) break else {} else {
+                        try self.err(.origin_bound_violation, fi.span, "method `{s}` returns a view the trait's `from` does not allow", .{name});
+                        break;
+                    }
+                };
+            }
         }
         for (self.out.fns.items) |fi| if (fi.is_method and self.resolved.getDef(fi.def_id).parent_def == impl_def) {
             for (td.methods) |tm| {
@@ -717,12 +742,14 @@ const Checker = struct {
         const m = self.out.type_arena.getMono(ty);
         switch (m) {
             .err_ty, .type_var, .never => return true,
-            .type_param => |tp| return self.paramBound(tp, trait) != null,
+            // `Ord` includes `Eq`.
+            .type_param => |tp| return self.paramBound(tp, trait) != null or (std.mem.eql(u8, self.interner.resolve(trait), "Eq") and self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null),
             else => {},
         }
         // ponytail: `Ord` is the comparison operators' bound and those are only defined on scalars,
         // so a user `instance Ord<T>` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
+        if (std.mem.eql(u8, self.interner.resolve(trait), "Eq")) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
         for (self.out.trait_impls.items) |im| if (im.trait == trait and self.typesOverlap(im.target, ty, false)) {
             if (im.generics.len == 0) return true;
             // A generic instance applies only where its own parameters' bounds hold. `ty` is fully resolved
@@ -893,7 +920,7 @@ const Checker = struct {
                     def.require_send = true;
                 } else if (is(bn, "Share")) {
                     def.require_share = true;
-                } else if (is(bn, "Ord") or self.traitByName(b.path[0]) != null) {
+                } else if (is(bn, "Ord") or is(bn, "Eq") or self.traitByName(b.path[0]) != null) {
                     try traits.append(self.gpa, b.path[0]);
                 } else if (!is(bn, "Discard") and !is(bn, "Escape")) try self.err(.unresolved_name, gp.span, "unknown trait `{s}` in bound", .{bn});
             };
@@ -1338,15 +1365,16 @@ const Checker = struct {
                     .assign => true,
                     .eq, .ne, .lt, .le, .gt, .ge => cmp: {
                         self.unifier.unifyMono(rlt, rrt) catch break :cmp false;
-                        // Comparison is defined on scalars; a type parameter needs an `Ord` bound.
+                        // Comparison is defined on scalars; a type parameter needs `Eq` for `==`/`!=` and `Ord` for the rest.
                         const ordered = b.op != .eq and b.op != .ne;
                         const comparable = switch (self.out.type_arena.getMono(self.unifier.resolveMono(rlt))) {
                             .int_ty, .char_ty, .bool_ty, .err_ty, .never, .type_var => true,
                             .unit, .raw_ptr => !ordered,
-                            .type_param => |tp| self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null,
+                            .type_param => |tp| self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null or
+                                (!ordered and self.paramBound(tp, try self.interner.intern(self.gpa, "Eq")) != null),
                             else => false,
                         };
-                        if (!comparable) try self.err(.trait_not_implemented, expr.span, "operand type does not support {s}; a type parameter needs an `Ord` bound", .{@tagName(b.op)});
+                        if (!comparable) try self.err(.trait_not_implemented, expr.span, "operand type does not support {s}; a type parameter needs an `{s}` bound", .{ @tagName(b.op), if (ordered) "Ord" else "Eq" });
                         break :cmp true;
                     },
                     else => (left == .int_ty and right == .int_ty and left.int_ty.eql(right.int_ty)) or (left == .type_var and rlt == rrt),
@@ -1682,8 +1710,8 @@ const Checker = struct {
             try self.err(.type_mismatch, span, "ambiguous method `{s}`: more than one instance provides it for this receiver", .{mname});
             return .err_ty;
         }
-        if (matched == null and sm == .type_param) if (try self.boundMethodCall(sm.type_param, stripped, mc, span)) |rt| return rt;
-        if (matched == null) for (self.out.fns.items) |fi| if (!fi.is_method and fi.name == mc.method and fi.param_types.len == mc.args.len + 1) {
+        if (matched == null and sm == .type_param) matched = self.boundMethod(sm.type_param, mc.method);
+        if (matched == null) for (self.out.fns.items) |fi| if (!fi.is_method and !fi.dispatch and fi.name == mc.method and fi.param_types.len == mc.args.len + 1) {
             matched = fi.id;
             break;
         };
@@ -1696,33 +1724,18 @@ const Checker = struct {
         return .err_ty;
     }
 
-    /// A method call on a type parameter, typed against the method's declaration in one of the parameter's trait bounds.
-    fn boundMethodCall(self: *Checker, tp: anytype, recv: MonoTypeId, mc: anytype, span: Span) anyerror!?MonoTypeId {
+    /// A method call on a type parameter goes to the method's declaration in one of the parameter's trait bounds.
+    fn boundMethod(self: *Checker, tp: anytype, method: SymbolId) ?FnId {
         for (self.boundsOf(tp)) |b| {
             if (b.relaxed or b.path.len == 0) continue;
-            const td = self.traitByName(b.path[0]) orelse continue;
-            for (td.methods) |tm| if (tm.name == mc.method) {
-                // The bound's own arguments instantiate the trait's parameters after the first, which is the receiver type.
-                const subst = try self.gpa.alloc(unify_mod.SubstEntry, 1 + b.args.len);
-                defer self.gpa.free(subst);
-                subst[0] = .{ .idx = 0, .repl = recv };
-                for (subst[1..], b.args, 1..) |*s, a, i| s.* = .{ .idx = @intCast(i), .repl = try self.lowerTypeExpr(a) };
-                const sig = try self.traitMethodSig(tm, subst);
-                if (sig.params.len != mc.args.len + 1) {
-                    try self.err(.type_mismatch, span, "wrong function argument count", .{});
-                } else {
-                    try self.unifyOrErr(recv, self.stripRefAndMmio(sig.params[0]), .type_mismatch, span, "method receiver type mismatch");
-                    for (mc.args, sig.params[1..]) |a, pt| {
-                        self.no_implicit_borrow = true;
-                        try self.checkMono(a, pt);
-                    }
-                }
-                // ponytail: typed but not callable. Dispatch needs the instance chosen per monomorphized copy,
-                // which lowering does not do; without it the call would bind to an arbitrary method of that name.
-                try self.err(.unsupported_feature, span, "calling trait method `{s}` on a type parameter is not implemented", .{self.interner.resolve(tm.name)});
-                return sig.ret;
-            };
+            if (self.traitMethodFn(b.path[0], method)) |fid| return fid;
         }
+        return null;
+    }
+
+    /// The declaration of `method` in the trait named `trait`.
+    fn traitMethodFn(self: *const Checker, trait: SymbolId, method: SymbolId) ?FnId {
+        for (self.out.fns.items) |fi| if (fi.dispatch and fi.name == method and self.resolved.getDef(self.resolved.getDef(fi.def_id).parent_def).name == trait) return fi.id;
         return null;
     }
 

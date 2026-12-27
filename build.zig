@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
+            \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
             \\check/a04b_nested_view_write check/a05_move_through_local_mut check/a06_move_via_moved_param
             \\check/a07_closure_ret_capture check/b14_move_out_shared check/b14b_move_out_shared_deref
             \\check/b19_holder_field_reborrow check/c16_field_content check/c17_store_field
@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "origin_bound_violation",
-            \\check/g02_pub_self_flow
+            \\extra/fc_instance_breaks_from check/g02_pub_self_flow
         },
         .{
             "out_param_uninit",
@@ -114,7 +114,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "trait_not_implemented",
-            \\sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/d05b_copy_bound_call
+            \\extra/fc_eq_not_ord sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/d05b_copy_bound_call
         },
         .{
             "type_mismatch",
@@ -133,10 +133,6 @@ pub fn build(b: *std.Build) void {
             \\sema/a06_unknown_method sema/a18_len_push sema/b41_self sema/c05_self sema/c07_method_on_tp
         },
         .{
-            "unsupported_feature",
-            \\check/c01_trait_flow
-        },
-        .{
             "use_of_moved_value",
             \\check/c02_once_twice check/e02_move_and_borrow_args check/e02b
         },
@@ -146,7 +142,7 @@ pub fn build(b: *std.Build) void {
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
         \\sema/a30_pat_alternatives sema/recursive_box_props sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
-        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn
+        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call
     , null);
     for ([_]struct { []const u8, []const u8 }{
         .{ "b06_nested_tuple", "2\n" },
@@ -185,6 +181,9 @@ pub fn build(b: *std.Build) void {
         .{ "option_match", "37\n" },
         .{ "strings", "504042\n" },
         .{ "generic_ord", "1763\n" },
+        .{ "trait_dispatch", "214\n" },
+        .{ "trait_self_dispatch", "10\n" },
+        .{ "generic_eq", "11\n" },
         .{ "struct_ctor_call", "35\n" },
         .{ "string_escapes", "10344\n" },
     }) |case| {
@@ -297,7 +296,7 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/b23_assoc sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\sema/b23_assoc sema/c14_fnvalue_generic
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.

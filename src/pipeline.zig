@@ -122,7 +122,7 @@ pub const CompileUnit = struct {
                     if (cr == .builtin) break :blk cr.builtin == .panic_fn or !native;
                     if (cr != .def) break :blk false;
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk !native;
-                    break :blk typed.getFn(fid).body != null;
+                    break :blk typed.getFn(fid).body != null or typed.getFn(fid).dispatch;
                 },
                 .match_expr => |m| switch (typed.type_arena.getMono(typed.expr_types[m.scrutinee.index()])) {
                     .int_ty, .bool_ty => true,

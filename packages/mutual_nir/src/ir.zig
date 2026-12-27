@@ -288,9 +288,18 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
     };
 }
 
+/// A trait method declaration and the instance methods monomorphisation may call in its place.
+/// `target` is an instance's receiver type, which may mention its `impl_params` type parameters.
+pub const Dispatch = struct {
+    decl: FnId,
+    trait_params: u16,
+    cands: []const struct { target: MonoTypeId, impl_params: u16, method: FnId },
+};
+
 pub const NirModule = struct {
     type_arena: ?*const types.TypeArena = null,
     fns: std.ArrayList(NirFn) = .empty,
+    dispatch: []const Dispatch = &.{},
     statics: std.ArrayList(NirStatic) = .empty,
     call_graph_csr: Csr(u32) = .{},
     arena: std.heap.ArenaAllocator,

@@ -20,6 +20,8 @@ pub const TypedFnInfo = struct {
     is_pub: bool = false,
     is_extern: bool = false,
     is_method: bool = false,
+    /// A trait method declaration: callers through a bound reach it; monomorphisation calls the instance's method.
+    dispatch: bool = false,
     generic_params: []const types.GenericParamDef = &.{},
     param_locals: []const LocalId = &.{},
     param_types: []const MonoTypeId = &.{},

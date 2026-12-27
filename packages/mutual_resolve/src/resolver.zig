@@ -40,6 +40,7 @@ pub const BuiltinKind = enum {
     ok_ctor,
     err_ctor,
     ord_trait,
+    eq_trait,
     copy_trait,
     discard_trait,
     escape_trait,
@@ -57,7 +58,8 @@ pub const BuiltinKind = enum {
     bytes_fn,
 };
 
-pub const DefKind = enum { fn_def, method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
+/// `trait_method_def`: a method declared in a trait; calls through a bound go to it until monomorphisation picks the instance's.
+pub const DefKind = enum { fn_def, method_def, trait_method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
 pub const DefInfo = struct { id: DefId, kind: DefKind, name: SymbolId, span: Span, ast_item: ast_mod.ItemId = .none, parent_def: DefId = .none, sub_index: u32 = 0 };
 pub const LocalInfo = struct { id: LocalId, owner_def: DefId, name: SymbolId, is_mut: bool, is_param: bool, param_index: u16 = 0, span: Span };
 
@@ -203,7 +205,7 @@ const Resolver = struct {
             .{ "Box", .{ .builtin = .box_ty } },           .{ "Vec", .{ .builtin = .vec_ty } },          .{ "Option", .{ .builtin = .option_ty } },      .{ "Result", .{ .builtin = .result_ty } },
             .{ "Reg", .{ .builtin = .reg_ty } },           .{ "Mmio", .{ .builtin = .mmio_ty } },        .{ "RO", .{ .builtin = .ro_tag } },             .{ "WO", .{ .builtin = .wo_tag } },
             .{ "RW", .{ .builtin = .rw_tag } },            .{ "IrqLock", .{ .builtin = .irq_lock_ty } }, .{ "Mutex", .{ .builtin = .mutex_ty } },        .{ "Atomic", .{ .builtin = .atomic_ty } },
-            .{ "Ord", .{ .builtin = .ord_trait } },        .{ "Copy", .{ .builtin = .copy_trait } },     .{ "Discard", .{ .builtin = .discard_trait } }, .{ "Escape", .{ .builtin = .escape_trait } },
+            .{ "Ord", .{ .builtin = .ord_trait } }, .{ "Eq", .{ .builtin = .eq_trait } },        .{ "Copy", .{ .builtin = .copy_trait } },     .{ "Discard", .{ .builtin = .discard_trait } }, .{ "Escape", .{ .builtin = .escape_trait } },
             .{ "Send", .{ .builtin = .send_trait } },      .{ "Share", .{ .builtin = .share_trait } },   .{ "Fn", .{ .builtin = .fn_trait } },           .{ "FnMut", .{ .builtin = .fn_mut_trait } },
             .{ "FnOnce", .{ .builtin = .fn_once_trait } },
         }) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
@@ -225,7 +227,11 @@ const Resolver = struct {
             .use_decl => try self.diags.addError(self.gpa, .unsupported_feature, item.span, "module imports are not implemented", .{}),
             .fn_decl => |f| try self.define("values", f.name, .{ .def = try self.addItemDef(item_id, .fn_def, f.name, f.span) }, f.span, false),
             .static_decl => |st| try self.define("values", st.name, .{ .def = try self.addItemDef(item_id, .static_def, st.name, st.span) }, st.span, false),
-            .trait_decl => |t| try self.define("types", t.name, .{ .def = try self.addItemDef(item_id, .trait_def, t.name, t.span) }, t.span, false),
+            .trait_decl => |t| {
+                const id = try self.addItemDef(item_id, .trait_def, t.name, t.span);
+                try self.define("types", t.name, .{ .def = id }, t.span, false);
+                for (t.methods, 0..) |m, mi| _ = try self.addDef(.{ .id = .none, .kind = .trait_method_def, .name = m.name, .span = m.span, .parent_def = id, .sub_index = @intCast(mi) });
+            },
             .type_alias => |ta| try self.define("types", ta.name, .{ .def = try self.addItemDef(item_id, .type_alias_def, ta.name, ta.span) }, ta.span, false),
             .struct_decl => |s| {
                 const id = try self.addItemDef(item_id, .struct_def, s.name, s.span);
@@ -272,7 +278,11 @@ const Resolver = struct {
                             for (at.bounds) |b| try self.resolveTypeBound(b);
                             if (at.default_ty) |dt| try self.resolveTypeExpr(dt);
                         }
-                        for (decl.methods) |m| try self.resolveFnDecl(.none, m);
+                        const def_count = self.out.defs.items.len;
+                        for (0..def_count) |di| {
+                            const d = self.out.defs.items[di];
+                            if (d.kind == .trait_method_def and d.parent_def == def_id) try self.resolveFnDecl(d.id, decl.methods[d.sub_index]);
+                        }
                     },
                     .impl_decl => {
                         if (decl.trait_ref) |tr| try self.resolveTypeExpr(tr);
