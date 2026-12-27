@@ -1,4 +1,4 @@
+fn apply<f: u32 -> bool>(g: f) -> bool = g(1)
 fn main() -> u32 {
-    g: u32 -> bool = x -> { return 7 }
-    if g(1) { 1 } else { 0 }
+    if apply(x -> { return 7 }) { 1 } else { 0 }
 }

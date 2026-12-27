@@ -1,6 +1,5 @@
-type W = W(u32)
-static S: W = W(1)
+static S: u32 = 1
 fn main() -> u32 {
-    match S { W(&mut v) -> { *v := 5 } }
-    match S { W(x) -> x }
+    match S { &mut v -> { *v := 5 } }
+    S
 }

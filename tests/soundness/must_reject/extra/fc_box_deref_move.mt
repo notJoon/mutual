@@ -1,5 +1,4 @@
--- expected: rejected (grammar rule 29: `*b` allows only Copy reads, writes and borrows;
--- contents cannot be moved). actual: check OK, run: 1.
+-- Rule 29: `*b` allows only Copy reads, writes and borrows; moving the contents needs `unbox`.
 type P(a: u32)
 fn g(p: P) -> u32 { p.a }
 fn main() -> u32 {
