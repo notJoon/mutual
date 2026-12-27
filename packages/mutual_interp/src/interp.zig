@@ -230,7 +230,6 @@ pub const Interpreter = struct {
                     .intrinsic => |ik| switch (ik) {
                         .panic_abort => return error.DynamicTrapAbort,
                         .int_widen, .int_narrow, .int_wrap => try self.convertInt(f, ik, c.args[0], c.dest, avals[0]),
-                        else => return error.UnsupportedOperation,
                     },
                     .value => |v| try self.callValue(fi, f, v.place, v.kind, avals),
                 };
@@ -416,7 +415,6 @@ pub const Interpreter = struct {
                 try self.heap.append(self.gpa, try self.evalOp(fi, f, bn.inner));
                 break :blk .{ .box_ptr = idx };
             },
-            .mmio_read => |p| self.readPlace(fi, p),
             .len_of => |p| blk: {
                 var v = try self.readPlace(fi, p);
                 while (v == .ref_val) v = (try self.resolveAddr(v.ref_val.target)).*;

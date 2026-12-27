@@ -21,7 +21,6 @@ pub const DiagCode = enum {
     closure_capture_error,
     invalid_named_argument,
     private_field_in_from,
-    static_not_share,
     use_of_moved_value,
     linear_not_consumed,
     out_param_uninit,

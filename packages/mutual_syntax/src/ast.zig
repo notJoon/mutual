@@ -65,7 +65,6 @@ pub const StructDecl = struct {
     is_copy: bool = false,
     is_view: bool = false,
     is_linear: bool = false,
-    is_pinned: bool = false,
     is_extern: bool = false,
     name: SymbolId,
     generic_params: []const GenericParam = &.{},
@@ -80,23 +79,20 @@ pub const EnumDecl = struct {
     is_copy: bool = false,
     is_view: bool = false,
     is_linear: bool = false,
-    is_pinned: bool = false,
     name: SymbolId,
     generic_params: []const GenericParam = &.{},
     variants: []const EnumVariant = &.{},
     span: Span,
 };
 
-pub const AssocTypeDecl = struct { name: SymbolId, bounds: []const TypeBound = &.{}, default_ty: ?TypeExprId = null, span: Span };
-pub const TraitDecl = struct { is_pub: bool = false, name: SymbolId, generic_params: []const GenericParam = &.{}, assoc_types: []const AssocTypeDecl = &.{}, methods: []const FnDecl = &.{}, span: Span };
-pub const AssocTypeBinding = struct { name: SymbolId, ty: TypeExprId, span: Span };
-pub const ImplDecl = struct { generic_params: []const GenericParam = &.{}, trait_ref: ?TypeExprId = null, target_type: TypeExprId, assoc_types: []const AssocTypeBinding = &.{}, methods: []const FnDecl = &.{}, span: Span };
+pub const TraitDecl = struct { is_pub: bool = false, name: SymbolId, generic_params: []const GenericParam = &.{}, methods: []const FnDecl = &.{}, span: Span };
+pub const ImplDecl = struct { generic_params: []const GenericParam = &.{}, trait_ref: ?TypeExprId = null, target_type: TypeExprId, methods: []const FnDecl = &.{}, span: Span };
 pub const StaticDecl = struct { is_pub: bool = false, name: SymbolId, ty: TypeExprId, init: ?ExprId = null, span: Span };
 pub const TypeAliasDecl = struct { is_pub: bool = false, name: SymbolId, generic_params: []const GenericParam = &.{}, target: TypeExprId, span: Span };
 
 pub const Item = struct {
     span: Span,
-    kind: union(enum) { use_decl: []const SymbolId, fn_decl: FnDecl, struct_decl: StructDecl, enum_decl: EnumDecl, trait_decl: TraitDecl, impl_decl: ImplDecl, static_decl: StaticDecl, type_alias: TypeAliasDecl },
+    kind: union(enum) { fn_decl: FnDecl, struct_decl: StructDecl, enum_decl: EnumDecl, trait_decl: TraitDecl, impl_decl: ImplDecl, static_decl: StaticDecl, type_alias: TypeAliasDecl },
 };
 
 pub const RefKind = enum { shared, exclusive, out };

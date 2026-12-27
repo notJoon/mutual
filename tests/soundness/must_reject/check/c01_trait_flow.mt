@@ -1,8 +1,8 @@
 type A(x: u32)
 type B(x: u32)
-trait G<t> { fn store(self: &t, dst: &mut &u32, o: &u32) }
-instance G<A> { fn store(self: &A, dst: &mut &u32, o: &u32) {} }
-instance G<B> { fn store(self: &B, dst: &mut &u32, o: &u32) { *dst := o } }
+trait G<t> { fn store(obj: &t, dst: &mut &u32, o: &u32) }
+instance G<A> { fn store(obj: &A, dst: &mut &u32, o: &u32) {} }
+instance G<B> { fn store(obj: &B, dst: &mut &u32, o: &u32) { *dst := o } }
 fn g<t: G>(s: &t, dst: &mut &u32, o: &u32) { s.store(&mut dst, o) }
 fn main() -> u32 {
     b = B(x: 1)

@@ -109,7 +109,7 @@ pub fn stepStmtBackward(f: *const nir.NirFn, stmt: nir.Stmt, l2v: []const ?u32, 
                     if (l2v[rb.source_view.index()]) |vi| live.set(vi);
                     markPlace(l2v, rb.place, live);
                 },
-                .mmio_read, .len_of => |p| markPlace(l2v, p, live),
+                .len_of => |p| markPlace(l2v, p, live),
                 else => {},
             }
         },

@@ -80,17 +80,15 @@ pub const FnTraitKind = enum(u8) { fn_shared, fn_mut, fn_once };
 pub const CallableKind = enum(u8) { fn_ptr, impl_fn, dyn_fn };
 pub const StructLayout = enum(u8) { default, @"extern" };
 pub const TypeDefKind = enum(u8) { struct_def, enum_def };
-pub const BuiltinTypeKind = enum(u8) { none, box_ty, vec_ty, option_ty, result_ty, reg_ty, mmio_ty, irq_lock_ty, mutex_ty, atomic_ty };
+pub const BuiltinTypeKind = enum(u8) { none, box_ty, option_ty, result_ty };
 
 pub const TypeProps = packed struct {
     copy: bool = false,
     discard: bool = true,
     escape: bool = true,
-    send: bool = true,
-    share: bool = true,
     pub fn satisfies(self: TypeProps, param: GenericParamDef) bool {
         return (!param.require_discard or self.discard) and (!param.require_escape or self.escape) and
-            (!param.require_copy or self.copy) and (!param.require_send or self.send) and (!param.require_share or self.share);
+            (!param.require_copy or self.copy);
     }
     pub const all_copy: TypeProps = .{ .copy = true };
     pub fn usageGrade(self: TypeProps) UsageGrade {
@@ -100,16 +98,16 @@ pub const TypeProps = packed struct {
         return !self.escape;
     }
     pub fn combineField(self: TypeProps, f: TypeProps) TypeProps {
-        return .{ .copy = self.copy and f.copy, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share };
+        return .{ .copy = self.copy and f.copy, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
     }
     pub fn combineNoCopy(self: TypeProps, f: TypeProps) TypeProps {
-        return .{ .copy = false, .discard = self.discard and f.discard, .escape = self.escape and f.escape, .send = self.send and f.send, .share = self.share and f.share };
+        return .{ .copy = false, .discard = self.discard and f.discard, .escape = self.escape and f.escape };
     }
 };
 
 pub const CallableBound = struct { kind: FnTraitKind, params: []const MonoTypeId, ret: MonoTypeId };
 /// `trait_bounds` names the traits (user traits and `Ord`) an argument must implement.
-pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, require_copy: bool = false, require_send: bool = false, require_share: bool = false, callable_bound: ?CallableBound = null, trait_bounds: []const SymbolId = &.{} };
+pub const GenericParamDef = struct { name: SymbolId, require_discard: bool = true, require_escape: bool = true, require_copy: bool = false, callable_bound: ?CallableBound = null, trait_bounds: []const SymbolId = &.{} };
 pub const FieldDef = struct { is_pub: bool = true, name: SymbolId, ty: MonoTypeId };
 pub const VariantDef = struct { name: SymbolId, fields: []const FieldDef };
 
@@ -120,7 +118,6 @@ pub const TypeDef = struct {
     is_pub: bool = false,
     is_view: bool = false,
     is_linear: bool = false,
-    is_pinned: bool = false,
     derive_copy: bool = false,
     has_drop: bool = false,
     layout: StructLayout = .default,
@@ -167,8 +164,7 @@ pub const MonoType = union(enum) {
     type_var: TypeVarId,
     /// Identity is (owner, index): `owner` names the declaring generic parameter list, so a type definition's
     /// parameter never equals a function's parameter that happens to share its index.
-    /// `copy`/`send`/`share` are set only by a declared bound; an unbounded parameter promises none of them.
-    type_param: struct { owner: u32, index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false, copy: bool = false, send: bool = false, share: bool = false },
+    type_param: struct { owner: u32, index: u32, name: SymbolId, allow_non_escape: bool = false, allow_linear: bool = false, copy: bool = false },
     named: struct { def: TypeDefId, args: []const MonoTypeId },
     ref_ty: struct { kind: RefKind, inner: MonoTypeId },
     raw_ptr: struct { is_mut: bool, inner: MonoTypeId },
@@ -280,6 +276,35 @@ pub const TypeArena = struct {
             else => std.meta.eql(a, b),
         };
     }
+    /// Does the instance target `pat` (whose type parameters are the instance's own) describe `ty`? Binds them.
+    pub fn matchTarget(ta: *const TypeArena, pat: MonoTypeId, ty: MonoTypeId, binds: []?MonoTypeId) bool {
+        const p = ta.getMono(pat);
+        if (p == .type_param and p.type_param.index < binds.len) {
+            const slot = &binds[p.type_param.index];
+            if (slot.*) |b| return ta.sameMono(b, ty);
+            slot.* = ty;
+            return true;
+        }
+        if (pat == ty) return true;
+        const t = ta.getMono(ty);
+        if (std.meta.activeTag(p) != std.meta.activeTag(t)) return false;
+        return switch (p) {
+            .named => |n| n.def == t.named.def and n.args.len == t.named.args.len and for (n.args, t.named.args) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
+            .fn_mono => |f| blk: {
+                const other = t.fn_mono;
+                if (f.is_unsafe != other.is_unsafe or f.kind != other.kind or f.callable != other.callable or f.escape != other.escape or f.params.len != other.params.len) break :blk false;
+                for (f.params, other.params) |a, b| if (!matchTarget(ta, a, b, binds)) break :blk false;
+                break :blk matchTarget(ta, f.ret, other.ret, binds);
+            },
+            .raw_ptr => |r| r.is_mut == t.raw_ptr.is_mut and matchTarget(ta, r.inner, t.raw_ptr.inner, binds),
+            .ref_ty => |r| r.kind == t.ref_ty.kind and matchTarget(ta, r.inner, t.ref_ty.inner, binds),
+            .slice => |e| matchTarget(ta, e, t.slice, binds),
+            .array => |a| a.len == t.array.len and matchTarget(ta, a.elem, t.array.elem, binds),
+            .tuple => |es| es.len == t.tuple.len and for (es, t.tuple) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
+            else => ta.sameMono(pat, ty),
+        };
+    }
+
     pub fn sameTypes(self: *const TypeArena, a: []const MonoTypeId, b: []const MonoTypeId) bool {
         if (a.len != b.len) return false;
         for (a, b) |l, r| if (!self.sameMono(l, r)) return false;
@@ -349,17 +374,11 @@ pub const TypeArena = struct {
         }
         return switch (self.getMono(id)) {
             .unit, .never, .bool_ty, .char_ty, .str_ty, .int_ty, .err_ty => TypeProps.all_copy,
-            .raw_ptr => .{ .copy = true, .send = false, .share = false },
+            .raw_ptr => TypeProps.all_copy,
             .ref_ty => |r| switch (r.kind) {
-                .shared => blk: {
-                    const ip = self.propsOfDepthIn(stack, r.inner);
-                    break :blk .{ .copy = true, .escape = false, .send = ip.share, .share = ip.share };
-                },
-                .exclusive => blk: {
-                    const ip = self.propsOfDepthIn(stack, r.inner);
-                    break :blk .{ .escape = false, .send = ip.send, .share = ip.share };
-                },
-                .out => .{ .discard = false, .escape = false, .send = false, .share = false },
+                .shared => .{ .copy = true, .escape = false },
+                .exclusive => .{ .escape = false },
+                .out => .{ .discard = false, .escape = false },
             },
             .slice => |e| self.propsOfDepthIn(stack, e),
             .array => |a| self.propsOfDepthIn(stack, a.elem),
@@ -370,7 +389,7 @@ pub const TypeArena = struct {
             },
             // Only a function pointer is known to capture nothing; any other callable may hold views of its environment.
             .fn_mono => |f| .{ .copy = f.callable == .fn_ptr, .escape = f.callable == .fn_ptr or f.escape },
-            .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape, .send = tp.send, .share = tp.share },
+            .type_param => |tp| .{ .copy = tp.copy, .discard = !tp.allow_linear, .escape = !tp.allow_non_escape },
             .type_var => .{},
             // The environment's fields, with the owner's type arguments put in.
             .closure => |c| blk: {
@@ -380,22 +399,10 @@ pub const TypeArena = struct {
             },
             .named => |n| blk: {
                 const def = self.getTypeDef(n.def);
-                var p: TypeProps = .{ .copy = def.derive_copy and !def.is_linear and !def.is_pinned, .discard = !def.is_linear, .escape = !def.is_view };
-                switch (def.builtin) {
-                    .box_ty, .vec_ty => {
-                        for (n.args) |a| p = p.combineNoCopy(self.propsOfDepthIn(stack, a));
-                        break :blk p;
-                    },
-                    .irq_lock_ty, .mutex_ty, .atomic_ty => {
-                        p.copy = false;
-                        for (n.args) |a| {
-                            const ap = self.propsOfDepthIn(stack, a);
-                            const ok = if (def.builtin == .atomic_ty) ap.copy else ap.send;
-                            p = .{ .copy = false, .discard = p.discard and ap.discard, .escape = p.escape and ap.escape, .send = p.send and ok, .share = p.share and ok };
-                        }
-                        break :blk p;
-                    },
-                    else => {},
+                var p: TypeProps = .{ .copy = def.derive_copy and !def.is_linear, .discard = !def.is_linear, .escape = !def.is_view };
+                if (def.builtin == .box_ty) {
+                    for (n.args) |a| p = p.combineNoCopy(self.propsOfDepthIn(stack, a));
+                    break :blk p;
                 }
                 // A field that is just a type parameter contributes through the matching argument below.
                 // Only a bare parameter; one nested in a field type (`Box<t>`) still counts by its bounds.
@@ -427,7 +434,7 @@ pub const TypeArena = struct {
         return switch (self.getMono(ty)) {
             .ref_ty => |r| r.inner,
             .named => |n| switch (self.getTypeDef(n.def).builtin) {
-                .box_ty, .mmio_ty => if (n.args.len > 0) n.args[0] else null,
+                .box_ty => if (n.args.len > 0) n.args[0] else null,
                 else => null,
             },
             else => null,

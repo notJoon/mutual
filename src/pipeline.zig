@@ -108,13 +108,8 @@ pub const CompileUnit = struct {
         }
         if ((output == .interpreter or output == .oracle or output == .standalone) and !valid_main)
             try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
-        for (ast.items.items) |item| if (item.kind == .static_decl) if (item.kind.static_decl.init) |v| switch (ast.exprs.items[v.index()].kind) {
-            .int_lit, .bool_lit => {},
-            else => if (ast.negativeInt(v) == null) try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
-        };
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
-                .try_op, .for_expr => false,
                 .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => true,
                 .method_call => |mc| typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
                 // A named function as a value needs a body to point at.
@@ -158,10 +153,6 @@ pub const CompileUnit = struct {
                         },
                         // Calls through a value use `tailcc`, which an `extern` body does not.
                         .fn_ref => |r| if (!self.mono_mod.?.fns.items[r.fn_id.index()].nir_fn.has_body) "an `extern` function as a value" else null,
-                        else => null,
-                    },
-                    .call => |c| switch (c.callee) {
-                        .intrinsic => |ik| if (ik == .vec_push) "`Vec`" else null,
                         else => null,
                     },
                     else => null,

@@ -86,7 +86,13 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/closure_tuple_shadow.mt", "3\n" },
         .{ "tests/soundness/must_output/closure_tuple_param.mt", "3\n" },
         .{ "tests/soundness/must_output/closure_mut_param.mt", "5\n" },
-        .{ "tests/soundness/must_output/method_named_main.mt", "1\n" },
+        .{ "tests/soundness/must_output/trait_array_receiver.mt", "5\n" },
+        .{ "tests/soundness/must_output/trait_named_dispatch.mt", "15\n" },
+        .{ "tests/soundness/must_output/for_views.mt", "143\n" },
+        .{ "tests/soundness/must_output/for_range.mt", "6\n" },
+        .{ "tests/soundness/must_output/try_lambda.mt", "42\n" },
+        .{ "tests/soundness/must_output/try_option.mt", "142\n" },
+        .{ "tests/soundness/must_output/try_result.mt", "49\n" },
         .{ "tests/soundness/must_output/autoderef_index.mt", "6\n" },
         .{ "tests/soundness/must_output/autoderef_method.mt", "7\n" },
         .{ "tests/soundness/must_output/box_receiver.mt", "42\n" },
@@ -190,16 +196,23 @@ pub fn build(b: *std.Build) void {
     const sound_dir = "tests/soundness/";
     inline for (.{
         .{
+            "unsupported_feature",
+            \\frontend/p26a frontend/p26b frontend/p26c frontend/s13f frontend/s13h sema/a29_dyn sema/d30_vec check/c06b_vec_ref sema/b23_assoc
+            \\extra/ow_q5_pinned_generic extra/ow_q5_pinned_move extra/ow_q5_pinned_mutmove
+            \\extra/ow_q5_pinned_ret extra/ty_q2_pinned_swap2 extra/ow_q4_static_linear
+            \\extra/ow_q7_static_box extra/ow_q7_static_move
+        },
+        .{
             "unresolved_name",
-            \\frontend/p25a frontend/p25g frontend/p26a frontend/p26b frontend/p26c frontend/s16a frontend/s16g
+            \\frontend/p25a frontend/p25g frontend/s16a frontend/s16g
         },
         .{
             "duplicate_definition",
-            \\frontend/s13a frontend/s13b frontend/s13c frontend/s13d
+            \\frontend/s13a frontend/method_named_main frontend/trait_duplicate sema/b19b_ambig frontend/s13b frontend/s13c frontend/s13d
         },
         .{
             "syntax_error",
-            \\frontend/s04a frontend/s04c frontend/s10e frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13f frontend/s13g frontend/s13h
+            \\frontend/s04a frontend/trait_self sema/b41_self frontend/trait_zero frontend/trait_receiver frontend/s04c frontend/s10e frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13g
         },
         .{
             "borrow_conflict",
@@ -225,10 +238,11 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "escape_violation",
-            \\check/c06b_vec_ref sema/b08c_escape_type sema/c04_escape_arrow
+            \\sema/b08c_escape_type sema/c04_escape_arrow
         },
         .{
             "linear_not_consumed",
+            \\check/try_linear_unused
             \\check/b12_linear_struct_pat check/b13_linear_variant_wild check/f21_out_over_linear
             \\check/i01_tuple_wild_linear design/p05_out_over_linear design/p06_linear_temp_field
         },
@@ -255,24 +269,24 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "trait_not_implemented",
-            \\extra/fc_eq_not_ord sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/d05b_copy_bound_call
+            \\extra/fc_eq_not_ord sema/trait_missing sema/trait_unbound sema/a15_trait_bound sema/a21_callable_bound sema/a27_generic_cmp sema/d05b_copy_bound_call
         },
         .{
             "type_mismatch",
             \\check/p08a check/p08ctl check/p08f check/p08h
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
             \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant
-            \\sema/a17_cmp sema/a19_index sema/a20_deref sema/a23_inst_sig sema/a24_rec_type sema/a25_for
-            \\sema/a26_variant_arity sema/a28_unresolved_var sema/a29_dyn sema/b02b_generic_struct_confuse
+            \\sema/a17_cmp sema/a19_index sema/a20_deref sema/a23_inst_sig sema/a24_rec_type sema/a25_for sema/for_owned sema/trait_ambiguous sema/for_range_bool sema/try_error sema/try_carrier
+            \\sema/a26_variant_arity sema/a28_unresolved_var sema/b02b_generic_struct_confuse
             \\sema/b02c_generic_struct_pat sema/b03_some_fresh sema/b06_prim_method
-            \\sema/b07_trait_generic_call sema/b09_closure_return sema/b19b_ambig sema/b19c_len_hijack
+            \\sema/b07_trait_generic_call sema/b09_closure_return sema/b19c_len_hijack
             \\sema/b26_arity sema/b28_unify_borrow sema/b36_builtin_arity sema/c02_ctor_rt sema/c03_deref
             \\sema/c05b_alias sema/c10_loop_break_val sema/c13_callable_bound2 sema/c16_assign_types
-            \\sema/c17_tuple_pat sema/c19_ref_cmp sema/d02_default_body sema/d10_late_var sema/d30_vec
+            \\sema/c17_tuple_pat sema/c19_ref_cmp sema/d02_default_body sema/d10_late_var
         },
         .{
             "unresolved_name",
-            \\sema/a06_unknown_method sema/a18_len_push sema/b41_self sema/c05_self sema/c07_method_on_tp
+            \\sema/a06_unknown_method sema/a18_len_push sema/c05_self sema/c07_method_on_tp
         },
         .{
             "use_of_moved_value",
@@ -285,7 +299,7 @@ pub fn build(b: *std.Build) void {
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
         \\sema/a30_pat_alternatives sema/recursive_box_props sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
-        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call sema/c14_fnvalue_generic
+        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call sema/e02_fn_kinds sema/c14_fnvalue_generic
     , null);
     for ([_]struct { []const u8, []const u8 }{
         .{ "b06_nested_tuple", "2\n" },
@@ -325,7 +339,6 @@ pub fn build(b: *std.Build) void {
         .{ "strings", "504042\n" },
         .{ "generic_ord", "1763\n" },
         .{ "trait_dispatch", "214\n" },
-        .{ "trait_self_dispatch", "10\n" },
         .{ "generic_eq", "11\n" },
         .{ "struct_ctor_call", "35\n" },
         .{ "autoderef_field", "5\n" },
@@ -342,7 +355,13 @@ pub fn build(b: *std.Build) void {
         .{ "closure_tuple_shadow", "3\n" },
         .{ "closure_tuple_param", "3\n" },
         .{ "closure_mut_param", "5\n" },
-        .{ "method_named_main", "1\n" },
+        .{ "trait_array_receiver", "5\n" },
+        .{ "trait_named_dispatch", "15\n" },
+        .{ "for_views", "143\n" },
+        .{ "for_range", "6\n" },
+        .{ "try_lambda", "42\n" },
+        .{ "try_option", "142\n" },
+        .{ "try_result", "49\n" },
         .{ "autoderef_index", "6\n" },
         .{ "autoderef_method", "7\n" },
         .{ "box_receiver", "42\n" },
@@ -425,7 +444,7 @@ pub fn build(b: *std.Build) void {
             \\extra/bo_q2a_owned_holder_flow extra/bo_q5b_arg_order
             \\extra/bo_q5h_move_holder_local extra/ow_q1_index_move extra/ow_q2_out_twice
             \\extra/ow_q6_box_shared_move
-            \\extra/ow_q7_static_mutborrow extra/ow_q7_static_write extra/rb_bad1_three_level
+            \\extra/ow_q7_static_mutborrow extra/ow_q7_static_write sema/for_shared_write check/for_conflict extra/rb_bad1_three_level
             \\extra/rb_bad2_nested_holder extra/rb_bad3_moved_twice extra/rb_bad4_holder_write
             \\extra/rb_bad5_field_store_fn extra/rb_bad6_ret_own_field extra/ri_bad1_local_mut_move
             \\extra/ri_bad2_shared_move
@@ -527,25 +546,9 @@ pub fn build(b: *std.Build) void {
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/b23_assoc
-        \\sema/d36_ok_generic sema/e02_fn_kinds
+        \\sema/d36_ok_generic
     , null);
-    // Holes the design analyses found that are still open. The expected diagnostics are provisional.
-    inline for (.{
-        .{
-            "linear_not_consumed",
-            \\extra/ow_q4_static_linear
-        },
-        .{
-            "type_mismatch",
-            \\extra/ow_q5_pinned_generic extra/ow_q5_pinned_move extra/ow_q5_pinned_mutmove
-            \\extra/ow_q5_pinned_ret extra/ty_q10_f extra/ty_q2_pinned_swap2
-        },
-        .{
-            "use_of_moved_value",
-            \\extra/ow_q7_static_box extra/ow_q7_static_move
-        },
-    }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
+    addKnownCases(b, known, exe, known_dir ++ "must_reject/", "extra/ty_q10_f", "type_mismatch");
 
     for (imports) |imp| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = imp.module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
@@ -562,6 +565,7 @@ fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Comp
         chk.addFileArg(b.path(b.fmt(dir ++ "{s}.mt", .{name})));
         chk.expectExitCode(if (reject_code == null) 0 else 1);
         if (reject_code) |code| chk.addCheck(.{ .expect_stdout_match = b.fmt("error[{s}]", .{code}) });
+        if (reject_code) |code| if (std.mem.eql(u8, code, "unsupported_feature")) chk.expectStdOutMatch("v0.2");
         step.dependOn(&chk.step);
     }
 }

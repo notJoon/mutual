@@ -12,8 +12,7 @@
 (* 최상위 *)
 file        ::= (item (NL item)*)?
 item        ::= "pub"? decl
-decl        ::= use | type_def | alias | trait_def | instance | func | extern_fn | const | static
-use         ::= "use" name ("." name)*
+decl        ::= type_def | alias | trait_def | instance | func | extern_fn | const | static
 alias       ::= "alias" UPPER type_params? "=" type
 const       ::= name ":" type "=" expr
 static      ::= "static" UPPER ":" type "=" expr
@@ -30,7 +29,7 @@ param       ::= "mut"? LOWER ":" ("&" "out")? type
 from        ::= "from" from_item ("," from_item)*
 from_item   ::= "disjoint"? "*"? LOWER ("." LOWER)*
 where       ::= "where" constraint ("," constraint)*
-constraint  ::= LOWER ("." UPPER)? ":" bounds
+constraint  ::= LOWER ":" bounds
 bounds      ::= bound ("+" bound)*
 bound       ::= "?"? UPPER type_args? | arrow | "(" arrow ")"
 arrow       ::= ("mut" | "once")? (aparam | "(" (aparam ("," aparam)*)? ")") "->" type
@@ -40,27 +39,26 @@ aparam      ::= ("&" "out")? type
 type        ::= ("&" "mut"? | "*" "mut"?) type
               | ("dyn" | "fn") erased
               | atom_type
-erased      ::= UPPER type_args?
-              | "(" arrow ")"
+erased      ::= "(" arrow ")"
               | "(" bound ("+" bound)+ ")"
-atom_type   ::= (name ".")* name type_args?
+atom_type   ::= name type_args?
               | "[" type (";" type_arg)? "]"
               | "(" (type ("," type)*)? ")"
 type_args   ::= "<" type_arg ("," type_arg)* ">"
 type_arg    ::= type | INT
 
 type_def    ::= type_mod* "type" UPPER type_params? (fields | "=" "|"? variant ("|" variant)*)
-type_mod    ::= "copy" | "linear" | "view" | "extern" | "pinned"
+type_mod    ::= "copy" | "linear" | "view" | "extern"
 type_params ::= "<" type_param ("," type_param)* ">"
 type_param  ::= LOWER (":" bounds)?
 variant     ::= UPPER fields?
 fields      ::= "(" field ("," field)* ","? ")"
 field       ::= "pub"? (LOWER ":")? type
 
-trait_def   ::= "trait" UPPER type_params? "{" (trait_item (NL trait_item)*)? "}"
-trait_item  ::= "fn" signature body? | "type" UPPER (":" bounds)?
+trait_def   ::= "trait" UPPER type_params "{" (trait_item (NL trait_item)*)? "}"
+trait_item  ::= "fn" signature body?
 instance    ::= "instance" type_params? UPPER type_args where? "{" (inst_item (NL inst_item)*)? "}"
-inst_item   ::= func | "type" UPPER "=" type
+inst_item   ::= func
 
 (* 문장 *)
 block       ::= "{" (stmt (NL stmt)*)? "}"
@@ -171,16 +169,16 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 
 ### 타입, 제네릭, 산술
 
-22. 제네릭 타입 매개변수와 타입 인자는 `<T>`를 쓰고, 식에서 명시적 타입 인자는 `::<T>`를 쓴다(`f::<u32>(x)`, `x.collect::<Vec<u8>>()`). `[T]`와 `[T; N]`은 슬라이스·배열 타입 전용이고 `arr[i]`는 인덱싱 전용이다.
-23. 표시 없는 타입은 아핀이다. `copy type`은 모든 필드가 `Copy`여야 한다. 타입 인자가 모두 그 속성을 가진다고 가정해도 필드가 `Discard`/`Escape`/`Move`가 아니면 각각 `linear`/`view`/`pinned`로 선언해야 한다. `copy linear`, `copy pinned`, `linear pinned`와 수식어의 반복은 오류다. `pinned`는 곱 타입에만 붙인다.
-24. 타입 변수의 기본 경계는 `Discard + Escape + Move`이고 `?Discard`, `?Escape`, `?Move`로 푼다. 화살표 경계가 걸린 변수와 `dyn`의 기본은 `Discard`(변수는 `+ Move`)이고 저장하려면 `+ Escape`를 적는다. `Copy`, `Send`, `Share`는 적어야 가진다.
+22. 제네릭 타입 매개변수와 타입 인자는 `<T>`를 쓰고, 식에서 명시적 타입 인자는 `::<T>`를 쓴다(`f::<u32>(x)`, `x.collect::<Box<u8>>()`). `[T]`와 `[T; N]`은 슬라이스·배열 타입 전용이고 `arr[i]`는 인덱싱 전용이다.
+23. 표시 없는 타입은 아핀이다. `copy type`은 모든 필드가 `Copy`여야 한다. 타입 인자가 모두 그 속성을 가진다고 가정해도 필드가 `Discard`/`Escape`가 아니면 각각 `linear`/`view`로 선언해야 한다. `copy linear`와 수식어의 반복은 오류다.
+24. 타입 변수의 기본 경계는 `Discard + Escape`이고 `?Discard`, `?Escape`로 푼다. 화살표 경계가 걸린 변수와 `dyn`의 기본은 `Discard`이고 저장하려면 `+ Escape`를 적는다. `Copy`는 적어야 가진다.
 25. `[T]`, `str`, `dyn`은 `&`, `&mut`, `Box`, 원시 포인터 뒤에서만 쓴다. 타입이 자기 자신을 값으로 품으면 오류다. 문자열 리터럴은 `static` UTF-8 바이트를 가리키는 `&str`이다. `str`은 인덱싱할 수 없고, `s.len()`은 바이트 길이, `bytes(s)`는 같은 바이트를 `&[u8]`로 본다.
 26. 정수는 표준 폭(`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, `isize`)만 지원한다. 리터럴의 타입은 단일화로 정해지고 기본 타입이 없다. 리터럴만으로 초기화한 바인딩은 이후 사용이 타입을 정할 수 있고, 함수 끝까지 정해지지 않으면 주석을 요구하는 오류다. 암묵적 변환과 캐스트가 없다. 정수 사이의 변환은 내장 함수로만 한다: `widen(x)`는 모든 대상에서 값을 잃지 않을 때만 허용하고(`usize`/`isize`는 32~64비트로 본다), `narrow(x)`는 범위를 검사해 `Option`을 돌려주고, `wrap(x)`는 대상 폭으로 잘라 재해석한다. 결과 타입은 단일화로 정해지며, 정해지지 않으면 오류다. 같은 이름의 항목을 정의하면 내장 함수를 가린다. 정수 토큰 바로 앞의 `-`는 음수 리터럴이고, 그 밖의 단항 `-`는 부호 있는 타입에만 쓴다. `+`, `-`, `*`는 디버그 빌드에서 트랩, 릴리스 빌드에서 랩이며 컴파일 시간 상수 평가에서 오버플로가 나면 컴파일 오류다. `+%`, `-%`, `*%`는 모든 빌드에서 랩, `+|`, `-|`는 모든 빌드에서 포화다.
 27. 산술·비트·시프트 연산자는 두 피연산자가 같은 정수 타입이어야 하고 타입 변수에는 쓸 수 없다. `==`, `!=`는 `Eq`, `<`, `<=`, `>`, `>=`는 `Ord`의 메서드 호출이며 피연산자를 소비하지 않고 공유 뷰로 읽는다. `Ord`는 `Eq`를 포함한다. 지금 두 경계는 정수, `bool`, `char`에만 성립하고(`Eq`는 `()`와 원시 포인터도), 사용자 `instance`는 세지 않는다.
 28. 서로 다른 비트 연산자(`&`, `|`, `^`)를 괄호 없이 섞으면 구문 오류다(`a | b & c` 거부). 같은 연산자의 연쇄(`a | b | c`)는 허용한다.
-29. `unbox`는 내장 연산이다. 비운 셀은 같은 레이아웃의 `box`가 재사용할 수 있다. `pinned` 타입에는 쓸 수 없다. `*b`로는 `Copy` 읽기, 쓰기, 빌림만 할 수 있고 내용을 이동할 수 없다.
-30. `loop`의 타입은 `break`가 넘기는 값의 타입이다. `break 식`은 `loop` 안에서만 쓴다. 루프 밖의 `break`/`continue`는 오류이고, 람다 안에서 바깥 루프를 벗어날 수 없다. `return`과 `?`는 가장 안쪽의 함수나 람다를 대상으로 한다.
-31. `for`는 `&[T]`, `&[T; N]`, `&Vec<T>`(원소 `&T`), 그 `&mut` 꼴(원소 `&mut T`), 정수 범위 `a..b`만 돈다. 반복 대상에 암시적 빌림을 넣지 않는다. `[x; N]`은 `x`를 한 번 평가해 `N`칸에 복사한다. `x`는 `Copy`여야 하고 `N`은 정수 리터럴이다.
+29. `unbox`는 내장 연산이다. 비운 셀은 같은 레이아웃의 `box`가 재사용할 수 있다. `*b`로는 `Copy` 읽기, 쓰기, 빌림만 할 수 있고 내용을 이동할 수 없다.
+30. `loop`의 타입은 `break`가 넘기는 값의 타입이다. `break 식`은 `loop` 안에서만 쓴다. 루프 밖의 `break`/`continue`는 오류이고, 람다 안에서 바깥 루프를 벗어날 수 없다. `return`과 `?`는 가장 안쪽의 함수나 람다를 대상으로 한다. `?`는 `Some(x)`와 `Ok(x)`에서 `x`를 꺼내고, `None`과 `Err(e)`에서는 각각 `None`과 `Err(e)`를 즉시 반환한다. 반환형은 같은 종류의 `Option` 또는 `Result`여야 하고 오류 타입은 같아야 한다. 성공 타입은 달라도 된다.
+31. `for`는 `&[T]`, `&[T; N]`(원소 `&T`), 그 `&mut` 꼴(원소 `&mut T`), 같은 정수 타입의 반열린 범위 `a..b`만 돈다. 반복 대상이나 양 끝은 한 번만 평가하며 암시적 빌림을 넣지 않는다. 패턴은 반박 불가여야 하고 본문은 `()`으로 검사한다. `[x; N]`은 `x`를 한 번 평가해 `N`칸에 복사한다. `x`는 `Copy`여야 하고 `N`은 정수 리터럴이다.
 
 ### 함수 값과 고차 함수
 
@@ -190,31 +188,34 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 35. 불변 `Copy` 바인딩은 복사로 캡처한다. 그 밖의 바인딩은 본문이 쓰는 가장 약한 접근(공유 뷰, 배타적 뷰, 이동)으로 캡처한다. `move` 람다는 모두 값으로 캡처한다.
 36. `Discard`가 아닌 값을 캡처한 람다는 `once`이고 본문이 모든 정상 탈출에서 그 캡처를 소비해야 한다. 그런 람다는 `?Discard`를 푼 경계로만 넘길 수 있고 `dyn`에 담을 수 없다.
 37. 람다는 뷰 종류 변수를 `&mut`로 캡처할 수 없고, 캡처한 뷰 종류 변수에 저장할 수 없으며, 쓰기 가능한 뷰 내용을 가진 값을 캡처할 수 없다. 화살표 경계·`dyn`·`fn` 자리에 놓이는 람다에서는 매개변수에서 나온 대출이 본문 밖에서 선언된 것에 닿을 수 없고, 반환값이 환경 자체의 저장소를 빌릴 수 없다.
-38. 다형 클로저를 단형화로 받는 고차 함수는 `<a, f: mut &a -> ()>`처럼 타입 변수를 명시적으로 양화한다. 화살표 경계를 `+`로 다른 경계와 결합할 때는 괄호로 감싼다(`(once &mut t -> r) + Send`).
-39. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. 이름 있는 함수를 값으로 쓰면 이 타입이다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 둘을 통한 호출은 불투명 호출 규칙을 따른다.
+38. 다형 클로저를 단형화로 받는 고차 함수는 `<a, f: mut &a -> ()>`처럼 타입 변수를 명시적으로 양화한다. 화살표 경계를 `+`로 다른 경계와 결합할 때는 괄호로 감싼다(`(once &mut t -> r) + Escape`).
+39. `fn (a -> b)`는 캡처 없는 코드 포인터이고 `Copy`, `Escape`다. 이름 있는 함수를 값으로 쓰면 이 타입이다. `dyn (a -> b)`는 뷰나 `Box` 뒤에서 쓰는 동적 호출 대상이다. 여러 경계를 적은 `dyn`에도 화살표 경계가 있어야 한다. 둘을 통한 호출은 불투명 호출 규칙을 따른다.
 40. `become`의 대상은 정적으로 정해진 함수나 `fn` 포인터다. 반환 타입이 같아야 하고, 인자가 지역 값이나 임시값을 빌릴 수 없으며, 선형 지역 값이 남아 있으면 안 된다.
 
 ### 트레이트
 
 41. 트레이트는 매개변수가 하나 이상이고 첫 매개변수가 주체다. `Self`와 `self`는 없다. `a: T<b>`는 `T(a, b)`다.
-42. 메서드는 선언 모듈의 일반 `fn`이고 이름으로 찾는다. 같은 모듈의 두 트레이트가 같은 메서드 이름을 선언하면 중복 정의다.
+42. 한 파일이 한 모듈이다. 트레이트 메서드와 최상위 `fn`은 값 이름공간을 공유하며 이름이 중복되면 오류다. `show(x)`와 `x.show()` 모두 가능하다. 점 호출은 수신자 타입으로 후보를 좁히고 다중 매개변수 트레이트에서는 나머지 인자도 사용한다. 후보가 여럿 남으면 오류다.
 43. 두 인스턴스의 머리가 경계를 무시하고 단일화되면 겹침 오류다. 인스턴스는 트레이트나 주체 타입의 머리가 같은 패키지에서 선언됐을 때만 쓸 수 있다.
-44. `Copy`, `Discard`, `Escape`, `Move`, `Send`, `Share`와 화살표 경계는 `instance`로 구현할 수 없다.
-45. 인스턴스의 메서드는 트레이트 선언과 매개변수·반환 타입이 같아야 하고, 빠지거나 남는 메서드와 연관 타입이 없어야 한다.
-46. 연관 타입은 `a.Item`으로 가리키고 `where a.Item: Escape`처럼 경계를 건다. 기본 경계는 `Discard + Escape`다.
+44. `Copy`, `Discard`, `Escape`와 화살표 경계는 `instance`로 구현할 수 없다.
+45. 인스턴스의 메서드는 트레이트 선언과 매개변수·반환 타입이 같아야 하고 빠지거나 남는 메서드가 없어야 한다.
+46. 연관 타입 선언·정의, `a.Item`, `where a.Item: Escape`는 v0.2로 미룬다.
 
 ### 선언과 공개 경계
 
 47. 모든 함수 선언(최상위, `pub`, `extern`, 트레이트 메서드, 인스턴스, 지역 함수)은 `fn` 키워드를 반드시 쓴다.
 48. 이름 붙은 인자(`Point(x: 1, y: 2)`)는 구조체·배리언트 생성자에서만 허용하고 일반 함수 호출에서는 거부한다.
-49. `static`은 불변 전역만 허용하며 타입은 `Share`이고 `Discard`여야 하고 초기화 식이 필수다. `static`에서 이동하거나 `&mut`로 빌리거나 저장할 수 없다. 공유 가변 상태는 `IrqLock<T>`, `Mutex<T>`, `Atomic<T>`으로 감싼다.
+49. `static`은 불변이며 정수(음수 포함) 또는 불리언 리터럴로 초기화한다. `static`에서 이동하거나 `&mut`로 빌리거나 저장할 수 없다.
 50. `extern fn`은 본문 없는 C ABI 함수이고 호출은 `unsafe`다. 원시 포인터에서 만든 뷰를 반환하는 함수는 `from` 절이 필수다.
 51. **공개 경계 단일 규칙:** 비공개 함수는 본문에서 2성분 요약(`ret`, `flow`)을 정밀 추론한다. 반면 `pub fn`, `trait` 메서드, `dyn`, `fn` 포인터, `extern fn`은 호출자에게 서명만 노출한다. `from`을 생략하면 뷰 종류 매개변수의 모든 슬롯이 상한이고, `flow`는 서로 다른 매개변수 사이의 흐름만 기본값에 있다(자기 흐름 제외). 공개 경계의 본문은 이 계약을 넘길 수 없고, `pub fn`의 `from` 절은 비공개 구조체 필드를 참조할 수 없다.
 
 ### v0.2.0+ 연기 항목
 
-다음 구문은 v0.1.0 문법에 포함하지 않는다.
+다음 구문은 v0.1.0 문법에 포함하지 않는다. 아래 첫 세 항목은 `unsupported_feature`로 진단한다.
 
+- `Send`, `Share`, `IrqLock`, `Mutex`, `Atomic`, `UnsafeCell`, `pinned`, `Move`, `?Move`, `Mmio`, `Reg`
+- `Allocator`, `Box<T, A>`, 모든 `Vec` 타입, 리터럴 이외의 전역 초기화
+- 호출할 수 없는 `dyn Trait`, 연관 타입, `use`, 여러 모듈
 - 구조적 동시성, 취소, 세션 타입(`suspend`, `wait`, `join`, `scope`, `parallel scope`, `spawn`, `race`, `all`, `on cancel`, `Session`, `Protocol`, `Dual`) — v0.2.0 로드맵([concurrent.md](concurrent.md))
 - 임의 랭크 다형성(`for a. T`)과 스콜렘화
 - `defer`와 `errdefer`, 사용자 정의 소멸자

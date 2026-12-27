@@ -106,10 +106,8 @@ fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const En
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
             if (isDynPtr(arena, ty)) break :blk .{ .size = 16, .align_b = 8, .bits = 128 };
-            if (td.builtin == .box_ty or td.builtin == .mmio_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
-            if (td.builtin == .vec_ty) break :blk .{ .size = 24, .align_b = 8, .bits = 192 };
+            if (td.builtin == .box_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             const inner: Env = .{ .args = n.args, .outer = env };
-            if (td.builtin == .reg_ty and n.args.len >= 1) break :blk sizeIn(arena, n.args[0], env);
             if (td.kind == .enum_def) break :blk enumColumn(arena, td, &inner, null).whole;
             break :blk seqLayout(arena, td.fields, &inner, td.fields.len).whole;
         },
@@ -261,35 +259,6 @@ fn alignUp(v: u32, a: u32) u32 {
 
 const Instance = struct { source: types.FnId, args: []const types.MonoTypeId, parent: ?usize };
 
-/// Does the instance target `pat` (whose type parameters are the instance's own) describe `ty`? Binds them.
-fn matchTarget(ta: *const types.TypeArena, pat: types.MonoTypeId, ty: types.MonoTypeId, binds: []?types.MonoTypeId) bool {
-    const p = ta.getMono(pat);
-    if (p == .type_param and p.type_param.index < binds.len) {
-        const slot = &binds[p.type_param.index];
-        if (slot.*) |b| return ta.sameTypes(&.{b}, &.{ty});
-        slot.* = ty;
-        return true;
-    }
-    if (pat == ty) return true;
-    const t = ta.getMono(ty);
-    if (std.meta.activeTag(p) != std.meta.activeTag(t)) return false;
-    return switch (p) {
-        .named => |n| n.def == t.named.def and n.args.len == t.named.args.len and for (n.args, t.named.args) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
-        .fn_mono => |f| blk: {
-            const other = t.fn_mono;
-            if (f.is_unsafe != other.is_unsafe or f.kind != other.kind or f.callable != other.callable or f.escape != other.escape or f.params.len != other.params.len) break :blk false;
-            for (f.params, other.params) |a, b| if (!matchTarget(ta, a, b, binds)) break :blk false;
-            break :blk matchTarget(ta, f.ret, other.ret, binds);
-        },
-        .raw_ptr => |r| r.is_mut == t.raw_ptr.is_mut and matchTarget(ta, r.inner, t.raw_ptr.inner, binds),
-        .ref_ty => |r| r.kind == t.ref_ty.kind and matchTarget(ta, r.inner, t.ref_ty.inner, binds),
-        .slice => |e| matchTarget(ta, e, t.slice, binds),
-        .array => |a| a.len == t.array.len and matchTarget(ta, a.elem, t.array.elem, binds),
-        .tuple => |es| es.len == t.tuple.len and for (es, t.tuple) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
-        else => ta.sameTypes(&.{pat}, &.{ty}),
-    };
-}
-
 fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.NirModule, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype, span: base.Span, diags: *base.DiagnosticBag) !bool {
     if (call.callee != .direct) return true;
     const inst = try instanceFor(ta, gpa, mod, queue, parent, subst, arena, call.callee.direct, call.type_args, span, diags) orelse return false;
@@ -316,7 +285,7 @@ fn instanceFor(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.Nir
             if (args.len < d.trait_params or c.args.len != d.trait_params) continue;
             const binds = try arena.alloc(?types.MonoTypeId, c.impl_params.len);
             @memset(binds, null);
-            for (c.args, args[0..d.trait_params]) |pat, ty| if (!matchTarget(ta, pat, ty, binds)) continue :candidates;
+            for (c.args, args[0..d.trait_params]) |pat, ty| if (!ta.matchTarget(pat, ty, binds)) continue :candidates;
             for (binds, c.impl_params) |b, param| {
                 const ty = b orelse continue :candidates;
                 if (!ta.propsOf(ty).satisfies(param)) continue :candidates;
@@ -439,7 +408,7 @@ fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: b
         for (blk.stmts) |st| switch (st.kind) {
             .call => write_or_call = true,
             .assign => |a| {
-                if (a.rvalue == .box_new or a.rvalue == .mmio_read or a.dest.root == .static_var) write_or_call = true;
+                if (a.rvalue == .box_new or a.dest.root == .static_var) write_or_call = true;
                 if (a.rvalue == .use) if (a.rvalue.use.place()) |p| if (p.root == .static_var) {
                     read = true;
                 };

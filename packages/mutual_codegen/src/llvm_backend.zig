@@ -773,10 +773,6 @@ const FnEmitter = struct {
                         if (!target.nir_fn.has_body) return error.UnsupportedNative;
                         try self.store(dty, try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, target)}), d.ptr);
                     },
-                    .mmio_read => |mp| {
-                        const sp = try self.addr(mp);
-                        try self.store(dty, try self.val("load volatile {s}, ptr {s}", .{ try self.ty(dty), sp.ptr }), d.ptr);
-                    },
                 }
             },
             .call => |c| switch (c.callee) {
@@ -784,15 +780,6 @@ const FnEmitter = struct {
                 .intrinsic => |ik| switch (ik) {
                     .int_widen, .int_narrow, .int_wrap => try self.emitConvert(ik, c.args[0], c.dest),
                     .panic_abort => {},
-                    .mmio_write => if (c.args.len == 2) {
-                        const recv = self.ta().getMono((try self.placeTy(c.args[0].place() orelse return error.UnsupportedNative)) orelse return error.UnsupportedNative);
-                        if (recv == .ref_ty) if (self.ta().getMono(recv.ref_ty.inner) == .named and self.ta().getMono(recv.ref_ty.inner).named.args.len == 2) {
-                            const vt = self.ta().getMono(recv.ref_ty.inner).named.args[0];
-                            const ptr = try self.operand(c.args[0], recv.ref_ty.inner);
-                            try self.out("  store volatile {s} {s}, ptr {s}\n", .{ try self.ty(vt), try self.operand(c.args[1], vt), ptr });
-                        };
-                    },
-                    .vec_push => return error.UnsupportedNative,
                 },
                 .value => |v| try self.emitValueCall(v.place, v.kind, c.args, c.dest, false),
             },
@@ -1041,8 +1028,7 @@ pub fn llvmTypeStr(gpa: std.mem.Allocator, arena: *const types.TypeArena, ty: ty
         .ref_ty, .raw_ptr, .fn_mono => gpa.dupe(u8, "ptr"),
         .str_ty, .slice => gpa.dupe(u8, "{ ptr, i64 }"),
         .named => |n| switch (arena.getTypeDef(n.def).builtin) {
-            .box_ty, .mmio_ty => gpa.dupe(u8, "ptr"),
-            .reg_ty => if (n.args.len >= 1) llvmTypeStr(gpa, arena, n.args[0]) else gpa.dupe(u8, "i64"),
+            .box_ty => gpa.dupe(u8, "ptr"),
             else => std.fmt.allocPrint(gpa, "[{d} x i8]", .{mono.computeSizeAlign(arena, ty).size}),
         },
         .array, .tuple, .closure => std.fmt.allocPrint(gpa, "[{d} x i8]", .{mono.computeSizeAlign(arena, ty).size}),

@@ -114,6 +114,10 @@ const Parser = struct {
         return all;
     }
 
+    fn deferred(self: *Parser, span: Span, feature: []const u8) !void {
+        try self.diags.addError(self.gpa, .unsupported_feature, span, "deferred to v0.2: {s}", .{feature});
+    }
+
     fn parseIdent(self: *Parser) ParseError!?SymbolId {
         if (!self.isAt(.ident)) {
             try self.err(self.peek().span, "expected identifier", .{});
@@ -121,7 +125,12 @@ const Parser = struct {
         }
         const t = self.peek();
         self.advance();
-        return try self.interner.intern(self.gpa, self.text(t));
+        const name = self.text(t);
+        if (std.mem.eql(u8, name, "Self") or std.mem.eql(u8, name, "self")) try self.err(t.span, "use an explicit type parameter and receiver name", .{});
+        if (std.ascii.isUpper(name[0])) for ([_][]const u8{ "Send", "Share", "IrqLock", "Mutex", "Atomic", "UnsafeCell", "Move", "Mmio", "Reg", "Vec", "Allocator" }) |feature| {
+            if (std.mem.eql(u8, name, feature)) try self.deferred(t.span, name);
+        };
+        return try self.interner.intern(self.gpa, name);
     }
 
     fn parseName(self: *Parser, upper: bool) ParseError!?SymbolId {
@@ -260,10 +269,14 @@ const Parser = struct {
         const start = self.peek().span;
         const attrs = try self.parseAttributes();
         const is_pub = self.eat(.kw_pub);
-        if (self.eat(.kw_use)) return try self.ast.addItem(self.gpa, .{ .span = Span.merge(start, self.peek().span), .kind = .{ .use_decl = try self.parseTypePath() } });
+        if (self.eat(.kw_use) or (self.isAt(.ident) and std.mem.eql(u8, self.text(self.peek()), "module") and self.peekAt(1).kind == .ident)) {
+            try self.deferred(start, "module declarations and imports");
+            while (!self.isAt(.eof) and !self.isAt(.semi)) self.advance();
+            return null;
+        }
         const is_static = self.eat(.kw_static);
         if (is_static or (self.isAt(.ident) and self.peekAt(1).kind == .colon)) {
-            if (is_static and self.eat(.kw_mut)) try self.err(start, "`static mut` is not supported in v0.1.0; use immutable `static` with `IrqLock<T>` or `Mutex<T>`", .{});
+            if (is_static and self.eat(.kw_mut)) try self.err(start, "`static mut` is not supported in v0.1.0", .{});
             const name = (if (is_static) try self.parseName(true) else try self.parseIdent()) orelse .empty;
             _ = try self.expect(.colon);
             const ty = try self.parseTypeExpr();
@@ -281,9 +294,10 @@ const Parser = struct {
         if (self.eat(.kw_trait)) {
             const name = (try self.parseName(true)) orelse .empty;
             const generics = try self.parseGenericParams();
+            if (generics.len == 0) try self.err(start, "a trait needs at least one type parameter", .{});
             const body = try self.parseTraitOrImplBody(true);
             const sp = Span.merge(start, self.peek().span);
-            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .trait_decl = .{ .is_pub = is_pub, .name = name, .generic_params = generics, .assoc_types = body.assoc_decls, .methods = body.methods, .span = sp } } });
+            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .trait_decl = .{ .is_pub = is_pub, .name = name, .generic_params = generics, .methods = body, .span = sp } } });
         }
         if (self.eat(.kw_instance)) {
             const generics = try self.parseGenericParams();
@@ -298,7 +312,7 @@ const Parser = struct {
             const constrained = try self.parseWhere(generics);
             const body = try self.parseTraitOrImplBody(false);
             const sp = Span.merge(start, self.peek().span);
-            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .assoc_types = body.assoc_binds, .methods = body.methods, .span = sp } } });
+            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .methods = body, .span = sp } } });
         }
         if (self.eat(.kw_alias)) {
             const name = (try self.parseName(true)) orelse .empty;
@@ -311,29 +325,16 @@ const Parser = struct {
         return null;
     }
 
-    fn parseTraitOrImplBody(self: *Parser, is_trait: bool) ParseError!struct { assoc_decls: []const ast_mod.AssocTypeDecl, assoc_binds: []const ast_mod.AssocTypeBinding, methods: []const ast_mod.FnDecl } {
+    fn parseTraitOrImplBody(self: *Parser, is_trait: bool) ParseError![]const ast_mod.FnDecl {
         self.beforeBlock();
         _ = try self.expect(.l_brace);
-        var ad: std.ArrayList(ast_mod.AssocTypeDecl) = .empty;
-        defer ad.deinit(self.gpa);
-        var ab: std.ArrayList(ast_mod.AssocTypeBinding) = .empty;
-        defer ab.deinit(self.gpa);
         var ms: std.ArrayList(ast_mod.FnDecl) = .empty;
         defer ms.deinit(self.gpa);
         while (!self.isAt(.r_brace) and !self.isAt(.eof)) {
             if (self.eat(.semi)) continue;
             if (self.eat(.kw_type)) {
-                const asp = self.peek().span;
-                const aname = (try self.parseIdent()) orelse break;
-                if (is_trait) {
-                    const bs = if (self.eat(.colon)) try self.parseList(ast_mod.TypeBound, null, .plus, parseBoundOpt) else &[_]ast_mod.TypeBound{};
-                    const def = if (self.eat(.eq)) try self.parseTypeExpr() else null;
-                    try ad.append(self.gpa, .{ .name = aname, .bounds = bs, .default_ty = def, .span = Span.merge(asp, self.peek().span) });
-                } else {
-                    _ = try self.expect(.eq);
-                    try ab.append(self.gpa, .{ .name = aname, .ty = try self.parseTypeExpr(), .span = asp });
-                }
-                if (!self.isAt(.r_brace)) _ = try self.expect(.semi);
+                try self.deferred(self.peek().span, "associated types");
+                while (!self.isAt(.r_brace) and !self.isAt(.eof) and !self.isAt(.semi)) self.advance();
             } else {
                 const msp = self.peek().span;
                 const mattrs = try self.parseAttributes();
@@ -343,7 +344,7 @@ const Parser = struct {
             }
         }
         _ = try self.expect(.r_brace);
-        return .{ .assoc_decls = try self.ast.dupe(ast_mod.AssocTypeDecl, ad.items), .assoc_binds = try self.ast.dupe(ast_mod.AssocTypeBinding, ab.items), .methods = try self.ast.dupe(ast_mod.FnDecl, ms.items) };
+        return self.ast.dupe(ast_mod.FnDecl, ms.items);
     }
 
     fn parseGenericParams(self: *Parser) ParseError![]const ast_mod.GenericParam {
@@ -354,7 +355,10 @@ const Parser = struct {
         return self.parseList(ast_mod.TypeExprId, .gt, .comma, parseTypeArgOpt);
     }
     fn parseTypePath(self: *Parser) ParseError![]const SymbolId {
-        return self.parseList(SymbolId, null, .dot, parseIdent);
+        const start = self.peek().span;
+        const path = try self.parseList(SymbolId, null, .dot, parseIdent);
+        if (path.len > 1) try self.deferred(start, "associated types and qualified module names");
+        return path;
     }
     fn parseOriginClause(self: *Parser) ParseError!?[]const ast_mod.OriginExpr {
         return if (self.eat(.kw_from)) try self.parseList(ast_mod.OriginExpr, null, .comma, parseOriginOpt) else null;
@@ -399,6 +403,10 @@ const Parser = struct {
         while (true) {
             const sp = self.peek().span;
             const name = (try self.parseIdent()) orelse break;
+            if (self.eat(.dot)) {
+                try self.deferred(sp, "associated type bounds");
+                _ = try self.parseIdent();
+            }
             _ = try self.expect(.colon);
             const extra = try self.parseList(ast_mod.TypeBound, null, .plus, parseBoundOpt);
             for (out) |*p| if (p.name == name) {
@@ -430,14 +438,17 @@ const Parser = struct {
         var is_copy = false;
         var is_view = false;
         var is_linear = false;
-        var is_pinned = false;
         var is_extern = false;
         while (true) {
             const flag = switch (self.peek().kind) {
                 .kw_copy => &is_copy,
                 .kw_view => &is_view,
                 .kw_linear => &is_linear,
-                .kw_pinned => &is_pinned,
+                .kw_pinned => {
+                    try self.deferred(self.peek().span, "pinned types");
+                    self.advance();
+                    continue;
+                },
                 .kw_extern => &is_extern,
                 else => break,
             };
@@ -445,22 +456,21 @@ const Parser = struct {
             flag.* = true;
             self.advance();
         }
-        if ((is_copy and (is_linear or is_pinned)) or (is_linear and is_pinned))
+        if (is_copy and is_linear)
             try self.err(start, "incompatible type modifiers", .{});
         _ = try self.expect(.kw_type);
         const name = (try self.parseName(true)) orelse .empty;
         const generics = try self.parseGenericParams();
         if (self.eat(.eq)) {
-            if (is_pinned) try self.err(start, "`pinned` requires a product type", .{});
             _ = self.eat(.pipe);
             const variants = try self.parseList(ast_mod.EnumVariant, null, .pipe, parseEnumVariantOpt);
             const sp = Span.merge(start, self.peek().span);
-            return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .enum_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .is_pinned = is_pinned, .name = name, .generic_params = generics, .variants = variants, .span = sp } } });
+            return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .enum_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .name = name, .generic_params = generics, .variants = variants, .span = sp } } });
         }
         _ = try self.expect(.l_paren);
         const fields = try self.parseList(ast_mod.StructField, .r_paren, .comma, parseStructFieldOpt);
         const sp = Span.merge(start, self.peek().span);
-        return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .struct_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .is_pinned = is_pinned, .is_extern = is_extern, .name = name, .generic_params = generics, .fields = fields, .span = sp } } });
+        return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .struct_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .is_extern = is_extern, .name = name, .generic_params = generics, .fields = fields, .span = sp } } });
     }
 
     fn parseTypeExpr(self: *Parser) ParseError!ast_mod.TypeExprId {
@@ -518,12 +528,19 @@ const Parser = struct {
                     const b = self.ast.types.items[sig.index()].kind.impl_trait.bounds[0];
                     if (!dyn) return self.mkTy(start, .{ .fn_ptr = .{ .params = b.fn_params.?, .ret = b.fn_ret } });
                     bounds = try self.ast.dupe(ast_mod.TypeBound, &.{b});
-                } else try self.err(start, "expected callable signature", .{});
+                }
+            }
+            for (bounds) |bound| {
+                if (bound.fn_params != null) break;
+            } else {
+                if (dyn) try self.deferred(start, "non-callable dyn traits") else try self.err(start, "expected callable signature", .{});
             }
             return self.mkTy(start, if (dyn) .{ .dyn_trait = .{ .bounds = bounds } } else .{ .erased_fn = bounds });
         }
         const path = try self.parseTypePath();
-        return self.mkTy(start, .{ .named = .{ .path = path, .args = if (self.isAt(.lt)) try self.parseTypeArgs() else &.{} } });
+        const args = if (self.isAt(.lt)) try self.parseTypeArgs() else &[_]ast_mod.TypeExprId{};
+        if (path.len == 1 and args.len == 2 and std.mem.eql(u8, self.interner.resolve(path[0]), "Box")) try self.deferred(start, "Box<T, A>");
+        return self.mkTy(start, .{ .named = .{ .path = path, .args = args } });
     }
 
     fn afterGroup(self: *const Parser, off: usize, open: TokenKind, close: TokenKind) ?usize {
@@ -1014,7 +1031,7 @@ const Parser = struct {
             self.advance();
             return self.ast.addPattern(self.gpa, .{ .span = start, .kind = .wildcard });
         }
-        const path = try self.parseTypePath();
+        const path = try self.parseList(SymbolId, null, .dot, parseIdent);
         const named = self.isAt(.l_paren) and (self.peekAt(2).kind == .colon or self.peekAt(1).kind == .dot_dot);
         if (!named and self.eat(.l_paren)) return self.mkPat(start, .{ .variant_tuple = .{ .path = path, .elems = try self.parseList(ast_mod.PatternId, .r_paren, .comma, parsePatOpt) } });
         if (named and self.eat(.l_paren)) {
@@ -1049,13 +1066,13 @@ test "Parser parses v0.1.0 core language examples" {
         \\    match *t { Leaf -> box(Node(box(Leaf), x, box(Leaf))); Node(l, v, r) -> if x < v { box(Node(insert(l, x), v, r)) } else { box(Node(l, v, insert(r, x))) } }
         \\}
         \\fn longest(a: &str, b: &str) -> &str { if a.len() >= b.len() { a } else { b } }
-        \\pub fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v { log.push(1); &v[0] }
+        \\pub fn head<t>(v: &[t], log: &mut [u32]) -> &t from v { log[0] := 1; &v[0] }
         \\linear type IrqOff(saved: usize)
         \\fn irq_save() -> IrqOff { IrqOff(saved: unsafe { arch.cli_save() }) }
         \\fn irq_restore(t: IrqOff) { IrqOff(saved: saved) = t; unsafe { arch.restore(saved) } }
-        \\trait Iterator<t> { type Item: ?Escape; fn next(it: &mut t) -> Option<Item> from *it }
+        \\trait Iterator<t> { fn next(it: &mut t) -> Option<u32> from *it }
         \\extern fn split_at_mut<t>(s: &mut [t], mid: usize) -> (&mut [t], &mut [t]) from disjoint *s
-        \\extern type Uart16550(pub data: Reg<u8, RW>, pub ier: Reg<u8, RW>, _pad: [u8; 3], pub lsr: Reg<u8, RO>)
+        \\extern type Header(pub data: u8)
         \\fn call_explicit(x: &mut u32) -> &mut u32 { id::<&mut u32>(x) }
     ;
     var interner = try base.Interner.init(gpa);

@@ -21,6 +21,11 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     const path = args[2];
     const standalone = args.len == 4 and std.mem.eql(u8, cmd, "emit-llvm") and std.mem.eql(u8, args[3], "--standalone");
+    if (args.len > 3 and std.mem.endsWith(u8, args[3], ".mt")) {
+        try stdout.writeAll("error[unsupported_feature] multiple modules are deferred to v0.2\n");
+        try stdout.flush();
+        std.process.exit(1);
+    }
     if (args.len != 3 and !standalone) return error.InvalidArguments;
     const source = try Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(16 * 1024 * 1024));
     defer gpa.free(source);

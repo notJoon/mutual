@@ -347,7 +347,7 @@ const FnLowerer = struct {
             .ref_ty => |r| cur = r.inner,
             .named => |n| {
                 const td = self.typed.type_arena.getTypeDef(n.def);
-                if ((td.builtin == .mmio_ty or td.builtin == .box_ty) and n.args.len >= 1) {
+                if (td.builtin == .box_ty and n.args.len >= 1) {
                     cur = n.args[0];
                     continue;
                 }
@@ -399,29 +399,63 @@ const FnLowerer = struct {
         return btmp;
     }
 
-    fn lowerLoop(self: *FnLowerer, cond_e: ?ast_mod.ExprId, for_in: ?struct { pat: ast_mod.PatternId, iter: ast_mod.ExprId }, body_e: ast_mod.ExprId, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
-        // `loop { ... break v ... }` has the value of its `break`s; they store into `result`.
-        const m = self.typed.type_arena.getMono(ty);
-        const result: ?ir.NirLocalId = if (cond_e == null and for_in == null and m != .unit and m != .never and m != .err_ty) try self.allocTemp(ty, span) else null;
-        const iter_op: ?ir.Operand = if (for_in) |fi| try self.lowerExpr(fi.iter) else null;
+    fn lowerFor(self: *FnLowerer, fe: anytype, elem: MonoTypeId, span: Span) anyerror!ir.Operand {
+        const iter = self.ast.exprs.items[fe.iter.index()].kind;
+        const counter_ty = if (iter == .range_expr) elem else .usize_ty;
+        // Snapshot both endpoints (or the sequence view and length) before entering the loop.
+        var seq: ?ir.Place = null;
+        const index = try self.stageVal(if (iter == .range_expr) try self.lowerExpr(iter.range_expr.start) else .{ .constant = .{ .int = 0 } }, counter_ty, true, span);
+        const limit = try self.allocTemp(counter_ty, span);
+        if (iter == .range_expr) {
+            try self.emitAssignLocal(limit, .{ .use = try self.lowerExpr(iter.range_expr.end) }, span);
+        } else {
+            const view = try self.stageVal(try self.lowerExpr(fe.iter), self.valueType(fe.iter), true, span);
+            seq = try self.appendProj(ir.Place.local(view), .deref);
+            try self.emitAssignLocal(limit, .{ .len_of = seq.? }, span);
+        }
+
         const head = try self.newBlock();
-        const body = if (cond_e != null or for_in != null) try self.newBlock() else head;
+        const body = try self.newBlock();
+        const step = try self.newBlock();
         const exit = try self.newBlock();
         self.gotoBb(head, span);
-        if (cond_e != null or for_in != null) {
+        self.cur_block = head;
+        const current: ir.Operand = .{ .copy = ir.Place.local(index) };
+        const more = try self.allocTemp(.bool_ty, span);
+        try self.emitAssignLocal(more, .{ .binary = .{ .operand_ty = counter_ty, .op = .lt, .lhs = current, .rhs = .{ .copy = ir.Place.local(limit) } } }, span);
+        self.branchBb(.{ .copy = ir.Place.local(more) }, body, exit, span);
+
+        self.cur_block = body;
+        try self.loop_stack.append(self.gpa, .{ .break_bb = exit, .cont_bb = step, .scope_depth = self.scopes.items.len, .result = null });
+        try self.pushScope();
+        const value = if (seq) |p| try self.lowerBorrow(try self.appendProj(p, .{ .index = index }), elem, if (self.typed.type_arena.passModeOf(elem) == .mut_view) .exclusive else .shared, span) else current;
+        try self.lowerPatternBind(fe.pattern, value, elem, false, span);
+        _ = try self.lowerExpr(fe.body);
+        try self.popScope(span);
+        _ = self.loop_stack.pop();
+        self.gotoBb(step, span);
+        self.cur_block = step;
+        try self.emitAssignLocal(index, .{ .binary = .{ .operand_ty = counter_ty, .op = .add, .lhs = current, .rhs = .{ .constant = .{ .int = 1 } } } }, span);
+        self.gotoBb(head, span);
+        self.cur_block = exit;
+        return .{ .constant = .unit };
+    }
+
+    fn lowerLoop(self: *FnLowerer, cond_e: ?ast_mod.ExprId, body_e: ast_mod.ExprId, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
+        // `loop { ... break v ... }` has the value of its `break`s; they store into `result`.
+        const m = self.typed.type_arena.getMono(ty);
+        const result: ?ir.NirLocalId = if (cond_e == null and m != .unit and m != .never and m != .err_ty) try self.allocTemp(ty, span) else null;
+        const head = try self.newBlock();
+        const body = if (cond_e != null) try self.newBlock() else head;
+        const exit = try self.newBlock();
+        self.gotoBb(head, span);
+        if (cond_e != null) {
             self.cur_block = head;
-            self.branchBb(if (cond_e) |c| try self.lowerExpr(c) else iter_op.?, body, exit, span);
+            self.branchBb(try self.lowerExpr(cond_e.?), body, exit, span);
         }
         try self.loop_stack.append(self.gpa, .{ .break_bb = exit, .cont_bb = head, .scope_depth = self.scopes.items.len, .result = result });
         self.cur_block = body;
-        if (for_in) |fi| {
-            try self.pushScope();
-            try self.lowerPatternBind(fi.pat, iter_op, self.typed.expr_types[fi.iter.index()], false, span);
-            _ = try self.lowerExpr(body_e);
-            try self.popScope(span);
-        } else {
-            _ = try self.lowerExpr(body_e);
-        }
+        _ = try self.lowerExpr(body_e);
         self.gotoBb(head, span);
         _ = self.loop_stack.pop();
         self.cur_block = exit;
@@ -576,14 +610,21 @@ const FnLowerer = struct {
                 return .{ .copy = ir.Place.local(dest) };
             },
             .try_op => |inner| {
-                const val = try self.lowerExpr(inner);
-                const ok_bb = try self.newBlock();
-                const err_bb = try self.newBlock();
-                self.branchBb(val, ok_bb, err_bb, expr.span);
-                self.cur_block = err_bb;
-                _ = try self.emitReturn(val, true, expr.span);
-                self.cur_block = ok_bb;
-                return self.operandForPlace(ir.Place.local(try self.stageVal(val, ty, true, expr.span)), ty);
+                const carrier = self.valueType(inner);
+                const named = self.typed.type_arena.getMono(carrier).named;
+                const option = self.typed.type_arena.getTypeDef(named.def).builtin == .option_ty;
+                // Consume the carrier once. Each branch takes its entire active payload.
+                const src = ir.Place.local(try self.stageVal(try self.lowerExpr(inner), carrier, false, expr.span));
+                const success = try self.newBlock();
+                try self.emitSwitch(.{ .copy = src }, carrier, if (option) &.{0} else &.{1}, success, expr.span);
+                const ret = self.fn_info.ret_type;
+                const fields: []const ir.Operand = if (option) &.{} else &.{self.operandForPlace(try self.appendProj(src, .{ .field = .{ .index = 0, .variant = 1 } }), named.args[1])};
+                const failure = try self.emitAggregate(ret, .none, if (option) 0 else 1, fields, self.typed.type_arena.isViewKind(ret), false, expr.span);
+                _ = try self.emitReturn(failure, true, expr.span);
+                self.cur_block = success;
+                const payload = try self.appendProj(src, .{ .field = .{ .index = 0, .variant = @intFromBool(option) } });
+                const value = try self.stageVal(self.operandForPlace(payload, ty), ty, true, expr.span);
+                return self.operandForPlace(ir.Place.local(value), ty);
             },
             .call => |c| return self.lowerCall(eid, c, ty, expr.span),
             .method_call => |mc| return self.lowerMethodCall(eid, mc, ty, expr.span),
@@ -691,9 +732,9 @@ const FnLowerer = struct {
                 self.cur_block = join_bb;
                 return self.operandForPlace(ir.Place.local(dest), ty);
             },
-            .while_expr => |we| return self.lowerLoop(we.cond, null, we.body, ty, expr.span),
-            .loop_expr => |body_e| return self.lowerLoop(null, null, body_e, ty, expr.span),
-            .for_expr => |fe| return self.lowerLoop(null, .{ .pat = fe.pattern, .iter = fe.iter }, fe.body, ty, expr.span),
+            .while_expr => |we| return self.lowerLoop(we.cond, we.body, ty, expr.span),
+            .loop_expr => |body_e| return self.lowerLoop(null, body_e, ty, expr.span),
+            .for_expr => |fe| return self.lowerFor(fe, self.typed.for_elements.get(eid).?, expr.span),
             .closure => {
                 // The environment: each capture copied, moved, or borrowed (rule 35), in capture order.
                 const cid = self.typed.expr_closure.get(eid) orelse return error.MissingClosureExpr;
@@ -921,13 +962,10 @@ const FnLowerer = struct {
         // The name-based intrinsics apply only when sema resolved no user method for this call.
         const target = self.typed.method_targets.get(eid);
         const m_len = target == null and std.mem.eql(u8, mname, "len");
-        const m_read = target == null and std.mem.eql(u8, mname, "read");
-        const m_push = target == null and std.mem.eql(u8, mname, "push");
-        const m_write = target == null and std.mem.eql(u8, mname, "write");
-        if (m_len or m_read) {
+        if (m_len) {
             const p = (try self.autoDerefs(mc.receiver)).place;
-            const dest = try self.allocTemp(if (m_len) MonoTypeId.usize_ty else ty, span);
-            try self.emitAssign(ir.Place.local(dest), if (m_len) .{ .len_of = p } else .{ .mmio_read = p }, .none, span);
+            const dest = try self.allocTemp(MonoTypeId.usize_ty, span);
+            try self.emitAssign(ir.Place.local(dest), .{ .len_of = p }, .none, span);
             return .{ .copy = ir.Place.local(dest) };
         }
         var reserved: ?ir.NirLocalId = null;
@@ -940,27 +978,13 @@ const FnLowerer = struct {
                 reserved = btmp;
                 try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
             } else try args.append(self.gpa, try self.lowerBorrow(rp, ref_ty, .shared, span));
-        } else if (m_push or m_write) {
-            // Builtin mutators have no typed receiver borrow; they still take the receiver exclusively.
-            const btmp = try self.emitViewBorrowTemp((try self.autoDerefs(mc.receiver)).place, .exclusive, true, self.typed.expr_types[mc.receiver.index()], span);
-            reserved = btmp;
-            try args.append(self.gpa, .{ .move = ir.Place.local(btmp) });
         } else try args.append(self.gpa, try self.lowerArg(mc.receiver));
 
         for (mc.args) |a| try args.append(self.gpa, try self.lowerArg(a));
         if (reserved) |btmp| try self.emit(.{ .span = span, .kind = .{ .activate_two_phase = btmp } });
 
-        const callee: ir.CallCallee = if (m_push) .{ .intrinsic = .vec_push } else if (m_write) .{ .intrinsic = .mmio_write } else if (target) |fid| blk: {
-            try self.addCallEdge(fid);
-            break :blk .{ .direct = fid };
-        } else blk: {
-            for (self.typed.fns.items) |fi| if (fi.is_method and fi.name == mc.method) {
-                base.trace.log("nir.method_by_name_first_match", "unresolved method `{s}` bound to the first method with that name", .{mname});
-                try self.addCallEdge(fi.id);
-                break :blk .{ .direct = fi.id };
-            };
-            break :blk .{ .intrinsic = .vec_push };
-        };
+        const callee: ir.CallCallee = .{ .direct = target.? };
+        try self.addCallEdge(target.?);
         const dest = try self.emitCallStmt(eid, callee, args.items, ty, span);
         if (reserved) |btmp| if (self.typed.type_arena.propsOf(ty).escape) try self.emit(.{ .span = span, .kind = .{ .scope_end = btmp } });
         return self.operandForPlace(ir.Place.local(dest), ty);

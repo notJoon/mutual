@@ -133,7 +133,6 @@ pub const Rvalue = union(enum) {
     /// A named function used as a value (a `fn` pointer); an instance index after monomorphisation.
     fn_ref: struct { fn_id: FnId, type_args: []const MonoTypeId = &.{} },
     box_new: struct { inner: Operand, type_def: TypeDefId = .none },
-    mmio_read: Place,
     len_of: Place,
 
     pub fn forOperands(self: Rvalue, ctx: anytype, comptime cb: anytype) @typeInfo(@TypeOf(cb)).@"fn".return_type.? {
@@ -156,7 +155,7 @@ pub const Rvalue = union(enum) {
 };
 
 /// `int_*`: integer conversions; the source and target widths are the argument's and the destination's types.
-pub const IntrinsicKind = enum { panic_abort, vec_push, mmio_write, int_widen, int_narrow, int_wrap };
+pub const IntrinsicKind = enum { panic_abort, int_widen, int_narrow, int_wrap };
 pub const CallCallee = union(enum) {
     direct: FnId,
     /// A call through a function value kept at `place` (a `fn` pointer, a `dyn`, or a value whose type is
@@ -258,7 +257,7 @@ pub fn derefType(arena: *const types.TypeArena, ty: MonoTypeId) ?MonoTypeId {
         .raw_ptr => |p| p.inner,
         .named => |n| blk: {
             const bk = arena.getTypeDef(n.def).builtin;
-            break :blk if ((bk == .box_ty or bk == .mmio_ty or bk == .reg_ty) and n.args.len >= 1) n.args[0] else null;
+            break :blk if ((bk == .box_ty) and n.args.len >= 1) n.args[0] else null;
         },
         else => null,
     };
@@ -279,7 +278,7 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
                 .ref_ty => |r| ty = r.inner,
                 .named => |n| {
                     const bk = arena.getTypeDef(n.def).builtin;
-                    if ((bk == .box_ty or bk == .mmio_ty) and n.args.len >= 1) {
+                    if ((bk == .box_ty) and n.args.len >= 1) {
                         ty = n.args[0];
                         args = &.{};
                     } else break;
@@ -310,7 +309,6 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
         .index => switch (arena.getMono(ty)) {
             .slice => |e| .{ .ty = e, .type_args = args },
             .array => |a| .{ .ty = a.elem, .type_args = args },
-            .named => |n| if (arena.getTypeDef(n.def).builtin == .vec_ty and n.args.len >= 1) .{ .ty = n.args[0] } else null,
             else => null,
         },
     };

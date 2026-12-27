@@ -41,6 +41,7 @@ pub const TypedModule = struct {
     local_types: []MonoTypeId = &.{},
     receiver_borrows: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     implicit_borrows: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
+    for_elements: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     /// `&Scrutinee` for a `match` with guards: the scrutinee is held shared while a guard runs.
     guard_refs: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     mut_reborrow_exprs: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
@@ -68,6 +69,7 @@ pub const TypedModule = struct {
         self.call_type_args.deinit(gpa);
         self.receiver_borrows.deinit(gpa);
         self.implicit_borrows.deinit(gpa);
+        self.for_elements.deinit(gpa);
         self.guard_refs.deinit(gpa);
         self.mut_reborrow_exprs.deinit(gpa);
         self.method_targets.deinit(gpa);

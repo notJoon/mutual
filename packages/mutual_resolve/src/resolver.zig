@@ -24,17 +24,8 @@ pub const LocalId = enum(u32) {
 
 pub const BuiltinKind = enum {
     box_ty,
-    vec_ty,
     option_ty,
     result_ty,
-    reg_ty,
-    mmio_ty,
-    ro_tag,
-    wo_tag,
-    rw_tag,
-    irq_lock_ty,
-    mutex_ty,
-    atomic_ty,
     some_ctor,
     none_ctor,
     ok_ctor,
@@ -44,8 +35,6 @@ pub const BuiltinKind = enum {
     copy_trait,
     discard_trait,
     escape_trait,
-    send_trait,
-    share_trait,
     fn_trait,
     fn_mut_trait,
     fn_once_trait,
@@ -69,8 +58,7 @@ pub const Res = union(enum) {
     def: DefId,
     /// `owner` identifies the generic parameter list that declared it; `index` is unique within one signature
     /// (instance and trait parameters come first, then the method's own).
-    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, copy: bool = false, send: bool = false, share: bool = false, owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
-    self_type,
+    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, copy: bool = false, owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
     primitive_int: SymbolId,
     primitive_bool,
     primitive_char,
@@ -205,13 +193,11 @@ const Resolver = struct {
 
     fn registerBuiltins(self: *Resolver) !void {
         for ([_]struct { []const u8, Res }{
-            .{ "bool", .primitive_bool },                 .{ "char", .primitive_char },                  .{ "str", .primitive_str },                 .{ "Self", .self_type },
-            .{ "Box", .{ .builtin = .box_ty } },          .{ "Vec", .{ .builtin = .vec_ty } },           .{ "Option", .{ .builtin = .option_ty } },  .{ "Result", .{ .builtin = .result_ty } },
-            .{ "Reg", .{ .builtin = .reg_ty } },          .{ "Mmio", .{ .builtin = .mmio_ty } },         .{ "RO", .{ .builtin = .ro_tag } },         .{ "WO", .{ .builtin = .wo_tag } },
-            .{ "RW", .{ .builtin = .rw_tag } },           .{ "IrqLock", .{ .builtin = .irq_lock_ty } },  .{ "Mutex", .{ .builtin = .mutex_ty } },    .{ "Atomic", .{ .builtin = .atomic_ty } },
-            .{ "Ord", .{ .builtin = .ord_trait } },       .{ "Eq", .{ .builtin = .eq_trait } },          .{ "Copy", .{ .builtin = .copy_trait } },   .{ "Discard", .{ .builtin = .discard_trait } },
-            .{ "Escape", .{ .builtin = .escape_trait } }, .{ "Send", .{ .builtin = .send_trait } },      .{ "Share", .{ .builtin = .share_trait } }, .{ "Fn", .{ .builtin = .fn_trait } },
-            .{ "FnMut", .{ .builtin = .fn_mut_trait } },  .{ "FnOnce", .{ .builtin = .fn_once_trait } },
+            .{ "bool", .primitive_bool },                   .{ "char", .primitive_char },                  .{ "str", .primitive_str },
+            .{ "Box", .{ .builtin = .box_ty } },            .{ "Option", .{ .builtin = .option_ty } },     .{ "Result", .{ .builtin = .result_ty } },
+            .{ "Ord", .{ .builtin = .ord_trait } },         .{ "Eq", .{ .builtin = .eq_trait } },          .{ "Copy", .{ .builtin = .copy_trait } },
+            .{ "Discard", .{ .builtin = .discard_trait } }, .{ "Escape", .{ .builtin = .escape_trait } },  .{ "Fn", .{ .builtin = .fn_trait } },
+            .{ "FnMut", .{ .builtin = .fn_mut_trait } },    .{ "FnOnce", .{ .builtin = .fn_once_trait } },
         }) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
         for ([_]struct { []const u8, BuiltinKind }{
             .{ "Some", .some_ctor }, .{ "None", .none_ctor }, .{ "Ok", .ok_ctor },     .{ "Err", .err_ctor },
@@ -229,13 +215,12 @@ const Resolver = struct {
     fn collectTopItem(self: *Resolver, item_id: ast_mod.ItemId) !void {
         const item = self.ast.items.items[item_id.index()];
         switch (item.kind) {
-            .use_decl => try self.diags.addError(self.gpa, .unsupported_feature, item.span, "module imports are not implemented", .{}),
             .fn_decl => |f| try self.define("values", f.name, .{ .def = try self.addItemDef(item_id, .fn_def, f.name, f.span) }, f.span, false),
             .static_decl => |st| try self.define("values", st.name, .{ .def = try self.addItemDef(item_id, .static_def, st.name, st.span) }, st.span, false),
             .trait_decl => |t| {
                 const id = try self.addItemDef(item_id, .trait_def, t.name, t.span);
                 try self.define("types", t.name, .{ .def = id }, t.span, false);
-                for (t.methods, 0..) |m, mi| _ = try self.addDef(.{ .id = .none, .kind = .trait_method_def, .name = m.name, .span = m.span, .parent_def = id, .sub_index = @intCast(mi) });
+                for (t.methods, 0..) |m, mi| try self.define("values", m.name, .{ .def = try self.addDef(.{ .id = .none, .kind = .trait_method_def, .name = m.name, .span = m.span, .parent_def = id, .sub_index = @intCast(mi) }) }, m.span, false);
             },
             .type_alias => |ta| try self.define("types", ta.name, .{ .def = try self.addItemDef(item_id, .type_alias_def, ta.name, ta.span) }, ta.span, false),
             .struct_decl => |s| {
@@ -265,7 +250,6 @@ const Resolver = struct {
         const item = self.ast.items.items[item_id.index()];
         const def_id = self.out.item_def[item_id.index()];
         switch (item.kind) {
-            .use_decl => {},
             .fn_decl => |f| try self.resolveFnDecl(def_id, f),
             .static_decl => |st| {
                 try self.resolveTypeExpr(st.ty);
@@ -285,10 +269,6 @@ const Resolver = struct {
                         for (v.named_fields) |nf| try self.resolveTypeExpr(nf.ty);
                     },
                     .trait_decl => {
-                        for (decl.assoc_types) |at| {
-                            for (at.bounds) |b| try self.resolveTypeBound(b);
-                            if (at.default_ty) |dt| try self.resolveTypeExpr(dt);
-                        }
                         const def_count = self.out.defs.items.len;
                         for (0..def_count) |di| {
                             const d = self.out.defs.items[di];
@@ -298,7 +278,6 @@ const Resolver = struct {
                     .impl_decl => {
                         if (decl.trait_ref) |tr| try self.resolveTypeExpr(tr);
                         try self.resolveTypeExpr(decl.target_type);
-                        for (decl.assoc_types) |at| try self.resolveTypeExpr(at.ty);
                         var mi: usize = 0;
                         const def_count = self.out.defs.items.len;
                         for (0..def_count) |di| {
@@ -326,8 +305,6 @@ const Resolver = struct {
                 if (b.relaxed and std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
                 if (b.relaxed and std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
                 if (!b.relaxed and std.mem.eql(u8, n, "Copy")) res.type_param.copy = true;
-                if (!b.relaxed and std.mem.eql(u8, n, "Send")) res.type_param.send = true;
-                if (!b.relaxed and std.mem.eql(u8, n, "Share")) res.type_param.share = true;
             };
             // Rule 24: a variable with an arrow bound is `Discard + Move` by default; storing it needs `+ Escape`.
             for (gp.bounds) |b| if (b.fn_params != null) {
@@ -441,19 +418,6 @@ const Resolver = struct {
         return null;
     }
 
-    fn traitCallee(self: *const Resolver, eid: ast_mod.ExprId) ?Res {
-        const k = self.ast.exprs.items[eid.index()].kind;
-        if (k != .path or k.path.len != 1 or self.lookup("values", k.path[0]) != null) return null;
-        var result: ?Res = null;
-        for (self.out.defs.items) |d| if (d.kind == .trait_method_def and d.name == k.path[0]) {
-            const trait = self.out.getDef(d.parent_def);
-            if (self.ast.items.items[trait.ast_item.index()].kind.trait_decl.generic_params.len < 2) continue;
-            if (result != null) return null;
-            result = .{ .def = d.id };
-        };
-        return result;
-    }
-
     fn resolveExpr(self: *Resolver, eid: ast_mod.ExprId) anyerror!void {
         const expr = self.ast.exprs.items[eid.index()];
         switch (expr.kind) {
@@ -495,7 +459,7 @@ const Resolver = struct {
                 try self.resolveExpr(r.end);
             },
             .call => |c| {
-                if (self.traitCallee(c.callee)) |r| self.out.expr_res[c.callee.index()] = r else try self.resolveExpr(c.callee);
+                try self.resolveExpr(c.callee);
                 try self.resolveTypeList(c.type_args);
                 try self.resolveExprList(c.args);
             },
@@ -635,7 +599,7 @@ fn isStandardIntTypeName(name: []const u8) bool {
 test "resolveModule resolves params, from clauses, local shadowing, and rejects non-standard ints" {
     const gpa = std.testing.allocator;
     const src =
-        \\fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v { &v[0] }
+        \\fn head<t>(v: &[t], log: &mut [u32]) -> &t from v { &v[0] }
         \\fn shadow_ok(x: u32) -> u32 { x = x + 1; x = x + 2; x }
         \\fn bad() -> u3 { missing_var }
     ;

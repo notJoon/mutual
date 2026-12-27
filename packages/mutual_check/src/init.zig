@@ -36,7 +36,7 @@ fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId) usize {
         .closure => |c| return arena.getClosure(c.id).field_types.len,
         .named => |n| {
             const td = arena.getTypeDef(n.def);
-            if ((td.builtin == .box_ty or td.builtin == .mmio_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
+            if ((td.builtin == .box_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
         },
         else => return 0,
     };
@@ -482,7 +482,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                             try checkWrite(gpa, paths, off, mod, f, br.place, cm.*, cy.*, stmt.span, intr, diags);
                         }
                     },
-                    .mmio_read, .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
+                    .len_of => |p| try checkOp(gpa, paths, mod, f, .{ .copy = p }, cm.*, lc, stmt.span, intr, diags),
                     else => {},
                 }
                 try checkWrite(gpa, paths, off, mod, f, a.dest, cm.*, cy.*, stmt.span, intr, diags);

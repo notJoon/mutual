@@ -10,8 +10,8 @@ test "E2E: private longest infers ret = {a, b} and head enforces from v" {
         \\fn longest(a: &str, b: &str) -> &str {
         \\    if a.len() >= b.len() { a } else { b }
         \\}
-        \\pub fn head<t>(v: &Vec<t>, log: &mut Vec<u32>) -> &t from v {
-        \\    log.push(1)
+        \\pub fn head<t>(v: &[t], log: &mut [u32]) -> &t from v {
+        \\    log[0] := 1
         \\    &v[0]
         \\}
     ;
@@ -27,7 +27,7 @@ test "E2E: private longest infers ret = {a, b} and head enforces from v" {
 
     // Violating `from v` by returning `&log[0]` MUST fail with `.origin_bound_violation`!
     const bad_from_src =
-        \\fn bad_head(v: &Vec<u32>, log: &mut Vec<u32>) -> &u32 from v {
+        \\fn bad_head(v: &[u32], log: &mut [u32]) -> &u32 from v {
         \\    &log[0]
         \\}
     ;
@@ -52,9 +52,9 @@ test "E2E: dangling() and stale() rejected, two-phase v.push(v.len()) accepted" 
     try std.testing.expect(cu1.diags.hasCode(.dangling_return_view));
 
     const stale_src =
-        \\fn stale(v: &mut Vec<u32>) -> u32 {
+        \\fn stale(v: &mut [u32]) -> u32 {
         \\    first = &v[0]
-        \\    v.push(7)
+        \\    v[0] := 7
         \\    *first
         \\}
     ;
@@ -65,7 +65,8 @@ test "E2E: dangling() and stale() rejected, two-phase v.push(v.len()) accepted" 
 
     // Two-phase borrow: `v.push(v.len())` MUST pass!
     const two_phase_src =
-        \\fn push_len(v: &mut Vec<usize>) {
+        \\fn push(v: &mut [usize], n: usize) { v[0] := n }
+        \\fn push_len(v: &mut [usize]) {
         \\    v.push(v.len())
         \\}
     ;
@@ -107,7 +108,7 @@ test "E2E: linear struct IrqOff enforces exact-once consumption" {
     try std.testing.expect(bad.diags.hasCode(.linear_not_consumed));
 }
 
-test "E2E: Tree insert static cell reuse, extern UART, NIR interp, and LLVM IR output" {
+test "E2E: Tree insert static cell reuse, NIR interp, and LLVM IR output" {
     const gpa = std.testing.allocator;
 
     const prog_src =
@@ -120,12 +121,6 @@ test "E2E: Tree insert static cell reuse, extern UART, NIR interp, and LLVM IR o
         \\            else { box(Node(l, v, insert(r, x))) }
         \\    }
         \\}
-        \\extern pinned type Uart16550(
-        \\    pub data: Reg<u8, RW>,
-        \\    pub ier: Reg<u8, RW>,
-        \\    _pad: [u8; 3],
-        \\    pub lsr: Reg<u8, RO>,
-        \\)
         \\pub fn add_pure(a: u64, b: u64) -> u64 {
         \\    a +% b
         \\}
@@ -369,12 +364,14 @@ test "calls enforce argument types, arity and unsafe capability" {
     try expectDiagnostic("extern fn op()->u32\nfn f()->u32 { g=op; unsafe { g() } }", null);
 }
 
-test "register methods respect RO WO and RW" {
-    try expectDiagnostic("fn f(r:&mut Reg<u8,RO>, x:u8){ r.write(x) }", .type_mismatch);
-    try expectDiagnostic("fn f(r:&Reg<u8,WO>)->u8{ r.read() }", .type_mismatch);
-    try expectDiagnostic("fn f(r:&Reg<u8,RO>)->u8{ r.read() }", null);
-    try expectDiagnostic("fn f(r:&mut Reg<u8,WO>, x:u8){ r.write(x) }", null);
-    try expectDiagnostic("fn f(r:&mut Reg<u8,RW>, x:u8)->u8{ r.write(x); r.read() }", null);
+test "reserved v0.2 features produce a scope diagnostic" {
+    for ([_][]const u8{
+        "fn f<t: Send>() {}",       "fn f<t: Share>() {}",     "fn f<t: Move>() {}",      "fn f<t: ?Move>() {}",
+        "fn f(x: IrqLock<u32>) {}", "fn f(x: Mutex<u32>) {}",  "fn f(x: Atomic<u32>) {}", "fn f(x: UnsafeCell<u32>) {}",
+        "fn f(x: Mmio<u32>) {}",    "fn f(x: Reg<u8, RO>) {}", "fn f(x: Box<u32, A>) {}", "fn f(x: Vec<u32, A>) {}",
+        "fn f<t: Allocator>() {}",  "fn f(x: &dyn (Show)) {}", "fn f<t>(x: t.Item) {}",   "fn f<t>() where t.Item: Escape {}",
+        "use a.b",                  "module a; module b",
+    }) |src| try expectDiagnostic(src, .unsupported_feature);
 }
 
 test "field move paths distinguish siblings and reinitialization" {
@@ -388,9 +385,9 @@ test "field move paths distinguish siblings and reinitialization" {
     try expectDiagnostic("fn init(p:&out u32){}", .out_param_uninit);
 }
 
-test "immutable static enforces Share and Escape" {
+test "immutable static requires a compatible literal" {
     try expectDiagnostic("static VAL: u32 = 42", null);
-    try expectDiagnostic("static BAD_PTR: *u32 = 0", .static_not_share);
+    try expectDiagnostic("static BAD_PTR: *u32 = 0", .type_mismatch);
 }
 
 test "scalar match, dereference and monomorphization retain concrete operand types" {
@@ -521,7 +518,6 @@ test "scalar programs reject invalid operand types, guards, patterns and literal
 test "execution targets diagnose unsupported syntax before lowering" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{
-        "fn main() -> u32 { a = [1, 2]; mut s: u32 = 0; for x in a { s += x }; s }",
         "fn main(n: u32) -> u32 = n",
         "extern fn get() -> u32; fn main() -> u32 = unsafe { get() }",
     }) |source| {
@@ -646,7 +642,7 @@ test "a local view reborrow retains only the returned field" {
 }
 
 test "an index widens the origin even across another field accessor" {
-    const defs = "type H(a:u32,b:u32); type Doc(items:Vec<H>,n:u32); fn first(d:&Doc)->&H{&d.items[0]}; fn field(h:&H)->&u32{&h.b}; fn f(d:&mut Doc)->u32{v=field(first(&*d)); ";
+    const defs = "type H(a:u32,b:u32); type Doc(items:[H; 2],n:u32); fn first(d:&Doc)->&H{&d.items[0]}; fn field(h:&H)->&u32{&h.b}; fn f(d:&mut Doc)->u32{v=field(first(&*d)); ";
     try expectDiagnostic(defs ++ "d.n:=3; *v}", null);
     try expectDiagnostic(defs ++ "d.items[0].b:=3; *v}", .borrow_conflict);
 }
@@ -983,32 +979,6 @@ test "regression #7: capturing or mut/once closures cannot unify with fn pointer
     , .closure_capture_error);
 }
 
-test "regression #8: IrqLock/Mutex/Atomic propagate Escape, Share, and Linear" {
-    try expectDiagnostic(
-        \\extern fn mk_view_lock() -> IrqLock<&u32>
-        \\static BAD: IrqLock<&u32> = unsafe { mk_view_lock() }
-    , .escape_violation);
-
-    try expectDiagnostic(
-        \\extern fn mk_ptr_lock() -> IrqLock<*u32>
-        \\static BAD: IrqLock<*u32> = unsafe { mk_ptr_lock() }
-    , .static_not_share);
-
-    try expectDiagnostic(
-        \\linear type Tok()
-        \\extern fn mk_lin_lock() -> IrqLock<Tok>
-        \\fn bad() {
-        \\    l = unsafe { mk_lin_lock() }
-        \\}
-    , .linear_not_consumed);
-
-    try expectDiagnostic(
-        \\extern fn mk_atomic() -> Atomic<u32>
-        \\static COUNT: Atomic<u32> = unsafe { mk_atomic() }
-        \\fn main() -> u32 { 0 }
-    , null);
-}
-
 test "regression #9: non-move mutating closure captures view and prevents escape or aliasing" {
     try expectDiagnostic(
         \\fn bad() -> Box<dyn (mut u32 -> u32)> {
@@ -1040,11 +1010,8 @@ test "regression #10-#12: nested generic >> ASI, callable bounds, dyn generics, 
     , null);
 
     try expectDiagnostic(
-        \\trait Iterator<t> {
-        \\    fn next(self: &mut Self) -> Option<t>
-        \\}
-        \\fn take_dyn(x: &dyn (Iterator<u32> + Send)) {}
-    , null);
+        \\fn take_dyn(x: &dyn (Iterator<u32> + Escape)) {}
+    , .unsupported_feature);
 
     try expectDiagnostic(
         \\fn bad_fnptr(f: fn (mut u32 -> u32)) {}
@@ -1106,7 +1073,7 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     try expectDiagnostic(
         \\pinned type PinVal(x: u32)
         \\fn bad_unbox(b: Box<PinVal>) -> PinVal { unbox(b) }
-    , .type_mismatch);
+    , .unsupported_feature);
 
     try expectDiagnostic(
         \\fn touch(x: &mut u32) { *x += 1 }
@@ -1140,10 +1107,10 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
 
     // Overlapping trait instance rejected
     try expectDiagnostic(
-        \\trait Show { fn show(self: &Self) -> u32 }
+        \\trait Show<t> { fn show(obj: &t) -> u32 }
         \\type Foo(x: u32)
-        \\instance Show<Foo> { fn show(self: &Foo) -> u32 { self.x } }
-        \\instance Show<Foo> { fn show(self: &Foo) -> u32 { 0 } }
+        \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { obj.x } }
+        \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { 0 } }
     , .overlapping_impl);
 
     // Match exhaustiveness on enum and bool
@@ -1275,8 +1242,8 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         defer cu.deinit(gpa);
         try cu.compileAll(gpa, "bad_method_arity.mt",
             \\type Boxed(x: u32)
-            \\trait Ops<t> { fn add(self: &t, n: u32) -> u32 }
-            \\instance Ops<Boxed> { fn add(self: &Boxed, n: u32) -> u32 = self.x + n }
+            \\trait Ops<t> { fn add(obj: &t, n: u32) -> u32 }
+            \\instance Ops<Boxed> { fn add(obj: &Boxed, n: u32) -> u32 = obj.x + n }
             \\fn bad(b: &Boxed) -> u32 = b.add(1, 2)
         );
         try std.testing.expect(cu.diags.hasCode(.type_mismatch));
