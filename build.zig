@@ -40,7 +40,25 @@ pub fn build(b: *std.Build) void {
     b.step("fuzz", "Differential-fuzz the compiler (requires python3 and clang)").dependOn(&fuzz.step);
     const parity = b.step("test-native", "Compare interpreter and optimized native stdout (requires clang)");
     test_step.dependOn(parity);
-    for ([_]struct { []const u8, []const u8 }{
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "tests/soundness/must_output/trait_put.mt", "42\n" },
+        .{ "tests/soundness/must_output/trait_second_arg.mt", "2\n" },
+        .{ "tests/soundness/must_output/trait_function.mt", "2\n" },
+        .{ "tests/soundness/must_output/box_indirect_read.mt", "30\n" },
+        .{ "tests/soundness/must_output/static_operands.mt", "12\n" },
+        .{ "tests/soundness/must_output/unit_field.mt", "42\n" },
+        .{ "tests/soundness/must_output/unit_box.mt", "3\n" },
+        .{ "tests/soundness/must_output/intrinsic_literal.mt", "5\n" },
+        .{ "tests/soundness/must_output/negative_static.mt", "-5\n" },
+        .{ "tests/soundness/must_output/double_ref.mt", "4\n" },
+        .{ "tests/soundness/must_output/asi_comparison.mt", "1\n" },
+        .{ "tests/soundness/must_output/asi_nested_type.mt", "1\n" },
+        .{ "tests/soundness/must_output/asi_block.mt", "5\n" },
+        .{ "tests/soundness/must_output/unicode_char.mt", "1\n" },
+        .{ "tests/soundness/must_trap/signed_index.mt", null },
+        .{ "tests/soundness/must_trap/unit_store.mt", null },
+        .{ "tests/soundness/must_trap/unit_read.mt", null },
+        .{ "tests/soundness/must_trap/checked_call.mt", null },
         .{ "examples/scalar.mt", "42\n" },
         .{ "tests/scalar/short_circuit.mt", "true\n" },
         .{ "tests/scalar/wide.mt", "4294967338\n" },
@@ -124,7 +142,10 @@ pub fn build(b: *std.Build) void {
         const interp = b.addRunArtifact(exe);
         interp.addArgs(&.{"run"});
         interp.addFileArg(b.path(case[0]));
-        interp.expectStdOutEqual(case[1]);
+        if (case[1]) |output| interp.expectStdOutEqual(output) else {
+            interp.expectExitCode(1);
+            interp.expectStdOutMatch("DynamicTrapAbort");
+        }
         parity.dependOn(&interp.step);
 
         const emit = b.addRunArtifact(exe);
@@ -144,15 +165,42 @@ pub fn build(b: *std.Build) void {
             cc.addArg("-o");
             const native = std.Build.Step.Run.create(b, b.fmt("execute {s} natively at {s}", .{ case[0], opt }));
             native.addFileArg(cc.addOutputFileArg("program"));
-            native.expectStdOutEqual(case[1]);
+            if (case[1]) |output| native.expectStdOutEqual(output) else {
+                // llvm.trap lowers to BRK on AArch64 and UD2 on x86.
+                native.addCheck(.{ .expect_term = .{ .signal = if (@import("builtin").cpu.arch == .aarch64) .TRAP else .ILL } });
+            }
             parity.dependOn(&native.step);
         }
     }
+
+    const large = b.addRunArtifact(exe);
+    large.addArg("run");
+    large.addFileArg(b.path("tests/soundness/must_output/large_index.mt"));
+    large.expectStdOutEqual("9\n");
+    test_step.dependOn(&large.step);
+
+    const oracle = b.addRunArtifact(exe);
+    oracle.addArg("oracle");
+    oracle.addFileArg(b.path("tests/soundness/must_output/negative_static.mt"));
+    oracle.expectStdOutEqual("check: OK\nrun: -5\n");
+    test_step.dependOn(&oracle.step);
 
     // Soundness regression corpus (from the audit): must_reject cases are grouped by the diagnostic
     // `check` has to report, must_accept cases have to pass, must_output cases have to print the value.
     const sound_dir = "tests/soundness/";
     inline for (.{
+        .{
+            "unresolved_name",
+            \\frontend/p25a frontend/p25g frontend/p26a frontend/p26b frontend/p26c frontend/s16a frontend/s16g
+        },
+        .{
+            "duplicate_definition",
+            \\frontend/s13a frontend/s13b frontend/s13c frontend/s13d
+        },
+        .{
+            "syntax_error",
+            \\frontend/s04a frontend/s04c frontend/s10e frontend/s10g frontend/s15b frontend/s15c frontend/s15e frontend/s13e frontend/s13f frontend/s13g frontend/s13h
+        },
         .{
             "borrow_conflict",
             \\check/p07c check/p07ctl check/p08b check/p08c check/p09a check/p09ctl check/p10a check/p10ctl check/p11_0 check/p11_1 check/p11_ctrl_diff check/p16b check/p16c check/p16d
@@ -430,11 +478,11 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "syntax_error",
-            \\extra/rs_bad9_break_in_closure
+            \\extra/rs_bad9_break_in_closure extra/ty_q4_mods
         },
         .{
             "trait_not_implemented",
-            \\extra/ty_q4_mods closure/linear_capture_discard_bound closure/linear_capture_dyn closure/linear_capture_dyn_ref
+            \\extra/trait_arg_bound closure/linear_capture_discard_bound closure/linear_capture_dyn closure/linear_capture_dyn_ref
         },
         .{
             "type_mismatch",

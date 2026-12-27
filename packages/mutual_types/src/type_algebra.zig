@@ -88,6 +88,10 @@ pub const TypeProps = packed struct {
     escape: bool = true,
     send: bool = true,
     share: bool = true,
+    pub fn satisfies(self: TypeProps, param: GenericParamDef) bool {
+        return (!param.require_discard or self.discard) and (!param.require_escape or self.escape) and
+            (!param.require_copy or self.copy) and (!param.require_send or self.send) and (!param.require_share or self.share);
+    }
     pub const all_copy: TypeProps = .{ .copy = true };
     pub fn usageGrade(self: TypeProps) UsageGrade {
         return if (!self.discard) .linear else if (self.copy) .copy else .affine;

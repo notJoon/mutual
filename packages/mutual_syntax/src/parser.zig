@@ -312,6 +312,7 @@ const Parser = struct {
     }
 
     fn parseTraitOrImplBody(self: *Parser, is_trait: bool) ParseError!struct { assoc_decls: []const ast_mod.AssocTypeDecl, assoc_binds: []const ast_mod.AssocTypeBinding, methods: []const ast_mod.FnDecl } {
+        self.beforeBlock();
         _ = try self.expect(.l_brace);
         var ad: std.ArrayList(ast_mod.AssocTypeDecl) = .empty;
         defer ad.deinit(self.gpa);
@@ -418,9 +419,8 @@ const Parser = struct {
         const params = try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt);
         const ret_type = if (self.eat(.arrow)) try self.parseTypeExpr() else null;
         const from_clause = try self.parseOriginClause();
-        const has_where = self.isAt(.kw_where);
         const constrained = try self.parseWhere(generics);
-        if (has_where and self.isAt(.semi) and self.peekAt(1).kind == .l_brace) self.advance();
+        self.beforeBlock();
         var body: ?ast_mod.ExprId = null;
         if (!is_extern and self.isAt(.l_brace)) body = try self.parseBlockExpr() else if (!is_extern and self.eat(.eq)) body = try self.parseExpr() else if (!is_extern and !trait_method) try self.err(self.peek().span, "expected function body", .{});
         return .{ .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
@@ -433,12 +433,25 @@ const Parser = struct {
         var is_pinned = false;
         var is_extern = false;
         while (true) {
-            if (self.eat(.kw_copy)) is_copy = true else if (self.eat(.kw_view)) is_view = true else if (self.eat(.kw_linear)) is_linear = true else if (self.eat(.kw_pinned)) is_pinned = true else if (self.eat(.kw_extern)) is_extern = true else break;
+            const flag = switch (self.peek().kind) {
+                .kw_copy => &is_copy,
+                .kw_view => &is_view,
+                .kw_linear => &is_linear,
+                .kw_pinned => &is_pinned,
+                .kw_extern => &is_extern,
+                else => break,
+            };
+            if (flag.*) try self.err(self.peek().span, "duplicate type modifier", .{});
+            flag.* = true;
+            self.advance();
         }
+        if ((is_copy and (is_linear or is_pinned)) or (is_linear and is_pinned))
+            try self.err(start, "incompatible type modifiers", .{});
         _ = try self.expect(.kw_type);
         const name = (try self.parseName(true)) orelse .empty;
         const generics = try self.parseGenericParams();
         if (self.eat(.eq)) {
+            if (is_pinned) try self.err(start, "`pinned` requires a product type", .{});
             _ = self.eat(.pipe);
             const variants = try self.parseList(ast_mod.EnumVariant, null, .pipe, parseEnumVariantOpt);
             const sp = Span.merge(start, self.peek().span);
@@ -597,15 +610,20 @@ const Parser = struct {
         if (prev_jump) return self.err(next.span, "ambiguous newline after `return`/`break`; put the value on the same line or terminate with `;`", .{});
         if (self.startsTopLevelOp(true) or self.startsLambda() or self.startsTopLevelOp(false)) return;
         switch (next.kind) {
-            .minus, .star, .amp => if (next.span.end < self.source.len and std.ascii.isWhitespace(self.source[next.span.end])) try self.err(next.span, "ambiguous newline before `{s}`; put binary operators at the end of the previous line or terminate with `;`", .{self.text(next)}),
+            .minus, .star, .amp => if (next.kind == .minus or (next.span.end < self.source.len and std.ascii.isWhitespace(self.source[next.span.end]))) try self.err(next.span, "ambiguous newline before `{s}`; put binary operators at the end of the previous line or terminate with `;`", .{self.text(next)}),
             .l_paren => if (!self.hasTopLevelComma(.l_paren, .r_paren)) try self.err(next.span, "ambiguous newline before `(`; keep call arguments on the same line or terminate the previous statement with `;`", .{}),
             .l_bracket => if (prev_expr and !self.hasTopLevelComma(.l_bracket, .r_bracket)) try self.err(next.span, "ambiguous newline before `[`; keep indexing on the same line or terminate the previous statement with `;`", .{}),
             else => {},
         }
     }
 
+    fn beforeBlock(self: *Parser) void {
+        if (self.peek().implicit and self.peekAt(1).kind == .l_brace) self.advance();
+    }
+
     fn parseBlockExpr(self: *Parser) ParseError!ast_mod.ExprId {
         const start = self.peek().span;
+        self.beforeBlock();
         _ = try self.expect(.l_brace);
         var stmts: std.ArrayList(ast_mod.StmtId) = .empty;
         defer stmts.deinit(self.gpa);
@@ -720,7 +738,11 @@ const Parser = struct {
     }
 
     fn parseBinary(self: *Parser, min_prec: u8) ParseError!ast_mod.ExprId {
-        var lhs = try self.parseUnary();
+        const start = self.peek().span;
+        var lhs = if (min_prec <= 4 and self.eat(.kw_not))
+            try self.mkExpr(start, .{ .unary = .{ .op = .not, .operand = try self.parseBinary(4) } })
+        else
+            try self.parseUnary();
         var prev_bit: ?ast_mod.BinaryOp = null;
         while (true) {
             if (min_prec <= 5 and self.eat(.dot_dot)) {
@@ -735,7 +757,10 @@ const Parser = struct {
                 if (prev_bit != null and prev_bit.? != info.op) try self.err(self.peek().span, "mixed bitwise operators require parentheses", .{});
                 prev_bit = info.op;
             } else prev_bit = null;
+            // The lexer also sees these tokens closing generic argument lists.
+            const angle = self.isAt(.gt) or self.isAt(.shr);
             self.advance();
+            if (angle and self.peek().implicit) self.advance();
             const rhs = try self.parseBinary(if (info.right) info.prec else info.prec + 1);
             if (info.prec == 4) if (binPrecedence(self.peek().kind)) |n| if (n.prec == 4) try self.err(self.peek().span, "comparisons cannot be chained", .{});
             lhs = try self.ast.addExpr(self.gpa, .{ .span = Span.merge(self.ast.exprs.items[lhs.index()].span, self.ast.exprs.items[rhs.index()].span), .kind = .{ .binary = .{ .op = info.op, .lhs = lhs, .rhs = rhs } } });
@@ -746,7 +771,6 @@ const Parser = struct {
     fn parseUnary(self: *Parser) ParseError!ast_mod.ExprId {
         const start = self.peek().span;
         if (self.eat(.minus)) return self.mkExpr(start, .{ .unary = .{ .op = .neg, .operand = try self.parseUnary() } });
-        if (self.eat(.kw_not)) return self.mkExpr(start, .{ .unary = .{ .op = .not, .operand = try self.parseBinary(4) } });
         if (self.eat(.star)) return self.mkExpr(start, .{ .unary = .{ .op = .deref, .operand = try self.parseUnary() } });
         if (self.eat(.amp)) return self.mkExpr(start, .{ .unary = .{ .op = if (self.eat(.kw_mut)) .ref_mut else if (self.eat(.kw_out)) .ref_out else .ref_shared, .operand = try self.parseUnary() } });
         return self.parsePostfix();
@@ -834,7 +858,7 @@ const Parser = struct {
                 const s = self.text(t);
                 var buf: [4]u8 = undefined;
                 const n = if (s.len >= 3 and s.len - 2 <= buf.len) unescape(s[1 .. s.len - 1], &buf) else 0;
-                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .char_lit = if (n > 0) buf[0] else 0 } });
+                return self.ast.addExpr(self.gpa, .{ .span = t.span, .kind = .{ .char_lit = std.unicode.utf8Decode(buf[0..n]) catch unreachable } });
             },
             .l_brace => return self.parseBlockExpr(),
             .kw_unsafe => {
@@ -851,6 +875,7 @@ const Parser = struct {
             .kw_match => {
                 self.advance();
                 const scrut = try self.parseBinary(2);
+                self.beforeBlock();
                 _ = try self.expect(.l_brace);
                 var arms: std.ArrayList(ast_mod.MatchArm) = .empty;
                 defer arms.deinit(self.gpa);
@@ -970,13 +995,13 @@ const Parser = struct {
 
     fn parseSinglePattern(self: *Parser) ParseError!ast_mod.PatternId {
         const start = self.peek().span;
-        if (self.eat(.amp)) return self.mkPat(start, .{ .borrow = .{ .exclusive = self.eat(.kw_mut), .name = (try self.parseIdent()) orelse .empty } });
+        if (self.eat(.amp)) return self.mkPat(start, .{ .borrow = .{ .exclusive = self.eat(.kw_mut), .name = (try self.parseName(false)) orelse .empty } });
         if (self.isAt(.char_lit) or self.isAt(.string_lit) or self.isAt(.float_lit)) return self.ast.addPattern(self.gpa, .{ .span = start, .kind = .{ .literal = try self.parsePrimary() } });
         if (self.wordAt(0, "_")) {
             self.advance();
             return self.ast.addPattern(self.gpa, .{ .span = start, .kind = .wildcard });
         }
-        if (self.eat(.kw_mut)) return self.mkPat(start, .{ .ident = .{ .is_mut = true, .name = (try self.parseIdent()) orelse .empty } });
+        if (self.eat(.kw_mut)) return self.mkPat(start, .{ .ident = .{ .is_mut = true, .name = (try self.parseName(false)) orelse .empty } });
         if (self.isAt(.int_lit)) {
             const v = try self.integer(self.peek());
             self.advance();
@@ -1048,7 +1073,7 @@ test "Parser rejects removed v0.2 features, mixed bitwise ops, and ambiguous ASI
     defer interner.deinit(gpa);
     for ([_][]const u8{
         "old_no_fn() {}",          "fn f() { let x = 1 }",                            "struct Old { x: u32 }",                          "fn f[t](x: Vec[t]) {}",
-        "fn f() = true && false",  "fn f() = 0 < 1 < 2",                              "extern fn f() {}",                               "static mut TICKS: u64 = 0",
+        "fn f() = true || false",  "fn f() = 0 < 1 < 2",                              "extern fn f() {}",                               "static mut TICKS: u64 = 0",
         "late static CONFIG: u32", "fn f(a: u32, b: u32, c: u32) -> u32 = a | b & c", "fn f(a: u32, b: u32) -> u32 {\n x = a\n - b\n}", "fn f(a: u32) -> u32 {\n return\n a\n}",
         "fn f() {\n g()\n (1)\n}", "fn f() {\n arr\n [0]\n}",
     }) |source| {

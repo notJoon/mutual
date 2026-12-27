@@ -15,6 +15,13 @@ const ResolvedModule = resolve.ResolvedModule;
 const TypedModule = sema.TypedModule;
 const MonoTypeId = types.MonoTypeId;
 
+fn negativeInt(ast: *const Ast, eid: ast_mod.ExprId, mt: types.MonoType) ?ir.ConstVal {
+    if (mt != .int_ty or !mt.int_ty.signed) return null;
+    const n = ast.negativeInt(eid) orelse return null;
+    const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - mt.int_ty.bits));
+    return .{ .int = (0 -% n) & mask };
+}
+
 pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner) !ir.NirModule {
     var mod = ir.NirModule.init(gpa);
     errdefer mod.deinit(gpa);
@@ -24,7 +31,7 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
         const init_val: ir.ConstVal = if (st.init) |ie| switch (ast.exprs.items[ie.index()].kind) {
             .int_lit => |v| .{ .int = v },
             .bool_lit => |b| .{ .bool_val = b },
-            else => .{ .int = 0 },
+            else => negativeInt(ast, ie, typed.type_arena.getMono(st.ty)) orelse .{ .int = 0 },
         } else .{ .int = 0 };
         try mod.statics.append(gpa, .{ .id = st.id, .name = st.name, .ty = st.ty, .is_pub = st.is_pub, .init_val = init_val, .span = st.span });
     }
@@ -75,7 +82,7 @@ fn dispatchTable(arena: std.mem.Allocator, ast: *const Ast, resolved: *const Res
         var cands: std.ArrayList(@typeInfo(@FieldType(ir.Dispatch, "cands")).pointer.child) = .empty;
         for (typed.trait_impls.items) |ti| if (ti.trait == trait) for (typed.fns.items) |m| {
             if (m.is_method and m.name == decl.name and resolved.getDef(m.def_id).parent_def == ti.impl_def)
-                try cands.append(arena, .{ .target = ti.target, .impl_params = @intCast(ti.generics.len), .method = m.id });
+                try cands.append(arena, .{ .args = ti.args, .impl_params = ti.generics, .method = m.id });
         };
         // The declaration's type parameters are the trait's, then the method's own.
         const d = resolved.getDef(decl.def_id);
@@ -482,12 +489,7 @@ const FnLowerer = struct {
                     return self.operandForPlace(p, ty);
                 },
                 .neg, .not => {
-                    const ok = self.ast.exprs.items[u.operand.index()].kind;
-                    const mt = self.typed.type_arena.getMono(ty);
-                    if (u.op == .neg and ok == .int_lit and mt == .int_ty and mt.int_ty.signed) {
-                        const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - mt.int_ty.bits));
-                        return .{ .constant = .{ .int = (0 -% ok.int_lit) & mask } };
-                    }
+                    if (negativeInt(self.ast, eid, self.typed.type_arena.getMono(ty))) |v| return .{ .constant = v };
                     const val = try self.lowerExpr(u.operand);
                     const dest = try self.allocTemp(ty, expr.span);
                     try self.emitAssign(ir.Place.local(dest), if (u.op == .neg) .{ .binary = .{ .operand_ty = ty, .op = .sub, .lhs = .{ .constant = .{ .int = 0 } }, .rhs = val } } else .{ .unary = .{ .operand_ty = ty, .op = .not, .operand = val } }, .none, expr.span);

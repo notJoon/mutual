@@ -23,7 +23,7 @@ pub const Lexer = struct {
             const t = self.next();
             if (list.getLastOrNull()) |prev| {
                 const in_block = delims.getLastOrNull() == null or delims.getLast() == .l_brace;
-                const prev_ends = endsStmt(prev.kind) or (prev.kind == .shr and startsKwStmt(t.kind));
+                const prev_ends = endsStmt(prev.kind);
                 if (in_block and prev_ends and startsStmt(t.kind)) {
                     if (std.mem.indexOfScalar(u8, self.source[prev.span.end..t.span.start], '\n')) |off| {
                         const s = prev.span.end + @as(u32, @intCast(off));
@@ -51,13 +51,13 @@ pub const Lexer = struct {
 
     fn endsStmt(k: TokenKind) bool {
         return switch (k) {
-            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .kw_true, .kw_false, .kw_return, .kw_continue, .kw_break, .question, .r_paren, .r_bracket, .r_brace, .gt => true,
+            .ident, .int_lit, .float_lit, .string_lit, .char_lit, .kw_true, .kw_false, .kw_return, .kw_continue, .kw_break, .question, .r_paren, .r_bracket, .r_brace, .gt, .shr => true,
             else => false,
         };
     }
 
     fn startsStmt(k: TokenKind) bool {
-        return startsKwStmt(k) or switch (k) {
+        return k == .l_brace or startsKwStmt(k) or switch (k) {
             .ident, .int_lit, .float_lit, .string_lit, .char_lit, .l_paren, .l_bracket, .amp, .star, .minus, .kw_true, .kw_false, .kw_move, .kw_not => true,
             else => false,
         };
@@ -99,18 +99,23 @@ pub const Lexer = struct {
             }
             return self.make(.int_lit, start);
         }
-        if (ch == '"') {
-            while (self.pos < self.source.len) {
-                const c = self.source[self.pos];
-                self.pos += 1;
-                if (c == '\\' and self.pos < self.source.len) self.pos += 1 else if (c == '"') return self.make(.string_lit, start);
+        if (ch == '"' or ch == '\'') {
+            var count: usize = 0;
+            while (self.pos < self.source.len) : (count += 1) {
+                if (self.matchChar(ch)) return self.make(if (ch == '"') .string_lit else if (count == 1) .char_lit else .invalid, start);
+                if (self.matchChar('\\')) {
+                    if (self.pos == self.source.len or std.mem.indexOfScalar(u8, "ntr0\\\"'", self.source[self.pos]) == null) break;
+                    self.pos += 1;
+                } else {
+                    const c = self.source[self.pos];
+                    if (ch == '\'' and (c == '\n' or c == '\r')) break;
+                    const n = std.unicode.utf8ByteSequenceLength(c) catch break;
+                    if (self.pos + n > self.source.len) break;
+                    _ = std.unicode.utf8Decode(self.source[self.pos..][0..n]) catch break;
+                    self.pos += n;
+                }
             }
             return self.make(.invalid, start);
-        }
-        if (ch == '\'') {
-            if (self.pos < self.source.len and self.source[self.pos] == '\\') self.pos += 1;
-            if (self.pos < self.source.len) self.pos += 1;
-            return self.make(if (self.matchChar('\'')) .char_lit else .invalid, start);
         }
         const kind: TokenKind = switch (ch) {
             '(' => .l_paren,
@@ -135,7 +140,7 @@ pub const Lexer = struct {
             '!' => if (self.matchChar('=')) .bang_eq else .invalid,
             '<' => if (self.matchChar('<')) .shl else if (self.matchChar('=')) .lt_eq else .lt,
             '>' => if (self.matchChar('>')) .shr else if (self.matchChar('=')) .gt_eq else .gt,
-            '&' => if (self.matchChar('&')) .invalid else .amp,
+            '&' => .amp,
             '|' => if (self.matchChar('|')) .invalid else .pipe,
             else => .invalid,
         };

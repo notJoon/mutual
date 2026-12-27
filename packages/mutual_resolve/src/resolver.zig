@@ -151,6 +151,7 @@ const Resolver = struct {
     scopes: std.ArrayList(Scope) = .empty,
     cur_fn_def: DefId = .none,
     cur_fn_locals: std.ArrayList(LocalId) = .empty,
+    first_generic_owner: u32 = 0,
     next_generic_owner: u32 = 0,
     generic_base: u32 = 0,
 
@@ -194,24 +195,28 @@ const Resolver = struct {
         var i = self.scopes.items.len;
         while (i > 0) {
             i -= 1;
-            if (@field(self.scopes.items[i], ns).get(name)) |r| return r;
+            if (@field(self.scopes.items[i], ns).get(name)) |r| {
+                if (r == .type_param and r.type_param.owner < self.first_generic_owner) return null;
+                return r;
+            }
         }
         return null;
     }
 
     fn registerBuiltins(self: *Resolver) !void {
         for ([_]struct { []const u8, Res }{
-            .{ "bool", .primitive_bool },                  .{ "char", .primitive_char },                 .{ "str", .primitive_str },                     .{ "Self", .self_type },
-            .{ "Box", .{ .builtin = .box_ty } },           .{ "Vec", .{ .builtin = .vec_ty } },          .{ "Option", .{ .builtin = .option_ty } },      .{ "Result", .{ .builtin = .result_ty } },
-            .{ "Reg", .{ .builtin = .reg_ty } },           .{ "Mmio", .{ .builtin = .mmio_ty } },        .{ "RO", .{ .builtin = .ro_tag } },             .{ "WO", .{ .builtin = .wo_tag } },
-            .{ "RW", .{ .builtin = .rw_tag } },            .{ "IrqLock", .{ .builtin = .irq_lock_ty } }, .{ "Mutex", .{ .builtin = .mutex_ty } },        .{ "Atomic", .{ .builtin = .atomic_ty } },
-            .{ "Ord", .{ .builtin = .ord_trait } }, .{ "Eq", .{ .builtin = .eq_trait } },        .{ "Copy", .{ .builtin = .copy_trait } },     .{ "Discard", .{ .builtin = .discard_trait } }, .{ "Escape", .{ .builtin = .escape_trait } },
-            .{ "Send", .{ .builtin = .send_trait } },      .{ "Share", .{ .builtin = .share_trait } },   .{ "Fn", .{ .builtin = .fn_trait } },           .{ "FnMut", .{ .builtin = .fn_mut_trait } },
-            .{ "FnOnce", .{ .builtin = .fn_once_trait } },
+            .{ "bool", .primitive_bool },                 .{ "char", .primitive_char },                  .{ "str", .primitive_str },                 .{ "Self", .self_type },
+            .{ "Box", .{ .builtin = .box_ty } },          .{ "Vec", .{ .builtin = .vec_ty } },           .{ "Option", .{ .builtin = .option_ty } },  .{ "Result", .{ .builtin = .result_ty } },
+            .{ "Reg", .{ .builtin = .reg_ty } },          .{ "Mmio", .{ .builtin = .mmio_ty } },         .{ "RO", .{ .builtin = .ro_tag } },         .{ "WO", .{ .builtin = .wo_tag } },
+            .{ "RW", .{ .builtin = .rw_tag } },           .{ "IrqLock", .{ .builtin = .irq_lock_ty } },  .{ "Mutex", .{ .builtin = .mutex_ty } },    .{ "Atomic", .{ .builtin = .atomic_ty } },
+            .{ "Ord", .{ .builtin = .ord_trait } },       .{ "Eq", .{ .builtin = .eq_trait } },          .{ "Copy", .{ .builtin = .copy_trait } },   .{ "Discard", .{ .builtin = .discard_trait } },
+            .{ "Escape", .{ .builtin = .escape_trait } }, .{ "Send", .{ .builtin = .send_trait } },      .{ "Share", .{ .builtin = .share_trait } }, .{ "Fn", .{ .builtin = .fn_trait } },
+            .{ "FnMut", .{ .builtin = .fn_mut_trait } },  .{ "FnOnce", .{ .builtin = .fn_once_trait } },
         }) |e| try self.curScope().types.put(self.gpa, try self.interner.intern(self.gpa, e[0]), e[1]);
         for ([_]struct { []const u8, BuiltinKind }{
             .{ "Some", .some_ctor }, .{ "None", .none_ctor }, .{ "Ok", .ok_ctor },     .{ "Err", .err_ctor },
-            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "widen", .widen_fn }, .{ "narrow", .narrow_fn }, .{ "wrap", .wrap_fn }, .{ "bytes", .bytes_fn }, .{ "panic", .panic_fn },
+            .{ "box", .box_new_fn }, .{ "unbox", .unbox_fn }, .{ "widen", .widen_fn }, .{ "narrow", .narrow_fn },
+            .{ "wrap", .wrap_fn },   .{ "bytes", .bytes_fn }, .{ "panic", .panic_fn },
         }) |e| try self.curScope().values.put(self.gpa, try self.interner.intern(self.gpa, e[0]), .{ .builtin = e[1] });
     }
 
@@ -241,7 +246,13 @@ const Resolver = struct {
             .enum_decl => |e| {
                 const id = try self.addItemDef(item_id, .enum_def, e.name, e.span);
                 try self.define("types", e.name, .{ .def = id }, e.span, false);
-                for (e.variants, 0..) |v, vi| try self.define("values", v.name, .{ .def = try self.addDef(.{ .id = .none, .kind = .variant_def, .name = v.name, .span = v.span, .parent_def = id, .sub_index = @intCast(vi) }) }, v.span, true);
+                for (e.variants, 0..) |v, vi| {
+                    if (self.curScope().values.get(v.name)) |prev| {
+                        if (prev == .def and self.out.getDef(prev.def).parent_def == id)
+                            try self.diags.addError(self.gpa, .duplicate_definition, v.span, "duplicate variant", .{});
+                    }
+                    try self.define("values", v.name, .{ .def = try self.addDef(.{ .id = .none, .kind = .variant_def, .name = v.name, .span = v.span, .parent_def = id, .sub_index = @intCast(vi) }) }, v.span, true);
+                }
             },
             .impl_decl => |im| {
                 const id = try self.addItemDef(item_id, .impl_def, .empty, im.span);
@@ -322,7 +333,7 @@ const Resolver = struct {
             for (gp.bounds) |b| if (b.fn_params != null) {
                 res.type_param.allow_non_escape = for (gp.bounds) |e| (if (!e.relaxed and e.path.len > 0 and std.mem.eql(u8, self.interner.resolve(e.path[0]), "Escape")) break false) else true;
             };
-            try self.define("types", gp.name, res, gp.span, true);
+            try self.define("types", gp.name, res, gp.span, false);
             for (gp.bounds) |b| try self.resolveTypeBound(b);
         }
     }
@@ -335,6 +346,7 @@ const Resolver = struct {
     }
 
     fn resolveTypeBound(self: *Resolver, b: ast_mod.TypeBound) !void {
+        if (b.path.len > 1) try self.diags.addError(self.gpa, .unresolved_name, b.span, "unresolved bound path", .{});
         try self.resolveTypeList(b.args);
         if (b.fn_params) |fps| try self.resolveTypeList(fps);
         if (b.fn_ret) |fr| try self.resolveTypeExpr(fr);
@@ -353,13 +365,16 @@ const Resolver = struct {
             self.cur_fn_def = prev_fn;
         }
 
+        const first_owner = self.first_generic_owner;
+        defer self.first_generic_owner = first_owner;
+        if (prev_fn != .none) self.first_generic_owner = self.next_generic_owner;
         try self.bindGenerics(f.generic_params, self.generic_base);
         const outer_base = self.generic_base;
         self.generic_base = 0;
         defer self.generic_base = outer_base;
         for (f.params, 0..) |p, pi| {
             try self.resolveTypeExpr(p.ty);
-            try self.define("values", p.name, .{ .local = try self.addLocal(p.name, p.is_mut, true, @intCast(pi), p.span) }, p.span, true);
+            try self.define("values", p.name, .{ .local = try self.addLocal(p.name, p.is_mut, true, @intCast(pi), p.span) }, p.span, false);
         }
         if (f.ret_type) |rt| try self.resolveTypeExpr(rt);
 
@@ -401,10 +416,42 @@ const Resolver = struct {
             .named => |n| {
                 try self.resolveTypeList(n.args);
                 if (n.path.len == 0) return;
+                if (n.path.len > 1) return self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type path", .{});
                 const txt = self.interner.resolve(n.path[0]);
                 if (isStandardIntTypeName(txt)) self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] } else if (self.lookup("types", n.path[0])) |res| self.out.type_res[tid.index()] = res else try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
             },
         }
+    }
+
+    fn variantPath(self: *const Resolver, path: []const SymbolId) ?Res {
+        if (path.len == 1) return self.lookup("values", path[0]);
+        if (path.len != 2) return null;
+        const parent = self.lookup("types", path[0]) orelse return null;
+        if (parent == .def) for (self.out.defs.items) |d| {
+            if (d.kind == .variant_def and d.parent_def == parent.def and d.name == path[1]) return .{ .def = d.id };
+        };
+        if (parent == .builtin) {
+            const v = self.lookup("values", path[1]) orelse return null;
+            if (v == .builtin) switch (v.builtin) {
+                .some_ctor, .none_ctor => if (parent.builtin == .option_ty) return v,
+                .ok_ctor, .err_ctor => if (parent.builtin == .result_ty) return v,
+                else => {},
+            };
+        }
+        return null;
+    }
+
+    fn traitCallee(self: *const Resolver, eid: ast_mod.ExprId) ?Res {
+        const k = self.ast.exprs.items[eid.index()].kind;
+        if (k != .path or k.path.len != 1 or self.lookup("values", k.path[0]) != null) return null;
+        var result: ?Res = null;
+        for (self.out.defs.items) |d| if (d.kind == .trait_method_def and d.name == k.path[0]) {
+            const trait = self.out.getDef(d.parent_def);
+            if (self.ast.items.items[trait.ast_item.index()].kind.trait_decl.generic_params.len < 2) continue;
+            if (result != null) return null;
+            result = .{ .def = d.id };
+        };
+        return result;
     }
 
     fn resolveExpr(self: *Resolver, eid: ast_mod.ExprId) anyerror!void {
@@ -424,7 +471,9 @@ const Resolver = struct {
                     } else try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved name `{s}`", .{self.interner.resolve(segs[0])});
                 } else if (std.mem.eql(u8, self.interner.resolve(segs[0]), "Box") and std.mem.eql(u8, self.interner.resolve(segs[1]), "new")) {
                     self.out.expr_res[eid.index()] = .{ .builtin = .box_new_fn };
-                } else self.out.expr_res[eid.index()] = self.lookup("values", segs[segs.len - 1]) orelse self.lookup("types", segs[0]) orelse .unresolved;
+                } else if (self.variantPath(segs)) |res| {
+                    self.out.expr_res[eid.index()] = res;
+                } else try self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved variant path", .{});
             },
             .unary => |u| try self.resolveExpr(u.operand),
             .binary => |b| {
@@ -446,7 +495,7 @@ const Resolver = struct {
                 try self.resolveExpr(r.end);
             },
             .call => |c| {
-                try self.resolveExpr(c.callee);
+                if (self.traitCallee(c.callee)) |r| self.out.expr_res[c.callee.index()] = r else try self.resolveExpr(c.callee);
                 try self.resolveTypeList(c.type_args);
                 try self.resolveExprList(c.args);
             },
@@ -528,41 +577,49 @@ const Resolver = struct {
         }
     }
 
-    fn bindPatLocal(self: *Resolver, pid: ?ast_mod.PatternId, name: SymbolId, is_mut: bool, span: Span) !void {
+    fn bindPatLocal(self: *Resolver, first: usize, pid: ?ast_mod.PatternId, name: SymbolId, is_mut: bool, span: Span) !void {
+        if (self.curScope().values.get(name)) |prev| {
+            if (prev == .local and prev.local.index() >= first)
+                return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate pattern binding", .{});
+        }
         const lid = try self.addLocal(name, is_mut, false, 0, span);
         if (pid) |p| self.out.pat_res[p.index()] = .{ .local = lid };
         try self.define("values", name, .{ .local = lid }, span, true);
     }
 
     fn resolvePattern(self: *Resolver, pid: ast_mod.PatternId) anyerror!void {
+        try self.resolveSubpattern(self.out.locals.items.len, pid);
+    }
+
+    fn resolveSubpattern(self: *Resolver, first: usize, pid: ast_mod.PatternId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
             .literal => |e| if (self.ast.exprs.items[e.index()].kind != .char_lit) try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
             // Alternatives are top-level and binder-free (`A | B -> ...`); binders in them would need one local per name across all alternatives.
             .alternatives => |alts| for (alts) |a| {
                 switch (self.ast.patterns.items[a.index()].kind) {
-                    .path, .int_lit, .bool_lit, .wildcard, .literal => try self.resolvePattern(a),
+                    .path, .int_lit, .bool_lit, .wildcard, .literal => try self.resolveSubpattern(first, a),
                     else => try self.diags.addError(self.gpa, .unsupported_feature, self.ast.patterns.items[a.index()].span, "alternatives may only list payload-free variants and literals", .{}),
                 }
             },
-            .borrow => |b| try self.bindPatLocal(pid, b.name, false, pat.span),
+            .borrow => |b| try self.bindPatLocal(first, pid, b.name, false, pat.span),
             .wildcard, .int_lit, .bool_lit => {},
-            .ident => |id| try self.bindPatLocal(pid, id.name, id.is_mut, pat.span),
+            .ident => |id| try self.bindPatLocal(first, pid, id.name, id.is_mut, pat.span),
             .path => |segs| if (segs.len > 0) {
-                if (self.lookup("values", segs[segs.len - 1])) |res| self.out.pat_res[pid.index()] = res else try self.bindPatLocal(pid, segs[0], false, pat.span);
+                if (self.variantPath(segs)) |res| self.out.pat_res[pid.index()] = res else try self.diags.addError(self.gpa, .unresolved_name, pat.span, "unresolved pattern `{s}`", .{self.interner.resolve(segs[segs.len - 1])});
             },
-            .tuple => |es| for (es) |e| try self.resolvePattern(e),
+            .tuple => |es| for (es) |e| try self.resolveSubpattern(first, e),
             .variant_tuple => |vt| {
-                if (vt.path.len > 0) if (self.lookup("values", vt.path[vt.path.len - 1]) orelse self.lookup("types", vt.path[vt.path.len - 1])) |res| {
+                if (vt.path.len > 0) if (self.variantPath(vt.path)) |res| {
                     self.out.pat_res[pid.index()] = res;
-                };
-                for (vt.elems) |e| try self.resolvePattern(e);
+                } else try self.diags.addError(self.gpa, .unresolved_name, pat.span, "unresolved constructor pattern", .{});
+                for (vt.elems) |e| try self.resolveSubpattern(first, e);
             },
             .struct_pat => |sp| {
                 if (sp.path.len > 0) if (self.lookup("types", sp.path[0])) |res| {
                     self.out.pat_res[pid.index()] = res;
                 };
-                for (sp.fields) |f| if (f.pattern) |sub| try self.resolvePattern(sub) else try self.bindPatLocal(null, f.name, false, f.span);
+                for (sp.fields) |f| if (f.pattern) |sub| try self.resolveSubpattern(first, sub) else try self.bindPatLocal(first, null, f.name, false, f.span);
             },
         }
     }

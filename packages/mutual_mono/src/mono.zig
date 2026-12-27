@@ -37,7 +37,6 @@ pub const MonoModule = struct {
         self.fns.deinit(gpa);
         self.arena.deinit();
     }
-
 };
 
 pub const SizeAlign = struct { size: u32, align_b: u32, bits: u16 = 0 };
@@ -276,6 +275,13 @@ fn matchTarget(ta: *const types.TypeArena, pat: types.MonoTypeId, ty: types.Mono
     if (std.meta.activeTag(p) != std.meta.activeTag(t)) return false;
     return switch (p) {
         .named => |n| n.def == t.named.def and n.args.len == t.named.args.len and for (n.args, t.named.args) |a, b| (if (!matchTarget(ta, a, b, binds)) break false) else true,
+        .fn_mono => |f| blk: {
+            const other = t.fn_mono;
+            if (f.is_unsafe != other.is_unsafe or f.kind != other.kind or f.callable != other.callable or f.escape != other.escape or f.params.len != other.params.len) break :blk false;
+            for (f.params, other.params) |a, b| if (!matchTarget(ta, a, b, binds)) break :blk false;
+            break :blk matchTarget(ta, f.ret, other.ret, binds);
+        },
+        .raw_ptr => |r| r.is_mut == t.raw_ptr.is_mut and matchTarget(ta, r.inner, t.raw_ptr.inner, binds),
         .ref_ty => |r| r.kind == t.ref_ty.kind and matchTarget(ta, r.inner, t.ref_ty.inner, binds),
         .slice => |e| matchTarget(ta, e, t.slice, binds),
         .array => |a| a.len == t.array.len and matchTarget(ta, a.elem, t.array.elem, binds),
@@ -304,18 +310,24 @@ fn instanceFor(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.Nir
         args = try arena.alloc(types.MonoTypeId, type_args.len);
         for (type_args, args) |ty, *arg| arg.* = try ta.substituteInstance(gpa, ty, subst);
     }
-    // A call through a trait bound goes to the method of the instance for the now known receiver type.
+    // A call through a trait bound goes to the method of the instance for the now known trait arguments.
     for (mod.dispatch) |d| if (d.decl == source) {
-        const pick = for (d.cands) |c| {
-            const binds = try arena.alloc(?types.MonoTypeId, c.impl_params);
+        const pick = candidates: for (d.cands) |c| {
+            if (args.len < d.trait_params or c.args.len != d.trait_params) continue;
+            const binds = try arena.alloc(?types.MonoTypeId, c.impl_params.len);
             @memset(binds, null);
-            if (args.len > 0 and matchTarget(ta, c.target, args[0], binds)) break .{ c, binds };
+            for (c.args, args[0..d.trait_params]) |pat, ty| if (!matchTarget(ta, pat, ty, binds)) continue :candidates;
+            for (binds, c.impl_params) |b, param| {
+                const ty = b orelse continue :candidates;
+                if (!ta.propsOf(ty).satisfies(param)) continue :candidates;
+            }
+            break .{ c, binds };
         } else {
             try diags.addError(gpa, .trait_not_implemented, span, "no instance provides this trait method for the type it is called on", .{});
             return null;
         };
         const inst_args = try arena.alloc(types.MonoTypeId, pick[1].len + (args.len - d.trait_params));
-        for (pick[1], inst_args[0..pick[1].len]) |b, *a| a.* = b orelse .unit;
+        for (pick[1], inst_args[0..pick[1].len]) |b, *a| a.* = b.?;
         @memcpy(inst_args[pick[1].len..], args[d.trait_params..]);
         source = pick[0].method;
         args = inst_args;

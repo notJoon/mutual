@@ -52,12 +52,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout.print("{s}\n", .{@errorName(err)});
             return stdout.flush();
         };
-        switch (v) {
-            .int => |n| try stdout.print("{d}\n", .{n}),
-            .bool_val => |b| try stdout.print("{}\n", .{b}),
-            .unit => try stdout.writeAll("()\n"),
-            else => try stdout.print("{s}\n", .{@tagName(v)}),
-        }
+        try printValue(stdout, &cu, v);
         return stdout.flush();
     }
     if (std.mem.eql(u8, cmd, "check")) {
@@ -75,16 +70,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout.flush();
             std.process.exit(1);
         };
-        switch (val) {
-            .int => |n| {
-                const it = cu.mainType().int_ty;
-                const sh: u6 = @intCast(64 - it.bits);
-                if (it.signed) try stdout.print("{d}\n", .{@as(i64, @bitCast(n << sh)) >> sh}) else try stdout.print("{d}\n", .{n});
-            },
-            .bool_val => |b| try stdout.print("{}\n", .{b}),
-            .unit => try stdout.writeAll("()\n"),
-            else => try stdout.print("{s}\n", .{@tagName(val)}),
-        }
+        try printValue(stdout, &cu, val);
     } else {
         try stdout.print("Unknown command: {s}\n", .{cmd});
         try stdout.flush();
@@ -114,4 +100,17 @@ fn writeNativeEntry(out: *Io.Writer, ret: mutual.types.MonoType) !void {
         else => unreachable,
     }
     try out.writeAll("  ret i32 0\n}\n");
+}
+
+fn printValue(stdout: *Io.Writer, cu: *const mutual.pipeline.CompileUnit, val: mutual.interp.Value) !void {
+    switch (val) {
+        .int => |n| {
+            const it = cu.mainType().int_ty;
+            const sh: u6 = @intCast(64 - it.bits);
+            if (it.signed) try stdout.print("{d}\n", .{@as(i64, @bitCast(n << sh)) >> sh}) else try stdout.print("{d}\n", .{n});
+        },
+        .bool_val => |b| try stdout.print("{}\n", .{b}),
+        .unit => try stdout.writeAll("()\n"),
+        else => try stdout.print("{s}\n", .{@tagName(val)}),
+    }
 }

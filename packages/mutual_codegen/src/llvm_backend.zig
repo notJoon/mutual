@@ -28,6 +28,12 @@ pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner
         }
     }
     if (mmod.checked.nir_mod.statics.items.len > 0) try buf.appendSlice(gpa, "\n");
+    var declared: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var keys = declared.keyIterator();
+        while (keys.next()) |key| gpa.free(key.*);
+        declared.deinit(gpa);
+    }
     var str_count: u32 = 0;
     var drops: std.AutoArrayHashMapUnmanaged(MonoTypeId, void) = .empty;
     defer drops.deinit(gpa);
@@ -38,20 +44,20 @@ pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner
     defer arena.deinit();
     for (mmod.fns.items) |*mf| {
         _ = arena.reset(.retain_capacity);
-        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &str_count, &drops, &vtables, &spill_words);
+        try emitFunction(gpa, arena.allocator(), mmod, mf, interner, &buf, &strings, &declared, &str_count, &drops, &vtables, &spill_words);
     }
     // A vtable (and its thunks) for every type converted to a `dyn`; they can ask for drop glue.
     var vi: usize = 0;
     while (vi < vtables.count()) : (vi += 1) {
         _ = arena.reset(.retain_capacity);
-        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
+        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .declared = &declared, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
         try em.emitVtable(vtables.keys()[vi]);
     }
     // Drop glue for every type a function released; glue can ask for more (a Box's contents).
     var i: usize = 0;
     while (i < drops.count()) : (i += 1) {
         _ = arena.reset(.retain_capacity);
-        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
+        var em = FnEmitter{ .gpa = gpa, .a = arena.allocator(), .mmod = mmod, .mf = undefined, .f = undefined, .interner = interner, .buf = &buf, .strings = &strings, .declared = &declared, .str_count = &str_count, .drops = &drops, .vtables = &vtables, .spill_words = &spill_words };
         try em.emitDropGlue(drops.keys()[i]);
     }
     if (spill_words > 0) try buf.print(gpa, "@mutual.spill = internal global [{d} x i64] zeroinitializer, align 8\n", .{spill_words});
@@ -95,6 +101,7 @@ const FnEmitter = struct {
     interner: *const base.Interner,
     buf: *std.ArrayList(u8),
     strings: *std.ArrayList(u8),
+    declared: *std.StringHashMapUnmanaged(void),
     str_count: *u32,
     drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
     vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
@@ -105,7 +112,12 @@ const FnEmitter = struct {
 
     /// Declares an intrinsic once per module (`sig` is `<ret> @<name>(<params>)`).
     fn declare(self: *FnEmitter, name: []const u8, sig: []const u8) !void {
-        if (std.mem.indexOf(u8, self.strings.items, try std.fmt.allocPrint(self.a, "@{s}(", .{name})) != null) return;
+        if (self.declared.contains(name)) return;
+        const key = try self.gpa.dupe(u8, name);
+        self.declared.put(self.gpa, key, {}) catch |err| {
+            self.gpa.free(key);
+            return err;
+        };
         try self.strings.print(self.gpa, "declare {s} nounwind\n", .{sig});
     }
     fn ta(self: *const FnEmitter) *types.TypeArena {
@@ -142,6 +154,7 @@ const FnEmitter = struct {
         try self.out("  store {s} {s}, ptr {s}\n", .{ try self.ty(t), v, ptr });
     }
     fn load(self: *FnEmitter, t: MonoTypeId, ptr: []const u8) ![]const u8 {
+        if (self.size(t) == 0) return "undef";
         return self.val("load {s}, ptr {s}", .{ try self.ty(t), ptr });
     }
 
@@ -302,8 +315,8 @@ const FnEmitter = struct {
                 const bound = a.len orelse self.arrayLen(a.ty) orelse return error.UnsupportedNative;
                 const ity = self.f.locals[lid.index()].ty;
                 var idx = try self.load(ity, try std.fmt.allocPrint(self.a, "%slot_{d}", .{lid.index()}));
-                const bits = mono.computeSizeAlign(self.ta(), ity).bits;
-                if (bits < 64) idx = try self.val("zext i{d} {s} to i64", .{ bits, idx });
+                const it = self.intOf(ity);
+                if (it.bits < 64) idx = try self.val("{s} i{d} {s} to i64", .{ if (it.signed) "sext" else "zext", it.bits, idx });
                 try self.trapIf(try self.val("icmp uge i64 {s}, {s}", .{ idx, bound }));
                 const off = try self.val("mul i64 {s}, {d}", .{ idx, self.size(elem) });
                 a = .{ .ptr = try self.val("getelementptr i8, ptr {s}, i64 {s}", .{ a.ptr, off }), .ty = elem };
@@ -455,8 +468,8 @@ const FnEmitter = struct {
         try raws.appendSlice(self.a, pre);
         for (args, 0..) |op, i| {
             const pt = sig.params[i];
-            if (self.size(pt) == 0) continue;
             var v = try self.operand(op, pt);
+            if (self.size(pt) == 0) continue;
             const at = try abiTy(self.a, self.ta(), pt);
             if (at.words) |k| {
                 // Re-read the bytes as words through a slot big enough for both views.
@@ -476,6 +489,7 @@ const FnEmitter = struct {
         if (sig.ret_zst or by_ptr) {
             try self.out("  {s} void {s}({s})\n", .{ prefix, callee, abuf.items });
             if (is_tail) return self.out("  ret void\n", .{});
+            if (sig.ret_zst) _ = try self.addr(dest.?);
             if (by_ptr) try self.write(sig.ret, try self.load(sig.ret, slot), (try self.addr(dest.?)).ptr);
             return;
         }
@@ -714,7 +728,6 @@ const FnEmitter = struct {
         switch (stmt.kind) {
             .assign => |as| {
                 const dty = (try self.placeTy(as.dest)) orelse return error.UnsupportedNative;
-                if (self.size(dty) == 0) return;
                 const d = try self.addr(as.dest);
                 switch (as.rvalue) {
                     .use => |op| {
@@ -819,7 +832,10 @@ const FnEmitter = struct {
                 try self.out("  ]\n", .{});
             },
             .return_val => |rv| {
-                if (self.mf.ret_is_zst or rv == null) return self.out("  ret void\n", .{});
+                if (self.mf.ret_is_zst or rv == null) {
+                    if (rv) |op| _ = try self.operand(op, self.f.ret_type);
+                    return self.out("  ret void\n", .{});
+                }
                 if (try retByPtr(self.a, self.ta(), self.mf)) {
                     try self.store(self.f.ret_type, try self.operand(rv.?, self.f.ret_type), "%ret");
                     return self.out("  ret void\n", .{});
@@ -844,10 +860,14 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
         f: *const nir.NirFn,
         ok: bool = true,
         fn place(w: *@This(), p: nir.Place) void {
-            for (p.projs, 0..) |proj, i| if (proj == .deref) {
-                const root_ok = i == 0 and p.root == .local and w.f.locals[p.root.local.index()].is_param and !mono.isFat(w.mmod.type_arena, w.f.locals[p.root.local.index()].ty) and !mono.isDynPtr(w.mmod.type_arena, w.f.locals[p.root.local.index()].ty);
-                if (!root_ok) w.ok = false;
-            };
+            if (p.root == .static_var) {
+                w.ok = false;
+                return;
+            }
+            if (p.projs.len == 0) return;
+            // Field projection can implicitly chase more pointers. Only accept a single explicit read.
+            const l = w.f.locals[p.root.local.index()];
+            if (p.projs.len != 1 or p.projs[0] != .deref or !l.is_param or l.pass_mode != .shared_view or mono.isDynPtr(w.mmod.type_arena, l.ty)) w.ok = false;
         }
         fn op(w: *@This(), o: nir.Operand) void {
             if (o.place()) |p| w.place(p);
@@ -858,25 +878,27 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
     for (f.blocks) |bb| {
         for (bb.stmts) |st| switch (st.kind) {
             .assign => |a| {
+                if (a.dest.projs.len != 0) return false;
                 w.place(a.dest);
                 a.rvalue.forOperands(&w, Walk.op);
                 switch (a.rvalue) {
-                    inline .borrow, .reborrow, .mmio_read, .len_of => |x| w.place(if (@TypeOf(x) == nir.Place) x else x.place),
-                    else => {},
+                    .binary => |b| switch (b.op) {
+                        .add, .sub, .mul, .div, .rem, .shl, .shr => return false,
+                        else => {},
+                    },
+                    .unary => |u| if (u.op != .not) return false,
+                    .use, .aggregate, .fn_ref => {},
+                    else => return false,
                 }
             },
-            .call => |c| {
-                w.place(c.dest);
-                for (c.args) |o| w.op(o);
-            },
-            .box_unbox => return false,
+            .call, .box_unbox => return false,
             else => {},
         };
         switch (bb.terminator.kind) {
             .branch => |b| w.op(b.cond),
             .switch_int => |s| w.op(s.discr),
             .return_val => |r| if (r) |o| w.op(o),
-            .tail_call => |t| for (t.args) |o| w.op(o),
+            .tail_call, .abort => return false,
             else => {},
         }
     }
@@ -916,12 +938,12 @@ fn symbol(a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.Mo
     return if (isEntry(mmod, mf)) std.fmt.allocPrint(a, "{s}.tc", .{mf.mangled_name}) else mf.mangled_name;
 }
 
-fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), spill_words: *u32) !void {
+fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), declared: *std.StringHashMapUnmanaged(void), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), spill_words: *u32) !void {
     const f = mf.nir_fn;
     const ta = mmod.type_arena;
     const rty = if (mf.ret_is_zst) "void" else try llvmTypeStr(a, ta, f.ret_type);
     const by_ptr = try retByPtr(a, ta, mf);
-    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .str_count = str_count, .drops = drops, .vtables = vtables, .spill_words = spill_words };
+    var em = FnEmitter{ .gpa = gpa, .a = a, .mmod = mmod, .mf = mf, .f = f, .interner = interner, .buf = buf, .strings = strings, .declared = declared, .str_count = str_count, .drops = drops, .vtables = vtables, .spill_words = spill_words };
     var raws: std.ArrayList(Raw) = .empty;
     for (0..f.param_count) |pi| {
         if (mf.param_is_zst[pi]) continue;
@@ -960,7 +982,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
     };
     // Drop glue frees memory, which no `memory(...)` claim covers.
     const owns_box = for (f.locals) |l| (if (em.needsDrop(l.ty)) break true) else false;
-    const known = f.has_body and !owns_box and derefsOnlyPtrArgs(mmod, f);
+    const known = f.has_body and param_loads.items.len == 0 and !owns_box and derefsOnlyPtrArgs(mmod, f);
     // A type parameter left after monomorphisation has no layout; refuse it rather than guess.
     for (f.locals) |l| if (mono.hasTypeParam(ta, l.ty)) return error.UnsupportedNative;
     if (mono.hasTypeParam(ta, f.ret_type)) return error.UnsupportedNative;

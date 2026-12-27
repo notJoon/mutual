@@ -166,7 +166,7 @@ pub const Expr = struct {
         int_lit: u64,
         bool_lit: bool,
         string_lit: SymbolId,
-        char_lit: u8,
+        char_lit: u21,
         unit_lit,
         path: []const SymbolId,
         unary: struct { op: UnaryOp, operand: ExprId },
@@ -256,6 +256,13 @@ pub const Ast = struct {
     pub fn addItem(self: *Ast, gpa: std.mem.Allocator, v: Item) !ItemId {
         return push(ItemId, &self.items, gpa, v);
     }
+    pub fn negativeInt(self: *const Ast, id: ExprId) ?u64 {
+        const k = self.exprs.items[id.index()].kind;
+        if (k != .unary or k.unary.op != .neg) return null;
+        const operand = self.exprs.items[k.unary.operand.index()].kind;
+        return if (operand == .int_lit) operand.int_lit else null;
+    }
+
     pub fn addExpr(self: *Ast, gpa: std.mem.Allocator, v: Expr) !ExprId {
         return push(ExprId, &self.exprs, gpa, v);
     }

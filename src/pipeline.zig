@@ -110,7 +110,7 @@ pub const CompileUnit = struct {
             try self.diags.addError(gpa, .unsupported_feature, .{ .file = file }, "execution requires a defined main() returning an integer, bool or unit", .{});
         for (ast.items.items) |item| if (item.kind == .static_decl) if (item.kind.static_decl.init) |v| switch (ast.exprs.items[v.index()].kind) {
             .int_lit, .bool_lit => {},
-            else => try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
+            else => if (ast.negativeInt(v) == null) try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
         };
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {

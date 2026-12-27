@@ -41,7 +41,7 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
     try c.checkAllFns();
 
     var it = out.call_type_args.iterator();
-    while (it.next()) |e| {
+    calls: while (it.next()) |e| {
         const expr = ast.exprs.items[e.key_ptr.index()];
         const fid: ?FnId = switch (expr.kind) {
             .call => |call| if (resolved.expr_res[call.callee.index()] == .def) out.def_to_fn.get(resolved.expr_res[call.callee.index()].def) else null,
@@ -49,14 +49,23 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
             .path => if (resolved.expr_res[e.key_ptr.index()] == .def) out.def_to_fn.get(resolved.expr_res[e.key_ptr.index()].def) else null,
             else => null,
         };
-        if (fid) |f_id| for (e.value_ptr.*, out.getFn(f_id).generic_params) |*arg, param| {
+        const f = out.getFn(fid orelse continue);
+        const args = e.value_ptr.*;
+        for (args, f.generic_params) |*arg, param| {
             arg.* = try c.unifier.resolveDeep(arg.*);
-            if (expr.kind == .path and c.hasTypeVar(arg.*)) {
-                try diags.addError(gpa, .type_mismatch, expr.span, "cannot infer the type arguments of this function value; give its type", .{});
-                break;
+            if ((expr.kind == .path or f.dispatch) and c.hasTypeVar(arg.*)) {
+                try diags.addError(gpa, .type_mismatch, expr.span, "cannot infer the type arguments of this function; give its type", .{});
+                continue :calls;
             }
             try c.checkBounds(param, arg.*, expr.span);
-        };
+        }
+        if (f.dispatch) {
+            const trait = resolved.getDef(resolved.getDef(f.def_id).parent_def);
+            const n = ast.items.items[trait.ast_item.index()].kind.trait_decl.generic_params.len;
+            if (n <= 1 or args.len < n or out.type_arena.getMono(args[0]) == .type_param) continue;
+            if (!try c.hasInstance(trait.name, args[0..n]))
+                try c.err(.trait_not_implemented, expr.span, "no instance matches these trait arguments", .{});
+        }
     }
     for (out.expr_types) |*ty| ty.* = try c.unifier.resolveDeep(ty.*);
     inline for (.{ &out.implicit_borrows, &out.receiver_borrows }) |borrows| {
@@ -603,14 +612,14 @@ const Checker = struct {
                 continue;
             }
             const tname = ref.named.path[ref.named.path.len - 1];
-            const target = try self.lowerTypeExpr(im.target_type);
-            // Two instances conflict when some type is matched by both targets, whatever the target's shape.
-            for (self.out.trait_impls.items) |ex| if (ex.trait == tname and self.typesOverlap(ex.target, target, true)) {
+            const args = try self.lowerTypeList(ref.named.args, false);
+            const generics = try self.lowerGenericParams(im.generic_params);
+            for (self.out.trait_impls.items) |ex| if (ex.trait == tname and try self.instancesOverlap(ex, args, generics.len)) {
                 try self.err(.overlapping_impl, im.span, "conflicting trait implementation for same type", .{});
                 break;
             };
-            try self.out.trait_impls.append(self.gpa, .{ .trait = tname, .target = target, .generics = try self.lowerGenericParams(im.generic_params), .impl_def = d.id, .span = im.span });
-            if (self.traitByName(tname)) |td| try self.checkInstanceAgainstTrait(d.id, im, td, target, ref.named.args);
+            try self.out.trait_impls.append(self.gpa, .{ .trait = tname, .args = args, .generics = generics, .impl_def = d.id, .span = im.span });
+            if (self.traitByName(tname)) |td| try self.checkInstanceAgainstTrait(d.id, im, td, args);
         };
         // Default method bodies are checked once, against the trait's own signature.
         for (self.resolved.defs.items) |d| if (d.kind == .trait_def and d.ast_item != .none) {
@@ -648,13 +657,37 @@ const Checker = struct {
         return .{ .params = params, .ret = if (tm.ret_type) |rt| try self.unifier.substMono(try self.lowerTypeExpr(rt), subst) else .unit };
     }
 
+    fn freshSubst(self: *Checker, count: usize) ![]unify_mod.SubstEntry {
+        const subst = try self.gpa.alloc(unify_mod.SubstEntry, count);
+        errdefer self.gpa.free(subst);
+        for (subst, 0..) |*s, i| s.* = .{ .idx = @intCast(i), .repl = try self.unifier.freshVar() };
+        return subst;
+    }
+
+    fn instancesOverlap(self: *Checker, ex: tir.TraitImplInfo, args: []const MonoTypeId, count: usize) !bool {
+        if (ex.args.len != args.len) return false;
+        const left = try self.freshSubst(ex.generics.len);
+        defer self.gpa.free(left);
+        const right = try self.freshSubst(count);
+        defer self.gpa.free(right);
+        for (ex.args, args) |a, b| {
+            const x = try self.unifier.substMono(a, left);
+            const y = try self.unifier.substMono(b, right);
+            self.unifier.unifyMono(x, y) catch |failure| switch (failure) {
+                error.OutOfMemory => return failure,
+                else => return false,
+            };
+        }
+        return true;
+    }
+
     /// An instance must define every trait method without a default body, define nothing else,
     /// and match each signature with the trait's parameters replaced by the instance's arguments.
-    fn checkInstanceAgainstTrait(self: *Checker, impl_def: DefId, im: ast_mod.ImplDecl, td: ast_mod.TraitDecl, target: MonoTypeId, trait_args: []const ast_mod.TypeExprId) !void {
+    fn checkInstanceAgainstTrait(self: *Checker, impl_def: DefId, im: ast_mod.ImplDecl, td: ast_mod.TraitDecl, trait_args: []const MonoTypeId) !void {
         if (trait_args.len != @max(td.generic_params.len, 1)) return self.err(.type_mismatch, im.span, "wrong number of trait arguments", .{});
         const subst = try self.gpa.alloc(unify_mod.SubstEntry, trait_args.len);
         defer self.gpa.free(subst);
-        for (subst, trait_args, 0..) |*s, ta, i| s.* = .{ .idx = @intCast(i), .repl = if (i == 0) target else try self.lowerTypeExpr(ta) };
+        for (subst, trait_args, 0..) |*s, ta, i| s.* = .{ .idx = @intCast(i), .repl = ta };
         for (td.methods) |tm| {
             const fi = for (self.out.fns.items) |fi| {
                 if (fi.is_method and fi.name == tm.name and self.resolved.getDef(fi.def_id).parent_def == impl_def) break fi;
@@ -702,34 +735,34 @@ const Checker = struct {
         };
     }
 
-    /// Structural match with type parameters of `pat_in` as wildcards; with `both`, those of `ty_in` too (overlap).
+    /// Structural match with type parameters of the receiver declaration as wildcards.
     /// A repeated parameter is not required to match consistently and array lengths are ignored,
     /// so this over-approximates; callers treat a match as "may apply" and unify afterwards.
-    fn typesOverlap(self: *const Checker, pat_in: MonoTypeId, ty_in: MonoTypeId, both: bool) bool {
+    fn typesOverlap(self: *const Checker, pat_in: MonoTypeId, ty_in: MonoTypeId) bool {
         const a = self.out.type_arena.getMono(self.unifier.resolveMono(pat_in));
         const b = self.out.type_arena.getMono(self.unifier.resolveMono(ty_in));
-        if (a == .type_param or (both and b == .type_param)) return true;
+        if (a == .type_param) return true;
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         switch (a) {
             .int_ty => |x| return x.eql(b.int_ty),
             .named => |n| {
                 if (n.def != b.named.def or n.args.len != b.named.args.len) return false;
-                for (n.args, b.named.args) |x, y| if (!self.typesOverlap(x, y, both)) return false;
+                for (n.args, b.named.args) |x, y| if (!self.typesOverlap(x, y)) return false;
                 return true;
             },
-            .ref_ty => |r| return r.kind == b.ref_ty.kind and self.typesOverlap(r.inner, b.ref_ty.inner, both),
-            .raw_ptr => |r| return r.is_mut == b.raw_ptr.is_mut and self.typesOverlap(r.inner, b.raw_ptr.inner, both),
-            .slice => |e| return self.typesOverlap(e, b.slice, both),
-            .array => |x| return self.typesOverlap(x.elem, b.array.elem, both),
+            .ref_ty => |r| return r.kind == b.ref_ty.kind and self.typesOverlap(r.inner, b.ref_ty.inner),
+            .raw_ptr => |r| return r.is_mut == b.raw_ptr.is_mut and self.typesOverlap(r.inner, b.raw_ptr.inner),
+            .slice => |e| return self.typesOverlap(e, b.slice),
+            .array => |x| return self.typesOverlap(x.elem, b.array.elem),
             .tuple => |es| {
                 if (es.len != b.tuple.len) return false;
-                for (es, b.tuple) |x, y| if (!self.typesOverlap(x, y, both)) return false;
+                for (es, b.tuple) |x, y| if (!self.typesOverlap(x, y)) return false;
                 return true;
             },
             .fn_mono => |f| {
                 if (f.params.len != b.fn_mono.params.len) return false;
-                for (f.params, b.fn_mono.params) |x, y| if (!self.typesOverlap(x, y, both)) return false;
-                return self.typesOverlap(f.ret, b.fn_mono.ret, both);
+                for (f.params, b.fn_mono.params) |x, y| if (!self.typesOverlap(x, y)) return false;
+                return self.typesOverlap(f.ret, b.fn_mono.ret);
             },
             .closure => |c| return c.id == b.closure.id,
             .type_var => return false,
@@ -779,14 +812,20 @@ const Checker = struct {
         // so a user `instance Ord<T>` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
         if (std.mem.eql(u8, self.interner.resolve(trait), "Eq")) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
-        for (self.out.trait_impls.items) |im| if (im.trait == trait and self.typesOverlap(im.target, ty, false)) {
-            if (im.generics.len == 0) return true;
-            // A generic instance applies only where its own parameters' bounds hold. `ty` is fully resolved
-            // here, so unifying binds nothing but the instance's fresh variables.
-            const subst = try self.gpa.alloc(unify_mod.SubstEntry, im.generics.len);
+        return self.hasInstance(trait, &.{ty});
+    }
+
+    // A bare bound constrains the receiver. A call supplies the remaining trait arguments.
+    fn hasInstance(self: *Checker, trait: SymbolId, args: []const MonoTypeId) anyerror!bool {
+        candidates: for (self.out.trait_impls.items) |im| if (im.trait == trait and im.args.len >= args.len) {
+            const subst = try self.freshSubst(im.generics.len);
             defer self.gpa.free(subst);
-            for (subst, 0..) |*s, i| s.* = .{ .idx = @intCast(i), .repl = try self.unifier.freshVar() };
-            self.unifier.unifyMono(try self.unifier.substMono(im.target, subst), ty) catch continue;
+            for (im.args[0..args.len], args) |pat, ty| {
+                self.unifier.unifyMono(try self.unifier.substMono(pat, subst), ty) catch |failure| switch (failure) {
+                    error.OutOfMemory => return failure,
+                    else => continue :candidates,
+                };
+            }
             for (im.generics, subst) |gp, s| {
                 if (!try self.boundsHold(gp, self.unifier.resolveMono(s.repl))) break;
             } else return true;
@@ -798,7 +837,7 @@ const Checker = struct {
         const m = self.out.type_arena.getMono(arg);
         if (m == .err_ty or m == .type_var) return true;
         const p = self.out.type_arena.propsOf(arg);
-        if ((param.require_discard and !p.discard) or (param.require_escape and !p.escape) or (param.require_copy and !p.copy) or (param.require_send and !p.send) or (param.require_share and !p.share)) return false;
+        if (!p.satisfies(param)) return false;
         for (param.trait_bounds) |t| if (!try self.satisfies(arg, t)) return false;
         return true;
     }
@@ -1207,11 +1246,6 @@ const Checker = struct {
         return m == .int_ty or m == .type_var;
     }
 
-    fn negativeLiteral(self: *Checker, eid: ast_mod.ExprId) bool {
-        const k = self.ast.exprs.items[eid.index()].kind;
-        return k == .unary and k.unary.op == .neg and self.ast.exprs.items[k.unary.operand.index()].kind == .int_lit;
-    }
-
     /// An expression whose integer type comes only from its literals (`0`, `if c { 1 } else { 2 }`, `3 * 4`).
     fn literalOnly(self: *const Checker, eid: ast_mod.ExprId) bool {
         return switch (self.ast.exprs.items[eid.index()].kind) {
@@ -1433,7 +1467,7 @@ const Checker = struct {
                 else => .err_ty,
             },
             .unary => |u| blk: {
-                if (self.negativeLiteral(eid) and self.out.expr_types[u.operand.index()] == .unit) self.out.expr_types[u.operand.index()] = .i32_ty;
+                if (self.ast.negativeInt(eid) != null and self.out.expr_types[u.operand.index()] == .unit) self.out.expr_types[u.operand.index()] = .i32_ty;
                 const inner = self.unifier.resolveMono(try self.inferMono(u.operand));
                 const im = self.out.type_arena.getMono(inner);
                 if (u.op == .ref_mut and im == .ref_ty and im.ref_ty.kind == .exclusive and self.direct_mut_borrow != eid) {
@@ -1480,7 +1514,7 @@ const Checker = struct {
                     rlt = self.unifier.resolveMono(rlt);
                     rrt = self.unifier.resolveMono(rrt);
                 }
-                if (self.negativeLiteral(b.lhs) and self.ast.exprs.items[b.rhs.index()].kind != .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
+                if (self.ast.negativeInt(b.lhs) != null and self.ast.exprs.items[b.rhs.index()].kind != .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
                     self.contextualizeLiterals(b.lhs, rrt);
                     rlt = try self.inferMono(b.lhs);
                 } else if (self.ast.exprs.items[b.lhs.index()].kind == .int_lit and self.out.type_arena.getMono(rrt) == .int_ty) {
@@ -1840,8 +1874,14 @@ const Checker = struct {
         // Instance methods whose receiver parameter can be this receiver type; exactly one may apply.
         var matched: ?FnId = null;
         var n_matched: usize = 0;
-        for (self.out.fns.items) |fi| if (fi.is_method and fi.name == mc.method and fi.param_types.len > 0 and self.typesOverlap(self.stripRefAndMmio(fi.param_types[0]), stripped, false)) {
-            if (matched == null) matched = fi.id;
+        for (self.out.fns.items) |fi| if (fi.is_method and fi.name == mc.method and fi.param_types.len > 0 and self.typesOverlap(self.stripRefAndMmio(fi.param_types[0]), stripped)) {
+            // Infer all trait arguments from the declaration before selecting a multi-argument instance.
+            const parent = self.resolved.getDef(fi.def_id).parent_def;
+            const candidate = for (self.out.trait_impls.items) |im| {
+                if (im.impl_def == parent and im.args.len > 1) break self.traitMethodFn(im.trait, mc.method) orelse fi.id;
+            } else fi.id;
+            if (matched == candidate) continue;
+            if (matched == null) matched = candidate;
             n_matched += 1;
         };
         if (n_matched > 1) {

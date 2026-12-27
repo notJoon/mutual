@@ -1,2 +1,2 @@
 -- expect: 3
-fn main() -> usize = bytes("a\zb").len()
+fn main() -> usize = bytes("a\nb").len()

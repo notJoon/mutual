@@ -104,7 +104,7 @@ pub const NirLocal = struct {
     span: Span = Span.dummy,
 };
 
-pub const ConstVal = union(enum) { unit, int: u64, bool_val: bool, char_val: u8, str_val: []const u8 };
+pub const ConstVal = union(enum) { unit, int: u64, bool_val: bool, char_val: u21, str_val: []const u8 };
 
 pub const Operand = union(enum) {
     constant: ConstVal,
@@ -317,11 +317,11 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
 }
 
 /// A trait method declaration and the instance methods monomorphisation may call in its place.
-/// `target` is an instance's receiver type, which may mention its `impl_params` type parameters.
+/// An instance's trait arguments may mention its `impl_params` type parameters.
 pub const Dispatch = struct {
     decl: FnId,
     trait_params: u16,
-    cands: []const struct { target: MonoTypeId, impl_params: u16, method: FnId },
+    cands: []const struct { args: []const MonoTypeId, impl_params: []const types.GenericParamDef, method: FnId },
 };
 
 pub const NirModule = struct {

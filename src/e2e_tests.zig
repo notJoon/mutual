@@ -1282,3 +1282,27 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         try std.testing.expect(cu.diags.hasCode(.type_mismatch));
     }
 }
+
+test "memory attributes require direct non-trapping parameter reads" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "memory.mt",
+        \\type H(v: u32)
+        \\static G: u32 = 5
+        \\fn direct(x: &u32) -> u32 = *x
+        \\fn indirect(b: &Box<H>) -> u32 = b.v
+        \\fn put(p: *mut u32) { unsafe { *p := 9 } }
+        \\fn global() -> bool = G == 5
+        \\fn checked(x: u32) -> u32 = x + 1
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    const ir = cu.llvm_art.?.ir_text;
+    for ([_][]const u8{
+        "@direct(ptr %p0) nounwind memory(argmem: read) {",
+        "@indirect(ptr %p0) nounwind {",
+        "@put(ptr %p0) nounwind {",
+        "@global() nounwind {",
+        "@checked(i32 %p0) nounwind {",
+    }) |sig| try std.testing.expect(std.mem.indexOf(u8, ir, sig) != null);
+}
