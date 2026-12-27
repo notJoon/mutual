@@ -1,7 +1,7 @@
 -- pair: EX
 -- expect: 42
-pub type Opt = Some(u32) | None
-pub type H(pub o: Opt, pub n: u32)
+pub enum Opt { Some(u32), None }
+pub struct H { pub o: Opt, pub n: u32 }
 pub fn peek(h: &H, d: &u32) -> &u32 from h.o, d {
     match &h.o {
         Some(&x) -> x

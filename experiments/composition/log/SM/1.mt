@@ -1,6 +1,6 @@
 -- pair: SM
 -- expect: 42
-type Counter(n: u32, step: u32)
+struct Counter { n: u32, step: u32 }
 fn tick(c: &mut Counter) {
     c.n := c.n + c.step
     c.step := c.step + 1

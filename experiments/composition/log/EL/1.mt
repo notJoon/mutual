@@ -1,6 +1,6 @@
 -- pair: EL
 -- expect: 42
-linear type Job = Pending(u32) | Done(u32)
+linear enum Job { Pending(u32), Done(u32) }
 fn run(j: Job) -> Job = match j {
     Pending(n) -> Done(n + 2)
     Done(n) -> Done(n)

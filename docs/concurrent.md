@@ -193,7 +193,7 @@ trait Abandon[t] {
   abandon(x: t)
 }
 
-linear type Ticket(id: u64)
+linear struct Ticket { id: u64 }
 
 instance Abandon[Ticket] {
   abandon(x: Ticket) { refund(x) }

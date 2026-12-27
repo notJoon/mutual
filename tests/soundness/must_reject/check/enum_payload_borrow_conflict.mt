@@ -1,4 +1,4 @@
-type E = A(u32) | B(u32)
+enum E { A(u32), B(u32) }
 
 fn main() -> u32 {
     mut e = A(10)

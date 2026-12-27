@@ -1,2 +1,2 @@
-type Bad(x: [u32])
+struct Bad { x: [u32] }
 fn main() -> u32 { 0 }

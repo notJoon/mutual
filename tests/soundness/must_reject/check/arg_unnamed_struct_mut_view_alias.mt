@@ -1,5 +1,5 @@
-view type H(r: &mut Box<u32>)
-view type Wrap(p: &mut H)
+view struct H { r: &mut Box<u32> }
+view struct Wrap { p: &mut H }
 
 fn bad(w: Wrap, q: &u32) -> u32 {
     *w.p.r := box(99)

@@ -1,7 +1,7 @@
 -- pair: SWR_bad
 -- expect: reject
 -- why: become passes the struct s that was already moved into cur before the loop.
-type St(n: u32, acc: u32)
+struct St { n: u32, acc: u32 }
 fn go(s: St) -> u32 {
     mut cur = s
     mut i: u32 = 0

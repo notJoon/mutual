@@ -1,6 +1,6 @@
 -- pair: SO
 -- expect: 42
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 fn init(p: &out P, k: u32) {
 }
 fn main() -> u32 {

@@ -1,7 +1,7 @@
 -- pair: PRU_bad
 -- expect: reject
 -- why: Two exclusive views of s.acc are live at once.
-type S(n: u32, acc: u32)
+struct S { n: u32, acc: u32 }
 fn add(x: &mut u32, k: u32) {
     *x := *x + k
 }

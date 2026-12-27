@@ -1,4 +1,4 @@
-view type V(r: &u32)
+view struct V { r: &u32 }
 fn main() -> u32 {
     g: u32 = 1
     mut v = V(r: &g)

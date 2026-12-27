@@ -1,4 +1,4 @@
-type Opt = Some(u32) | None
+enum Opt { Some(u32), None }
 fn get(o: Opt) -> u32 = match o {
     Some(x) -> x
     None -> 0

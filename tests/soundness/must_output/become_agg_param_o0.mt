@@ -1,4 +1,4 @@
-copy type S1(f0: u16, f1: i64)
+copy struct S1 { f0: u16, f1: i64 }
 fn pick<t: Copy>(c: bool, a: t, b: t) -> t = if c { a } else { b }
 fn st_28(acc: (char, S1)) -> (char, S1) {
   h27: (char, S1) = acc;

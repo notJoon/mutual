@@ -1,7 +1,7 @@
 -- pair: SOW_bad
 -- expect: reject
 -- why: The &out callee leaves the place unfilled on one path of each loop iteration.
-type Acc(sum: u32, count: u32)
+struct Acc { sum: u32, count: u32 }
 fn start(a: &out Acc) {
     *a := Acc(sum: 0, count: 0)
 }

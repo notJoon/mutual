@@ -1,6 +1,6 @@
 -- pair: OB
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn init(p: &out u32, v: u32) {
     *p := v
 }

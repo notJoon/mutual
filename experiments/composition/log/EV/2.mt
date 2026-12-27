@@ -1,6 +1,6 @@
 -- pair: EV
 -- expect: 42
-type Pick = First | Second
+enum Pick { First, Second }
 fn get(o: &Pick, a: &u32, b: &u32) -> &u32 from a, b {
     match o {
         First -> a

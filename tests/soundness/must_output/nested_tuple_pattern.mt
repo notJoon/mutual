@@ -1,4 +1,4 @@
-type C = R | G | B
+enum C { R, G, B }
 fn f(c: C) -> u32 {
     n: u32 = 1
     match (c, n) { (R, _) -> 1; (B, _) -> 2; (G, _) -> 3 }

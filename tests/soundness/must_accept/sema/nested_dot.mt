@@ -1,4 +1,4 @@
-type P(v: u64)
+struct P { v: u64 }
 fn add(p: &P, n: u64) -> u64 = p.v + n
 fn keep<t>(p: &t, n: t) -> t = n
 

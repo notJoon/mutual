@@ -1,7 +1,7 @@
 -- returns 5
-type Header(title: u32, sub: u32)
-type Body(n: u32)
-type Document(header: Header, body: Body)
+struct Header { title: u32, sub: u32 }
+struct Body { n: u32 }
+struct Document { header: Header, body: Body }
 fn show(t: &u32) -> u32 { *t }
 fn header(d: &Document) -> &Header { &d.header }
 fn text(h: &Header) -> &u32 from h.title { &h.title }

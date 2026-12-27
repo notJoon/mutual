@@ -1,4 +1,4 @@
-type Opt<a> = Nope | Just(a)
+enum Opt<a> { Nope, Just(a) }
 fn cast<b, c>(o: Opt<c>) -> b {
     match o {
         Just(v) -> v

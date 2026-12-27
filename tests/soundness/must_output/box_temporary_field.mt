@@ -1,4 +1,4 @@
 -- expect: 3
-type P(b: Box<u32>, n: u32)
+struct P { b: Box<u32>, n: u32 }
 fn make() -> P = P(b: box(7), n: 3)
 fn main() -> u32 { make().n }

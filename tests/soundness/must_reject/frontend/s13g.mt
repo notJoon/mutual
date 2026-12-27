@@ -1,2 +1,2 @@
-linear linear type T(x: u32)
+linear linear struct T { x: u32 }
 fn main() -> u32 = 0

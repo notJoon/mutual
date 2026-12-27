@@ -1,7 +1,7 @@
 -- pair: PLR_bad
 -- expect: reject
 -- why: A live linear value is left behind at become.
-linear type Job(left: u32, done: u32)
+linear struct Job { left: u32, done: u32 }
 fn inc(x: &mut u32, k: u32) {
     *x := *x + k
 }
@@ -18,5 +18,5 @@ fn run(j: Job) -> u32 {
         become run(Job(left: p.a - 1, done: p.b))
     }
 }
-type Pairs(a: u32, b: u32)
+struct Pairs { a: u32, b: u32 }
 fn main() -> u32 = run(Job(left: 6, done: 0))

@@ -1,7 +1,7 @@
 trait Size<t> { fn size(x: &t) -> u32 }
 instance Size<u32> { fn size(x: &u32) -> u32 = 4 }
 instance Size<i32> { fn size(x: &i32) -> u32 = 1 }
-type W<a>(v: a)
+struct W<a> { v: a }
 instance<a> Size<W<a>> { fn size(x: &W<a>) -> u32 = 100 }
 fn total<t: Size>(x: &t, n: u32) -> u32 = x.size() * n
 fn main() -> u32 {

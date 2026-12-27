@@ -1,4 +1,4 @@
-type Holder<a>(v: a)
+struct Holder<a> { v: a }
 fn f(x: &u32) -> u32 {
     h = Holder::<&u32>(v: x)
     0

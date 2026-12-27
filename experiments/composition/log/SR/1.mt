@@ -1,6 +1,6 @@
 -- pair: SR
 -- expect: 42
-type Acc(sum: u32, n: u32)
+struct Acc { sum: u32, n: u32 }
 fn go(a: Acc) -> u32 {
     if a.n == 0 {
         a.sum

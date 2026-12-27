@@ -1,7 +1,7 @@
 -- pair: EOB_bad
 -- expect: reject
 -- why: The boxed enum is overwritten through &out while the match arm still holds a view of its payload.
-type Msg = Num(u32) | Nil
+enum Msg { Num(u32), Nil }
 fn fill(p: &out Msg, v: u32) {
     *p := Num(v)
 }

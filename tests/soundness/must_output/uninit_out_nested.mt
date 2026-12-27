@@ -1,5 +1,5 @@
-type A(x: u32)
-type B(a: A, y: u32)
+struct A { x: u32 }
+struct B { a: A, y: u32 }
 fn init_a(o: &out A) { *o := A(40) }
 fn init_b(o: &out B) {
     init_a(&out o.a)

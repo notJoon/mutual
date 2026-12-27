@@ -7,13 +7,13 @@
 -- of the same algorithms (LCS there is a memoised recursion, not a table).
 
 -- limits: each file has at most 12 lines, a script at most 24 ops
-copy type Op = Keep(id: u32) | Insert(id: u32) | Delete(id: u32)
+copy enum Op { Keep(id: u32), Insert(id: u32), Delete(id: u32) }
 
-type Script(ops: [Op; 24], len: usize)
+struct Script { ops: [Op; 24], len: usize }
 
-type Table(cells: [u32; 169], rows: usize, width: usize)
+struct Table { cells: [u32; 169], rows: usize, width: usize }
 
-type Stats(distance: u32, inserts: u32, deletes: u32, keeps: u32, hunks: u32)
+struct Stats { distance: u32, inserts: u32, deletes: u32, keeps: u32, hunks: u32 }
 
 fn new_table() -> Table {
     Table(cells: [

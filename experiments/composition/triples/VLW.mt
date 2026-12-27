@@ -1,6 +1,6 @@
 -- pair: VLW
 -- expect: 15
-linear type Res(v: u32, step: u32)
+linear struct Res { v: u32, step: u32 }
 fn step_of(r: &Res) -> &u32 from r.step = &r.step
 fn close(r: Res) -> u32 {
     Res(v: v, step: _) = r

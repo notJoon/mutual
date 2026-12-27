@@ -1,6 +1,6 @@
 -- pair: SMW
 -- expect: 42
-type C(n: u32, sum: u32)
+struct C { n: u32, sum: u32 }
 fn tick(c: &mut C) {
     c.n := c.n + 1
     c.sum := c.sum + 6

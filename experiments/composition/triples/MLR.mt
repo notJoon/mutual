@@ -1,6 +1,6 @@
 -- pair: MLR
 -- expect: 42
-linear type Tok(step: u32)
+linear struct Tok { step: u32 }
 fn finish(t: Tok) -> u32 {
     Tok(step: s) = t
     s

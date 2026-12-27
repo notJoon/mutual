@@ -4,7 +4,7 @@ pub fn longest(a: &str, b: &str) -> &str from a, b {
     if a.len() >= b.len() { a } else { b }
 }
 
-linear type IrqOff(saved: usize)
+linear struct IrqOff { saved: usize }
 
 fn irq_save() -> IrqOff {
     IrqOff(saved: 0)

@@ -1,5 +1,5 @@
-type BoxHolder<t>(b: Box<t>, tag: u64)
-view type RefHolder<t: ?Escape>(r: &t, tag: u64)
+struct BoxHolder<t> { b: Box<t>, tag: u64 }
+view struct RefHolder<t: ?Escape> { r: &t, tag: u64 }
 
 fn make_box<t>(b: Box<t>) -> BoxHolder<t> = BoxHolder(b: b, tag: 1000)
 fn make_ref<t: ?Escape>(r: &t) -> RefHolder<t> from r = RefHolder(r: r, tag: 200)

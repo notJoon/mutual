@@ -1,4 +1,4 @@
-linear type T(n: u32)
+linear struct T { n: u32 }
 fn main() -> u32 {
     mut t: T
     t := T(n: 2)

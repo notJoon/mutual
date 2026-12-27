@@ -1,8 +1,8 @@
 -- pair: VPL_bad
 -- expect: reject
 -- why: The view into the struct's linear field is read after the struct was destructured and the value consumed.
-linear type Tok(v: u32)
-linear type S(tok: Tok, hits: u32)
+linear struct Tok { v: u32 }
+linear struct S { tok: Tok, hits: u32 }
 fn peek(t: &Tok) -> &u32 from t = &t.v
 fn eat(t: Tok) -> u32 {
     Tok(v: v) = t

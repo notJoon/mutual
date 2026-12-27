@@ -1,6 +1,6 @@
 -- pair: EOB
 -- expect: 42
-type Msg = Num(u32) | Nil
+enum Msg { Num(u32), Nil }
 fn fill(p: &out Msg, v: u32) {
     *p := Num(v)
 }

@@ -7,20 +7,20 @@
 -- expect was computed by scratchpad/programs/json/gen.py (values from Python's json module,
 -- error kinds and positions counted by hand).
 
-copy type Range(start: usize, end: usize)
-copy type ErrKind = Eof | BadChar | BadNumber | Trailing | NoColon | NoComma | NoKey
-copy type Err(kind: ErrKind, pos: usize)
-type Res<t> = Good(t) | Bad(Err)
+copy struct Range { start: usize, end: usize }
+copy enum ErrKind { Eof, BadChar, BadNumber, Trailing, NoColon, NoComma, NoKey }
+copy struct Err { kind: ErrKind, pos: usize }
+enum Res<t> { Good(t), Bad(Err) }
 
 -- First-child / next-sibling tree. `key` is only meaningful for members of an object.
 -- One type with two boxes: three or more make `mutualc check` blow up (bugs/json_1.mt).
-copy type Val = Null | Bool(bool) | Num(bool, u64) | Str(Range) | Arr | Obj
-type Json = Nil | Node(Val, Range, Box<Json>, Box<Json>)
+copy enum Val { Null, Bool(bool), Num(bool, u64), Str(Range), Arr, Obj }
+enum Json { Nil, Node(Val, Range, Box<Json>, Box<Json>) }
 
-view type Step = Field(&[u8]) | Index(usize)
-type Found = Hit(Json) | Miss(usize)
+view enum Step { Field(&[u8]), Index(usize) }
+enum Found { Hit(Json), Miss(usize) }
 
-type Stats(nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64)
+struct Stats { nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64 }
 
 -- ---------- lexing ----------
 

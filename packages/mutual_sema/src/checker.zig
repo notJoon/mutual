@@ -295,10 +295,10 @@ const Checker = struct {
         const td = self.out.type_arena.getTypeDef(td_id);
         const tn = self.interner.resolve(td.name);
         const fn_str = if (fname) |n| self.interner.resolve(n) else "payload";
-        if (!td.is_view and !fp.escape) try self.err(.escape_violation, span, "field `{s}` has non-Escape view type; `{s}` must be declared `view type`", .{ fn_str, tn });
-        if (td.derive_copy and !fp.copy) try self.err(.trait_not_implemented, span, "`copy type` `{s}` cannot contain non-Copy field `{s}`", .{ tn, fn_str });
+        if (!td.is_view and !fp.escape) try self.err(.escape_violation, span, "field `{s}` has non-Escape view type; `{s}` must be declared with `view`", .{ fn_str, tn });
+        if (td.derive_copy and !fp.copy) try self.err(.trait_not_implemented, span, "`{s}` is declared `copy` and cannot contain non-Copy field `{s}`", .{ tn, fn_str });
         // Enum linearity follows the payload. Struct fields can be moved independently.
-        if (td.kind == .struct_def and !td.is_linear and !fp.discard) try self.err(.type_mismatch, span, "type `{s}` contains linear field `{s}` and must be declared `linear type`", .{ tn, fn_str });
+        if (td.kind == .struct_def and !td.is_linear and !fp.discard) try self.err(.type_mismatch, span, "type `{s}` contains linear field `{s}` and must be declared with `linear`", .{ tn, fn_str });
     }
 
     fn populateTypeDefBodies(self: *Checker) !void {
@@ -2778,18 +2778,18 @@ const Checker = struct {
 test "Sema enforces Escape, unsafe, match exhaustiveness, coherence, named-arg rules, and pub from privacy" {
     const gpa = std.testing.allocator;
     const src =
-        \\type Color = Red | Green | Blue
-        \\type BadHolder(r: &u32)
-        \\view type GoodView(r: &u32)
+        \\enum Color { Red, Green, Blue }
+        \\struct BadHolder { r: &u32 }
+        \\view struct GoodView { r: &u32 }
         \\fn bad_match(c: Color) -> u32 { match c { Red -> 1; Green -> 2 } }
         \\fn bad_ptr(p: *u32) -> u32 { *p }
         \\trait Foo<t> {}
-        \\type Bar = Bar
+        \\enum Bar { BarValue }
         \\instance Foo<Bar> {}
         \\instance Foo<Bar> {}
         \\fn helper(x: u32) -> u32 = x
         \\fn bad_named() -> u32 = helper(x: 1)
-        \\pub type Secret(pub ok: u32, hidden: u32)
+        \\pub struct Secret { pub ok: u32, hidden: u32 }
         \\pub fn leak_from(s: &Secret) -> &u32 from s.hidden = &s.hidden
     ;
     var interner = try base.Interner.init(gpa);

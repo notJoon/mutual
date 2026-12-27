@@ -1,6 +1,6 @@
 -- pair: EO
 -- expect: 42
-type Opt = Some(u32) | None
+enum Opt { Some(u32), None }
 fn init(p: &out Opt, n: u32) {
     if n > 0 {
     } else {

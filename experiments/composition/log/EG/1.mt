@@ -1,6 +1,6 @@
 -- pair: EG
 -- expect: 42
-type Either<t> = Left(t) | Right(t)
+enum Either<t> { Left(t), Right(t) }
 fn get<t>(e: Either<t>) -> t = match e {
     Left(x) -> x
     Right(y) -> y

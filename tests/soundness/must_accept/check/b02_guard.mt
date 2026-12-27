@@ -1,4 +1,4 @@
-type T = A(Box<u32>) | B
+enum T { A(Box<u32>), B }
 fn f(t: T, c: bool) -> u32 {
     match t {
         A(b) if c -> *b

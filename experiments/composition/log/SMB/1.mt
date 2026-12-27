@@ -1,6 +1,6 @@
 -- pair: SMB
 -- expect: 42
-type C(n: u32, step: u32)
+struct C { n: u32, step: u32 }
 fn tick(c: &mut C) {
     c.n := c.n + c.step
 }

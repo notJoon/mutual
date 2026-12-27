@@ -1,6 +1,6 @@
 -- pair: WX
 -- expect: 42
-pub type H(pub step: u32, pub total: u32)
+pub struct H { pub step: u32, pub total: u32 }
 pub fn step_of(h: &H) -> &u32 from h.step = &h.step
 fn main() -> u32 {
     mut h = H(step: 6, total: 0)

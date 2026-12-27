@@ -1,4 +1,4 @@
-type Opt<t> = Some(t) | None
+enum Opt<t> { Some(t), None }
 fn unwrap_or<t>(o: Opt<t>, d: t) -> t = match o {
     Some(x) -> x
     None -> d

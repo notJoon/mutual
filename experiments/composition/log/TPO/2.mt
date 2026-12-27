@@ -1,6 +1,6 @@
 -- pair: TPO
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 trait Split<t> { fn split(x: &t, res: &out u32) }
 instance Split<u32> {
     fn split(x: &u32, res: &out u32) {

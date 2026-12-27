@@ -1,7 +1,7 @@
 -- pair: SE
 -- expect: 42
-type P(x: u32, y: u32)
-type Shape = Pt(p: P) | Empty
+struct P { x: u32, y: u32 }
+enum Shape { Pt(p: P), Empty }
 fn sum(s: Shape) -> u32 = match s {
     Pt(P(x: a, y: b)) -> a + b
     Empty -> 0

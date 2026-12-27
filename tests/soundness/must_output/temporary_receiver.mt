@@ -1,5 +1,5 @@
 -- expect: 9
-type S(a: u32)
+struct S { a: u32 }
 trait G<t> { fn get(obj: &t) -> u32 }
 instance G<S> { fn get(obj: &S) -> u32 = obj.a }
 fn make_s() -> S = S(a: 9)

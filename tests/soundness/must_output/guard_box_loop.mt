@@ -1,5 +1,5 @@
 -- expect: 6
-type T = A(Box<u32>) | B
+enum T { A(Box<u32>), B }
 fn main() -> u32 {
   mut i: u32 = 0
   mut acc: u32 = 0

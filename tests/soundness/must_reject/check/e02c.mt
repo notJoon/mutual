@@ -1,4 +1,4 @@
-type P(a: u32)
+struct P { a: u32 }
 fn g(r: &mut P, p: P) -> u32 {
     r.a := 9
     p.a

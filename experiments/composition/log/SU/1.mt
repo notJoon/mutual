@@ -1,6 +1,6 @@
 -- pair: SU
 -- expect: 42
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 fn split(p: P) -> (u32, P) {
     s = p.x + p.y
     (s, P(x: p.y, y: p.x))

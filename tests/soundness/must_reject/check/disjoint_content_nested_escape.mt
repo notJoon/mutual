@@ -1,5 +1,5 @@
-view type Inner(r: &mut u32)
-view type Outer(i: &mut Inner)
+view struct Inner { r: &mut u32 }
+view struct Outer { i: &mut Inner }
 
 extern fn next_inner(o: &mut Outer) -> Option<&mut Inner> from disjoint *o
 

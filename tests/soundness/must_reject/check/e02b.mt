@@ -1,4 +1,4 @@
-type P(a: u32)
+struct P { a: u32 }
 fn eat(p: P) -> u32 { 1 }
 fn g(p: P, r: &P) -> u32 {
     x = eat(p)

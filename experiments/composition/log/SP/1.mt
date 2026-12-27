@@ -1,7 +1,7 @@
 -- pair: SP
 -- expect: 42
-type Inner(a: u32, b: u32)
-type Outer(left: Inner, right: Inner)
+struct Inner { a: u32, b: u32 }
+struct Outer { left: Inner, right: Inner }
 fn add(dst: &mut u32, src: &u32) {
     *dst := *dst + *src
 }

@@ -1,4 +1,4 @@
-view type H(m: &mut u32)
+view struct H { m: &mut u32 }
 fn f(r: &H) -> u32 {
     p = &mut r.m
     *p := 5

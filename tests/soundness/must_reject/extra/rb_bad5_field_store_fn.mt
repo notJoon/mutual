@@ -1,4 +1,4 @@
-view type W(r: &u32)
+view struct W { r: &u32 }
 fn set(w: &mut W, v: &u32) { w.r := v }
 fn main() -> u32 {
     a: u32 = 1

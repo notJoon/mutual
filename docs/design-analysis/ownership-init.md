@@ -85,7 +85,7 @@ Q5(pinned 타입은 이동 경로가 될 수 없음), Q6(`*b`는 이동 가능�
 - S:367(표), S:369, S:490, S:555/564/576(`init` 성분), S:633, G:68(바인딩은 `= expr` 필수), S:423(`&out τ`는 일반 타입), Mo:98, Mo:290.
 - 대상에 대한 전제 조건이 없다: 살아 있는 Box 위의 `&out b`가 통과하고, 선형 값(f21, p05)도 통과한다.
 - 초기화 없는 바인딩이 없다: `mut x: u32`는 문법 오류.
-- 등급이 미명세다. 구현은 `&out T`를 선형 값처럼 다루지만(`q = o`, 캡처, 반환, 제네릭 인스턴스화 거부) 우연의 결과다. `linear view type W(r: &out u32)` 선언은 통과한다.
+- 등급이 미명세다. 구현은 `&out T`를 선형 값처럼 다루지만(`q = o`, 캡처, 반환, 제네릭 인스턴스화 거부) 우연의 결과다. `linear view struct W { r: &out u32 }` 선언은 통과한다.
 - 전달이 깨져 있다: `fill(o, n-1)`(f01), `one(&out o.a)`, 초기화 후 `&mut *o`가 모두 거부된다.
 - `init`이 S:490과 모순이다. 모든 out 매개변수가 모든 정상 반환에서 완전히 must-init이면 `init(f)`는 항상 "전부"다. 의미 있는 내용은 부분 초기화뿐인데 S:490이 이를 금지하고 공개 경계 문법도 없다.
 
@@ -176,16 +176,16 @@ v0.1은 **D0**. v0.2에서 `Abandon`, `defer`와 통합한 D2. 사용자 할당�
 
 ### 실험 결과
 
-- **payload 없는 variant가 있는 선형 합 타입은 소비할 수 없다.** `linear type O = S(Tok) | N`에서 `match o { S(t) -> consume(t); N -> () }`가 "`o`가 스코프를 떠남"으로 거부된다. 새로운 must-accept 실패다.
+- **payload 없는 variant가 있는 선형 합 타입은 소비할 수 없다.** `linear enum O { S(Tok), N }`에서 `match o { S(t) -> consume(t); N -> () }`가 "`o`가 스코프를 떠남"으로 거부된다. 새로운 must-accept 실패다.
 - 해체는 이미 scrutinee 전체를 staged 임시값으로 옮기고, 묶이지 않은 성분은 그와 함께 사라진다. 따라서 "묶이지 않은 성분은 place에 남아 의무가 유지된다"는 구현 모델이 표현할 수 없다.
-- `type H<a: ?Discard>(t: a)`는 거부된다("linear로 선언해야 함").
-- `linear type H<a: ?Discard>`는 `H<u32>`도 선형으로 만든다. 구조적으로 유도되는 `Option<a: ?Discard>`를 표현할 수 없다.
+- `struct H<a: ?Discard> { t: a }`는 거부된다("linear로 선언해야 함").
+- `linear struct H<a: ?Discard>`는 `H<u32>`도 선형으로 만든다. 구조적으로 유도되는 `Option<a: ?Discard>`를 표현할 수 없다.
 - `_ = b; take(b)`가 통과한다. 즉 지금 `_ = place`는 이동하지 않는다.
 - 선형 타입의 `static`이 통과한다.
 
 ### 규칙
 
-- **L-GRADE**. `Discard`는 구조적으로 유도된다. `linear type C`는 `¬Discard(C<…>)`를 강제한다. `linear`가 아닌 선언은, bound가 허용하는 모든 인스턴스화에서 어떤 필드가 `¬Discard`일 때만 거부된다. 튜플, Box, `Option`, `Result`는 유도된다. `¬Discard`의 배열과 Vec는 v0.1에서 ill-formed (원소별 소비자가 없음).
+- **L-GRADE**. `Discard`는 구조적으로 유도된다. `linear struct C`는 `¬Discard(C<…>)`를 강제한다. `linear`가 아닌 선언은, bound가 허용하는 모든 인스턴스화에서 어떤 필드가 `¬Discard`일 때만 거부된다. 튜플, Box, `Option`, `Result`는 유도된다. `¬Discard`의 배열과 Vec는 v0.1에서 ill-formed (원소별 소비자가 없음).
 - **L-PAT (값 의미론)**. match 또는 해체가 *소비적*인 것은 어떤 arm에 non-Copy 타입의 이동 바인더가 있을 때다.
   - 비소비적: scrutinee place는 그대로이고 `_`는 아무것도 이동하지 않는다.
   - 소비적: `Init(π)`와 이동 가능한 π가 필요하다. payload 없는 arm을 포함한 **모든 arm에서** π가 `Uninit`이 된다. 선택된 arm에서 이동 바인더가 없는 non-Copy 성분은 `Discard`면 drop, `¬Discard`면 오류. `&`/`&mut` 바인더와 이동 바인더의 혼용은 오류.
@@ -199,7 +199,7 @@ v0.1은 **D0**. v0.2에서 `Abandon`, `defer`와 통합한 D2. 사용자 할당�
 
 ### 1차안에 대한 반박
 
-- **"해체는 필드 가시성을 따른다"**: `linear type Tok()`은 필드가 0개라 모든 필드가 어디서나 보인다. 어떤 모듈이든 `Tok()`을 위조하고 `Tok() = t`로 소비할 수 있다. S:617의 capability 토큰과 Q7의 토큰 설계가 무너진다. L-VIS가 이를 막으면서 S:347의 효과는 유지한다.
+- **"해체는 필드 가시성을 따른다"**: `linear struct Tok {}`은 필드가 0개라 모든 필드가 어디서나 보인다. 어떤 모듈이든 `Tok()`을 위조하고 `Tok() = t`로 소비할 수 있다. S:617의 capability 토큰과 Q7의 토큰 설계가 무너진다. L-VIS가 이를 막으면서 S:347의 효과는 유지한다.
 - **"묶이지 않은 선형 성분은 의무가 남는다"**: 효과는 맞다(i01, b12, b13 모두 거부돼야 함). 다만 staged 임시값 의미론에서는 "패턴에서 오류"로 진술해야 한다.
 - L-PAT는 위의 payload 없는 variant 문제도 고친다. `P(a: x, b: _) = p; use(p.b)`는 거부되는데 지금도 거부되며, `b`를 묶도록 고쳐 쓰면 된다.
 - 비용: 패턴 lowering의 검사 하나, 모든 arm에서의 소비, 타입 대수의 유도 `Discard`, 모듈 검사.

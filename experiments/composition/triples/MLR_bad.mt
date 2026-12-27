@@ -1,7 +1,7 @@
 -- pair: MLR_bad
 -- expect: reject
 -- why: become discards the frame while passing an exclusive view of a local of that frame.
-linear type Tok(step: u32)
+linear struct Tok { step: u32 }
 fn finish(t: Tok) -> u32 {
     Tok(step: s) = t
     s

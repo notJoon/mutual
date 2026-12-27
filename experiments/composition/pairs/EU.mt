@@ -1,6 +1,6 @@
 -- pair: EU
 -- expect: 42
-type Opt = Some(u32) | None
+enum Opt { Some(u32), None }
 fn split(a: Opt) -> (u32, bool) {
     match a {
         Some(x) -> (x, true)

@@ -1,6 +1,6 @@
 -- pair: EW
 -- expect: 42
-type Step = Add(u32) | Stop
+enum Step { Add(u32), Stop }
 fn next(i: u32) -> Step {
     if i < 7 {
         Add(6)

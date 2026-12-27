@@ -1,6 +1,6 @@
 -- pair: GX
 -- expect: 42
-pub type Pair<t>(pub a: t, pub b: t)
+pub struct Pair<t> { pub a: t, pub b: t }
 pub fn first<t>(p: &Pair<t>) -> &t from p.a {
     &p.a
 }

@@ -1,7 +1,7 @@
 -- pair: SMB_bad
 -- expect: reject
 -- why: Reassigning the Box frees the allocation that the exclusive view c still points to.
-type C(n: u32, step: u32)
+struct C { n: u32, step: u32 }
 fn tick(c: &mut C) {
     c.n := c.n + c.step
 }

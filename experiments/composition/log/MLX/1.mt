@@ -1,6 +1,6 @@
 -- pair: MLX
 -- expect: 45
-pub linear type Acct(pub bal: u32, pub fee: u32)
+pub linear struct Acct { pub bal: u32, pub fee: u32 }
 pub fn bal_of(a: &mut Acct) -> &mut u32 from a.bal = &mut a.bal
 fn add(x: &mut u32, k: u32) {
     *x := *x + k

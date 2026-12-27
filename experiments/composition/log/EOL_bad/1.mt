@@ -1,8 +1,8 @@
 -- pair: EOL_bad
 -- expect: reject
 -- why: The linear token in the enum payload is matched with a wildcard and silently dropped.
-linear type Tok(v: u32)
-linear type Msg = Has(Tok) | Empty
+linear struct Tok { v: u32 }
+linear enum Msg { Has(Tok), Empty }
 fn open(m: Msg, res: &out u32) {
     match m {
         Has(_) -> {

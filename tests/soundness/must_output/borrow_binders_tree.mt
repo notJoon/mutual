@@ -1,4 +1,4 @@
-type Tree = Nil | Node(Box<Tree>, u32, Box<Tree>)
+enum Tree { Nil, Node(Box<Tree>, u32, Box<Tree>) }
 fn sum(t: &Tree) -> u32 {
     match *t {
         Nil -> 0

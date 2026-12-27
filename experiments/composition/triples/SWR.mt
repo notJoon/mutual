@@ -1,6 +1,6 @@
 -- pair: SWR
 -- expect: 36
-type St(n: u32, acc: u32)
+struct St { n: u32, acc: u32 }
 fn go(s: St) -> u32 {
     mut cur = s
     mut i: u32 = 0

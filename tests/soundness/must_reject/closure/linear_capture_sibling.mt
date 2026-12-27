@@ -1,4 +1,4 @@
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn consume(t: Tok) -> u32 { Tok(v: v) = t; v }
 fn peek(t: &Tok) -> u32 = t.v
 fn main() -> u32 {

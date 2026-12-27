@@ -1,8 +1,8 @@
 -- pair: TPW_bad
 -- expect: reject
 -- why: The trait method receives an exclusive view of s.c and a shared view of its own field s.c.n across loop iterations.
-type C(n: u32)
-type S(c: C, step: u32)
+struct C { n: u32 }
+struct S { c: C, step: u32 }
 trait Bump<t> { fn bump(x: &mut t, by: &u32) }
 instance Bump<C> {
     fn bump(x: &mut C, by: &u32) { x.n := x.n + *by }

@@ -1,6 +1,6 @@
 -- returns 5
-type T(n: u32)
-type P(a: T, b: T)
+struct T { n: u32 }
+struct P { a: T, b: T }
 fn take(x: T) {}
 fn read(t: &T) -> u32 { t.n }
 fn main() -> u32 {

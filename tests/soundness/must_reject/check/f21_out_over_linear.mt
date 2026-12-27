@@ -1,4 +1,4 @@
-linear type Tok()
+linear struct Tok {}
 fn consume(t: Tok) { Tok() = t }
 fn init(o: &out Tok) { *o := Tok() }
 fn main() -> u32 {

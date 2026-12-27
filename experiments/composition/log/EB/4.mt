@@ -1,6 +1,6 @@
 -- pair: EB
 -- expect: 42
-type List = Nil | Cons(u32, Box<List>)
+enum List { Nil, Cons(u32, Box<List>) }
 fn head(l: &List) -> u32 {
     match *l {
         Nil -> 0

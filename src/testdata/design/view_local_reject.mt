@@ -1,5 +1,5 @@
 -- rejects borrow_conflict
-type D(a: u32, b: u32)
+struct D { a: u32, b: u32 }
 fn get(d: &D) -> &u32 { &d.a }
 fn set(d: &mut D) { d.a := 9 }
 fn main() -> u32 {

@@ -1,6 +1,6 @@
 -- pair: PU
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn main() -> u32 {
     mut p = P(a: 1, b: 2)
     (x, y) = (&mut p.a, &mut p.b)

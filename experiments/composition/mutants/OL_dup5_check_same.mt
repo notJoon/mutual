@@ -1,6 +1,6 @@
 -- pair: OL
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn make(t: &out Tok, v: u32) {
     *t := Tok(v: v)
     *t := Tok(v: v)

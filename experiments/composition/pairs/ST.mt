@@ -1,6 +1,6 @@
 -- pair: ST
 -- expect: 42
-type Acc(total: u32, step: u32)
+struct Acc { total: u32, step: u32 }
 trait Advance<t> {
     fn advance(x: &mut t)
 }

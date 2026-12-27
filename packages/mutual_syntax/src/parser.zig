@@ -143,7 +143,9 @@ const Parser = struct {
         while (!self.isAt(.eof)) {
             if (close) |c| if (if (c == .gt) self.isAtGt() else self.isAt(c)) break;
             if (try item_fn(self)) |v| try list.append(self.gpa, v) else break;
-            if (!self.eat(sep)) break;
+            if (!self.eat(sep)) {
+                if (close == .r_brace and self.peek().implicit) self.advance() else break;
+            }
         }
         if (close) |c| _ = if (c == .gt) try self.expectGt() else try self.expect(c);
         return self.ast.dupe(T, list.items);
@@ -233,13 +235,11 @@ const Parser = struct {
     fn parseStructFieldOpt(self: *Parser) ParseError!?ast_mod.StructField {
         const sp = self.peek().span;
         const fp = self.eat(.kw_pub);
-        const named = self.isAt(.ident) and self.peekAt(1).kind == .colon;
-        const fname = if (named) (try self.parseIdent()).? else SymbolId.empty;
-        if (named) self.advance();
+        const fname = try self.parseName(false) orelse return null;
+        _ = try self.expect(.colon);
         return .{ .is_pub = fp, .name = fname, .ty = try self.parseTypeExpr(), .span = sp };
     }
     fn parseEnumVariantOpt(self: *Parser) ParseError!?ast_mod.EnumVariant {
-        if (self.isAt(.r_brace)) return null;
         const vsp = self.peek().span;
         const vname = (try self.parseName(true)) orelse return null;
         var payload: std.ArrayList(ast_mod.TypeExprId) = .empty;
@@ -247,16 +247,21 @@ const Parser = struct {
         var named: std.ArrayList(ast_mod.StructField) = .empty;
         defer named.deinit(self.gpa);
         if (self.eat(.l_paren)) {
+            if (self.isAt(.r_paren)) try self.err(vsp, "omit parentheses for a variant without fields", .{});
             while (!self.isAt(.r_paren) and !self.isAt(.eof)) {
                 const sp = self.peek().span;
-                if (self.isAt(.ident) and self.peekAt(1).kind == .colon) {
-                    const f = (try self.parseIdent()).?;
+                if (self.eat(.kw_pub)) try self.err(sp, "variant fields cannot be `pub`", .{});
+                const has_name = self.isAt(.ident) and self.peekAt(1).kind == .colon;
+                if (has_name) {
+                    const f = (try self.parseName(false)).?;
                     self.advance();
                     try named.append(self.gpa, .{ .is_pub = true, .name = f, .ty = try self.parseTypeExpr(), .span = sp });
                 } else try payload.append(self.gpa, try self.parseTypeExpr());
                 if (!self.eat(.comma) or self.isAt(.r_paren)) break;
             }
             _ = try self.expect(.r_paren);
+            if (named.items.len != 0 and payload.items.len != 0)
+                try self.err(vsp, "cannot mix named and positional variant fields", .{});
         }
         return .{ .name = vname, .payload_types = try self.ast.dupe(ast_mod.TypeExprId, payload.items), .named_fields = try self.ast.dupe(ast_mod.StructField, named.items), .span = Span.merge(vsp, self.peek().span) };
     }
@@ -285,7 +290,7 @@ const Parser = struct {
             const d = try self.parseFnDecl(is_pub, attrs, start, false);
             return try self.ast.addItem(self.gpa, .{ .span = d.span, .kind = .{ .fn_decl = d } });
         }
-        if (self.isAt(.kw_copy) or self.isAt(.kw_type) or self.isAt(.kw_view) or self.isAt(.kw_linear) or self.isAt(.kw_pinned) or self.isAt(.kw_extern))
+        if (self.isAt(.kw_copy) or self.isAt(.kw_struct) or self.isAt(.kw_enum) or self.wordAt(0, "type") or self.isAt(.kw_view) or self.isAt(.kw_linear) or self.isAt(.kw_pinned) or self.isAt(.kw_extern))
             return try self.parseTypeDecl(is_pub, attrs, start);
         if (self.eat(.kw_trait)) {
             const name = (try self.parseName(true)) orelse .empty;
@@ -328,7 +333,8 @@ const Parser = struct {
         defer ms.deinit(self.gpa);
         while (!self.isAt(.r_brace) and !self.isAt(.eof)) {
             if (self.eat(.semi)) continue;
-            if (self.eat(.kw_type)) {
+            if (self.wordAt(0, "type")) {
+                self.advance();
                 try self.deferred(self.peek().span, "associated types");
                 while (!self.isAt(.r_brace) and !self.isAt(.eof) and !self.isAt(.semi)) self.advance();
             } else {
@@ -430,7 +436,7 @@ const Parser = struct {
         return .{ .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
     }
 
-    fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span) ParseError!ast_mod.ItemId {
+    fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span) ParseError!?ast_mod.ItemId {
         var is_copy = false;
         var is_view = false;
         var is_linear = false;
@@ -454,19 +460,26 @@ const Parser = struct {
         }
         if (is_copy and is_linear)
             try self.err(start, "incompatible type modifiers", .{});
-        _ = try self.expect(.kw_type);
+        const is_enum = self.eat(.kw_enum);
+        if (!is_enum and !self.eat(.kw_struct)) {
+            try self.err(self.peek().span, "expected `struct` or `enum` for a type declaration", .{});
+            while (!self.isAt(.semi) and !self.isAt(.eof)) self.advance();
+            return null;
+        }
+        if (is_enum and is_extern) try self.err(start, "`extern` is only allowed on structs", .{});
         const name = (try self.parseName(true)) orelse .empty;
         const generics = try self.parseGenericParams();
-        if (self.eat(.eq)) {
-            _ = self.eat(.pipe);
-            const variants = try self.parseList(ast_mod.EnumVariant, null, .pipe, parseEnumVariantOpt);
+        self.beforeBlock();
+        _ = try self.expect(.l_brace);
+        if (is_enum) {
+            const variants = try self.parseList(ast_mod.EnumVariant, .r_brace, .comma, parseEnumVariantOpt);
+            if (variants.len == 0) try self.err(start, "an enum needs at least one variant", .{});
             const sp = Span.merge(start, self.peek().span);
-            return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .enum_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .name = name, .generic_params = generics, .variants = variants, .span = sp } } });
+            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .enum_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .name = name, .generic_params = generics, .variants = variants, .span = sp } } });
         }
-        _ = try self.expect(.l_paren);
-        const fields = try self.parseList(ast_mod.StructField, .r_paren, .comma, parseStructFieldOpt);
+        const fields = try self.parseList(ast_mod.StructField, .r_brace, .comma, parseStructFieldOpt);
         const sp = Span.merge(start, self.peek().span);
-        return self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .struct_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .is_extern = is_extern, .name = name, .generic_params = generics, .fields = fields, .span = sp } } });
+        return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .struct_decl = .{ .is_pub = is_pub, .attrs = attrs, .is_copy = is_copy, .is_view = is_view, .is_linear = is_linear, .is_extern = is_extern, .name = name, .generic_params = generics, .fields = fields, .span = sp } } });
     }
 
     fn parseTypeExpr(self: *Parser) ParseError!ast_mod.TypeExprId {
@@ -971,6 +984,16 @@ const Parser = struct {
                     try plist.append(self.gpa, (try self.parseIdent()).?);
                 }
                 const path = try self.ast.dupe(SymbolId, plist.items);
+                const last = self.interner.resolve(path[path.len - 1]);
+                if (std.ascii.isUpper(last[0]) and self.isAt(.l_brace) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon) {
+                    // A control-flow block can start with a typed binding.
+                    var body = self.*;
+                    body.advance();
+                    if (body.scanFor(.eq, false) == null) {
+                        try self.err(self.peek().span, "use parentheses for construction: `{s}({s}: e)`", .{ last, self.text(self.peekAt(1)) });
+                        if (self.afterGroup(0, .l_brace, .r_brace)) |end| self.pos += end;
+                    }
+                }
                 return self.mkExpr(t.span, .{ .path = path });
             },
             else => {
@@ -1044,18 +1067,18 @@ const Parser = struct {
 test "Parser parses v0.1.0 core language examples" {
     const gpa = std.testing.allocator;
     const sample =
-        \\type Tree<t> = Leaf | Node(Box<Tree<t>>, t, Box<Tree<t>>)
+        \\enum Tree<t> { Leaf, Node(Box<Tree<t>>, t, Box<Tree<t>>) }
         \\fn insert<t: Ord>(t: Box<Tree<t>>, x: t) -> Box<Tree<t>> {
         \\    match *t { Leaf -> box(Node(box(Leaf), x, box(Leaf))); Node(l, v, r) -> if x < v { box(Node(insert(l, x), v, r)) } else { box(Node(l, v, insert(r, x))) } }
         \\}
         \\fn longest(a: &str, b: &str) -> &str { if a.len() >= b.len() { a } else { b } }
         \\pub fn head<t>(v: &[t], log: &mut [u32]) -> &t from v { log[0] := 1; &v[0] }
-        \\linear type IrqOff(saved: usize)
+        \\linear struct IrqOff { saved: usize }
         \\fn irq_save() -> IrqOff { IrqOff(saved: unsafe { arch.cli_save() }) }
         \\fn irq_restore(t: IrqOff) { IrqOff(saved: saved) = t; unsafe { arch.restore(saved) } }
         \\trait Iterator<t> { fn next(it: &mut t) -> Option<u32> from *it }
         \\extern fn split_at_mut<t>(s: &mut [t], mid: usize) -> (&mut [t], &mut [t]) from disjoint *s
-        \\extern type Header(pub data: u8)
+        \\extern struct Header { pub data: u8 }
         \\fn call_explicit(x: &mut u32) -> &mut u32 { id::<&mut u32>(x) }
     ;
     var interner = try base.Interner.init(gpa);
@@ -1072,7 +1095,7 @@ test "Parser rejects removed v0.2 features, mixed bitwise ops, and ambiguous ASI
     var interner = try base.Interner.init(gpa);
     defer interner.deinit(gpa);
     for ([_][]const u8{
-        "old_no_fn() {}",          "fn f() { let x = 1 }",                            "struct Old { x: u32 }",                          "fn f[t](x: Vec[t]) {}",
+        "old_no_fn() {}",          "fn f() { let x = 1 }",                            "struct Old(u32)",                                "fn f[t](x: Vec[t]) {}",
         "fn f() = true || false",  "fn f() = 0 < 1 < 2",                              "extern fn f() {}",                               "static mut TICKS: u64 = 0",
         "late static CONFIG: u32", "fn f(a: u32, b: u32, c: u32) -> u32 = a | b & c", "fn f(a: u32, b: u32) -> u32 {\n x = a\n - b\n}", "fn f(a: u32) -> u32 {\n return\n a\n}",
         "fn f() {\n g()\n (1)\n}", "fn f() {\n arr\n [0]\n}",

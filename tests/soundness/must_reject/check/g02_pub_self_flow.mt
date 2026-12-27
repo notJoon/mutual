@@ -1,4 +1,4 @@
-view type W(r: &u32, n: u32)
+view struct W { r: &u32, n: u32 }
 pub fn tie(m: &mut W) { m.r := &m.n }
 fn main() -> u32 {
     x: u32 = 1

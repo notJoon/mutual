@@ -1,5 +1,5 @@
 -- Every arm diverges, so the match type is free.
-type E = A | B
+enum E { A, B }
 fn main() -> u32 {
     e = B
     loop {

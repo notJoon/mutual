@@ -1,4 +1,4 @@
-type E = Empty | K(x: u32, y: u32)
+enum E { Empty, K(x: u32, y: u32) }
 fn main() -> u32 {
     e = K(y: 4, x: 2)
     match e {

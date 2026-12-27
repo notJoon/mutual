@@ -1,6 +1,6 @@
 -- pair: GO
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn put<t>(dst: &out t, v: t) {
 }
 fn main() -> u32 {

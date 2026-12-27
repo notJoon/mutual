@@ -1,6 +1,6 @@
 -- pair: GV
 -- expect: 42
-type P(v: u32, w: u32)
+struct P { v: u32, w: u32 }
 fn choose<t>(a: &t, b: &t, first: bool) -> &t from a, b {
     if first {
         a

@@ -12,7 +12,7 @@
 (* 최상위 *)
 file        ::= (item (NL item)*)?
 item        ::= "pub"? decl
-decl        ::= type_def | alias | trait_def | instance | func | extern_fn | const | static
+decl        ::= struct_def | enum_def | alias | trait_def | instance | func | extern_fn | const | static
 alias       ::= "alias" UPPER type_params? "=" type
 const       ::= name ":" type "=" expr
 static      ::= "static" UPPER ":" type "=" expr
@@ -47,13 +47,15 @@ atom_type   ::= name type_args?
 type_args   ::= "<" type_arg ("," type_arg)* ">"
 type_arg    ::= type | INT
 
-type_def    ::= type_mod* "type" UPPER type_params? (fields | "=" "|"? variant ("|" variant)*)
+struct_def  ::= type_mod* "struct" UPPER type_params? "{" (sfield (sep sfield)* sep?)? "}"
+sfield      ::= "pub"? LOWER ":" type
+enum_def    ::= type_mod* "enum" UPPER type_params? "{" variant (sep variant)* sep? "}"
+variant     ::= UPPER ("(" vfield ("," vfield)* ","? ")")?
+vfield      ::= (LOWER ":")? type
+sep         ::= "," | NL    (* 여기서 NL은 줄바꿈만 허용한다 *)
 type_mod    ::= "copy" | "linear" | "view" | "extern"
 type_params ::= "<" type_param ("," type_param)* ">"
 type_param  ::= LOWER (":" bounds)?
-variant     ::= UPPER fields?
-fields      ::= "(" field ("," field)* ","? ")"
-field       ::= "pub"? (LOWER ":")? type
 
 trait_def   ::= "trait" UPPER type_params "{" (trait_item (NL trait_item)*)? "}"
 trait_item  ::= "fn" signature body?
@@ -157,7 +159,7 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 13. 가드 안에서 바인더는 읽기만 할 수 있고, 이동은 가드가 성공한 뒤 확정한다.
 14. `=`의 패턴과 `for`·람다 매개변수의 패턴은 반박 불가여야 한다. `match`는 빠짐없어야 하고, 가드가 붙은 갈래는 아무것도 덮지 않으며, 정수와 `char`는 `_`가 필요하다.
 15. `|` 패턴의 모든 대안은 같은 이름을 같은 타입, 같은 가변성, 같은 바인딩 방식으로 묶어야 한다.
-16. `linear` 타입과 비공개 필드가 있는 타입의 생성자 식과 패턴은 정의 모듈 안에서만 쓴다.
+16. 구조체와 배리언트의 생성자 식과 패턴은 괄호를 쓴다. 이름형(`T(f: e)`, `T(f: p)`)과 위치형(`T(e)`, `T(p)`)을 한 식이나 패턴에 섞을 수 없다. 필드 이름 축약은 없다. `linear` 타입과 비공개 필드가 있는 타입의 생성자 식과 패턴은 정의 모듈 안에서만 쓴다.
 
 ### 바인딩과 저장
 
@@ -170,9 +172,9 @@ pat_field   ::= (LOWER ":")? pattern | ".."
 ### 타입, 제네릭, 산술
 
 22. 제네릭 타입 매개변수와 타입 인자는 `<T>`를 쓰고, 식에서 명시적 타입 인자는 `::<T>`를 쓴다(`f::<u32>(x)`, `x.collect::<Box<u8>>()`). `[T]`와 `[T; N]`은 슬라이스·배열 타입 전용이고 `arr[i]`는 인덱싱 전용이다.
-23. 표시 없는 타입은 아핀이다. `copy type`은 모든 필드가 `Copy`여야 한다. 타입 인자가 모두 그 속성을 가진다고 가정해도 필드가 `Discard`/`Escape`가 아니면 각각 `linear`/`view`로 선언해야 한다. `copy linear`와 수식어의 반복은 오류다.
+23. 곱 타입은 `struct`, 합 타입은 `enum`으로 선언한다. 구조체는 필드마다 이름을 붙이고 빈 구조체(`struct Tok {}`)도 허용한다. 열거형에는 배리언트가 하나 이상 있어야 한다. 한 배리언트의 필드는 모두 이름형이거나 모두 위치형이며 `pub`을 붙일 수 없다. `extern`은 구조체에만 붙인다. 표시 없는 타입은 아핀이다. `copy struct`와 `copy enum`은 모든 필드가 `Copy`여야 한다. 타입 인자가 모두 그 속성을 가진다고 가정해도 필드가 `Discard`/`Escape`가 아니면 각각 `linear`/`view`로 선언해야 한다. `copy linear`와 수식어의 반복은 오류다.
 24. 타입 변수의 기본 경계는 `Discard + Escape`이고 `?Discard`, `?Escape`로 푼다. 화살표 경계가 걸린 변수와 `dyn`의 기본은 `Discard`이고 저장하려면 `+ Escape`를 적는다. `Copy`는 적어야 가진다.
-25. `[T]`, `str`, `dyn`은 `&`, `&mut`, `Box`, 원시 포인터 뒤에서만 쓴다. 타입이 자기 자신을 값으로 품으면 오류다. 문자열 리터럴은 `static` UTF-8 바이트를 가리키는 `&str`이다. `str`은 인덱싱할 수 없고, `s.len()`은 바이트 길이, `bytes(s)`는 같은 바이트를 `&[u8]`로 본다.
+25. 같은 파일에서 타입, 배리언트, `static`의 대문자 이름은 서로 중복될 수 없다. `[T]`, `str`, `dyn`은 `&`, `&mut`, `Box`, 원시 포인터 뒤에서만 쓴다. 타입이 자기 자신을 값으로 품으면 오류다. 문자열 리터럴은 `static` UTF-8 바이트를 가리키는 `&str`이다. `str`은 인덱싱할 수 없고, `s.len()`은 바이트 길이, `bytes(s)`는 같은 바이트를 `&[u8]`로 본다.
 26. 정수는 표준 폭(`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, `isize`)만 지원한다. 리터럴의 타입은 단일화로 정해지고 기본 타입이 없다. 리터럴만으로 초기화한 바인딩은 이후 사용이 타입을 정할 수 있고, 함수 끝까지 정해지지 않으면 주석을 요구하는 오류다. 암묵적 변환과 캐스트가 없다. 정수 사이의 변환은 내장 함수로만 한다: `widen(x)`는 모든 대상에서 값을 잃지 않을 때만 허용하고(`usize`/`isize`는 32~64비트로 본다), `narrow(x)`는 범위를 검사해 `Option`을 돌려주고, `wrap(x)`는 대상 폭으로 잘라 재해석한다. 결과 타입은 단일화로 정해지며, 정해지지 않으면 오류다. 같은 이름의 항목을 정의하면 내장 함수를 가린다. 정수 토큰 바로 앞의 `-`는 음수 리터럴이고, 그 밖의 단항 `-`는 부호 있는 타입에만 쓴다. `+`, `-`, `*`는 디버그 빌드에서 트랩, 릴리스 빌드에서 랩이며 컴파일 시간 상수 평가에서 오버플로가 나면 컴파일 오류다. `+%`, `-%`, `*%`는 모든 빌드에서 랩, `+|`, `-|`는 모든 빌드에서 포화다.
 27. 산술·비트·시프트 연산자는 두 피연산자가 같은 정수 타입이어야 하고 타입 변수에는 쓸 수 없다. `==`, `!=`는 `Eq`, `<`, `<=`, `>`, `>=`는 `Ord`의 메서드 호출이며 피연산자를 소비하지 않고 공유 뷰로 읽는다. `Ord`는 `Eq`를 포함한다. 지금 두 경계는 정수, `bool`, `char`에만 성립하고(`Eq`는 `()`와 원시 포인터도), 사용자 `instance`는 세지 않는다.
 28. 서로 다른 비트 연산자(`&`, `|`, `^`)를 괄호 없이 섞으면 구문 오류다(`a | b & c` 거부). 같은 연산자의 연쇄(`a | b | c`)는 허용한다.

@@ -1,8 +1,8 @@
 -- pair: POL_bad
 -- expect: reject
 -- why: The callee reads its &out parameter before filling it.
-linear type Tok(v: u32)
-type S(res: u32, seen: u32)
+linear struct Tok { v: u32 }
+struct S { res: u32, seen: u32 }
 fn take(t: Tok, p: &out u32) {
     Tok(v: v) = t
     *p := *p + v

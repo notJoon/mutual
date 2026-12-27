@@ -1,7 +1,7 @@
 -- pair: SMO_bad
 -- expect: reject
 -- why: The callee fills only one field of its &out struct before returning.
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 fn make(p: &out P, x: u32) {
     p.x := x
 }

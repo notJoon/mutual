@@ -1,6 +1,6 @@
 -- pair: SMO
 -- expect: 42
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 fn make(p: &out P, x: u32) {
     *p := P(x: x, y: 0)
 }

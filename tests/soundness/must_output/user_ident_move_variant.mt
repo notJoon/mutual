@@ -1,4 +1,4 @@
-type Cmd = Move(i32, i32) | Stop
+enum Cmd { Move(i32, i32), Stop }
 
 fn main() -> i32 {
     c = Move(3, 4)

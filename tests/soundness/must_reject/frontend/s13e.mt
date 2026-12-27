@@ -1,2 +1,2 @@
-copy linear type T(x: u32)
+copy linear struct T { x: u32 }
 fn main() -> u32 = 0

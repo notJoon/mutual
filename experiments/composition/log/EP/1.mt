@@ -1,7 +1,7 @@
 -- pair: EP
 -- expect: 42
-type Op = Add(u32) | Double
-type M(acc: u32, op: Op)
+enum Op { Add(u32), Double }
+struct M { acc: u32, op: Op }
 fn apply(dst: &mut u32, op: &Op) {
     match op {
         Add(n) -> *dst := *dst + n

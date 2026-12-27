@@ -1,6 +1,6 @@
 -- pair: TL
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 trait Close<t> { fn close(x: t) -> u32 }
 instance Close<Tok> {
     fn close(x: Tok) -> u32 {

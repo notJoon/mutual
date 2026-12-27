@@ -1,4 +1,4 @@
-type W = W(u32)
+enum WEnum { W(u32) }
 fn main() -> u32 {
     w = W(1)
     W(&mut v) = w

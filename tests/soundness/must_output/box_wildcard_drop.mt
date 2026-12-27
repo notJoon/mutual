@@ -1,4 +1,4 @@
-type T = Nil | Node(u32, Box<T>, Box<T>)
+enum T { Nil, Node(u32, Box<T>, Box<T>) }
 fn relink(t: T) -> T {
     match t {
         Nil -> Nil

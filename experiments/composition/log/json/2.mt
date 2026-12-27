@@ -7,19 +7,19 @@
 -- expect was computed by scratchpad/programs/json/gen.py (values from Python's json module,
 -- error kinds and positions counted by hand).
 
-copy type Range(start: usize, end: usize)
-copy type ErrKind = Eof | BadChar | BadNumber | Trailing | NoColon | NoComma | NoKey
-copy type Err(kind: ErrKind, pos: usize)
-type Res<t> = Good(t) | Bad(Err)
+copy struct Range { start: usize, end: usize }
+copy enum ErrKind { Eof, BadChar, BadNumber, Trailing, NoColon, NoComma, NoKey }
+copy struct Err { kind: ErrKind, pos: usize }
+enum Res<t> { Good(t), Bad(Err) }
 
-type Json = Null | Bool(bool) | Num(bool, u64) | Str(Range) | Arr(List) | Obj(Members)
-type List = Nil | Cons(Box<Json>, Box<List>)
-type Members = End | Member(Range, Box<Json>, Box<Members>)
+enum Json { Null, Bool(bool), Num(bool, u64), Str(Range), Arr(List), Obj(Members) }
+enum List { Nil, Cons(Box<Json>, Box<List>) }
+enum Members { End, Member(Range, Box<Json>, Box<Members>) }
 
-view type Step = Field(&[u8]) | Index(usize)
-type Found = Hit(Json) | Miss(usize)
+view enum Step { Field(&[u8]), Index(usize) }
+enum Found { Hit(Json), Miss(usize) }
 
-type Stats(nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64)
+struct Stats { nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64 }
 
 -- ---------- lexing ----------
 

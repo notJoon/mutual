@@ -1,4 +1,4 @@
-type Op = Add | Sub | Mul | Push(u32) | Halt
+enum Op { Add, Sub, Mul, Push(u32), Halt }
 fn is_bin(o: &Op) -> u32 { match *o { Add | Sub | Mul -> 1; _ -> 0 } }
 fn cls(n: u32) -> u32 { match n { 0 | 1 -> 10; 2 | 3 | 4 -> 20; _ -> 30 } }
 fn main() -> u32 {

@@ -1,4 +1,4 @@
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn init(o: &out P) {
     o.a := 40
     o.b := 2

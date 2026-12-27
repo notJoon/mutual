@@ -1,4 +1,4 @@
-type S(a: u32, b: u32)
+struct S { a: u32, b: u32 }
 fn bump(s: &mut S) { s.a := s.a + 1 }
 fn stale(v: &mut S) -> u32 {
     first = &v.a

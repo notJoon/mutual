@@ -1,7 +1,7 @@
 -- pair: OWX_bad
 -- expect: reject
 -- why: A view of h.last taken before the loop stays live while the loop overwrites that field through &out.
-pub type H(pub last: u32, pub count: u32)
+pub struct H { pub last: u32, pub count: u32 }
 pub fn last(h: &H) -> &u32 from h.last = &h.last
 fn next(p: &out u32, i: u32) {
     *p := i * 7

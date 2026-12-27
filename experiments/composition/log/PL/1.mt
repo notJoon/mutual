@@ -1,6 +1,6 @@
 -- pair: PL
 -- expect: 42
-linear type P(a: u32, b: u32)
+linear struct P { a: u32, b: u32 }
 fn bump(x: &mut u32) {
     *x := *x + 1
 }

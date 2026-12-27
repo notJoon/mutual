@@ -1,6 +1,6 @@
 -- pair: LX
 -- expect: 42
-pub linear type Tok(pub n: u32, pub m: u32)
+pub linear struct Tok { pub n: u32, pub m: u32 }
 pub fn peek(t: &Tok) -> &u32 from t.n {
     &t.n
 }

@@ -12,8 +12,8 @@ fn flag(b: bool) -> u32 = if b { 1 } else { 0 }
 
 -- There are no `&x` pattern binders yet (bugs/collections_1.mt), so every operation moves
 -- the node out of `*t`, works on the owned Box, and puts it back.
-type Tree = Nil | Branch(Box<Node>)
-type Node(key: u32, left: Tree, right: Tree)
+enum Tree { Nil, Branch(Box<Node>) }
+struct Node { key: u32, left: Tree, right: Tree }
 
 fn take(t: &mut Tree) -> Tree {
     c = *t
@@ -200,8 +200,8 @@ fn tree_test() -> u32 {
 
 -- ---- binary min-heap ----
 
-copy type Item(key: u32, node: usize)
-type Heap(items: [Item; 32], len: usize)
+copy struct Item { key: u32, node: usize }
+struct Heap { items: [Item; 32], len: usize }
 
 fn new_heap() -> Heap {
     e = Item(key: 0, node: 0)
@@ -345,7 +345,7 @@ fn graph_test() -> u32 {
 -- ---- transaction over the tree ----
 
 -- Undo log of the keys this transaction actually added.
-linear type Txn(added: [u32; 8], n: usize)
+linear struct Txn { added: [u32; 8], n: usize }
 
 fn begin() -> Txn = Txn(added: [0, 0, 0, 0, 0, 0, 0, 0], n: 0)
 

@@ -5,22 +5,24 @@
 -- before and after optimization; results and step counts go into the checksum.
 -- Expected value: independent Python model (scratchpad/programs/vm/model.py).
 
-copy type Instr =
-    | Push(u64) | Add | Sub | Mul | Lt | Jmp(usize) | Jz(usize)
-    | Load(usize) | Store(usize) | Call(usize) | Ret | Halt | Nop
+copy enum Instr {
+    Push(u64), Add, Sub, Mul, Lt, Jmp(usize), Jz(usize)
+    Load(usize), Store(usize), Call(usize), Ret, Halt, Nop
+}
 
-copy type Fault =
-    | StackOverflow | StackUnderflow | BadJump | BadSlot
-    | CallOverflow | CallUnderflow | OutOfSteps
+copy enum Fault {
+    StackOverflow, StackUnderflow, BadJump, BadSlot
+    CallOverflow, CallUnderflow, OutOfSteps
+}
 
-copy type Step = Next | Stop(u64) | Trap(Fault)
-copy type Outcome = Done(u64) | Failed(Fault, usize)
+copy enum Step { Next, Stop(u64), Trap(Fault) }
+copy enum Outcome { Done(u64), Failed(Fault, usize) }
 
-pub copy type Frame(ret: usize, slots: [u64; 4])
-type Stack(data: [u64; 16], sp: usize)
-pub type CallFrames(pub entries: [Frame; 16], depth: usize)
-type Control(pc: usize, steps: u64)
-type Vm(stack: Stack, frames: CallFrames, ctrl: Control)
+pub copy struct Frame { ret: usize, slots: [u64; 4] }
+struct Stack { data: [u64; 16], sp: usize }
+pub struct CallFrames { pub entries: [Frame; 16], depth: usize }
+struct Control { pc: usize, steps: u64 }
+struct Vm { stack: Stack, frames: CallFrames, ctrl: Control }
 
 -- &out guarantees a fully initialized VM on every normal return.
 fn init_vm(vm: &out Vm) {
@@ -284,7 +286,7 @@ fn record(h: &mut u64, code: &[Instr]) -> (u64, u64) {
 }
 
 -- The baseline must be consumed exactly once, even when either run faults.
-linear type Baseline(result: u64, steps: u64)
+linear struct Baseline { result: u64, steps: u64 }
 
 fn baseline(h: &mut u64, code: &[Instr]) -> Baseline {
     (result, steps) = record(&mut h, code)

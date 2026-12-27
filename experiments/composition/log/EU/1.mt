@@ -1,6 +1,6 @@
 -- pair: EU
 -- expect: 42
-type Opt = Some(u32) | None
+enum Opt { Some(u32), None }
 fn combine(a: Opt, b: Opt) -> (u32, bool) {
     match (a, b) {
         (Some(x), Some(y)) -> (x + y, true)

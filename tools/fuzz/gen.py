@@ -144,16 +144,16 @@ class G:
                     fields.append((f"f{len(fields)}", ("box", self.ctype(1))))
                     copy = False
                 self.structs.append((name, np, fields, copy))
-                hdr = ("copy " if copy else "") + f"type {name}" + ("<t: Copy>" if np else "")
-                self.out_types.append(hdr + "(" + ", ".join(f"{f}: {self.ts(t)}" for f, t in fields) + ")")
+                hdr = ("copy " if copy else "") + f"struct {name}" + ("<t: Copy>" if np else "")
+                self.out_types.append(hdr + " { " + ", ".join(f"{f}: {self.ts(t)}" for f, t in fields) + " }")
             else:
                 name = f"E{len(self.enums)}"
                 vs = []
                 for i in range(self.r.randint(1, 3)):
                     vs.append((f"{name}V{i}", [self.tmpl(np) for _ in range(self.r.randint(0, 3))]))
                 self.enums.append((name, np, vs))
-                hdr = f"copy type {name}" + ("<t: Copy>" if np else "")
-                self.out_types.append(hdr + " = " + " | ".join(v + (("(" + ", ".join(self.ts(t) for t in fs) + ")") if fs else "") for v, fs in vs))
+                hdr = f"copy enum {name}" + ("<t: Copy>" if np else "")
+                self.out_types.append(hdr + " { " + ", ".join(v + (("(" + ", ".join(self.ts(t) for t in fs) + ")") if fs else "") for v, fs in vs) + " }")
 
     def fields_of(self, t):
         td = self.sdef(t[1])
@@ -171,11 +171,11 @@ class G:
             self.mono_defs[name] = None
             if t[0] == "st":
                 td = self.sdef(t[1])
-                body = "(" + ", ".join(f"{f}: {self.ts(ft)}" for f, ft in self.fields_of(t)) + ")"
-                self.mono_defs[name] = ("copy " if td[3] else "") + f"type {name}{body}"
+                body = " { " + ", ".join(f"{f}: {self.ts(ft)}" for f, ft in self.fields_of(t)) + " }"
+                self.mono_defs[name] = ("copy " if td[3] else "") + f"struct {name}{body}"
             else:
-                self.mono_defs[name] = f"copy type {name} = " + " | ".join(
-                    v + (("(" + ", ".join(self.ts(x) for x in fs) + ")") if fs else "") for v, fs in self.variants_of(t))
+                self.mono_defs[name] = f"copy enum {name} {{ " + ", ".join(
+                    v + (("(" + ", ".join(self.ts(x) for x in fs) + ")") if fs else "") for v, fs in self.variants_of(t)) + " }"
         return name
 
     def generic_def(self, t):
@@ -776,8 +776,7 @@ class G:
             lib += list(self.insts.values())
         lib += list(self.getters.values())
         if self.mono:
-            gen_names = {s[0] for s in self.structs if s[1]} | {e[0] for e in self.enums if e[1]}
-            kept = [l for l in self.out_types if l.split("type ")[1].split("<")[0].split("(")[0].split(" ")[0] not in gen_names]
+            kept = [line for line in self.out_types if "<" not in line.partition("{")[0]]
             self.out_types = kept + [v for v in self.mono_defs.values() if v]
         return "\n".join(self.out_types + lib + self.fns + ["fn main() -> u64 {\n  " + ";\n  ".join(body) + "\n}"]) + "\n"
 

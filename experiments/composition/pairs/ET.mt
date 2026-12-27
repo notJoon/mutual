@@ -1,6 +1,6 @@
 -- pair: ET
 -- expect: 42
-type Shape = Square(u32) | Rect(u32, u32)
+enum Shape { Square(u32), Rect(u32, u32) }
 trait Area<t> {
     fn area(x: &t) -> u32
 }

@@ -1,6 +1,6 @@
 -- pair: LB
 -- expect: 42
-linear type Cell(v: Box<u32>)
+linear struct Cell { v: Box<u32> }
 fn add(c: Cell, n: u32) -> Cell {
     Cell(v: mut b) = c
     *b := *b + n

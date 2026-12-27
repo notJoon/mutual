@@ -1,4 +1,4 @@
-type E = A(u32) | B
+enum E { A(u32), B }
 fn pick(e: &E, k: u32) -> u32 {
     match *e { A(&v) if *v > k -> *v; A(v) if v == k -> 100; A(_) -> 1; B -> 0 }
 }

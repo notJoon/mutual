@@ -1,6 +1,6 @@
 -- pair: LU
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn split(t: Tok) -> (Tok, Tok) {
     Tok(v: v) = t
     (Tok(v: v / 2), Tok(v: v - v / 2))

@@ -1,6 +1,6 @@
 -- pair: TR
 -- expect: 42
-type Step(by: u32)
+struct Step { by: u32 }
 trait Apply<t> { fn apply(s: &t, x: u32) -> u32 }
 instance Apply<Step> {
     fn apply(s: &Step, x: u32) -> u32 { x + s.by }

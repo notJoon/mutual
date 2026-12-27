@@ -1,6 +1,6 @@
-type One(a: u8)
-type Four(a: u32)
-type Twelve(a: u32, b: u32, c: u32)
+struct One { a: u8 }
+struct Four { a: u32 }
+struct Twelve { a: u32, b: u32, c: u32 }
 
 fn main() -> u32 {
     s1 = One(a: 7)

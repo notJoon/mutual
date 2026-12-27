@@ -1,6 +1,6 @@
 -- pair: EM
 -- expect: 42
-type State = Idle(u32) | Busy(u32)
+enum State { Idle(u32), Busy(u32) }
 fn step(s: &mut State) {
     match *s {
         Idle(n) -> { *s := Busy(n + 1) }

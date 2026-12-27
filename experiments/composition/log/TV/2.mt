@@ -1,6 +1,6 @@
 -- pair: TV
 -- expect: 42
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 trait Head<t> { fn head(v: &t) -> &u32 from v }
 instance Head<P> { fn head(v: &P) -> &u32 from v { &v.x } }
 fn main() -> u32 {

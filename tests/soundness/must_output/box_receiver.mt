@@ -1,4 +1,4 @@
-type C(n: u32)
+struct C { n: u32 }
 trait Step<t> {
     fn step(x: &mut t)
     fn read(x: &t) -> u32

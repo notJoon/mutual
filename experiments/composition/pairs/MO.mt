@@ -1,6 +1,6 @@
 -- pair: MO
 -- expect: 42
-type S(value: u32, previous: u32)
+struct S { value: u32, previous: u32 }
 fn init(p: &out u32, v: u32) {
     *p := v
 }

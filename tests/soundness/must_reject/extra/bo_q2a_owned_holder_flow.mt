@@ -1,4 +1,4 @@
-view type H(m: &mut &u32)
+view struct H { m: &mut &u32 }
 fn put(h: H, x: &u32) { *h.m := x }
 fn main() -> u32 {
     a: u32 = 1

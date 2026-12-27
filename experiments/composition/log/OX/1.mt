@@ -1,6 +1,6 @@
 -- pair: OX
 -- expect: 42
-pub type H(pub a: u32, pub b: u32)
+pub struct H { pub a: u32, pub b: u32 }
 pub fn split(h: &H, dst: &out u32) -> &u32 from h.a {
     *dst := h.b
     &h.a

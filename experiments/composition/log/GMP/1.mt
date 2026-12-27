@@ -1,6 +1,6 @@
 -- pair: GMP
 -- expect: 23
-type Pair<t>(a: t, b: t)
+struct Pair<t> { a: t, b: t }
 fn swap<t: Copy>(x: &mut t, y: &mut t) {
     tmp = *x
     *x := *y

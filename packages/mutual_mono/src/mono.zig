@@ -430,7 +430,7 @@ test "layout: declaration order, nested generic arguments, zero-sized types" {
     const gpa = std.testing.allocator;
     var arena = try types.TypeArena.init(gpa);
     defer arena.deinit(gpa);
-    // type W<t>(tag: u8, xs: [t; 2], after: u8) at t = u8: the array is 2 bytes, not 2 * 8.
+    // struct W<t> { tag: u8, xs: [t; 2], after: u8 } at t = u8: the array is 2 bytes, not 2 * 8.
     const t0 = try arena.addMono(gpa, .{ .type_param = .{ .owner = 0, .index = 0, .name = .empty } });
     const arr_t = try arena.addMono(gpa, .{ .array = .{ .elem = t0, .len = 2 } });
     const flds = [_]types.FieldDef{ .{ .name = .empty, .ty = .u8_ty }, .{ .name = .empty, .ty = arr_t }, .{ .name = .empty, .ty = .u8_ty } };

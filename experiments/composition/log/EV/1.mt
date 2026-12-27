@@ -1,6 +1,6 @@
 -- pair: EV
 -- expect: 42
-type Opt = Some(u32) | None
+enum Opt { Some(u32), None }
 fn get(o: &Opt, d: &u32) -> &u32 from o, d {
     match o {
         Some(&x) -> x

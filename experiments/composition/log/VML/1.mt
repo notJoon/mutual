@@ -1,6 +1,6 @@
 -- pair: VML
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn peek(t: &Tok) -> &u32 from t = &t.v
 fn add(acc: &mut u32, x: &u32) {
     *acc := *acc + *x

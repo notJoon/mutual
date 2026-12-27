@@ -1,7 +1,7 @@
 -- pair: EPB
 -- expect: 42
-type Op = Add(u32) | Stop
-type M(op: Op, total: u32)
+enum Op { Add(u32), Stop }
+struct M { op: Op, total: u32 }
 fn step(op: &mut Op, total: &mut u32) {
     match *op {
         Add(v) -> { *total := *total + v }

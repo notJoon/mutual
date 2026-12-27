@@ -1,6 +1,6 @@
 -- pair: WRX
 -- expect: 42
-pub type Q(pub n: u32, pub total: u32)
+pub struct Q { pub n: u32, pub total: u32 }
 pub fn total_of(q: &Q) -> &u32 from q.total = &q.total
 fn go(q: Q) -> u32 {
     mut c = q

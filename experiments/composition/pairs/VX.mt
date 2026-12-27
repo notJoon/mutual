@@ -1,6 +1,6 @@
 -- pair: VX
 -- expect: 42
-pub type H(pub a: u32, pub b: u32, pub c: u32)
+pub struct H { pub a: u32, pub b: u32, pub c: u32 }
 pub fn pick(x: &H, y: &H) -> &u32 from x.a, y.b {
     if x.a > y.b {
         &x.a

@@ -1,6 +1,6 @@
 -- pair: LR
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn run(t: Tok, n: u32) -> u32 {
     Tok(v: v) = t
     if n == 0 {

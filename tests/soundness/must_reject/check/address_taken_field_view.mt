@@ -1,4 +1,4 @@
-view type H(r: &u32)
+view struct H { r: &u32 }
 
 fn bad(x: &u32) -> &u32 {
     mut h = H(r: x)

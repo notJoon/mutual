@@ -14,7 +14,8 @@ pub const TokenKind = enum {
     kw_out,
     kw_trait,
     kw_instance,
-    kw_type,
+    kw_struct,
+    kw_enum,
     kw_copy,
     kw_view,
     kw_linear,
@@ -100,15 +101,15 @@ pub const Token = struct {
 
 pub fn keywordLookup(text: []const u8) ?TokenKind {
     return std.StaticStringMap(TokenKind).initComptime(.{
-        .{ "copy", .kw_copy },     .{ "instance", .kw_instance }, .{ "once", .kw_once },     .{ "alias", .kw_alias },
-        .{ "not", .kw_not },       .{ "or", .kw_or },             .{ "and", .kw_and },       .{ "fn", .kw_fn },
-        .{ "mut", .kw_mut },       .{ "out", .kw_out },           .{ "trait", .kw_trait },   .{ "type", .kw_type },
-        .{ "view", .kw_view },     .{ "linear", .kw_linear },     .{ "pinned", .kw_pinned }, .{ "extern", .kw_extern },
-        .{ "static", .kw_static }, .{ "pub", .kw_pub },           .{ "unsafe", .kw_unsafe }, .{ "move", .kw_move },
-        .{ "for", .kw_for },       .{ "in", .kw_in },             .{ "while", .kw_while },   .{ "loop", .kw_loop },
-        .{ "if", .kw_if },         .{ "else", .kw_else },         .{ "match", .kw_match },   .{ "return", .kw_return },
-        .{ "break", .kw_break },   .{ "continue", .kw_continue }, .{ "become", .kw_become }, .{ "from", .kw_from },
-        .{ "dyn", .kw_dyn },       .{ "where", .kw_where },       .{ "true", .kw_true },     .{ "false", .kw_false },
-        .{ "use", .kw_use },
+        .{ "copy", .kw_copy },     .{ "instance", .kw_instance }, .{ "once", .kw_once },         .{ "alias", .kw_alias },
+        .{ "not", .kw_not },       .{ "or", .kw_or },             .{ "and", .kw_and },           .{ "fn", .kw_fn },
+        .{ "mut", .kw_mut },       .{ "out", .kw_out },           .{ "trait", .kw_trait },       .{ "struct", .kw_struct },
+        .{ "enum", .kw_enum },     .{ "view", .kw_view },         .{ "linear", .kw_linear },     .{ "pinned", .kw_pinned },
+        .{ "extern", .kw_extern }, .{ "static", .kw_static },     .{ "pub", .kw_pub },           .{ "unsafe", .kw_unsafe },
+        .{ "move", .kw_move },     .{ "for", .kw_for },           .{ "in", .kw_in },             .{ "while", .kw_while },
+        .{ "loop", .kw_loop },     .{ "if", .kw_if },             .{ "else", .kw_else },         .{ "match", .kw_match },
+        .{ "return", .kw_return }, .{ "break", .kw_break },       .{ "continue", .kw_continue }, .{ "become", .kw_become },
+        .{ "from", .kw_from },     .{ "dyn", .kw_dyn },           .{ "where", .kw_where },       .{ "true", .kw_true },
+        .{ "false", .kw_false },   .{ "use", .kw_use },
     }).get(text);
 }

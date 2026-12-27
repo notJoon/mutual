@@ -1,4 +1,4 @@
-type E = A(Box<u32>) | B
+enum E { A(Box<u32>), B }
 
 fn bad(e: E) -> u32 {
     z: u32 = 0

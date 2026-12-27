@@ -1,6 +1,6 @@
 -- pair: LW
 -- expect: 42
-linear type Tok(n: u32)
+linear struct Tok { n: u32 }
 fn step(t: Tok) -> Tok {
     Tok(n: v) = t
     Tok(n: v + 6)

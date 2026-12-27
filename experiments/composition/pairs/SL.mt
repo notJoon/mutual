@@ -1,6 +1,6 @@
 -- pair: SL
 -- expect: 42
-linear type Res(id: u32, size: u32)
+linear struct Res { id: u32, size: u32 }
 fn open(id: u32) -> Res = Res(id: id, size: 2)
 fn grow(r: Res) -> Res {
     Res(id: i, size: s) = r

@@ -1,4 +1,4 @@
-type W<a>(v: a)
+struct W<a> { v: a }
 fn cast<b>(x: bool) -> b {
     w = W(v: x)
     w.v

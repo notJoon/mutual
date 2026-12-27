@@ -1,6 +1,6 @@
 -- pair: MX
 -- expect: 42
-pub type H(pub a: u32, pub b: u32)
+pub struct H { pub a: u32, pub b: u32 }
 pub fn a_mut(h: &mut H) -> &mut u32 from h.a {
     &mut h.a
 }

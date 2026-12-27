@@ -1,6 +1,6 @@
 -- pair: VB
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn larger(p: &P) -> &u32 from p {
     if p.a < p.b {
         &p.b

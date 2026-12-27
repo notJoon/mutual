@@ -1,7 +1,7 @@
 -- pair: EOL
 -- expect: 42
-linear type Tok(v: u32)
-linear type Msg = Has(Tok) | Empty
+linear struct Tok { v: u32 }
+linear enum Msg { Has(Tok), Empty }
 fn open(m: Msg, res: &out u32) {
     match m {
         Has(t) -> {

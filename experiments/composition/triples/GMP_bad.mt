@@ -1,7 +1,7 @@
 -- pair: GMP_bad
 -- expect: reject
 -- why: The generic swap receives an exclusive view of p.a while another exclusive view ra of p.a is live.
-type Pair<t>(a: t, b: t)
+struct Pair<t> { a: t, b: t }
 fn swap<t: Copy>(x: &mut t, y: &mut t) {
     tmp = *x
     *x := *y

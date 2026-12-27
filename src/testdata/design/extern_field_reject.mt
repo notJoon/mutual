@@ -1,7 +1,7 @@
 -- rejects borrow_conflict
-type H(a:u32)
-type R(n:u32,h:H)
-type D(r:R)
+struct H { a:u32 }
+struct R { n:u32,h:H }
+struct D { r:R }
 extern fn header(d:&D)->&H from d.r
 fn text(h:&H)->&u32 { &h.a }
 pub fn title(d:&D)->&u32 { text(unsafe { header(d) }) }

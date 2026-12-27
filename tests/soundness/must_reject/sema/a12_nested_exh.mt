@@ -1,4 +1,4 @@
-type Opt = Nope | Just(bool)
+enum Opt { Nope, Just(bool) }
 fn f(o: Opt) -> u32 {
     match o {
         Just(true) -> 1

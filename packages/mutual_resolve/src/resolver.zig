@@ -175,7 +175,15 @@ const Resolver = struct {
 
     fn define(self: *Resolver, comptime ns: []const u8, name: SymbolId, res: Res, span: Span, shadow: bool) !void {
         const map = &@field(self.curScope(), ns);
-        if (!shadow and map.contains(name)) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
+        var duplicate = if (map.get(name)) |prev| !shadow or (res == .def and prev == .def) else false;
+        if (res == .def) {
+            // A struct and its constructor share one definition in both namespaces.
+            const other = if (comptime std.mem.eql(u8, ns, "types")) &self.curScope().values else &self.curScope().types;
+            if (other.get(name)) |prev| {
+                if (prev == .def and prev.def != res.def) duplicate = true;
+            }
+        }
+        if (duplicate) return self.diags.addError(self.gpa, .duplicate_definition, span, "duplicate definition `{s}`", .{self.interner.resolve(name)});
         try map.put(self.gpa, name, res);
     }
 
@@ -232,10 +240,6 @@ const Resolver = struct {
                 const id = try self.addItemDef(item_id, .enum_def, e.name, e.span);
                 try self.define("types", e.name, .{ .def = id }, e.span, false);
                 for (e.variants, 0..) |v, vi| {
-                    if (self.curScope().values.get(v.name)) |prev| {
-                        if (prev == .def and self.out.getDef(prev.def).parent_def == id)
-                            try self.diags.addError(self.gpa, .duplicate_definition, v.span, "duplicate variant", .{});
-                    }
                     try self.define("values", v.name, .{ .def = try self.addDef(.{ .id = .none, .kind = .variant_def, .name = v.name, .span = v.span, .parent_def = id, .sub_index = @intCast(vi) }) }, v.span, true);
                 }
             },

@@ -1,7 +1,7 @@
 -- pair: TPW
 -- expect: 42
-type C(n: u32)
-type S(c: C, step: u32)
+struct C { n: u32 }
+struct S { c: C, step: u32 }
 trait Bump<t> { fn bump(x: &mut t, by: &u32) }
 instance Bump<C> {
     fn bump(x: &mut C, by: &u32) { x.n := x.n + *by }

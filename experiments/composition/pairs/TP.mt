@@ -1,7 +1,7 @@
 -- pair: TP
 -- expect: 42
-type Counter(n: u32)
-type Both(a: Counter, b: Counter)
+struct Counter { n: u32 }
+struct Both { a: Counter, b: Counter }
 trait Tick<t> {
     fn tick(x: &mut t)
 }

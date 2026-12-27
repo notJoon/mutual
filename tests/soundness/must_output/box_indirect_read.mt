@@ -1,4 +1,4 @@
-type H(v: u32)
+struct H { v: u32 }
 fn rd(b: &Box<H>, n: u32) -> u32 {
   mut s: u32 = 0
   mut i: u32 = 0

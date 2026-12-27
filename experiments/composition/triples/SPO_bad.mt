@@ -1,7 +1,7 @@
 -- pair: SPO_bad
 -- expect: reject
 -- why: The shared view passed as input aliases the &out place, so the callee reads a slot it has not filled.
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn init(p: &out u32, from_: &u32) {
     *p := *from_ + 1
 }

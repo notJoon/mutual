@@ -22,7 +22,7 @@ def field_borrows(n):  # n disjoint &mut field borrows of one struct, all live (
     init = ", ".join(f"f{i}: {i}" for i in range(n))
     refs = "\n".join(f"    r{i} = &mut s.f{i}" for i in range(n))
     upd = "\n".join(f"    *r{i} := *r{i} + 1" for i in range(n))
-    return f"type S({fields})\nfn main() -> u32 {{\n    mut s = S({init})\n{refs}\n{upd}\n    s.f0\n}}\n"
+    return f"struct S {{ {fields} }}\nfn main() -> u32 {{\n    mut s = S({init})\n{refs}\n{upd}\n    s.f0\n}}\n"
 
 def call_chain(n):  # n private functions, each returning a view through the next (V + summaries)
     fns = ["fn g0(a: &u32, b: &u32) -> &u32 = a"]
@@ -30,7 +30,7 @@ def call_chain(n):  # n private functions, each returning a view through the nex
     return "\n".join(fns) + f"\nfn main() -> u32 {{\n    x: u32 = 1\n    y: u32 = 2\n    *g{n-1}(&x, &y)\n}}\n"
 
 def nested_fields(n):  # struct nested n deep, view returned from the innermost field (field paths)
-    ts = ["type N0(v: u32)"] + [f"type N{i}(inner: N{i-1}, pad: u32)" for i in range(1, n)]
+    ts = ["struct N0 { v: u32 }"] + [f"struct N{i} {{ inner: N{i-1}, pad: u32 }}" for i in range(1, n)]
     path = ".inner" * (n - 1)
     val = "N0(v: 7)"
     for i in range(1, n):
@@ -42,19 +42,19 @@ def branch_reborrows(n):  # n sequential if/else reborrows of one &mut (loan der
     return f"fn f(p: &mut u32, c: bool) -> u32 {{\n    r0 = &mut *p\n{steps}\n    *r{n-1} := 1\n    *p\n}}\nfn main() -> u32 {{\n    mut x: u32 = 0\n    f(&mut x, true)\n}}\n"
 
 def generic_inst(n):  # one generic fn instantiated at n distinct struct types (G, mono)
-    ts = "\n".join(f"type T{i}(v: u32)" for i in range(n))
+    ts = "\n".join(f"struct T{i} {{ v: u32 }}" for i in range(n))
     calls = " + ".join(f"id(T{i}(v: 1)).v" for i in range(n))
     return f"{ts}\nfn id<t>(x: t) -> t = x\nfn main() -> u32 = {calls}\n"
 
 def enum_match(n):  # match over an n-variant enum (E, exhaustiveness)
-    vs = " | ".join(f"V{i}(u32)" for i in range(n))
+    vs = ", ".join(f"V{i}(u32)" for i in range(n))
     arms = "\n".join(f"    V{i}(x) -> x + {i}" for i in range(n))
-    return f"type E = {vs}\nfn f(e: E) -> u32 = match e {{\n{arms}\n}}\nfn main() -> u32 = f(V0(1))\n"
+    return f"enum E {{ {vs} }}\nfn f(e: E) -> u32 = match e {{\n{arms}\n}}\nfn main() -> u32 = f(V0(1))\n"
 
 def linear_tokens(n):  # n linear values, each consumed once (L)
     mk = "\n".join(f"    t{i} = Tok(v: {i})" for i in range(n))
     eat = " + ".join(f"eat(t{i})" for i in range(n))
-    return f"linear type Tok(v: u32)\nfn eat(t: Tok) -> u32 {{\n    Tok(v: v) = t\n    v\n}}\nfn main() -> u32 {{\n{mk}\n    {eat}\n}}\n"
+    return f"linear struct Tok {{ v: u32 }}\nfn eat(t: Tok) -> u32 {{\n    Tok(v: v) = t\n    v\n}}\nfn main() -> u32 {{\n{mk}\n    {eat}\n}}\n"
 
 def loop_borrows(n):  # n while loops in sequence, each updating through a &mut (W + M)
     loops = "\n".join(f"    i := 0\n    while i < 2 {{\n        *r := *r + {k}\n        i := i + 1\n    }}" for k in range(n))
@@ -71,7 +71,7 @@ def tuple_destructure(n):  # n-element tuple destructured (U)
     return f"fn main() -> u32 {{\n    t: ({', '.join(['u32']*n)}) = ({t})\n    ({p}) = t\n    a{n-1}\n}}\n"
 
 def trait_instances(n):  # n types each with an instance of one trait, all called (T)
-    ts = "\n".join(f"type T{i}(v: u32)\ninstance Get<T{i}> {{ fn get(x: &T{i}) -> u32 {{ x.v }} }}" for i in range(n))
+    ts = "\n".join(f"struct T{i} {{ v: u32 }}\ninstance Get<T{i}> {{ fn get(x: &T{i}) -> u32 {{ x.v }} }}" for i in range(n))
     calls = " + ".join(f"T{i}(v: 1).get()" for i in range(n))
     return f"trait Get<t> {{ fn get(x: &t) -> u32 }}\n{ts}\nfn main() -> u32 = {calls}\n"
 

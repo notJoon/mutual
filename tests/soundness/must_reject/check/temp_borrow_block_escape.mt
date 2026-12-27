@@ -1,4 +1,4 @@
-copy type S(v: u32)
+copy struct S { v: u32 }
 
 fn main() -> u32 {
     z: u32 = 0

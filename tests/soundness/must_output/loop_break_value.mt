@@ -1,4 +1,4 @@
-type R = Found(u32) | Missing
+enum R { Found(u32), Missing }
 fn find(xs: &[u32], k: u32) -> R {
     mut i: usize = 0
     loop {

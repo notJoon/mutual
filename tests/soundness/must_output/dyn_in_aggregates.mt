@@ -1,7 +1,7 @@
 -- expect: 207 (15 + 101 + 1 + 14 + 21 + 36 + 16 + 3)
 -- `Box<dyn>` and fn pointers inside a struct, an enum payload, an array and a tuple (check with `leaks`)
-type H(f: Box<dyn ((u32 -> u32) + Escape)>, g: fn (u32 -> u32), n: u32)
-type Op = Apply(Box<dyn ((u32 -> u32) + Escape)>) | Skip
+struct H { f: Box<dyn ((u32 -> u32) + Escape)>, g: fn (u32 -> u32), n: u32 }
+enum Op { Apply(Box<dyn ((u32 -> u32) + Escape)>), Skip }
 fn mk(k: u32) -> Box<dyn ((u32 -> u32) + Escape)> = box(move (x: u32) -> x * k)
 fn run(o: Op, x: u32) -> u32 = match o { Apply(f) -> f(x); Skip -> x }
 fn main() -> u32 {

@@ -1,6 +1,6 @@
 -- pair: ER
 -- expect: 42
-type Op = Add(u32) | Stop
+enum Op { Add(u32), Stop }
 fn go(op: Op, acc: u32) -> u32 {
     match op {
         Stop -> acc

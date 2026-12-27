@@ -1,6 +1,6 @@
 -- pair: SG
 -- expect: 42
-type Pair<t>(x: t, y: t)
+struct Pair<t> { x: t, y: t }
 fn swap<t>(p: Pair<t>) -> Pair<t> {
     Pair(x: a, y: b) = p
     Pair(x: b, y: a)

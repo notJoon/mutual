@@ -1,6 +1,6 @@
 -- pair: GL
 -- expect: 42
-linear type W<t>(v: t)
+linear struct W<t> { v: t }
 fn open<t>(w: W<t>) -> t {
     W(v: v) = w
     v

@@ -1,4 +1,4 @@
-view type W(r: &u32)
+view struct W { r: &u32 }
 fn store(dst: &mut &u32, src: &u32) { *dst := src }
 fn main() -> u32 {
     a: u32 = 1

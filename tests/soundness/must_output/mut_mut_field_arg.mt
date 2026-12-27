@@ -1,4 +1,4 @@
-view type H(r: &mut u32)
+view struct H { r: &mut u32 }
 fn inner(q: &mut &mut u32) { **q := 9 }
 fn main() -> u32 {
     mut x: u32 = 0

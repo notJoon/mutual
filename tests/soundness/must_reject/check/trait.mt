@@ -1,4 +1,4 @@
-pub type Pair(pub left: u32, right: u32)
+pub struct Pair { pub left: u32, right: u32 }
 trait Read<t> { fn first(p: &t) -> &u32 }
 instance Read<Pair> { fn first(p: &Pair) -> &u32 = &p.left }
 fn main() -> u32 {

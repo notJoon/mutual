@@ -1,6 +1,6 @@
 -- pair: SV
 -- expect: 42
-type P(x: u32, y: u32)
+struct P { x: u32, y: u32 }
 fn bigger(p: &P) -> &u32 from p {
     if p.x > p.y {
         &p.x

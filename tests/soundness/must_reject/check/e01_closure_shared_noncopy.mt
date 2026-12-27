@@ -1,4 +1,4 @@
-type P(a: u32)
+struct P { a: u32 }
 fn rd(p: &P) -> u32 { p.a }
 fn main() -> u32 {
     mut n = P(a: 1)

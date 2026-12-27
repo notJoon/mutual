@@ -1,7 +1,7 @@
 -- pair: SB
 -- expect: 42
-type Leaf(v: u32)
-type Node(head: Box<Leaf>, extra: u32)
+struct Leaf { v: u32 }
+struct Node { head: Box<Leaf>, extra: u32 }
 fn bump(n: &mut Node) {
     n.head.v := n.head.v + n.extra
 }

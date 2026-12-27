@@ -1,6 +1,6 @@
 -- rejects linear_not_consumed
 -- mutual 언어 설계 v0.1 · 선형 토큰
-linear type IrqOff(saved: usize)
+linear struct IrqOff { saved: usize }
 fn irq_save() -> IrqOff = IrqOff(saved: 0)
 
 fn irq_restore(t: IrqOff) {

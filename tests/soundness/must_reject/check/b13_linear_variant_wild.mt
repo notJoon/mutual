@@ -1,5 +1,5 @@
-linear type Tok()
-linear type E = V(Tok, Tok)
+linear struct Tok {}
+linear enum E { V(Tok, Tok) }
 fn consume(t: Tok) { Tok() = t }
 fn bad(e: E) {
     match e { V(x, _) -> consume(x) }

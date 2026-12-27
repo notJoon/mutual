@@ -80,7 +80,7 @@ test "E2E: linear struct IrqOff enforces exact-once consumption" {
     const gpa = std.testing.allocator;
 
     const good_src =
-        \\linear type IrqOff(saved: usize)
+        \\linear struct IrqOff { saved: usize }
         \\fn irq_save() -> IrqOff { IrqOff(saved: 0) }
         \\fn irq_restore(t: IrqOff) { IrqOff(saved: saved) = t }
         \\fn bump(counter: &mut u64) {
@@ -95,7 +95,7 @@ test "E2E: linear struct IrqOff enforces exact-once consumption" {
     try std.testing.expect(!good.diags.hasErrors());
 
     const bad_src =
-        \\linear type IrqOff(saved: usize)
+        \\linear struct IrqOff { saved: usize }
         \\fn irq_save() -> IrqOff { IrqOff(saved: 0) }
         \\fn bump(counter: &mut u64) {
         \\    t = irq_save()
@@ -112,7 +112,7 @@ test "E2E: Tree insert static cell reuse, NIR interp, and LLVM IR output" {
     const gpa = std.testing.allocator;
 
     const prog_src =
-        \\type Tree<t> = Leaf | Node(Box<Tree<t>>, t, Box<Tree<t>>)
+        \\enum Tree<t> { Leaf, Node(Box<Tree<t>>, t, Box<Tree<t>>) }
         \\fn insert<t: Ord>(t: Box<Tree<t>>, x: t) -> Box<Tree<t>> {
         \\    match unbox(t) {
         \\        Leaf -> box(Node(box(Leaf), x, box(Leaf)))
@@ -170,8 +170,8 @@ fn expectDiagnostic(source: []const u8, expected: ?base.DiagCode) !void {
 
 test "v0.1.0: pub boundary uses declared from contract (conservative when omitted)" {
     const defs =
-        \\pub type Header(pub title: u32, secret: u32)
-        \\pub type Document(pub header: Header, pub body: u32)
+        \\pub struct Header { pub title: u32, secret: u32 }
+        \\pub struct Document { pub header: Header, pub body: u32 }
         \\
     ;
     // Private helper infers field path `d.header.title` without `from`:
@@ -230,7 +230,7 @@ test "v0.1.0: disjoint split allows simultaneous mutation of pieces while blocki
 
     // `from disjoint *it` splits contents of a view-kind pointee (`IterMut`):
     try expectDiagnostic(
-        \\view type IterMut(rest: &mut [u32])
+        \\view struct IterMut { rest: &mut [u32] }
         \\extern fn next_mut(it: &mut IterMut) -> Option<&mut u32> from disjoint *it
         \\fn ok_iter(it: &mut IterMut) -> u32 {
         \\    a = unsafe { next_mut(&mut *it) }
@@ -257,7 +257,7 @@ test "v0.1.0: safe exclusive reborrow through &mut cannot escape with from *b" {
 
 test "v0.1.0: tuple returns preserve per-component origins" {
     const defs =
-        \\type Pair(a: u32, b: u32)
+        \\struct Pair { a: u32, b: u32 }
         \\fn both(p: &Pair) -> (&u32, &u32) { (&p.a, &p.b) }
         \\
     ;
@@ -285,7 +285,7 @@ test "v0.1.0: tuple returns preserve per-component origins" {
 test "v0.1.0: local shadowing enables clean linear state transitions" {
     const gpa = std.testing.allocator;
     const src =
-        \\linear type State(v: u32)
+        \\linear struct State { v: u32 }
         \\fn step(s: State, delta: u32) -> State {
         \\    State(v: cur) = s
         \\    State(v: cur + delta)
@@ -310,8 +310,8 @@ test "v0.1.0: local shadowing enables clean linear state transitions" {
 test "v0.1.0: method receivers and mutable closures auto-borrow; named args restricted to constructors" {
     const gpa = std.testing.allocator;
     const method_src =
-        \\type Body(n: u32)
-        \\type Document(title: u32, body: Body)
+        \\struct Body { n: u32 }
+        \\struct Document { title: u32, body: Body }
         \\fn normalize(b: &mut Body) { b.n := 0 }
         \\fn show(t: &u32) -> u32 { *t }
         \\fn example(d: &mut Document) -> u32 {
@@ -332,7 +332,7 @@ test "v0.1.0: method receivers and mutable closures auto-borrow; named args rest
 
     // Calling mutating method on immutable binding MUST fail
     try expectDiagnostic(
-        \\type Body(n: u32)
+        \\struct Body { n: u32 }
         \\fn normalize(b: &mut Body) { b.n := 0 }
         \\fn bad() { b = Body(n: 1); b.normalize() }
     , .borrow_conflict);
@@ -365,7 +365,7 @@ test "view permissions, heap escape and generic bounds hold at call sites" {
     try expectDiagnostic("fn f(x:&u32) -> &mut u32 { &mut *x }", .borrow_conflict);
     try expectDiagnostic("fn f() { x=1; x:=2 }", .borrow_conflict);
     try expectDiagnostic("fn f() { mut x: u32 =1; x:=2 }", null);
-    try expectDiagnostic("linear type Token(x:u32); fn drop_it<t>(x:t) {}; fn f(t:Token) { drop_it(t) }", .trait_not_implemented);
+    try expectDiagnostic("linear struct Token { x:u32 }; fn drop_it<t>(x:t) {}; fn f(t:Token) { drop_it(t) }", .trait_not_implemented);
     try expectDiagnostic("fn store<t: ?Escape>(x:t) -> Box<t> { box(x) }", .escape_violation);
     try expectDiagnostic("fn keep<t: ?Escape>(x:t) -> t { x }; fn f(p:&u32) { _ = keep(p) }", null);
 }
@@ -389,7 +389,7 @@ test "reserved v0.2 features produce a scope diagnostic" {
 }
 
 test "field move paths distinguish siblings and reinitialization" {
-    const defs = "type T(n:u32); type P(a:T,b:T); fn take(x:T) {}; ";
+    const defs = "struct T { n:u32 }; struct P { a:T,b:T }; fn take(x:T) {}; ";
     try expectDiagnostic(defs ++ "fn f(p:P){ take(p.a); take(p.a) }", .use_of_moved_value);
     try expectDiagnostic(defs ++ "fn f(p:P){ take(p.a); take(p.b) }", null);
     try expectDiagnostic(defs ++ "fn f(x:P){ mut p=x; take(p.a); p.a:=T(n:2); take(p.a) }", null);
@@ -640,7 +640,7 @@ test "design: d2 out" {
 }
 
 test "from paths constrain implementations and bodyless calls" {
-    const defs = "type H(a:u32,b:u32); ";
+    const defs = "struct H { a:u32,b:u32 }; ";
     try expectDiagnostic(defs ++ "fn get(h:&H)->&u32 from h.b { &h.a }", .origin_bound_violation);
     try expectDiagnostic(defs ++ "fn get(h:&H)->&u32 from h.x { &h.a }", .unresolved_name);
     const external = defs ++ "extern fn get(h:&H)->&u32 from h.b; fn f(h:&mut H)->u32 { v=unsafe { get(&*h) }; ";
@@ -649,14 +649,14 @@ test "from paths constrain implementations and bodyless calls" {
 }
 
 test "a local view reborrow retains only the returned field" {
-    const defs = "type H(a:u32,b:u32); fn get(h:&H)->&u32{&h.b}; fn f(x:H)->u32 { mut h=x; r=&mut h; v=get(&*r); ";
+    const defs = "struct H { a:u32,b:u32 }; fn get(h:&H)->&u32{&h.b}; fn f(x:H)->u32 { mut h=x; r=&mut h; v=get(&*r); ";
     try expectDiagnostic(defs ++ "r.a:=0; *v }", null);
     try expectDiagnostic(defs ++ "r.b:=0; *v }", .borrow_conflict);
     try expectDiagnostic(defs ++ "h.b:=0; *v }", .borrow_conflict);
 }
 
 test "an index widens the origin even across another field accessor" {
-    const defs = "type H(a:u32,b:u32); type Doc(items:[H; 2],n:u32); fn first(d:&Doc)->&H{&d.items[0]}; fn field(h:&H)->&u32{&h.b}; fn f(d:&mut Doc)->u32{v=field(first(&*d)); ";
+    const defs = "struct H { a:u32,b:u32 }; struct Doc { items:[H; 2],n:u32 }; fn first(d:&Doc)->&H{&d.items[0]}; fn field(h:&H)->&u32{&h.b}; fn f(d:&mut Doc)->u32{v=field(first(&*d)); ";
     try expectDiagnostic(defs ++ "d.n:=3; *v}", null);
     try expectDiagnostic(defs ++ "d.items[0].b:=3; *v}", .borrow_conflict);
 }
@@ -726,7 +726,7 @@ test "design: view content through a local" {
 }
 
 test "named constructor fields must match the declaration" {
-    const defs = "type D(a:u32,b:u32); fn main()->u32{x=";
+    const defs = "struct D { a:u32,b:u32 }; fn main()->u32{x=";
     try expectDiagnostic(defs ++ "D(a:1,a:2); x.a}", .type_mismatch);
     try expectDiagnostic(defs ++ "D(b:2); x.a}", .type_mismatch);
 }
@@ -856,7 +856,7 @@ test "regression #3: become tail-call enforces from bounds, linear moves, and ou
     , .origin_bound_violation);
 
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn take2(a: Tok, b: Tok) {}
         \\fn bad(t: Tok) {
         \\    become take2(t, t)
@@ -888,7 +888,7 @@ test "an early return during become releases the staged Box" {
 
 test "regression #4: struct pattern destructuring preserves view origins and runtime values" {
     try expectDiagnostic(
-        \\view type Hold(r: &u32)
+        \\view struct Hold { r: &u32 }
         \\fn bad() -> &u32 {
         \\    x: u32 = 1
         \\    h = Hold(r: &x)
@@ -901,7 +901,7 @@ test "regression #4: struct pattern destructuring preserves view origins and run
     var cu = try pipeline.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
     try cu.compileAll(gpa, "struct_pat_val.mt",
-        \\type Pair(a: u32, b: u32)
+        \\struct Pair { a: u32, b: u32 }
         \\fn main() -> u32 {
         \\    p = Pair(a: 10, b: 32)
         \\    Pair(a: x, b: y) = p
@@ -943,7 +943,7 @@ test "regression #5: indirect and extern calls conservatively flow view args int
 
 test "regression #6: linear leaks caught on return, loop break, unbound temp, and overwrite" {
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn mk() -> Tok { Tok() }
         \\fn bad_ret(t: Tok) {
         \\    return
@@ -951,7 +951,7 @@ test "regression #6: linear leaks caught on return, loop break, unbound temp, an
     , .linear_not_consumed);
 
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn mk() -> Tok { Tok() }
         \\fn bad_loop() {
         \\    loop {
@@ -962,7 +962,7 @@ test "regression #6: linear leaks caught on return, loop break, unbound temp, an
     , .linear_not_consumed);
 
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn mk() -> Tok { Tok() }
         \\fn bad_temp() {
         \\    mk()
@@ -971,7 +971,7 @@ test "regression #6: linear leaks caught on return, loop break, unbound temp, an
     , .linear_not_consumed);
 
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn mk() -> Tok { Tok() }
         \\fn bad_overwrite(p: &mut Tok) {
         \\    *p := mk()
@@ -979,7 +979,7 @@ test "regression #6: linear leaks caught on return, loop break, unbound temp, an
     , .linear_not_consumed);
 
     try expectDiagnostic(
-        \\linear type Tok()
+        \\linear struct Tok {}
         \\fn mk() -> Tok { Tok() }
         \\fn consume(t: Tok) { Tok() = t }
         \\fn ok_swap(p: &mut Tok) {
@@ -1028,7 +1028,7 @@ test "regression #9: non-move mutating closure captures view and prevents escape
 
 test "regression #10-#12: nested generic >> ASI, callable bounds, dyn generics, enum copy, strict ASI" {
     try expectDiagnostic(
-        \\type Tree<t> = Leaf | Node(t)
+        \\enum Tree<t> { Leaf, Node(t) }
         \\alias T = Box<Tree<u32>>
         \\fn main() -> u32 { 0 }
     , null);
@@ -1047,7 +1047,7 @@ test "regression #10-#12: nested generic >> ASI, callable bounds, dyn generics, 
     , .syntax_error);
 
     try expectDiagnostic(
-        \\copy type Color = Red | Green
+        \\copy enum Color { Red, Green }
         \\fn dup(c: Color) -> (Color, Color) { (c, c) }
     , null);
 
@@ -1063,12 +1063,12 @@ test "regression #10-#12: nested generic >> ASI, callable bounds, dyn generics, 
 
 test "regression #13-#16: pub from visibility, nested disjoint split, modifiers, unbox pinned, mut reborrow" {
     try expectDiagnostic(
-        \\type Priv(pub x: u32)
+        \\struct Priv { pub x: u32 }
         \\pub fn leak_priv(p: &Priv) -> &u32 from p.x { &p.x }
     , .private_field_in_from);
 
     try expectDiagnostic(
-        \\pub type PubStruct(x: u32)
+        \\pub struct PubStruct { x: u32 }
         \\pub fn leak_field(p: &PubStruct) -> &u32 from p.x { &p.x }
     , .private_field_in_from);
 
@@ -1096,11 +1096,11 @@ test "regression #13-#16: pub from visibility, nested disjoint split, modifiers,
     , .borrow_conflict);
 
     try expectDiagnostic(
-        \\copy type BadCopy(b: Box<u32>)
+        \\copy struct BadCopy { b: Box<u32> }
     , .trait_not_implemented);
 
     try expectDiagnostic(
-        \\pinned type PinVal(x: u32)
+        \\pinned struct PinVal { x: u32 }
         \\fn bad_unbox(b: Box<PinVal>) -> PinVal { unbox(b) }
     , .unsupported_feature);
 
@@ -1137,14 +1137,14 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
     // Overlapping trait instance rejected
     try expectDiagnostic(
         \\trait Show<t> { fn show(obj: &t) -> u32 }
-        \\type Foo(x: u32)
+        \\struct Foo { x: u32 }
         \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { obj.x } }
         \\instance Show<Foo> { fn show(obj: &Foo) -> u32 { 0 } }
     , .overlapping_impl);
 
     // Match exhaustiveness on enum and bool
     try expectDiagnostic(
-        \\type Color = Red | Green | Blue
+        \\enum Color { Red, Green, Blue }
         \\fn bad(c: Color) -> u32 { match c { Red -> 1; Green -> 2 } }
     , .non_exhaustive_match);
     try expectDiagnostic(
@@ -1164,7 +1164,7 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
 test "invariants: wrapping/saturating ops, loops, early return, drop strategies, NIR print, LLVM attrs" {
     const gpa = std.testing.allocator;
     const src =
-        \\linear type ZstTok()
+        \\linear struct ZstTok {}
         \\fn consume_zst(t: ZstTok) { ZstTok() = t }
         \\pub fn with_mut_and_zst(p: &mut u32, t: ZstTok) -> u32 {
         \\    consume_zst(t)
@@ -1260,7 +1260,7 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         var cu = try pipeline.CompileUnit.init(gpa);
         defer cu.deinit(gpa);
         try cu.compileAll(gpa, "gen_deref.mt",
-            \\view type MutHolder<t: ?Discard>(r: &mut t)
+            \\view struct MutHolder<t: ?Discard> { r: &mut t }
             \\fn write_u32(h: MutHolder<u32>) { *h.r := 42 }
         );
         try std.testing.expect(!cu.diags.hasErrors());
@@ -1270,7 +1270,7 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         var cu = try pipeline.CompileUnit.init(gpa);
         defer cu.deinit(gpa);
         try cu.compileAll(gpa, "bad_method_arity.mt",
-            \\type Boxed(x: u32)
+            \\struct Boxed { x: u32 }
             \\trait Ops<t> { fn add(obj: &t, n: u32) -> u32 }
             \\instance Ops<Boxed> { fn add(obj: &Boxed, n: u32) -> u32 = obj.x + n }
             \\fn bad(b: &Boxed) -> u32 = b.add(1, 2)
@@ -1284,7 +1284,7 @@ test "memory attributes require direct non-trapping parameter reads" {
     var cu = try pipeline.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
     try cu.compileAll(gpa, "memory.mt",
-        \\type H(v: u32)
+        \\struct H { v: u32 }
         \\static G: u32 = 5
         \\fn direct(x: &u32) -> u32 = *x
         \\fn indirect(b: &Box<H>) -> u32 = b.v
@@ -1308,7 +1308,7 @@ test "codegen: vtable owned thunk must not over-read unpadded env buffer" {
     var cu = try pipeline.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
     try cu.compileAll(gpa, "vtable_small.mt",
-        \\type One(a: u8)
+        \\struct One { a: u8 }
         \\fn main() -> u32 {
         \\    s = One(a: 7)
         \\    f: Box<dyn ((once () -> u32) + Escape)> = box(() -> { One(a) = s; widen(a) })
@@ -1349,12 +1349,52 @@ test "check: try operator on Result<u32, u32> returning Result<&u32, u32> does n
 
 test "check: enum payload move out of owned variant checks linear overwrite" {
     try expectDiagnostic(
-        \\linear type Tok(v: u32)
-        \\type Wrap = Hold(Tok) | Empty
+        \\linear struct Tok { v: u32 }
+        \\enum Wrap { Hold(Tok), Empty }
         \\fn bad() -> u32 {
         \\    mut w = Hold(Tok(v: 1))
         \\    w := Empty
         \\    0
         \\}
     , .linear_not_consumed);
+}
+
+test "struct and enum declarations preserve constructor and pattern syntax" {
+    try expectDiagnostic(
+        \\struct Tok {}
+        \\copy struct Point { x: u32
+        \\    pub y: u32, }
+        \\enum Op<t> { Keep(id: t,), Pair(t, t,)
+        \\    Stop, }
+        \\alias P = Point
+        \\fn type(p: P) -> Op<u32> {
+        \\    Point(x, y) = p
+        \\    Keep(id: x + y)
+        \\}
+        \\fn main() -> u32 = match type(Point(x: 1, y: 2)) {
+        \\    Keep(id: n) -> n
+        \\    Pair(a, b) -> a + b
+        \\    Stop -> 0
+        \\}
+    , null);
+    for ([_][]const u8{
+        "struct T { u32 }",         "struct T { X: u32 }",       "struct T { x: u32 y: u32 }",
+        "enum E {}",                "extern enum E { A }",       "enum E { A() }",
+        "enum E { A(pub x: u32) }", "enum E { A(u32, y: u32) }", "enum E { A(x: u32, u32) }",
+        "enum E { A B }",           "fn f() = T { f: 1 }",       "type " ++ "Old(x: u32)",
+    }) |source| try expectDiagnostic(source, .syntax_error);
+}
+
+test "uppercase names are unique across top-level declarations in either order" {
+    for ([_][]const u8{
+        "enum E { E }",
+        "enum E { A }; enum F { A }",
+        "enum E { A }; struct A {}",
+        "struct A {}; enum E { A }",
+        "static A: u32 = 1; enum A { B }",
+        "enum A { B }; static A: u32 = 1",
+        "static A: u32 = 1; enum E { A }",
+        "enum E { A }; static A: u32 = 1",
+        "alias A = u32; enum E { A }",
+    }) |source| try expectDiagnostic(source, .duplicate_definition);
 }

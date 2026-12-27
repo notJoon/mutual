@@ -1,6 +1,6 @@
 -- pair: TW
 -- expect: 42
-type C(n: u32)
+struct C { n: u32 }
 trait Tick<t> { fn tick(c: &mut t) -> bool }
 instance Tick<C> {
     fn tick(c: &mut C) -> bool {

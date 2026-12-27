@@ -7,44 +7,46 @@
 -- The expected value was computed by an independent Python model of the same VM
 -- (scratchpad/programs/vm/model.py).
 
-copy type Instr =
-    | Push(u64)
-    | Add
-    | Sub
-    | Mul
-    | Lt
-    | Jmp(usize)
-    | Jz(usize)
-    | Load(usize)
-    | Store(usize)
-    | Call(usize)
-    | Ret
-    | Halt
-    | Nop
+copy enum Instr {
+    Push(u64)
+    Add
+    Sub
+    Mul
+    Lt
+    Jmp(usize)
+    Jz(usize)
+    Load(usize)
+    Store(usize)
+    Call(usize)
+    Ret
+    Halt
+    Nop
+}
 
-copy type Fault =
-    | StackOverflow
-    | StackUnderflow
-    | BadJump
-    | BadSlot
-    | CallOverflow
-    | CallUnderflow
-    | OutOfSteps
+copy enum Fault {
+    StackOverflow
+    StackUnderflow
+    BadJump
+    BadSlot
+    CallOverflow
+    CallUnderflow
+    OutOfSteps
+}
 
-copy type Status = Good | Bad(Fault)
-copy type Step = Next | Stop(u64) | Trap(Fault)
-copy type Outcome = Done(u64) | Failed(Fault, usize)
+copy enum Status { Good, Bad(Fault) }
+copy enum Step { Next, Stop(u64), Trap(Fault) }
+copy enum Outcome { Done(u64), Failed(Fault, usize) }
 
-copy type Frame(ret: usize, slots: [u64; 4])
+copy struct Frame { ret: usize, slots: [u64; 4] }
 
-type Vm(
+struct Vm {
     stack: [u64; 16],
     sp: usize,
     frames: [Frame; 16],
     depth: usize,
     pc: usize,
     steps: u64,
-)
+}
 
 -- array literals of u64 need typed elements (bugs/vm_2.mt)
 fn blank() -> Frame {

@@ -1,6 +1,6 @@
 fn lt<t: Ord>(a: t, b: t) -> bool = a < b
 fn max<t: Ord>(a: t, b: t) -> t { if a < b { b } else { a } }
-type W<t>(v: t)
+struct W<t> { v: t }
 fn wlt<t: Ord>(x: &W<t>, y: &W<t>) -> bool = x.v < y.v
 fn main() -> u32 {
     a: i8 = -1

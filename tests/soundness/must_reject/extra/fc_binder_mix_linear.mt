@@ -1,5 +1,5 @@
-linear type Tok()
-linear type P = P(Tok, Tok)
+linear struct Tok {}
+linear enum PEnum { P(Tok, Tok) }
 fn consume(t: Tok) { Tok() = t }
 fn main() -> u32 {
     p = P(Tok(), Tok())

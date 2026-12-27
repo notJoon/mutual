@@ -1,6 +1,6 @@
 -- pair: EB
 -- expect: 42
-type List = Nil | Cons(u32, Box<List>)
+enum List { Nil, Cons(u32, Box<List>) }
 fn sum(l: List, acc: u32) -> u32 {
     match l {
         Nil -> acc

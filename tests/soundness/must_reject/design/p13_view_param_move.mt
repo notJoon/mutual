@@ -1,5 +1,5 @@
-type B(v: u32)
-view type W(r: &mut B)
+struct B { v: u32 }
+view struct W { r: &mut B }
 fn eat(b: B) -> u32 { B(v: n) = b; n }
 fn steal(w: W) -> u32 { b = *w.r; eat(b) }
 fn main() -> u32 {

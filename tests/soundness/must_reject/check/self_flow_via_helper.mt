@@ -1,4 +1,4 @@
-view type W(r: &u32, n: u32)
+view struct W { r: &u32, n: u32 }
 trait Tie<t: ?Escape> { fn tie(m: &mut t) }
 fn inner(m: &mut W) { m.r := &m.n }
 instance Tie<W> { fn tie(m: &mut W) { inner(&mut m) } }

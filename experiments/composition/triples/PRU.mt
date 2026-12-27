@@ -1,6 +1,6 @@
 -- pair: PRU
 -- expect: 55
-type S(n: u32, acc: u32)
+struct S { n: u32, acc: u32 }
 fn add(x: &mut u32, k: u32) {
     *x := *x + k
 }

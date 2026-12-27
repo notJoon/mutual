@@ -21,7 +21,7 @@
 | 패턴이 `&P`를 통해 `Box`를 이동한다 |
 | `pinned` 값이 직접, 그리고 제네릭을 통해 자유롭게 이동된다 |
 | `copy linear`, `pinned copy`, `linear linear`가 통과한다 |
-| 무한 크기 `type X(x: Opt<X>)`가 8단계를 모두 통과한다 |
+| 무한 크기 `struct X { x: Opt<X> }`가 8단계를 모두 통과한다 |
 | `u8 = 255 + 1`, `u8 = -1`, `u32`의 `-x`가 타입 검사를 통과한다 (런타임 트랩) |
 
 5. **람다 본문은 NIR로 lowering 되지 않는다** (`lower.zig`가 캡처 집합체만 낸다). 람다 본문 안의 어떤 것도 초기화·borrow 검사를 받지 않고, 인터프리터는 클로저를 실행하지 못한다. 아래의 모든 클로저 규칙은 패치가 아니라 새 작업이다.
@@ -258,9 +258,9 @@ T1-T9. v0.2로 미룸: supertrait 함의, 타입 지향 조회, `unsafe instance
 
 구현은 혼종이다.
 - 필드가 `?Discard` 변수이면 `linear`를 요구한다 (선형 payload에 대한 사용자 `Option` 같은 타입이 불가능).
-- `W<a: ?Escape>`에 `view type`을 요구한다 (S:374와 모순).
+- `W<a: ?Escape>`에 `view` 수식어를 요구한다 (S:374와 모순).
 - 그러고도 인자를 통해 유도한다(TA:355-360).
-- `copy type W<a: Copy>`가 거부되고(must_accept `d03`), `dup<a: Copy>`도 거부된다(`d05`).
+- `copy struct W<a: Copy>`가 거부되고(must_accept `d03`), `dup<a: Copy>`도 거부된다(`d05`).
 - 타입 생성자 인자의 bound가 검사되지 않는다.
 - TA:301의 깊이 컷오프가 unsound하다.
 
@@ -534,7 +534,7 @@ O2는 Q3 너머의 비용이 없고 S:240과 S:268이 타이핑되게 한다. �
 
 ### 현재 문구와 결함
 
-S:261-263에 유일한 예(`Box<Tree<a>>`)가 있다. S:626과 S:697은 재정렬과 niche filling을 언급한다. 규칙이 없다. `type T(x: T, y: u32)`와 `[H; 2]`는 `mono.zig`에서 스택 오버플로를 낸다 (`a24`). `type X(x: W<X>)`와 `type S(x: [S])`는 통과하고, 무한 크기 타입도 통과한다.
+S:261-263에 유일한 예(`Box<Tree<a>>`)가 있다. S:626과 S:697은 재정렬과 niche filling을 언급한다. 규칙이 없다. `struct T { x: T, y: u32 }`와 `[H; 2]`는 `mono.zig`에서 스택 오버플로를 낸다 (`a24`). `struct X { x: W<X> }`와 `struct S { x: [S] }`는 통과하고, 무한 크기 타입도 통과한다.
 
 ### 후보
 

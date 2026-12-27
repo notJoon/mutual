@@ -1,4 +1,4 @@
-type Pair(a: u32)
+struct Pair { a: u32 }
 trait See<t> { fn inspect(s: &t, dst: &mut &u32, src: &u32) }
 instance See<Pair> { fn inspect(s: &Pair, dst: &mut &u32, src: &u32) {} }
 fn main() -> u32 {

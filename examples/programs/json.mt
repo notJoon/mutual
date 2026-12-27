@@ -3,19 +3,19 @@
 -- Parse each document once. The checksum combines tree statistics and a path
 -- lookup on success, or the error kind and byte offset on failure.
 
-copy type Range(start: usize, end: usize)
-copy type ErrKind = Eof | BadChar | BadNumber | Trailing | NoColon | NoComma | NoKey
-copy type Err(kind: ErrKind, pos: usize)
-type Res<t> = Good(t) | Bad(Err)
+copy struct Range { start: usize, end: usize }
+copy enum ErrKind { Eof, BadChar, BadNumber, Trailing, NoColon, NoComma, NoKey }
+copy struct Err { kind: ErrKind, pos: usize }
+enum Res<t> { Good(t), Bad(Err) }
 
 -- First-child / next-sibling tree. `key` is only meaningful for members of an object.
-copy type Val = Null | Bool(bool) | Num(bool, u64) | Str(Range) | Arr | Obj
-type Json = Nil | Node(Val, Range, Box<Json>, Box<Json>)
+copy enum Val { Null, Bool(bool), Num(bool, u64), Str(Range), Arr, Obj }
+enum Json { Nil, Node(Val, Range, Box<Json>, Box<Json>) }
 
-view type Step = Field(&[u8]) | Index(usize)
-view type Found = Hit(&Json) | Miss(usize)
+view enum Step { Field(&[u8]), Index(usize) }
+view enum Found { Hit(&Json), Miss(usize) }
 
-type Stats(nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64)
+struct Stats { nodes: u64, pos_sum: u64, neg_sum: u64, max_depth: u64, hash: u64 }
 
 -- ---------- lexing ----------
 
@@ -202,7 +202,7 @@ fn parse_members(src: &[u8], pos: &mut usize) -> Res<Json> {
     }
 }
 
-view type Parser(src: &[u8], pos: usize)
+view struct Parser { src: &[u8], pos: usize }
 
 fn source(p: &Parser) -> & &[u8] = &p.src
 

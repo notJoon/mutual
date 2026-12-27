@@ -1,6 +1,6 @@
 -- pair: MBX
 -- expect: 47
-pub type Node(pub hits: u32, pub val: u32)
+pub struct Node { pub hits: u32, pub val: u32 }
 pub fn val_of(n: &mut Node) -> &mut u32 from n.val = &mut n.val
 fn add(x: &mut u32, k: u32) {
     *x := *x + k

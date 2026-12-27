@@ -1,6 +1,6 @@
 -- pair: ML
 -- expect: 42
-linear type Tok(v: u32)
+linear struct Tok { v: u32 }
 fn bump(t: &mut Tok) {
     t.v := t.v + 1
 }

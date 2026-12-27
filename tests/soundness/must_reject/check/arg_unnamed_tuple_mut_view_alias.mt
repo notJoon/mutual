@@ -1,4 +1,4 @@
-view type H(r: &mut Box<u32>)
+view struct H { r: &mut Box<u32> }
 
 fn bad(pair: (&mut H, u32), q: &u32) -> u32 {
     (p, _) = pair

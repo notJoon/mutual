@@ -1,6 +1,6 @@
 -- pair: VP
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn get_a(p: &u32) -> &u32 from p {
     p
 }

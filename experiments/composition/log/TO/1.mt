@@ -1,6 +1,6 @@
 -- pair: TO
 -- expect: 42
-type P(x: u32)
+struct P { x: u32 }
 trait Make<t> { fn make(src: &t, dst: &out u32) }
 instance Make<P> {
     fn make(src: &P, dst: &out u32) {

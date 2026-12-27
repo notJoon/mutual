@@ -1,4 +1,4 @@
-type N(val: u32, next: Box<N>)
+struct N { val: u32, next: Box<N> }
 fn f(head: &mut N, nb: Box<N>) -> u32 {
   mut cur: &mut N = &mut *head
   cur := &mut *cur.next

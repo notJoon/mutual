@@ -1,6 +1,6 @@
 -- pair: MP
 -- expect: 42
-type P(a: u32, b: u32)
+struct P { a: u32, b: u32 }
 fn transfer(from_: &mut u32, to: &mut u32, n: u32) {
     *from_ := *from_ - n
     *to := *to + n * 2
