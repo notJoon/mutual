@@ -214,7 +214,7 @@ fn parse(input: &[u8]) -> Res<Json> {
         Bad(e) -> Bad(e)
         Good(v) -> {
             skip_ws(*src, &mut p.pos)
-            if p.pos < (*src).len() { Bad(Err(kind: Trailing, pos: p.pos)) } else { Good(v) }
+            if p.pos < src.len() { Bad(Err(kind: Trailing, pos: p.pos)) } else { Good(v) }
         }
     }
 }

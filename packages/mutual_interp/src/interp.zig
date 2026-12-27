@@ -396,7 +396,7 @@ pub const Interpreter = struct {
                 if (br.kind == .out) {
                     const slot = try self.resolveForWrite(addr, f, br.place);
                     self.release(slot.*);
-                    uninitLeaves(slot);
+                    slot.* = .uninit;
                 } else if ((try self.resolveAddr(addr)).hasHole()) return error.DynamicUninitializedRead;
                 const bid: u32 = @intCast(self.borrows.items.len);
                 self.pruneLive();
@@ -571,13 +571,6 @@ pub const Interpreter = struct {
         const fvals = try self.val_arena.allocator().alloc(Value, v.aggregate.fields.len);
         for (v.aggregate.fields, fvals) |fv, *d| d.* = try self.dupe(fv);
         return .{ .aggregate = .{ .variant = v.aggregate.variant, .fields = fvals, .code = v.aggregate.code } };
-    }
-
-    /// `&out` keeps an aggregate's shape so the callee can fill it field by field.
-    fn uninitLeaves(v: *Value) void {
-        if (v.* == .aggregate and v.aggregate.fields.len > 0) {
-            for (v.aggregate.fields) |*fv| uninitLeaves(fv);
-        } else v.* = .uninit;
     }
 
     /// Release every Box cell an owned value holds, recursively.

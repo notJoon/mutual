@@ -78,8 +78,7 @@ fn exec(vm: &mut Vm, ins: Instr, len: usize) -> Step {
             if s >= 4 { return Trap(BadSlot) }
             -- The frame view stays valid across an exclusive borrow of the stack.
             frame = current_frame(&vm.frames)
-            stack = &mut vm.stack
-            stack.push(frame.slots[s])
+            vm.stack.push(frame.slots[s])
         }
         Store(s) -> {
             if s >= 4 { return Trap(BadSlot) }
