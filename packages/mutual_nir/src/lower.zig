@@ -333,8 +333,8 @@ const FnLowerer = struct {
     fn autoDerefs(self: *FnLowerer, eid: ast_mod.ExprId) !struct { place: ir.Place, ty: MonoTypeId } {
         var place = try self.lowerPlaceOrStage(eid);
         var ty = self.typed.expr_types[eid.index()];
-        for (0..8) |_| {
-            ty = self.typed.type_arena.autoDerefInner(ty) orelse break;
+        while (self.typed.type_arena.autoDerefInner(ty)) |inner| {
+            ty = inner;
             place = try self.appendProj(place, .deref);
         }
         return .{ .place = place, .ty = ty };
@@ -1051,18 +1051,15 @@ const FnLowerer = struct {
 
     fn lowerMethodCall(self: *FnLowerer, eid: ast_mod.ExprId, mc: anytype, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
         if (self.resolved.expr_res[eid.index()] == .def) return self.lowerAssociated(eid, mc.args, ty, span, false);
-        const mname = self.interner.resolve(mc.method);
-        // The name-based intrinsics apply only when sema resolved no user method for this call.
-        const target = self.typed.method_targets.get(eid);
-        const m_len = target == null and std.mem.eql(u8, mname, "len");
-        if (m_len) {
+        // Sema leaves a method call untargeted only for builtin `len`.
+        const target = self.typed.method_targets.get(eid) orelse {
             const p = (try self.autoDerefs(mc.receiver)).place;
             const dest = try self.allocTemp(MonoTypeId.usize_ty, span);
             try self.emitAssign(ir.Place.local(dest), .{ .len_of = p }, .none, span);
             return .{ .copy = ir.Place.local(dest) };
-        }
-        try self.addCallEdge(target.?.id);
-        return self.lowerCallArgs(eid, .{ .direct = target.?.id }, null, mc.args, ty, span, false);
+        };
+        try self.addCallEdge(target.id);
+        return self.lowerCallArgs(eid, .{ .direct = target.id }, null, mc.args, ty, span, false);
     }
 
     fn addFieldPath(self: *FnLowerer, p: ir.Place) !void {

@@ -2088,6 +2088,29 @@ const Checker = struct {
         const recv_ty = self.unifier.resolveMono(try self.inferMono(mc.receiver));
         const mname = self.interner.resolve(mc.method);
         const arena = &self.out.type_arena;
+        var layer = try self.unifier.resolveDeep(recv_ty);
+        const no_method = "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)";
+        var len_error: ?[]const u8 = null;
+        // Decide from the static shape before lookup, even in a generic body.
+        if (std.mem.eql(u8, mname, "len")) {
+            var peeled = layer;
+            while (arena.receiverDerefInner(peeled)) |inner| peeled = inner;
+            const plain = mc.args.len == 0 and mc.type_args.len == 0;
+            switch (arena.getMono(peeled)) {
+                .str_ty, .slice, .array => {
+                    if (mc.type_args.len != 0) {
+                        len_error = "builtin `len` takes no type arguments";
+                    } else if (mc.args.len != 0) {
+                        len_error = "`len` takes no arguments";
+                    } else return .usize_ty;
+                },
+                .type_var => if (plain) {
+                    try self.err(.type_mismatch, span, no_method, .{mname});
+                    return .err_ty;
+                },
+                else => {},
+            }
+        }
         // Instance methods implement a declaration. Only the declaration is a call candidate.
         var declared = false;
         var candidates: usize = 0;
@@ -2100,18 +2123,16 @@ const Checker = struct {
                 candidates += 1;
             }
         }
-        const builtin_len = std.mem.eql(u8, mname, "len");
-        if (declared and candidates == 0 and !(builtin_len and mc.args.len == 0)) {
+        if (declared and candidates == 0) {
             for (mc.args) |a| _ = try self.inferMono(a);
-            try self.err(.type_mismatch, span, "wrong function argument count", .{});
+            try self.err(.type_mismatch, span, "{s}", .{len_error orelse "wrong function argument count"});
             return .err_ty;
         }
-        var layer = try self.unifier.resolveDeep(recv_ty);
         // Only a multi-parameter predicate needs argument types before receiver selection.
         var prepared: ?[]const unify_mod.SubstEntry = null;
         defer if (prepared) |subst| self.gpa.free(subst);
         const overloaded = multi != null and candidates > 1;
-        if (multi != null and !overloaded and (arena.autoDerefInner(layer) != null or builtin_len)) {
+        if (multi != null and !overloaded and arena.autoDerefInner(layer) != null) {
             const f = self.out.getFn(multi.?);
             prepared = try self.callSubst(f, mc.type_args, hint, span);
             try self.checkCallArgs(f, prepared.?, mc.args, 1, span);
@@ -2130,13 +2151,7 @@ const Checker = struct {
         var boxed = false;
         while (true) : (depth += 1) {
             const m = arena.getMono(layer);
-            const has_len = builtin_len and (m == .str_ty or m == .slice or m == .array);
-            if (has_len and candidates == 0 and mc.args.len != 0) {
-                for (mc.args) |a| _ = try self.inferMono(a);
-                try self.err(.type_mismatch, span, "`len` takes no arguments", .{});
-                return .err_ty;
-            }
-            const inner = if (m == .ref_ty and m.ref_ty.kind == .out) null else arena.autoDerefInner(layer);
+            const inner = arena.receiverDerefInner(layer);
             const recv = Receiver{ .overloaded = overloaded, .prepared = prepared, .ty = layer, .writable = if (depth == 0) self.writablePlace(mc.receiver) else !shared and self.writableBase(mc.receiver) };
             var matched: ?FnId = null;
             for (self.out.fns.items) |f| {
@@ -2147,7 +2162,7 @@ const Checker = struct {
                 // I1 forbids specialization, so the owner alone identifies an inherent receiver.
                 if (f.impl_owner) |owner| {
                     if (m != .named or m.named.def != owner) continue;
-                } else if (inner != null or candidates > 1 or has_len or f.param_types.len != mc.args.len + 1) {
+                } else if (inner != null or candidates > 1 or f.param_types.len != mc.args.len + 1) {
                     if (!try self.traitCandidate(f, mc, recv, span)) continue;
                 }
                 if (matched != null) {
@@ -2164,7 +2179,6 @@ const Checker = struct {
                 try self.out.method_targets.put(self.gpa, eid, .{ .id = fid, .derefs = depth });
                 return self.checkDirectCall(eid, fid, mc.type_args, mc.args, recv, hint, span);
             }
-            if (has_len and mc.args.len == 0) return .usize_ty;
             layer = inner orelse break;
             shared = shared or (m == .ref_ty and m.ref_ty.kind == .shared);
             boxed = boxed or m == .named;
@@ -2172,13 +2186,17 @@ const Checker = struct {
         if (prepared == null and !overloaded) for (mc.args) |a| {
             _ = try self.inferMono(a);
         };
+        if (len_error) |message| {
+            try self.err(.type_mismatch, span, "{s}", .{message});
+            return .err_ty;
+        }
         if (!declared) for (self.out.fns.items) |f| {
             if (f.name == mc.method and self.resolved.getDef(f.def_id).kind == .fn_def) {
                 try self.err(.unresolved_name, span, "free function `{s}` has no receiver; use `{s}(x)`", .{ mname, mname });
                 return .err_ty;
             }
         };
-        if (recv_ty != .err_ty) try self.err(if (arena.getMono(layer) == .type_var) .type_mismatch else .unresolved_name, span, "no method `{s}` for the receiver type (annotate the receiver if its type is not yet known)", .{mname});
+        if (recv_ty != .err_ty) try self.err(if (arena.getMono(layer) == .type_var) .type_mismatch else .unresolved_name, span, no_method, .{mname});
         return .err_ty;
     }
 
@@ -2415,10 +2433,10 @@ const Checker = struct {
     fn autoDerefPath(self: *const Checker, ty: MonoTypeId) struct { ty: MonoTypeId, shared: bool } {
         var cur = self.unifier.resolveMono(ty);
         var shared = false;
-        for (0..8) |_| {
+        while (self.out.type_arena.autoDerefInner(cur)) |inner| {
             const m = self.out.type_arena.getMono(cur);
             if (m == .ref_ty and m.ref_ty.kind == .shared) shared = true;
-            cur = self.unifier.resolveMono(self.out.type_arena.autoDerefInner(cur) orelse break);
+            cur = self.unifier.resolveMono(inner);
         }
         return .{ .ty = cur, .shared = shared };
     }

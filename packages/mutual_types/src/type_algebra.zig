@@ -497,6 +497,12 @@ pub const TypeArena = struct {
         };
     }
 
+    /// One method-receiver auto-deref step: like `autoDerefInner`, but an `&out` view is never read through.
+    pub fn receiverDerefInner(self: *const TypeArena, ty: MonoTypeId) ?MonoTypeId {
+        const m = self.getMono(ty);
+        return if (m == .ref_ty and m.ref_ty.kind == .out) null else self.autoDerefInner(ty);
+    }
+
     pub fn passModeOf(self: *const TypeArena, id: MonoTypeId) PassMode {
         return switch (self.getMono(id)) {
             .ref_ty => |r| switch (r.kind) {

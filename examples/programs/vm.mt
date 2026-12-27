@@ -44,9 +44,7 @@ impl Stack {
         self.sp += 1
         Next
     }
-}
 
-impl Stack {
     fn pop(&mut self) -> Option<u64> {
         if self.sp == 0 { return None }
         self.sp -= 1

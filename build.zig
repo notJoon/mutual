@@ -55,8 +55,21 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/dot_closure_box_direct.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_explicit_targs.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_explicit_targs_direct.mt", "42\n" },
-        .{ "tests/soundness/must_output/dot_len_shadow.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_len_closure_annot.mt", "3\n" },
+        .{ "tests/soundness/must_output/dot_len_closure_generic.mt", "3\n" },
+        .{ "tests/soundness/must_output/dot_len_builtin.mt", "1\n" },
         .{ "tests/soundness/must_output/dot_len_shadow_direct.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_len_slice_pair.mt", "342\n" },
+        .{ "tests/soundness/must_output/dot_len_view_direct.mt", "277\n" },
+        .{ "tests/soundness/must_output/dot_len_generic_pair.mt", "4201\n" },
+        .{ "tests/soundness/must_output/dot_len_box_outer.mt", "303\n" },
+        .{ "tests/soundness/must_output/dot_len_deep_box.mt", "3\n" },
+        .{ "tests/soundness/must_output/dot_len_foo.mt", "773\n" },
+        .{ "tests/soundness/must_output/dot_len_arg.mt", "342\n" },
+        .{ "tests/soundness/must_output/dot_len_box_generic.mt", "303\n" },
+        .{ "tests/soundness/must_output/dot_len_selfcall.mt", "3\n" },
+        .{ "tests/soundness/must_output/dot_len_generic_array.mt", "101\n" },
+        .{ "tests/soundness/must_output/dot_len_box_instance.mt", "3\n" },
         .{ "tests/soundness/must_output/dot_layer_writable.mt", "42\n" },
         .{ "tests/soundness/must_output/impl_same_name_literal.mt", "42\n" },
         .{ "tests/soundness/must_output/item_where_block_param.mt", "42\n" },
@@ -68,7 +81,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/trait_transitive.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_multi_param.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_multi_param_direct.mt", "42\n" },
-        .{ "tests/soundness/must_output/dot_trait_len_shadow.mt", "42\n" },
+        .{ "tests/soundness/must_output/dot_trait_len_builtin.mt", "1\n" },
         .{ "tests/soundness/must_output/dot_trait_len_shadow_direct.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_literal_receiver.mt", "42\n" },
         .{ "tests/soundness/must_output/dot_literal_receiver_direct.mt", "42\n" },
@@ -313,6 +326,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "unresolved_name",
+            \\sema/dot_len_bare
             \\sema/free_dot sema/impl_bare sema/trait_transitive_wrong_arg
             \\sema/relaxed_owned_nonview_dot sema/dot_owned_box sema/dot_owned_view
             \\frontend/p25a frontend/p25g frontend/s16a
@@ -423,13 +437,14 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\sema/dot_len_typearg sema/a18_len_arity sema/dot_len_infer_later sema/dot_len_infer_escape
             \\sema/dot_layer_arg_mismatch
             \\sema/impl_mut_path sema/impl_repeat sema/unsized_default sema/impl_alias sema/impl_builtin sema/impl_foreign sema/impl_specialized sema/impl_ambiguous sema/receiver_form sema/unsized_receiver
             \\sema/c_mixed sema/variant_mixed
             \\sema/generic_method_return sema/generic_method_order
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
             \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant
-            \\sema/a17_cmp sema/a18_len_arity sema/a19_index sema/a19_index_bool sema/a20_deref sema/a23_inst_sig sema/a24_rec_type sema/for_owned sema/trait_ambiguous sema/for_range_bool sema/try_error sema/try_carrier
+            \\sema/a17_cmp sema/a19_index sema/a19_index_bool sema/a20_deref sema/a23_inst_sig sema/a24_rec_type sema/for_owned sema/trait_ambiguous sema/for_range_bool sema/try_error sema/try_carrier
             \\sema/a26_variant_arity sema/a26_variant_pat_arity sema/a28_unresolved_var sema/b02b_generic_struct_confuse
             \\sema/b02c_generic_struct_pat sema/b03_some_fresh sema/b06_prim_method
             \\sema/b07_trait_generic_call sema/b09_closure_return sema/b19c_len_hijack
@@ -489,6 +504,10 @@ fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Comp
         const cases = [_]struct { name: []const u8, message: []const u8 }{
             .{ .name = "sema/dot_layer_unwritable", .message = "mutating method call requires a writable receiver" },
             .{ .name = "sema/dot_layer_view", .message = "mutating method call requires a writable receiver" },
+            .{ .name = "sema/a18_len_arity", .message = "`len` takes no arguments" },
+            .{ .name = "sema/dot_len_typearg", .message = "builtin `len` takes no type arguments" },
+            .{ .name = "sema/dot_len_infer_later", .message = "annotate the receiver" },
+            .{ .name = "sema/dot_len_infer_escape", .message = "annotate the receiver" },
             .{ .name = "sema/dot_layer_arg_mismatch", .message = "type mismatch in expression" },
             .{ .name = "sema/impl_where_self_fail", .message = "type argument violates its Copy bound" },
             .{ .name = "sema/dot_bound_layer", .message = "type argument violates its Copy bound" },
