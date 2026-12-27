@@ -749,8 +749,9 @@ const FnLowerer = struct {
             },
             else => {},
         };
-        // A variant constructor (`S(x)`, `Some(x)`, `Ok(x)`) builds its value.
-        if (self.variantOf(res)) |vi| {
+        // A constructor (`Point(1, 2)`, `S(x)`, `Some(x)`, `Ok(x)`) builds its value.
+        const ctor: ?u16 = self.variantOf(res) orelse if (res == .def and self.typed.def_to_fn.get(res.def) == null) @intCast(self.resolved.getDef(res.def).sub_index) else null;
+        if (ctor) |vi| {
             const fields = try self.gpa.alloc(ir.Operand, c.args.len);
             defer self.gpa.free(fields);
             for (c.args, 0..) |a, i| fields[i] = try self.lowerExpr(a);

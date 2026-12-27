@@ -185,6 +185,7 @@ pub fn build(b: *std.Build) void {
         .{ "option_match", "37\n" },
         .{ "strings", "504042\n" },
         .{ "generic_ord", "1763\n" },
+        .{ "struct_ctor_call", "35\n" },
         .{ "string_escapes", "10344\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);
