@@ -3,38 +3,23 @@
 -- Line diff over arrays of line ids: LCS dynamic programming in a flat table,
 -- backtracking to an edit script, replaying the script to verify it, hunk
 -- counting, and Myers' O(ND) greedy distance as a cross-check.
--- Expected value computed by /private/tmp/claude-501/s/047856940559/scratchpad/programs/diff/diff.py, a Python version
--- of the same algorithms (LCS there is a memoised recursion, not a table).
 
 -- limits: each file has at most 12 lines, a script at most 24 ops
 copy type Op = Keep(id: u32) | Insert(id: u32) | Delete(id: u32)
 
-type Script(ops: [Op; 24], len: usize)
+pub type Script(ops: [Op; 24], len: usize)
 
-type Table(cells: [u32; 169], rows: usize, width: usize)
+pub type Table(cells: [u32; 169], rows: usize, width: usize)
+
+pub type DiffJob(pub table: Table, pub script: Script)
 
 type Stats(distance: u32, inserts: u32, deletes: u32, keeps: u32, hunks: u32)
 
-fn new_table() -> Table {
-    Table(cells: [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0
-    ], rows: 0, width: 1)
-}
+fn new_table() -> Table = Table(cells: [0; 169], rows: 0, width: 1)
 
-fn new_script() -> Script {
-    Script(ops: [
-        Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0),
-        Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0),
-        Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0), Keep(0)
-    ], len: 0)
-}
+fn new_script() -> Script = Script(ops: [Keep(0); 24], len: 0)
+
+pub fn lcs_table(job: &DiffJob) -> &Table from job.table = &job.table
 
 fn cell(t: &Table, i: usize, j: usize) -> u32 {
     t.cells[i * t.width + j]
@@ -74,9 +59,15 @@ fn fill_table(a: &[u32], b: &[u32], t: &mut Table) {
     }
 }
 
-fn push_op(s: &mut Script, op: Op) {
-    s.ops[s.len] := op
-    s.len += 1
+trait EditSink<t> {
+    fn push_op(s: &mut t, op: Op)
+}
+
+instance EditSink<Script> {
+    fn push_op(s: &mut Script, op: Op) {
+        s.ops[s.len] := op
+        s.len += 1
+    }
 }
 
 -- walk the suffix table forwards; on ties delete before insert
@@ -86,14 +77,14 @@ fn backtrack(a: &[u32], b: &[u32], t: &Table, s: &mut Script) {
     mut j: usize = 0
     while i < a.len() or j < b.len() {
         if i < a.len() and j < b.len() and a[i] == b[j] {
-            push_op(&mut *s, Keep(a[i]))
+            s.push_op(Keep(a[i]))
             i += 1
             j += 1
         } else if j == b.len() or (i < a.len() and cell(t, i + 1, j) >= cell(t, i, j + 1)) {
-            push_op(&mut *s, Delete(a[i]))
+            s.push_op(Delete(a[i]))
             i += 1
         } else {
-            push_op(&mut *s, Insert(b[j]))
+            s.push_op(Insert(b[j]))
             j += 1
         }
     }
@@ -141,31 +132,44 @@ fn verify(a: &[u32], b: &[u32], s: &Script) -> bool {
 }
 
 fn summarize(s: &Script, st: &out Stats) {
-    *st := Stats(distance: 0, inserts: 0, deletes: 0, keeps: 0, hunks: 0)
+    if s.len == 0 {
+        *st := Stats(distance: 0, inserts: 0, deletes: 0, keeps: 0, hunks: 0)
+        return
+    }
+    mut inserts: u32 = 0
+    mut deletes: u32 = 0
+    mut keeps: u32 = 0
+    mut hunks: u32 = 0
     mut in_hunk = false
     mut k: usize = 0
     while k < s.len {
         changed = match s.ops[k] {
             Keep(_) -> {
-                st.keeps += 1
+                keeps += 1
                 false
             }
             Insert(_) -> {
-                st.inserts += 1
+                inserts += 1
                 true
             }
             Delete(_) -> {
-                st.deletes += 1
+                deletes += 1
                 true
             }
         }
         if changed and not in_hunk {
-            st.hunks += 1
+            hunks += 1
         }
         in_hunk := changed
         k += 1
     }
-    st.distance := st.inserts + st.deletes
+    *st := Stats(
+        distance: inserts + deletes,
+        inserts: inserts,
+        deletes: deletes,
+        keeps: keeps,
+        hunks: hunks
+    )
 }
 
 -- furthest x reached on each diagonal; diagonal k lives at index k + 24
@@ -181,13 +185,7 @@ fn snake(a: &[u32], b: &[u32], start: usize, ki: usize) -> usize {
 }
 
 fn myers(a: &[u32], b: &[u32]) -> u32 {
-    -- the first element is typed: see bugs/diff_1.mt
-    zero: usize = 0
-    mut v: [usize; 50] = [
-        zero, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0
-    ]
+    mut v: [usize; 50] = [0; 50]
     off: usize = 24
     limit = a.len() + b.len()
     mut d: usize = 0
@@ -196,8 +194,7 @@ fn myers(a: &[u32], b: &[u32]) -> u32 {
         mut ki = off - d
         while ki <= off + d {
             down = ki == off - d or (ki != off + d and v[ki - 1] < v[ki + 1])
-            -- annotation needed: see bugs/diff_3.mt
-            start: usize = if d == 0 { 0 } else if down { v[ki + 1] } else { v[ki - 1] + 1 }
+            start = if d == 0 { 0 } else if down { v[ki + 1] } else { v[ki - 1] + 1 }
             x = snake(a, b, start, ki)
             v[ki] := x
             if x >= a.len() and x + off - ki >= b.len() {
@@ -230,13 +227,17 @@ fn hash_script(s: &Script, seed: u64) -> u64 {
 }
 
 fn run_case(a: &[u32], b: &[u32], h: u64) -> u64 {
-    mut t = new_table()
-    mut s = new_script()
-    fill_table(a, b, &mut t)
-    backtrack(a, b, &t, &mut s)
-    mut st = Stats(distance: 0, inserts: 0, deletes: 0, keeps: 0, hunks: 0)
+    mut job = DiffJob(new_table(), new_script())
+    fill_table(a, b, &mut job.table)
+
+    -- Only the table stays borrowed while we build and move out the script.
+    t = lcs_table(&job)
+    backtrack(a, b, t, &mut job.script)
+    s = job.script
+    lcs = cell(t, 0, 0)
+
+    mut st: Stats
     summarize(&s, &out st)
-    lcs = cell(&t, 0, 0)
     mut r = hash_script(&s, h)
     r := mix(r, widen(st.distance))
     r := mix(r, widen(st.inserts))
