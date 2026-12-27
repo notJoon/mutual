@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const summary = @import("summary.zig");
 pub const base = @import("mutual_base");
 pub const types = @import("mutual_types");
 pub const syntax = @import("mutual_syntax");
@@ -47,6 +48,16 @@ pub const CompileUnit = struct {
     }
 
     pub fn compile(self: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, source: []const u8, output: Output) !void {
+        try self.compileSource(gpa, path, source, output);
+        if (self.checked != null and output != .oracle) for (self.diags.items.items) |d| {
+            switch (d.code) {
+                .borrow_conflict, .dangling_return_view, .origin_bound_violation => return summary.suggest(self, gpa, path, source, d.code),
+                else => {},
+            }
+        };
+    }
+
+    pub fn compileSource(self: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, source: []const u8, output: Output) !void {
         const fid = try self.source_map.addFile(gpa, path, source);
         self.ast = try syntax.parseSource(gpa, fid, source, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;

@@ -21,6 +21,8 @@ pub const TypedFnInfo = struct {
     is_extern: bool = false,
     is_method: bool = false, // Instance implementation, never a lookup candidate.
     receiver: syntax.ast.Receiver = .none,
+    impl_owner: ?TypeDefId = null,
+    from_offset: u32 = 0,
     trait_method: ?FnId = null,
     /// A trait method declaration: callers through a bound reach it; monomorphisation calls the instance's method.
     dispatch: bool = false,

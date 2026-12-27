@@ -127,6 +127,10 @@ pub const TypeDef = struct {
     fields: []const FieldDef = &.{},
     variants: []const VariantDef = &.{},
     builtin: BuiltinTypeKind = .none,
+
+    pub fn visibleInFrom(self: *const TypeDef, index: usize, impl_owner: ?TypeDefId) bool {
+        return impl_owner == self.id or (self.is_pub and self.fields[index].is_pub);
+    }
 };
 
 /// How a closure holds one captured binding (grammar rule 35): a copy, a shared or exclusive view, or the value itself.

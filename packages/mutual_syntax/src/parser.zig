@@ -329,6 +329,7 @@ const Parser = struct {
             const first = if (inherent) null else try self.parseTypeExpr();
             if (!inherent) _ = try self.expect(.kw_for);
             const target = try self.parseTypeExpr();
+            const target_end = self.tokens[self.pos - 1].span.end;
             if (first) |tr| {
                 const ref = &self.ast.types.items[tr.index()].kind;
                 if (ref.* == .named) {
@@ -340,7 +341,7 @@ const Parser = struct {
             const constrained = try self.parseWhere(generics);
             const body = try self.parseTraitOrImplBody(false, inherent);
             const sp = Span.merge(start, self.peek().span);
-            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .methods = body, .span = sp } } });
+            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .target_end = target_end, .methods = body, .span = sp } } });
         }
         if (self.eat(.kw_alias)) {
             const name = (try self.parseName(true)) orelse .empty;
@@ -477,12 +478,13 @@ const Parser = struct {
             break :blk try self.prependFirst(ast_mod.FnParam, first, try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt));
         } else try self.parseList(ast_mod.FnParam, .r_paren, .comma, parseFnParamOpt);
         const ret_type = if (self.eat(.arrow)) try self.parseTypeExpr() else null;
+        const from_offset = self.peek().span.start;
         const from_clause = try self.parseOriginClause();
         const constrained = try self.parseWhere(generics);
         self.beforeBlock();
         var body: ?ast_mod.ExprId = null;
         if (!is_extern and self.isAt(.l_brace)) body = try self.parseBlockExpr() else if (!is_extern and self.eat(.eq)) body = try self.parseExpr() else if (!is_extern and context != .trait) try self.err(self.peek().span, "expected function body", .{});
-        return .{ .receiver = receiver, .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
+        return .{ .receiver = receiver, .is_pub = is_pub, .is_extern = is_extern, .attrs = attrs, .name = name, .generic_params = constrained, .params = params, .ret_type = ret_type, .from_offset = from_offset, .from_clause = from_clause, .body = body, .span = Span.merge(start, self.peek().span) };
     }
 
     fn parseTypeDecl(self: *Parser, is_pub: bool, attrs: []const ast_mod.Attribute, start: Span) ParseError!?ast_mod.ItemId {

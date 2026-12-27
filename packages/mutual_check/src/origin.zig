@@ -123,7 +123,7 @@ fn linkBoth(gpa: std.mem.Allocator, edges: *std.ArrayList(Csr(u32).Edge), a: nir
     try addEdge(gpa, edges, b, a);
 }
 
-fn slotParam(slot: OriginSlot) u16 {
+pub fn slotParam(slot: OriginSlot) u16 {
     return switch (slot) {
         .param, .content => |i| i,
         .param_deref => |d| d.param,

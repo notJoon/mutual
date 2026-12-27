@@ -193,7 +193,7 @@ test "v0.1.0: pub boundary uses declared from contract (conservative when omitte
         \\fn ok(d: &mut Document) -> u32 { t = pub_title_declared(&*d); d.body := 0; *t }
     , null);
 
-    // `pub fn` CANNOT expose private field `secret` in `from`:
+    // A free public function cannot expose Header.secret.
     try expectDiagnostic(defs ++
         \\pub fn bad_secret(d: &Document) -> &u32 from d.header.secret { &d.header.secret }
     , .private_field_in_from);
@@ -1398,4 +1398,128 @@ test "uppercase names are unique across top-level declarations in either order" 
         "enum E { A }; static A: u32 = 1",
         "alias A = u32; enum E { A }",
     }) |source| try expectDiagnostic(source, .duplicate_definition);
+}
+
+test "V1: Stack.top exposes its own private items in the contract" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "stack.mt",
+        \\struct Stack {
+        \\    items: [u64; 16],
+        \\    sp: usize,
+        \\}
+        \\
+        \\impl Stack {
+        \\    pub fn new() -> Self = Self(items: [0; 16], sp: 0)
+        \\
+        \\    pub fn push(&mut self, v: u64) -> bool {
+        \\        if self.sp >= 16 { return false }
+        \\        self.items[self.sp] := v
+        \\        self.sp += 1
+        \\        true
+        \\    }
+        \\
+        \\    pub fn top(&self) -> &u64 from self.items = &self.items[self.sp - 1]
+        \\}
+        \\
+        \\fn main() -> u64 {
+        \\    mut s = Stack.new()
+        \\    s.push(7)                -- 점 호출: &mut self를 자동으로 빌린다
+        \\    Stack.push(&mut s, 8)    -- 경로 호출: 일반 함수 호출과 같다
+        \\    *s.top()
+        \\}
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    try std.testing.expectEqual(@as(u64, 8), (try cu.runMainInterp(gpa, 10000)).int);
+}
+
+test "emit-summary distinguishes bodies, defaults and declarations" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "summary.mt",
+        \\struct S { a: u32, b: u32 }
+        \\impl S { pub fn get(&self) -> &u32 = &self.a }
+        \\fn read(s: &S) -> &u32 = s.get()
+        \\trait Show { fn show(&self) -> u32 }
+        \\instance Show for S { fn show(&self) -> u32 = self.a }
+        \\fn set(x: &out u32) { *x := 1 }
+        \\extern fn store(dst: &mut &u32, src: &u32)
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try pipeline.summary.emit(&cu, gpa, &out.writer);
+    try std.testing.expectEqualStrings(
+        \\S.get
+        \\  body ret=[self.a] flow=[] init=[]
+        \\  contract ret=[self, *self] flow=[] init=[]
+        \\read
+        \\  body ret=[*s] flow=[] init=[]
+        \\  contract ret=[*s] flow=[] init=[]
+        \\trait Show.show
+        \\  contract ret=[] flow=[] init=[]
+        \\instance Show for S.show
+        \\  body ret=[] flow=[] init=[]
+        \\  contract ret=[] flow=[] init=[]
+        \\set
+        \\  body ret=[] flow=[] init=[x]
+        \\  contract ret=[] flow=[] init=[x]
+        \\store
+        \\  contract ret=[] flow=[src -> content(dst)] init=[]
+        \\
+    , out.written());
+}
+
+test "V1: from checks the owner at each step, including non-receiver parameters" {
+    const method =
+        \\struct T { u: U }
+        \\impl T { pub fn read(t: &T) -> &u32 from t.u.x = &t.u.x }
+    ;
+    try expectDiagnostic("pub struct U { x: u32 }\n" ++ method, .private_field_in_from);
+    try expectDiagnostic("struct U { pub x: u32 }\n" ++ method, .private_field_in_from);
+    try expectDiagnostic("pub struct U { pub x: u32 }\n" ++ method, null);
+}
+
+test "suggest only a from clause that resolves the borrow and respects visibility" {
+    const gpa = std.testing.allocator;
+    const fields = "struct S { a: u32, b: u32 }\n";
+    const method = fields ++ "impl S { pub fn get(&self) -> &u32 ";
+    const caller = "= &self.a }\nfn read(s: &mut S) -> u32 { t = s.get(); s.b := 0; *t }";
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "suggest.mt", method ++ caller);
+    try std.testing.expect(cu.diags.hasCode(.borrow_conflict));
+    const note = cu.diags.items.items[cu.diags.items.items.len - 1];
+    try std.testing.expectEqual(.note, note.severity);
+    try std.testing.expectEqualStrings("consider adding `from self.a` to `get`", note.message);
+    try expectDiagnostic(method ++ "from self.a " ++ caller, null);
+
+    for ([_][]const u8{
+        fields ++ "pub fn get(s: &S) -> &u32 = &s.a\nfn read(s: &mut S) -> u32 { t = get(&*s); s.b := 0; *t }",
+        method ++ "= &self.b }\nfn read(s: &mut S) -> u32 { t = s.get(); s.b := 0; *t }",
+    }) |source| {
+        var bad = try pipeline.CompileUnit.init(gpa);
+        defer bad.deinit(gpa);
+        try bad.compileAll(gpa, "no-note.mt", source);
+        try std.testing.expect(bad.diags.hasCode(.borrow_conflict));
+        for (bad.diags.items.items) |d| try std.testing.expect(d.severity != .note);
+    }
+}
+
+test "suggest the visible prefix when the inferred path crosses a private field" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\pub struct U { x: u32 }
+        \\struct T { u: U, b: u32 }
+        \\impl T { pub fn get(&self) -> &u32 = &self.u.x }
+        \\fn read(t: &mut T) -> u32 { p = t.get(); t.b := 1; *p }
+    ;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "prefix.mt", source);
+    const note = cu.diags.items.items[cu.diags.items.items.len - 1];
+    try std.testing.expectEqual(.note, note.severity);
+    try std.testing.expectEqualStrings("consider adding `from self.u` to `get`", note.message);
 }

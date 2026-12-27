@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !void {
     const stdout = &fw.interface;
 
     if (args.len < 3) {
-        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\n  mutualc oracle <file.mt>   (experiments: borrow-check verdict, then run the interpreter anyway)\nAppend --trace to log suspected soundness holes to stderr.\n");
+        try stdout.writeAll("mutualc v0.1.0 — Mutual Language Compiler\nUsage:\n  mutualc check <file.mt>\n  mutualc emit-summary <file.mt>\n  mutualc emit-nir <file.mt>\n  mutualc emit-llvm <file.mt> [--standalone]\n  mutualc run <file.mt>\n  mutualc oracle <file.mt>   (experiments: borrow-check verdict, then run the interpreter anyway)\nAppend --trace to log suspected soundness holes to stderr.\n");
         return stdout.flush();
     }
     const cmd = args[1];
@@ -62,6 +62,8 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "check")) {
         try stdout.print("OK: {s} passed all 8 stages ({d} functions checked)\n", .{ path, cu.nir_mod.?.fns.items.len });
+    } else if (std.mem.eql(u8, cmd, "emit-summary")) {
+        try mutual.pipeline.summary.emit(&cu, gpa, stdout);
     } else if (std.mem.eql(u8, cmd, "emit-nir")) {
         const txt = try mutual.nir.formatNirModule(gpa, &cu.nir_mod.?, &cu.interner);
         defer gpa.free(txt);

@@ -467,23 +467,23 @@ const Checker = struct {
         };
         for (self.resolved.defs.items) |d| {
             if (d.kind == .fn_def and d.ast_item != .none) {
-                try self.registerFn(d.id, self.ast.items.items[d.ast_item.index()].kind.fn_decl, false, &.{});
+                try self.registerFn(d.id, self.ast.items.items[d.ast_item.index()].kind.fn_decl, null, &.{});
             } else if (d.kind == .method_def and d.parent_def != .none) {
                 const im = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.impl_decl;
-                try self.registerFn(d.id, im.methods[d.sub_index], im.trait_ref != null, im.generic_params);
+                try self.registerFn(d.id, im.methods[d.sub_index], im, im.generic_params);
             } else if (d.kind == .trait_method_def) {
                 const td = self.ast.items.items[self.resolved.getDef(d.parent_def).ast_item.index()].kind.trait_decl;
                 // A default body is not compiled; an instance must define every method it is called with.
                 var decl = td.methods[d.sub_index];
                 decl.body = null;
-                try self.registerFn(d.id, decl, false, td.generic_params);
+                try self.registerFn(d.id, decl, null, td.generic_params);
                 self.out.fns.items[self.out.fns.items.len - 1].dispatch = true;
             }
         }
     }
 
     /// `outer_generics` are the enclosing instance's parameters; they precede the method's own, matching the resolver's indices.
-    fn registerFn(self: *Checker, def_id: DefId, f: ast_mod.FnDecl, is_method: bool, outer_generics: []const ast_mod.GenericParam) !void {
+    fn registerFn(self: *Checker, def_id: DefId, f: ast_mod.FnDecl, im: ?ast_mod.ImplDecl, outer_generics: []const ast_mod.GenericParam) !void {
         const all_generics = try std.mem.concat(self.gpa, ast_mod.GenericParam, &.{ outer_generics, f.generic_params });
         defer self.gpa.free(all_generics);
         const gparams = try self.lowerGenericParams(all_generics);
@@ -502,6 +502,10 @@ const Checker = struct {
             }
         };
 
+        const owner = if (im != null and im.?.trait_ref == null)
+            self.out.def_to_typedef.get(self.resolved.type_res[im.?.target_type.index()].def)
+        else
+            null;
         var bounds: types.DeclaredBounds = .{};
         if (self.resolved.fn_from_targets.get(def_id)) |targets| {
             bounds.has_from_clause = true;
@@ -521,7 +525,7 @@ const Checker = struct {
                         for (t.fields, fields) |name, *idx| {
                             const td_opt: ?*const types.TypeDef = if (ty == .named) arena.getTypeDef(ty.named.def) else null;
                             for (if (td_opt) |td| td.fields else &[_]types.FieldDef{}, 0..) |fld, j| if (fld.name == name) {
-                                if (f.is_pub and (td_opt == null or !td_opt.?.is_pub or !fld.is_pub))
+                                if (f.is_pub and !td_opt.?.visibleInFrom(j, owner))
                                     try self.err(.private_field_in_from, f.span, "`pub fn` cannot expose private field `{s}` in `from` clause", .{self.interner.resolve(name)});
                                 idx.* = @intCast(j);
                                 ty = arena.getMono(self.autoDeref(fld.ty));
@@ -547,7 +551,9 @@ const Checker = struct {
             .span = f.span,
             .is_pub = f.is_pub,
             .is_extern = f.is_extern,
-            .is_method = is_method,
+            .is_method = im != null and im.?.trait_ref != null,
+            .impl_owner = owner,
+            .from_offset = f.from_offset,
             .receiver = f.receiver,
             .generic_params = gparams,
             .param_locals = try self.out.arena.allocator().dupe(LocalId, param_locals.items),

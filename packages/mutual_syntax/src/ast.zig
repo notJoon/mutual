@@ -56,6 +56,7 @@ pub const FnDecl = struct {
     generic_params: []const GenericParam = &.{},
     params: []const FnParam = &.{},
     ret_type: ?TypeExprId = null,
+    from_offset: u32 = 0,
     from_clause: ?[]const OriginExpr = null,
     body: ?ExprId = null,
     span: Span,
@@ -89,7 +90,7 @@ pub const EnumDecl = struct {
 };
 
 pub const TraitDecl = struct { is_pub: bool = false, name: SymbolId, generic_params: []const GenericParam = &.{}, methods: []const FnDecl = &.{}, span: Span };
-pub const ImplDecl = struct { generic_params: []const GenericParam = &.{}, trait_ref: ?TypeExprId = null, target_type: TypeExprId, methods: []const FnDecl = &.{}, span: Span };
+pub const ImplDecl = struct { generic_params: []const GenericParam = &.{}, trait_ref: ?TypeExprId = null, target_type: TypeExprId, target_end: u32, methods: []const FnDecl = &.{}, span: Span };
 pub const StaticDecl = struct { is_pub: bool = false, name: SymbolId, ty: TypeExprId, init: ?ExprId = null, span: Span };
 pub const TypeAliasDecl = struct { is_pub: bool = false, name: SymbolId, generic_params: []const GenericParam = &.{}, target: TypeExprId, span: Span };
 
