@@ -49,16 +49,18 @@ pub const BuiltinKind = enum {
 
 /// `trait_method_def`: a method declared in a trait; calls through a bound go to it until monomorphisation picks the instance's.
 pub const DefKind = enum { fn_def, method_def, trait_method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
-pub const DefInfo = struct { generic_owner: u32 = 0, id: DefId, kind: DefKind, name: SymbolId, span: Span, ast_item: ast_mod.ItemId = .none, parent_def: DefId = .none, sub_index: u32 = 0 };
+const SelfType = struct { target: ast_mod.TypeExprId, args: ?[]const Res = null };
+pub const DefInfo = struct { self_type: ?*const SelfType = null, generic_owner: u32 = 0, id: DefId, kind: DefKind, name: SymbolId, span: Span, ast_item: ast_mod.ItemId = .none, parent_def: DefId = .none, sub_index: u32 = 0 };
 pub const LocalInfo = struct { id: LocalId, owner_def: DefId, name: SymbolId, is_mut: bool, is_param: bool, param_index: u16 = 0, span: Span };
 
 pub const Res = union(enum) {
     unresolved,
+    self_type: *const SelfType,
     local: LocalId,
     def: DefId,
     /// `owner` identifies the generic parameter list that declared it; `index` is unique within one signature
     /// (instance and trait parameters come first, then the method's own).
-    type_param: struct { allow_linear: bool = false, allow_non_escape: bool = false, copy: bool = false, owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
+    type_param: struct { owner: u32, index: u32, name: SymbolId, bounds: []const ast_mod.TypeBound = &.{} },
     primitive_int: SymbolId,
     primitive_bool,
     primitive_char,
@@ -98,7 +100,7 @@ pub const ResolvedModule = struct {
     }
 };
 
-pub fn resolveModule(gpa: std.mem.Allocator, ast: *Ast, interner: *base.Interner, diags: *base.DiagnosticBag) !ResolvedModule {
+pub fn resolveModule(gpa: std.mem.Allocator, ast: *const Ast, interner: *base.Interner, diags: *base.DiagnosticBag) !ResolvedModule {
     var out: ResolvedModule = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer out.deinit(gpa);
     out.expr_res = try gpa.alloc(Res, ast.exprs.items.len);
@@ -133,7 +135,7 @@ const Scope = struct {
 
 const Resolver = struct {
     gpa: std.mem.Allocator,
-    ast: *Ast,
+    ast: *const Ast,
     interner: *base.Interner,
     diags: *base.DiagnosticBag,
     out: *ResolvedModule,
@@ -253,18 +255,37 @@ const Resolver = struct {
         }
     }
 
+    fn ownerDef(self: *const Resolver, name: SymbolId) ?DefId {
+        const res = self.lookup("types", name) orelse return null;
+        const owner = if (res == .self_type) self.out.type_res[res.self_type.target.index()] else res;
+        if (owner != .def) return null;
+        return switch (self.out.getDef(owner.def).kind) {
+            .struct_def, .enum_def => owner.def,
+            else => null,
+        };
+    }
+
     fn collectImplItems(self: *Resolver) !void {
+        var owners: std.AutoHashMapUnmanaged(DefId, DefId) = .empty;
+        defer owners.deinit(self.gpa);
         for (self.out.defs.items) |d| {
+            if (d.kind == .method_def) {
+                // Collection emits each impl before its methods.
+                const id = owners.get(d.parent_def) orelse continue;
+                const entry = try self.items.getOrPut(self.gpa, .{ .owner = id, .name = d.name });
+                if (entry.found_existing) try self.diags.addError(self.gpa, .duplicate_definition, d.span, "duplicate impl item `{s}`", .{self.interner.resolve(d.name)});
+                entry.value_ptr.* = d.id;
+                continue;
+            }
             if (d.kind != .impl_def) continue;
             const im = self.ast.items.items[d.ast_item.index()].kind.impl_decl;
             if (im.trait_ref != null) continue;
             const ty = self.ast.types.items[im.target_type.index()].kind;
-            const owner = if (ty == .named and ty.named.path.len == 1) self.lookup("types", ty.named.path[0]) else null;
-            if (owner == null or owner.? != .def or (self.out.getDef(owner.?.def).kind != .struct_def and self.out.getDef(owner.?.def).kind != .enum_def)) {
+            const owner = if (ty == .named and ty.named.path.len == 1) self.ownerDef(ty.named.path[0]) else null;
+            const id = owner orelse {
                 try self.diags.addError(self.gpa, .type_mismatch, im.span, "impl requires a struct or enum declared in this file", .{});
                 continue;
-            }
-            const id = owner.?.def;
+            };
             const decl = self.ast.items.items[self.out.getDef(id).ast_item.index()].kind;
             const arity = if (decl == .struct_decl) decl.struct_decl.generic_params.len else decl.enum_decl.generic_params.len;
             if (arity != ty.named.args.len or arity != im.generic_params.len) {
@@ -279,12 +300,7 @@ const Resolver = struct {
                 }
                 if (count != 1) try self.diags.addError(self.gpa, .type_mismatch, im.span, "impl arguments must be distinct type variables", .{});
             }
-            for (self.out.defs.items) |m| {
-                if (m.kind != .method_def or m.parent_def != d.id) continue;
-                const entry = try self.items.getOrPut(self.gpa, .{ .owner = id, .name = m.name });
-                if (entry.found_existing) try self.diags.addError(self.gpa, .duplicate_definition, m.span, "duplicate impl item `{s}`", .{self.interner.resolve(m.name)});
-                entry.value_ptr.* = m.id;
-            }
+            try owners.put(self.gpa, d.id, id);
         }
     }
 
@@ -292,13 +308,10 @@ const Resolver = struct {
     fn resolveAssociated(self: *Resolver, base_id: ast_mod.ExprId, dest: ast_mod.ExprId, name: SymbolId) !bool {
         const head = self.ast.exprs.items[base_id.index()].kind;
         if (head != .path or head.path.len != 1) return false;
-        const owner = self.lookup("types", head.path[0]) orelse return false;
-        if (owner != .def) return false;
-        const kind = self.out.getDef(owner.def).kind;
-        if (kind != .struct_def and kind != .enum_def) return false;
-        if (self.items.get(.{ .owner = owner.def, .name = name })) |id| {
+        const owner = self.ownerDef(head.path[0]) orelse return false;
+        if (self.items.get(.{ .owner = owner, .name = name })) |id| {
+            self.out.expr_res[base_id.index()] = .{ .def = owner };
             self.out.expr_res[dest.index()] = .{ .def = id };
-            self.ast.exprs.items[dest.index()].kind = .{ .path = try self.ast.dupe(SymbolId, &.{ head.path[0], name }) };
         } else try self.diags.addError(self.gpa, .unresolved_name, self.ast.exprs.items[dest.index()].span, "unknown associated function `{s}`", .{self.interner.resolve(name)});
         return true;
     }
@@ -307,7 +320,7 @@ const Resolver = struct {
         const item = self.ast.items.items[item_id.index()];
         const def_id = self.out.item_def[item_id.index()];
         switch (item.kind) {
-            .fn_decl => |f| try self.resolveFnDecl(def_id, f),
+            .fn_decl => |f| try self.resolveFnDecl(def_id, f, null),
             .static_decl => |st| {
                 try self.resolveTypeExpr(st.ty);
                 if (st.init) |ie| try self.resolveExpr(ie);
@@ -330,7 +343,7 @@ const Resolver = struct {
                         const def_count = self.out.defs.items.len;
                         for (0..def_count) |di| {
                             const d = self.out.defs.items[di];
-                            if (d.kind == .trait_method_def and d.parent_def == def_id) try self.resolveFnDecl(d.id, decl.methods[d.sub_index]);
+                            if (d.kind == .trait_method_def and d.parent_def == def_id) try self.resolveFnDecl(d.id, decl.methods[d.sub_index], null);
                         }
                     },
                     .impl_decl => {
@@ -341,7 +354,7 @@ const Resolver = struct {
                         for (0..def_count) |di| {
                             const d = self.out.defs.items[di];
                             if (d.kind == .method_def and d.parent_def == def_id) {
-                                try self.resolveFnDecl(d.id, decl.methods[mi]);
+                                try self.resolveFnDecl(d.id, decl.methods[mi], decl);
                                 mi += 1;
                             }
                         }
@@ -357,17 +370,7 @@ const Resolver = struct {
         const owner = self.next_generic_owner;
         self.next_generic_owner += 1;
         for (params, 0..) |gp, i| {
-            var res = Res{ .type_param = .{ .owner = owner, .index = index_base + @as(u32, @intCast(i)), .name = gp.name, .bounds = gp.bounds } };
-            for (gp.bounds) |b| if (b.path.len > 0) {
-                const n = self.interner.resolve(b.path[0]);
-                if (b.relaxed and std.mem.eql(u8, n, "Discard")) res.type_param.allow_linear = true;
-                if (b.relaxed and std.mem.eql(u8, n, "Escape")) res.type_param.allow_non_escape = true;
-                if (!b.relaxed and std.mem.eql(u8, n, "Copy")) res.type_param.copy = true;
-            };
-            // Rule 24: a variable with an arrow bound is `Discard + Move` by default; storing it needs `+ Escape`.
-            for (gp.bounds) |b| if (b.fn_params != null) {
-                res.type_param.allow_non_escape = for (gp.bounds) |e| (if (!e.relaxed and e.path.len > 0 and std.mem.eql(u8, self.interner.resolve(e.path[0]), "Escape")) break false) else true;
-            };
+            const res = Res{ .type_param = .{ .owner = owner, .index = index_base + @as(u32, @intCast(i)), .name = gp.name, .bounds = gp.bounds } };
             try self.define("types", gp.name, res, gp.span, false);
         }
         for (params) |gp| for (gp.bounds) |b| try self.resolveTypeBound(b);
@@ -396,7 +399,7 @@ const Resolver = struct {
         if (b.fn_ret) |fr| try self.resolveTypeExpr(fr);
     }
 
-    fn resolveFnDecl(self: *Resolver, def_id: DefId, f: ast_mod.FnDecl) !void {
+    fn resolveFnDecl(self: *Resolver, def_id: DefId, f: ast_mod.FnDecl, impl: ?ast_mod.ImplDecl) !void {
         try self.pushScope();
         defer self.popScope();
         const prev_fn = self.cur_fn_def;
@@ -413,8 +416,30 @@ const Resolver = struct {
         defer self.first_generic_owner = first_owner;
         if (prev_fn != .none) self.first_generic_owner = self.next_generic_owner;
         self.out.defs.items[def_id.index()].generic_owner = self.next_generic_owner;
-        try self.bindGenerics(f.generic_params, if (f.impl_subject != null) 0 else self.generic_base);
-        if (f.impl_subject) |subject| try self.resolveTypeExpr(subject);
+        const inherent = impl != null and impl.?.trait_ref == null;
+        const binding = if (impl) |im| blk: {
+            const name = try self.interner.intern(self.gpa, "Self");
+            const alias = try self.out.arena.allocator().create(SelfType);
+            alias.* = .{ .target = im.target_type };
+            self.out.defs.items[def_id.index()].self_type = alias;
+            try self.define("types", name, .{ .self_type = alias }, f.span, false);
+            const target = self.out.type_res[im.target_type.index()];
+            if (self.ast.types.items[im.target_type.index()].kind == .named) try self.define("values", name, target, f.span, false);
+            break :blk alias;
+        } else null;
+        try self.bindGenerics(f.generic_params, if (inherent) 0 else self.generic_base);
+        if (inherent) {
+            // Each method can strengthen the block parameters. Keep the target's argument order.
+            const ty = self.ast.types.items[impl.?.target_type.index()].kind;
+            if (ty == .named) {
+                const args = try self.out.arena.allocator().alloc(Res, ty.named.args.len);
+                for (ty.named.args, args) |arg, *res| {
+                    const a = self.out.type_res[arg.index()];
+                    res.* = if (a == .type_param) self.lookup("types", a.type_param.name) orelse .unresolved else a;
+                }
+                binding.?.args = args;
+            }
+        }
         for (f.self_bounds) |b| try self.resolveTypeBound(b);
         const outer_base = self.generic_base;
         self.generic_base = 0;
@@ -465,7 +490,13 @@ const Resolver = struct {
                 if (n.path.len == 0) return;
                 if (n.path.len > 1) return self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type path", .{});
                 const txt = self.interner.resolve(n.path[0]);
-                if (isStandardIntTypeName(txt)) self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] } else if (self.lookup("types", n.path[0])) |res| self.out.type_res[tid.index()] = res else if (!try self.deferredName(txt, te.span)) try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
+                if (isStandardIntTypeName(txt)) {
+                    self.out.type_res[tid.index()] = .{ .primitive_int = n.path[0] };
+                } else if (self.lookup("types", n.path[0])) |res| {
+                    self.out.type_res[tid.index()] = res;
+                } else if (std.mem.eql(u8, txt, "Self")) {
+                    try self.diags.addError(self.gpa, .syntax_error, te.span, "reserved identifier", .{});
+                } else if (!try self.deferredName(txt, te.span)) try self.diags.addError(self.gpa, .unresolved_name, te.span, "unresolved type `{s}`", .{txt});
             },
         }
     }
@@ -473,7 +504,8 @@ const Resolver = struct {
     fn variantPath(self: *const Resolver, path: []const SymbolId) ?Res {
         if (path.len == 1) return self.lookup("values", path[0]);
         if (path.len != 2) return null;
-        const parent = self.lookup("types", path[0]) orelse return null;
+        const head = self.lookup("types", path[0]) orelse return null;
+        const parent = if (head == .self_type) self.lookup("values", path[0]) orelse return null else head;
         if (parent == .def) for (self.out.defs.items) |d| {
             if (d.kind == .variant_def and d.parent_def == parent.def and d.name == path[1]) return .{ .def = d.id };
         };
@@ -494,8 +526,12 @@ const Resolver = struct {
             .float_lit, .int_lit, .bool_lit, .string_lit, .char_lit, .unit_lit, .continue_expr => {},
             .path => |segs| {
                 if (segs.len == 0) return;
+                if (std.mem.eql(u8, self.interner.resolve(segs[0]), "Self") and self.lookup("values", segs[0]) == null)
+                    return self.diags.addError(self.gpa, .syntax_error, expr.span, "reserved identifier", .{});
                 if (segs.len == 1) {
                     if (self.lookup("values", segs[0])) |res| {
+                        if (res == .primitive_int)
+                            return self.diags.addError(self.gpa, .unresolved_name, expr.span, "unresolved name `{s}`", .{self.interner.resolve(res.primitive_int)});
                         if (res == .local and self.cur_fn_def != .none and self.out.getLocal(res.local).owner_def != self.cur_fn_def)
                             try self.diags.addError(self.gpa, .closure_capture_error, expr.span, "nested `fn` cannot capture outer local `{s}`; use a closure instead", .{self.interner.resolve(segs[0])})
                         else
@@ -534,9 +570,7 @@ const Resolver = struct {
                 try self.resolveExprList(c.args);
             },
             .method_call => |mc| {
-                if (try self.resolveAssociated(mc.receiver, mc.receiver, mc.method)) {
-                    self.ast.exprs.items[eid.index()].kind = .{ .call = .{ .subject = mc.subject, .callee = mc.receiver, .type_args = mc.type_args, .args = mc.args } };
-                } else try self.resolveExpr(mc.receiver);
+                if (!try self.resolveAssociated(mc.receiver, eid, mc.method)) try self.resolveExpr(mc.receiver);
                 try self.resolveTypeList(mc.type_args);
                 try self.resolveExprList(mc.args);
             },
@@ -622,6 +656,14 @@ const Resolver = struct {
 
     fn resolveSubpattern(self: *Resolver, first: usize, pid: ast_mod.PatternId) anyerror!void {
         const pat = self.ast.patterns.items[pid.index()];
+        const path: []const SymbolId = switch (pat.kind) {
+            .path => |p| p,
+            .variant_tuple => |v| v.path,
+            .struct_pat => |v| v.path,
+            else => &.{},
+        };
+        if (path.len != 0 and std.mem.eql(u8, self.interner.resolve(path[0]), "Self") and self.lookup("values", path[0]) == null)
+            return self.diags.addError(self.gpa, .syntax_error, pat.span, "reserved identifier", .{});
         switch (pat.kind) {
             .literal => |e| if (self.ast.exprs.items[e.index()].kind != .char_lit) try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
             // Alternatives are top-level and binder-free (`A | B -> ...`); binders in them would need one local per name across all alternatives.

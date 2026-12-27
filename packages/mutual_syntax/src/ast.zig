@@ -48,7 +48,6 @@ pub const FnParam = struct { is_mut: bool = false, name: SymbolId, ty: TypeExprI
 pub const Receiver = enum { none, value, mutable, shared, exclusive };
 
 pub const FnDecl = struct {
-    impl_subject: ?TypeExprId = null,
     self_bounds: []const TypeBound = &.{},
     receiver: Receiver = .none,
     is_pub: bool = false,
@@ -175,8 +174,8 @@ pub const Expr = struct {
         try_op: ExprId,
         field: struct { base: ExprId, name: SymbolId },
         index: struct { base: ExprId, idx: ExprId },
-        call: struct { subject: ?TypeExprId = null, callee: ExprId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
-        method_call: struct { subject: ?TypeExprId = null, receiver: ExprId, method: SymbolId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
+        call: struct { callee: ExprId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
+        method_call: struct { receiver: ExprId, method: SymbolId, type_args: []const TypeExprId = &.{}, args: []const ExprId },
         tuple_lit: []const ExprId,
         array_lit: []const ExprId,
         /// `[x; N]`: `x` evaluated once and copied into each of the `N` elements.

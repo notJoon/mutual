@@ -2,6 +2,7 @@ const std = @import("std");
 const pipeline = @import("pipeline.zig");
 const types = pipeline.types;
 const CompileUnit = pipeline.CompileUnit;
+const ir = pipeline.nir.ir;
 const NirFn = pipeline.nir.NirFn;
 const Writer = std.Io.Writer;
 
@@ -15,10 +16,13 @@ fn writeSlot(out: *Writer, cu: *const CompileUnit, f: *const NirFn, slot: types.
             if (d.fields.len == 0 and !clause) try out.writeByte('*');
             try out.writeAll(name);
             const arena = &cu.typed.?.type_arena;
-            var ty = p.ty;
+            var cur = ir.ResolvedPlace{ .ty = p.ty };
             for (d.fields) |index| {
-                while (arena.autoDerefInner(ty)) |inner| ty = inner;
-                const m = arena.getMono(ty);
+                while (arena.autoDerefInner(cur.ty)) |inner| {
+                    cur = ir.stepProjection(arena, cur, .deref) orelse break;
+                    if (clause and cur.ty != inner) return;
+                }
+                const m = arena.getMono(cur.ty);
                 if (m != .named or index >= arena.getTypeDef(m.named.def).fields.len) {
                     if (!clause) try out.print(".{d}", .{index});
                     break;
@@ -27,7 +31,9 @@ fn writeSlot(out: *Writer, cu: *const CompileUnit, f: *const NirFn, slot: types.
                 if (clause and !td.visibleInFrom(index, cu.typed.?.getFn(f.id).impl_owner)) break;
                 const field = td.fields[index];
                 try out.print(".{s}", .{cu.interner.resolve(field.name)});
-                ty = field.ty;
+                cur = ir.stepProjection(arena, cur, .{ .field = .{ .index = index } }) orelse break;
+                // A source clause can only name fields visible on the declared field type.
+                if (clause and cur.ty != field.ty) break;
             }
             if (d.widened and !clause) try out.writeAll("~");
         },
@@ -117,12 +123,20 @@ pub fn suggest(cu: *CompileUnit, gpa: std.mem.Allocator, path: []const u8, sourc
             try writeSlot(&buf.writer, cu, signature, e.slot, true);
         }
         const clause = buf.written();
-        const offset = target.from_offset;
+        const def = cu.resolved.?.getDef(target.def_id);
+        const owner = if (def.parent_def == .none) def else cu.resolved.?.getDef(def.parent_def);
+        const decl = switch (cu.ast.?.items.items[owner.ast_item.index()].kind) {
+            .fn_decl => |fn_decl| fn_decl,
+            .impl_decl => |im| im.methods[def.sub_index],
+            .trait_decl => |td| td.methods[def.sub_index],
+            else => unreachable,
+        };
+        const offset = decl.from_offset;
         const edited = try std.mem.concat(gpa, u8, &.{ source[0..offset], " ", clause, " ", source[offset..] });
         defer gpa.free(edited);
         var trial = try CompileUnit.init(gpa);
         defer trial.deinit(gpa);
-        try trial.compileSource(gpa, path, edited, .analysis);
+        try trial.compileSource(gpa, path, edited, .trial);
         if (!trial.diags.hasErrors()) {
             try cu.diags.add(gpa, .note, code, target.span, "consider adding `{s}` to `{s}`", .{ clause, cu.interner.resolve(target.name) });
             return;

@@ -486,11 +486,16 @@ fn addKnownCases(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Comp
         chk.expectExitCode(if (reject_code == null) 0 else 1);
         if (reject_code) |code| chk.addCheck(.{ .expect_stdout_match = b.fmt("error[{s}]", .{code}) });
         if (reject_code) |code| if (std.mem.eql(u8, code, "unsupported_feature")) chk.expectStdOutMatch("v0.2");
-        if (std.mem.eql(u8, name, "sema/dot_layer_unwritable") or std.mem.eql(u8, name, "sema/dot_layer_view")) chk.expectStdOutMatch("mutating method call requires a writable receiver");
-        if (std.mem.eql(u8, name, "sema/dot_layer_arg_mismatch")) chk.expectStdOutMatch("type mismatch in expression");
-        if (std.mem.eql(u8, name, "sema/impl_where_self_fail") or std.mem.eql(u8, name, "sema/dot_bound_layer")) chk.expectStdOutMatch("type argument violates its Copy bound");
-        if (std.mem.eql(u8, name, "sema/free_dot")) chk.expectStdOutMatch("use `f(x)`");
-        if (std.mem.eql(u8, name, "sema/impl_ambiguous")) chk.expectStdOutMatch("ambiguous method");
+        const cases = [_]struct { name: []const u8, message: []const u8 }{
+            .{ .name = "sema/dot_layer_unwritable", .message = "mutating method call requires a writable receiver" },
+            .{ .name = "sema/dot_layer_view", .message = "mutating method call requires a writable receiver" },
+            .{ .name = "sema/dot_layer_arg_mismatch", .message = "type mismatch in expression" },
+            .{ .name = "sema/impl_where_self_fail", .message = "type argument violates its Copy bound" },
+            .{ .name = "sema/dot_bound_layer", .message = "type argument violates its Copy bound" },
+            .{ .name = "sema/free_dot", .message = "use `f(x)`" },
+            .{ .name = "sema/impl_ambiguous", .message = "ambiguous method" },
+        };
+        for (cases) |case| if (std.mem.eql(u8, name, case.name)) chk.expectStdOutMatch(case.message);
         step.dependOn(&chk.step);
     }
 }

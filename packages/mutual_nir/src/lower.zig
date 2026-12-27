@@ -61,7 +61,7 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
         fi.span = ast.exprs.items[eid.index()].span;
         fi.is_pub = false;
         fi.is_extern = false;
-        fi.is_method = false;
+        fi.is_instance_method = false;
         fi.dispatch = false;
         fi.param_types = ptys;
         fi.param_locals = &.{};
@@ -81,7 +81,7 @@ fn dispatchTable(arena: std.mem.Allocator, ast: *const Ast, resolved: *const Res
         const trait = resolved.getDef(resolved.getDef(decl.def_id).parent_def).name;
         var cands: std.ArrayList(@typeInfo(@FieldType(ir.Dispatch, "cands")).pointer.child) = .empty;
         for (typed.trait_impls.items) |ti| if (ti.trait == trait) for (typed.fns.items) |m| {
-            if (m.is_method and m.name == decl.name and resolved.getDef(m.def_id).parent_def == ti.impl_def)
+            if (m.is_instance_method and m.name == decl.name and resolved.getDef(m.def_id).parent_def == ti.impl_def)
                 try cands.append(arena, .{ .args = ti.args, .impl_params = ti.generics, .method = m.id });
         };
         // The declaration's type parameters are the trait's, then the method's own.
@@ -299,6 +299,7 @@ const FnLowerer = struct {
                 else => return null,
             },
             .field => |f| {
+                if (self.resolved.expr_res[eid.index()] == .def) return null;
                 const access = try self.autoDerefs(f.base);
                 const base_p = access.place;
                 var list: std.ArrayList(ir.Projection) = .empty;
@@ -514,10 +515,10 @@ const FnLowerer = struct {
             .path, .field, .index => {
                 if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
                 // A named function as a value.
-                if (expr.kind == .path and self.resolved.expr_res[eid.index()] == .def) if (self.typed.def_to_fn.get(self.resolved.expr_res[eid.index()].def)) |fid| {
+                if (self.resolved.expr_res[eid.index()] == .def) if (self.typed.def_to_fn.get(self.resolved.expr_res[eid.index()].def)) |fid| {
                     try self.addCallEdge(fid);
                     const dest = try self.allocTemp(ty, expr.span);
-                    try self.emitAssignLocal(dest, .{ .fn_ref = .{ .fn_id = fid, .type_args = self.typed.call_type_args.get(eid) orelse &.{} } }, expr.span);
+                    try self.emitAssignLocal(dest, .{ .fn_ref = .{ .fn_id = fid, .type_args = self.typed.callArgs(eid) } }, expr.span);
                     return .{ .copy = ir.Place.local(dest) };
                 };
                 // A payload-free variant is a value of its enum, not unit.
@@ -804,6 +805,8 @@ const FnLowerer = struct {
             },
             .become_expr => |be| {
                 const inner_e = self.ast.exprs.items[be.index()];
+                if (inner_e.kind == .method_call and self.resolved.expr_res[be.index()] == .def)
+                    return self.lowerAssociated(be, inner_e.kind.method_call.args, .never, expr.span, true);
                 if (self.typed.method_targets.get(be)) |target| {
                     try self.addCallEdge(target.id);
                     return self.lowerCallArgs(be, .{ .direct = target.id }, null, inner_e.kind.method_call.args, .never, expr.span, true);
@@ -890,7 +893,7 @@ const FnLowerer = struct {
 
     fn emitCallStmt(self: *FnLowerer, eid: ast_mod.ExprId, callee: ir.CallCallee, args: []const ir.Operand, ty: MonoTypeId, span: Span) !ir.NirLocalId {
         const dest = try self.allocTemp(ty, span);
-        try self.emit(.{ .span = span, .kind = .{ .call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(eid) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args), .dest = ir.Place.local(dest), .dest_origin = self.locals.items[dest.index()].origin_var } } });
+        try self.emit(.{ .span = span, .kind = .{ .call = .{ .callee = callee, .type_args = self.typed.callArgs(eid), .args = try self.mod.arena.allocator().dupe(ir.Operand, args), .dest = ir.Place.local(dest), .dest_origin = self.locals.items[dest.index()].origin_var } } });
         return dest;
     }
 
@@ -1022,7 +1025,7 @@ const FnLowerer = struct {
                 if (self.ownsTemp(p.root.local)) self.releaseTemp(p.root.local);
             };
             try self.emitAllScopesExit(span);
-            self.terminate(.{ .span = span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(eid) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, all_ops) } } });
+            self.terminate(.{ .span = span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.callArgs(eid), .args = try self.mod.arena.allocator().dupe(ir.Operand, all_ops) } } });
             return .{ .constant = .unit };
         }
         const dest = try self.emitCallStmt(eid, callee, all_ops, ty, span);
@@ -1040,7 +1043,14 @@ const FnLowerer = struct {
         return self.operandForPlace(ir.Place.local(dest), ty);
     }
 
+    fn lowerAssociated(self: *FnLowerer, eid: ast_mod.ExprId, args: []const ast_mod.ExprId, ty: MonoTypeId, span: Span, tail: bool) !ir.Operand {
+        const fid = self.typed.def_to_fn.get(self.resolved.expr_res[eid.index()].def).?;
+        try self.addCallEdge(fid);
+        return self.lowerCallArgs(eid, .{ .direct = fid }, null, args, ty, span, tail);
+    }
+
     fn lowerMethodCall(self: *FnLowerer, eid: ast_mod.ExprId, mc: anytype, ty: MonoTypeId, span: Span) anyerror!ir.Operand {
+        if (self.resolved.expr_res[eid.index()] == .def) return self.lowerAssociated(eid, mc.args, ty, span, false);
         const mname = self.interner.resolve(mc.method);
         // The name-based intrinsics apply only when sema resolved no user method for this call.
         const target = self.typed.method_targets.get(eid);
@@ -1329,7 +1339,7 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
         .id = fn_info.id,
         .name = fn_info.name,
         .span = fn_info.span,
-        .is_pub = fn_info.is_pub or fn_info.is_method,
+        .is_pub = fn_info.is_pub or fn_info.is_instance_method,
         .is_extern = fn_info.is_extern,
         .has_body = fn_info.body != null,
         .generic_param_count = @intCast(fn_info.generic_params.len),

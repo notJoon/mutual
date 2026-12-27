@@ -11,7 +11,7 @@ pub const interp = @import("mutual_interp");
 pub const mono = @import("mutual_mono");
 pub const codegen = @import("mutual_codegen");
 
-pub const Output = enum { analysis, interpreter, llvm, standalone, oracle };
+pub const Output = enum { trial, analysis, interpreter, llvm, standalone, oracle };
 
 pub const CompileUnit = struct {
     source_map: base.SourceMap = .{},
@@ -66,13 +66,14 @@ pub const CompileUnit = struct {
         self.typed = try sema.typecheckModule(gpa, &self.ast.?, &self.resolved.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
         self.main_id = self.mainId();
-        if (output != .analysis) {
+        if (output != .analysis and output != .trial) {
             try self.checkExecutable(gpa, fid, output);
             if (self.diags.hasErrors()) return;
         }
         self.nir_mod = try nir.lowerToNir(gpa, &self.ast.?, &self.resolved.?, &self.typed.?, &self.interner);
         const before_check = self.diags.items.items.len;
         self.checked = try check.checkModule(gpa, &self.nir_mod.?, &self.interner, &self.diags);
+        if (output == .trial) return;
         // Experiment-only mode; borrow-check errors become warnings so the dynamic oracle still runs.
         if (output == .oracle) for (self.diags.items.items[before_check..]) |*d| {
             if (d.severity == .@"error") d.severity = .warning;
@@ -122,7 +123,7 @@ pub const CompileUnit = struct {
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
                 .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .field => true,
-                .method_call => |mc| typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
+                .method_call => |mc| resolved.expr_res[i] == .def or typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
                 // A named function as a value needs a body to point at.
                 .path => resolved.expr_res[i] != .def or typed.def_to_fn.get(resolved.expr_res[i].def) == null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).body != null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).dispatch,
                 .binary => |b| switch (b.op) {

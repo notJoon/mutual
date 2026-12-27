@@ -12,6 +12,9 @@ const StaticId = types.StaticId;
 const DefId = resolve.DefId;
 const LocalId = resolve.LocalId;
 
+pub const Assumption = struct { ty: MonoTypeId, bounds: types.GenericParamDef, copy: bool };
+const Call = struct { callee: FnId, args: []MonoTypeId, assumptions: []const Assumption };
+
 pub const TypedFnInfo = struct {
     id: FnId,
     def_id: DefId,
@@ -19,12 +22,11 @@ pub const TypedFnInfo = struct {
     span: base.Span,
     is_pub: bool = false,
     is_extern: bool = false,
-    is_method: bool = false, // Instance implementation, never a lookup candidate.
+    is_instance_method: bool = false, // Instance implementation, never a lookup candidate.
     receiver: syntax.ast.Receiver = .none,
     impl_subject: ?MonoTypeId = null,
-    self_bound: ?types.GenericParamDef = null,
+    assumptions: []const Assumption = &.{},
     impl_owner: ?TypeDefId = null,
-    from_offset: u32 = 0,
     trait_method: ?FnId = null,
     /// A trait method declaration: callers through a bound reach it; monomorphisation calls the instance's method.
     dispatch: bool = false,
@@ -52,7 +54,7 @@ pub const TypedModule = struct {
     guard_refs: std.AutoHashMapUnmanaged(ExprId, MonoTypeId) = .empty,
     mut_reborrow_exprs: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     method_targets: std.AutoHashMapUnmanaged(ExprId, struct { id: FnId, derefs: usize }) = .empty,
-    call_type_args: std.AutoHashMapUnmanaged(ExprId, []MonoTypeId) = .empty,
+    call_type_args: std.AutoHashMapUnmanaged(ExprId, Call) = .empty,
     expr_closure: std.AutoHashMapUnmanaged(ExprId, types.ClosureId) = .empty,
     closure_captures: std.AutoHashMapUnmanaged(types.ClosureId, []const CaptureEntry) = .empty,
     /// An expression whose value is converted to the recorded type: a captureless closure to a `fn` pointer,
@@ -90,6 +92,9 @@ pub const TypedModule = struct {
         self.arena.deinit();
     }
 
+    pub fn callArgs(self: *const TypedModule, eid: ExprId) []const MonoTypeId {
+        return if (self.call_type_args.get(eid)) |call| call.args else &.{};
+    }
     pub fn getFn(self: *const TypedModule, id: FnId) *const TypedFnInfo {
         return &self.fns.items[id.index()];
     }

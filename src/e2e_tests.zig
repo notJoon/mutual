@@ -1442,6 +1442,8 @@ test "emit-summary distinguishes bodies, defaults and declarations" {
         \\struct S { a: u32, b: u32 }
         \\impl S { pub fn get(&self) -> &u32 = &self.a }
         \\fn read(s: &S) -> &u32 = s.get()
+        \\struct W<t> { v: t }
+        \\fn nested(w: &W<S>) -> &u32 = &w.v.a
         \\trait Show { fn show(&self) -> u32 }
         \\instance Show for S { fn show(&self) -> u32 = self.a }
         \\fn set(x: &out u32) { *x := 1 }
@@ -1458,6 +1460,9 @@ test "emit-summary distinguishes bodies, defaults and declarations" {
         \\read
         \\  body ret=[*s] flow=[] init=[]
         \\  contract ret=[*s] flow=[] init=[]
+        \\nested
+        \\  body ret=[w.v.a] flow=[] init=[]
+        \\  contract ret=[w.v.a] flow=[] init=[]
         \\trait Show.show
         \\  contract ret=[] flow=[] init=[]
         \\instance Show for S.show
@@ -1485,7 +1490,7 @@ test "V1: from checks the owner at each step, including non-receiver parameters"
 test "suggest only a from clause that resolves the borrow and respects visibility" {
     const gpa = std.testing.allocator;
     const fields = "struct S { a: u32, b: u32 }\n";
-    const method = fields ++ "impl S { pub fn get(&self) -> &u32 ";
+    const method = fields ++ "impl S { pub fn unused(&self) -> &u32 = &self.b; pub fn get(&self) -> &u32 ";
     const caller = "= &self.a }\nfn read(s: &mut S) -> u32 { t = s.get(); s.b := 0; *t }";
     var cu = try pipeline.CompileUnit.init(gpa);
     defer cu.deinit(gpa);
@@ -1522,4 +1527,19 @@ test "suggest the visible prefix when the inferred path crosses a private field"
     const note = cu.diags.items.items[cu.diags.items.items.len - 1];
     try std.testing.expectEqual(.note, note.severity);
     try std.testing.expectEqualStrings("consider adding `from self.u` to `get`", note.message);
+}
+
+test "a suggested from clause stops at the declared generic parameter" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "generic.mt",
+        \\pub struct S { pub a: u32 }
+        \\pub struct W<t> { pub v: t, pub c: u32 }
+        \\pub fn get(w: &W<S>) -> &u32 = &w.v.a
+        \\fn read(w: &mut W<S>) -> u32 { t = get(&*w); w.c := 0; *t }
+    );
+    try std.testing.expect(cu.diags.hasCode(.borrow_conflict));
+    const note = cu.diags.items.items[cu.diags.items.items.len - 1];
+    try std.testing.expectEqualStrings("consider adding `from w.v` to `get`", note.message);
 }
