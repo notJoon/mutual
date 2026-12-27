@@ -806,13 +806,20 @@ const FnLowerer = struct {
                         args[i] = raw;
                         continue;
                     }
-                    const staged = try self.stageVal(raw, self.valueType(a), false, expr.span);
+                    const staged = try self.stageVal(raw, self.valueType(a), true, expr.span);
                     // The staged copy of an `&out` borrow still fills the borrowed place.
                     if (raw.place()) |p| if (p.root == .local and p.projs.len == 0) {
                         self.locals.items[staged.index()].out_target = self.locals.items[p.root.local.index()].out_target;
                     };
                     args[i] = self.operandForPlace(ir.Place.local(staged), self.valueType(a));
                 }
+                // Only after every argument succeeds can owned values leave the frame's cleanup scope.
+                for (args) |*arg| if (arg.place()) |p| {
+                    if (self.ownsTemp(p.root.local)) {
+                        const arg_ty = self.locals.items[p.root.local.index()].ty;
+                        arg.* = .{ .move = ir.Place.local(try self.stageVal(arg.*, arg_ty, false, expr.span)) };
+                    }
+                };
                 try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(be) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args) } } });
                 return .{ .constant = .unit };

@@ -49,7 +49,7 @@ pub const BuiltinKind = enum {
 
 /// `trait_method_def`: a method declared in a trait; calls through a bound go to it until monomorphisation picks the instance's.
 pub const DefKind = enum { fn_def, method_def, trait_method_def, struct_def, enum_def, variant_def, trait_def, impl_def, static_def, type_alias_def };
-pub const DefInfo = struct { id: DefId, kind: DefKind, name: SymbolId, span: Span, ast_item: ast_mod.ItemId = .none, parent_def: DefId = .none, sub_index: u32 = 0 };
+pub const DefInfo = struct { generic_owner: u32 = 0, id: DefId, kind: DefKind, name: SymbolId, span: Span, ast_item: ast_mod.ItemId = .none, parent_def: DefId = .none, sub_index: u32 = 0 };
 pub const LocalInfo = struct { id: LocalId, owner_def: DefId, name: SymbolId, is_mut: bool, is_param: bool, param_index: u16 = 0, span: Span };
 
 pub const Res = union(enum) {
@@ -345,6 +345,7 @@ const Resolver = struct {
         const first_owner = self.first_generic_owner;
         defer self.first_generic_owner = first_owner;
         if (prev_fn != .none) self.first_generic_owner = self.next_generic_owner;
+        self.out.defs.items[def_id.index()].generic_owner = self.next_generic_owner;
         try self.bindGenerics(f.generic_params, self.generic_base);
         const outer_base = self.generic_base;
         self.generic_base = 0;

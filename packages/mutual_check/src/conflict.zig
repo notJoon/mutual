@@ -81,6 +81,14 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         span: base.Span,
         interner: *const base.Interner,
         diags: *DiagnosticBag,
+        fn argument(c: @This(), op: nir.Operand) !void {
+            try c.go(op);
+            const p = op.place() orelse return;
+            const arena = c.mod.type_arena orelse return;
+            if (p.root != .local) return;
+            const inner = mutRefInner(c.mod, c.f, p) orelse return;
+            if (arena.isViewKind(inner)) try checkViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
+        }
         fn go(c: @This(), op: nir.Operand) !void {
             const p = op.place() orelse return;
             const moved_view = op == .move and p.root == .local and c.f.getLocal(p.root.local).is_view and movesView(c.mod, c.f, p);
@@ -89,7 +97,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             const ak: AccessKind = if (op == .move and (!(p.root == .local and c.f.getLocal(p.root.local).is_view) or (moved_view and p.projs.len > 0))) .move_or_drop else .read;
             try checkAccess(c.gpa, c.mod, c.f, p, ak, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
             // Handing over a `&mut` kept in a field (`w(h.r)`) is the same exclusive use as `w(&mut *h.r)`.
-            const field_mut_ref = moved_view and p.projs.len > 0 and isMutRef(c.mod, c.f, p);
+            const field_mut_ref = moved_view and p.projs.len > 0 and mutRefInner(c.mod, c.f, p) != null;
             if (field_mut_ref) {
                 const projs = try c.gpa.alloc(nir.Projection, p.projs.len + 1);
                 defer c.gpa.free(projs);
@@ -97,7 +105,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 projs[p.projs.len] = .deref;
                 try checkAccess(c.gpa, c.mod, c.f, .{ .root = p.root, .projs = projs }, .write, c.live_loans, c.origin_res, c.reserved, null, c.span, c.interner, c.diags);
             }
-            if (moved_view and !field_mut_ref) try checkMovedViewContents(c.gpa, c.mod, c.f, p.root.local, p.projs.len > 0, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
+            if (moved_view and !field_mut_ref and (p.projs.len > 0 or c.f.getLocal(p.root.local).name != .empty)) try checkViewContents(c.gpa, c.mod, c.f, p.root.local, c.live_loans, c.origin_res, c.reserved, c.span, c.interner, c.diags);
         }
     };
 
@@ -118,7 +126,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
                 scope.filter(origin_res, blk.terminator.point, &live_loans);
                 const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = blk.terminator.span, .interner = interner, .diags = diags };
-                for (tc.args) |op| try ctx.go(op);
+                for (tc.args) |op| try ctx.argument(op);
             },
             .branch => |br| liveness_mod.markOp(live_res.local_to_view, br.cond, &live_views),
             .switch_int => |sw| liveness_mod.markOp(live_res.local_to_view, sw.discr, &live_views),
@@ -161,7 +169,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                     }
                 },
                 .call => |c| {
-                    for (c.args) |op| try OpCtx.go(ctx, op);
+                    for (c.args) |op| try ctx.argument(op);
                     // Calling a function value reads it, a `mut` call uses it exclusively, a `once` call moves it.
                     if (c.callee == .value) switch (c.callee.value.kind) {
                         .fn_shared => try OpCtx.go(ctx, .{ .copy = c.callee.value.place }),
@@ -248,21 +256,19 @@ fn movesView(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) bool 
     return arena.isViewKind(rp.ty);
 }
 
-fn isMutRef(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) bool {
-    const arena = mod.type_arena orelse return false;
-    const rp = mod.resolvePlace(arena, f, p) orelse return false;
+fn mutRefInner(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) ?types.MonoTypeId {
+    const arena = mod.type_arena orelse return null;
+    const rp = mod.resolvePlace(arena, f, p) orelse return null;
     return switch (arena.getMono(rp.ty)) {
-        .ref_ty => |r| r.kind == .exclusive,
-        else => false,
+        .ref_ty => |r| if (r.kind == .exclusive) r.inner else null,
+        else => null,
     };
 }
 
 /// For a projected field the check uses every exclusive loan the root holds, because a
 /// local's held loans are not tracked per field; a holder with two `&mut` fields can be over-rejected.
-fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, projected: bool, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
+fn checkViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
     const vl = f.getLocal(local);
-    // An argument temporary was filled by moving a named view, which this already checked.
-    if (vl.name == .empty and !projected) return;
     var held = try BitSet.initEmpty(gpa, origin_res.loans.len);
     defer held.deinit(gpa);
     for ([_]nir.OriginVarId{ vl.origin_var, origin_res.content_vars[local.index()] }) |ov| if (ov != .none) {
@@ -293,6 +299,7 @@ fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: 
                 .local => |l| interner.resolve(f.getLocal(l).name),
                 .static_var => |sv| interner.resolve(mod.statics.items[sv.index()].name),
             };
+            if (vl.name == .empty) return diags.addError(gpa, .borrow_conflict, span, "cannot pass a mutable view while a live {s} borrow derived from its contents overlaps `{s}`", .{ if (kind == .shared) "shared" else "exclusive", name });
             return diags.addError(gpa, .borrow_conflict, span, "cannot hand over `{s}` while a live {s} borrow derived from its contents overlaps `{s}`", .{ interner.resolve(f.getLocal(local).name), if (kind == .shared) "shared" else "exclusive", name });
         }
     }

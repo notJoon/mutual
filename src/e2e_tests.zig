@@ -144,7 +144,7 @@ test "E2E: Tree insert static cell reuse, NIR interp, and LLVM IR output" {
 
     // 2. Verify `add_pure` emits LLVM `memory(none)`
     const llvm_text = cu.llvm_art.?.ir_text;
-    try std.testing.expect(std.mem.indexOf(u8, llvm_text, "define i64 @add_pure(i64 %p0, i64 %p1) nounwind memory(none)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, llvm_text, "define i64 @.mutual.fn.add_pure(i64 %p0, i64 %p1) nounwind memory(none)") != null);
 
     // 3. Verify NIR dynamic-aliasing interpreter executes `main()` == 42
     const main_val = try cu.runMainInterp(gpa, 10000);
@@ -403,7 +403,7 @@ test "scalar match, dereference and monomorphization retain concrete operand typ
     try std.testing.expect(!cu.diags.hasErrors());
     try std.testing.expectEqual(@as(u64, 11), (try cu.runMainInterp(gpa, 10000)).int);
     const ir = cu.llvm_art.?.ir_text;
-    for ([_][]const u8{ "switch i32", "load ptr, ptr %slot_0", "define i32 @id.inst.", "define i1 @id.inst." }) |literal|
+    for ([_][]const u8{ "switch i32", "load ptr, ptr %slot_0", "define i32 @.mutual.fn.id.inst.", "define i1 @.mutual.fn.id.inst." }) |literal|
         try std.testing.expect(std.mem.indexOf(u8, ir, literal) != null);
 }
 
@@ -857,6 +857,21 @@ test "regression #3: become tail-call enforces from bounds, linear moves, and ou
     , .out_param_uninit);
 }
 
+test "an early return during become releases the staged Box" {
+    const gpa = std.testing.allocator;
+    var cu = try pipeline.CompileUnit.init(gpa);
+    defer cu.deinit(gpa);
+    try cu.compileAll(gpa, "tail_drop.mt",
+        \\fn go() -> Option<u32> { o: Option<u32> = None; become take(box(3), o?) }
+        \\fn take(t: Box<u32>, x: u32) -> Option<u32> = Some(x + unbox(t))
+    );
+    try std.testing.expect(!cu.diags.hasErrors());
+    var vm = try pipeline.interp.Interpreter.init(gpa, &cu.nir_mod.?, 1000);
+    defer vm.deinit();
+    _ = try vm.runFunction(@fromBackingInt(0), &.{});
+    try std.testing.expectEqualSlices(bool, &.{true}, vm.freed.items);
+}
+
 test "regression #4: struct pattern destructuring preserves view origins and runtime values" {
     try expectDiagnostic(
         \\view type Hold(r: &u32)
@@ -1211,8 +1226,8 @@ test "invariants: wrapping/saturating ops, loops, early return, drop strategies,
 
     // 4. LLVM IR attributes: noalias, nounwind, ZST param erasure, saturating clamp, musttail
     const ir = cu.llvm_art.?.ir_text;
-    try std.testing.expect(std.mem.indexOf(u8, ir, "define i32 @with_mut_and_zst(ptr noalias %p0) nounwind") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ir, "define i8 @sat_wrap(i8 %p0, i8 %p1) nounwind") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "define i32 @.mutual.fn.with_mut_and_zst(ptr noalias %p0) nounwind") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "define i8 @.mutual.fn.sat_wrap(i8 %p0, i8 %p1) nounwind") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "@llvm.uadd.sat.i8") != null or std.mem.indexOf(u8, ir, "@llvm.sadd.sat.i8") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "musttail call") != null);
 }
@@ -1266,10 +1281,10 @@ test "memory attributes require direct non-trapping parameter reads" {
     try std.testing.expect(!cu.diags.hasErrors());
     const ir = cu.llvm_art.?.ir_text;
     for ([_][]const u8{
-        "@direct(ptr %p0) nounwind memory(argmem: read) {",
-        "@indirect(ptr %p0) nounwind {",
-        "@put(ptr %p0) nounwind {",
-        "@global() nounwind {",
-        "@checked(i32 %p0) nounwind {",
+        "@.mutual.fn.direct(ptr %p0) nounwind memory(argmem: read) {",
+        "@.mutual.fn.indirect(ptr %p0) nounwind {",
+        "@.mutual.fn.put(ptr %p0) nounwind {",
+        "@.mutual.fn.global() nounwind {",
+        "@.mutual.fn.checked(i32 %p0) nounwind {",
     }) |sig| try std.testing.expect(std.mem.indexOf(u8, ir, sig) != null);
 }

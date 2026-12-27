@@ -737,6 +737,10 @@ const FnEmitter = struct {
                     .binary => |b| {
                         const lv = try self.operand(b.lhs, b.operand_ty);
                         const rv = try self.operand(b.rhs, b.operand_ty);
+                        if (b.operand_ty == .unit and (b.op == .eq or b.op == .ne)) {
+                            try self.store(dty, if (b.op == .eq) "1" else "0", d.ptr);
+                            return;
+                        }
                         try self.store(dty, try self.emitBinary(b.op, self.intOf(b.operand_ty), try self.ty(b.operand_ty), lv, rv), d.ptr);
                     },
                     .unary => |u| {

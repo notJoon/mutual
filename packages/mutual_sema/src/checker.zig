@@ -655,9 +655,6 @@ const Checker = struct {
     /// and match each signature with the trait's parameters replaced by the instance's arguments.
     fn checkInstanceAgainstTrait(self: *Checker, impl_def: DefId, im: ast_mod.ImplDecl, td: ast_mod.TraitDecl, trait_args: []const MonoTypeId) !void {
         if (trait_args.len != td.generic_params.len) return self.err(.type_mismatch, im.span, "wrong number of trait arguments", .{});
-        const subst = try self.gpa.alloc(unify_mod.SubstEntry, trait_args.len);
-        defer self.gpa.free(subst);
-        for (subst, trait_args, 0..) |*s, ta, i| s.* = .{ .idx = @intCast(i), .repl = ta };
         for (td.methods) |tm| {
             const fi = for (self.out.fns.items) |fi| {
                 if (fi.is_method and fi.name == tm.name and self.resolved.getDef(fi.def_id).parent_def == impl_def) break fi;
@@ -671,9 +668,18 @@ const Checker = struct {
                 try self.err(.type_mismatch, fi.span, msg, .{name});
                 continue;
             }
-            // A method with its own type parameters is compared by arity only; the two parameter
-            // lists have different owners. Rename one side onto the other when generic trait methods are used.
-            if (tm.generic_params.len != 0) continue;
+            const subst = try self.gpa.alloc(unify_mod.SubstEntry, trait_args.len + tm.generic_params.len);
+            defer self.gpa.free(subst);
+            for (trait_args, 0..) |ta, i| subst[i] = .{ .idx = @intCast(i), .repl = ta };
+            // Method parameters are rigid and follow the outer parameters on each side.
+            for (fi.generic_params[im.generic_params.len..], 0..) |gp, i| {
+                const idx = trait_args.len + i;
+                subst[idx] = .{ .idx = @intCast(idx), .repl = try self.addMono(.{ .type_param = .{
+                    .owner = self.resolved.getDef(fi.def_id).generic_owner,
+                    .index = @intCast(im.generic_params.len + i),
+                    .name = gp.name,
+                } }) };
+            }
             const sig = try self.traitMethodSig(tm, subst);
             var same = true;
             for (fi.param_types, sig.params) |a, b| self.unifier.unifyMono(a, b) catch {
@@ -1249,8 +1255,8 @@ const Checker = struct {
         return switch (self.ast.exprs.items[eid.index()].kind) {
             .path => self.resolved.expr_res[eid.index()] == .local and self.resolved.getLocal(self.resolved.expr_res[eid.index()].local).is_mut,
             .unary => |u| u.op == .deref and self.writableBase(u.operand),
-            .field => |f| self.writableBase(f.base),
-            .index => |ix| self.writableBase(ix.base),
+            .field => |f| self.writableAutoBase(f.base),
+            .index => |ix| self.writableAutoBase(ix.base),
             else => false,
         };
     }
@@ -1263,6 +1269,14 @@ const Checker = struct {
         };
     }
 
+    fn autoCrossesShared(self: *Checker, eid: ast_mod.ExprId) bool {
+        return self.autoDerefPath(self.out.expr_types[eid.index()]).shared;
+    }
+
+    fn writableAutoBase(self: *Checker, eid: ast_mod.ExprId) bool {
+        return !self.autoCrossesShared(eid) and self.writableBase(eid);
+    }
+
     fn crossesSharedView(self: *Checker, eid: ast_mod.ExprId) bool {
         const base_e = switch (self.ast.exprs.items[eid.index()].kind) {
             .unary => |u| if (u.op == .deref) u.operand else return false,
@@ -1270,6 +1284,7 @@ const Checker = struct {
             .index => |ix| ix.base,
             else => return false,
         };
+        if (self.ast.exprs.items[eid.index()].kind != .unary) return self.autoCrossesShared(base_e) or self.crossesSharedView(base_e);
         const ty = self.out.type_arena.getMono(self.unifier.resolveMono(self.out.expr_types[base_e.index()]));
         return (ty == .ref_ty and ty.ref_ty.kind == .shared) or self.crossesSharedView(base_e);
     }
@@ -1676,6 +1691,7 @@ const Checker = struct {
                 try self.out.for_elements.put(self.gpa, eid, elem);
                 try self.bindPatternType(fe.pattern, elem);
                 try self.checkIrrefutable(fe.pattern, elem);
+                if (self.ast.exprs.items[fe.iter.index()].kind == .range_expr) try self.checkBorrowBinders(fe.pattern, fe.iter);
                 try self.loops.append(self.gpa, .{ .break_ty = null });
                 defer _ = self.loops.pop();
                 try self.checkMono(fe.body, .unit);
@@ -1751,7 +1767,7 @@ const Checker = struct {
                 const exp_recv = try self.unifier.substMono(f.param_types[0], subst);
                 const exp_ty = self.out.type_arena.getMono(self.unifier.resolveMono(exp_recv));
                 if (exp_ty == .ref_ty and exp_ty.ref_ty.kind != .out) {
-                    if (exp_ty.ref_ty.kind == .exclusive and !self.writableBase(rv.expr)) try self.err(.borrow_conflict, span, "mutating method call requires a writable receiver", .{});
+                    if (exp_ty.ref_ty.kind == .exclusive and !self.writableAutoBase(rv.expr)) try self.err(.borrow_conflict, span, "mutating method call requires a writable receiver", .{});
                     try self.out.receiver_borrows.put(self.gpa, eid, exp_recv);
                     try self.unifyOrErr(rv.stripped, exp_ty.ref_ty.inner, .type_mismatch, span, "method receiver type mismatch");
                 } else try self.unifyOrErr(rv.ty, exp_recv, .type_mismatch, span, "method receiver type mismatch");
@@ -1976,7 +1992,7 @@ const Checker = struct {
             },
         }
         if (kind == .fn_once and via_view != null) try self.err(.borrow_conflict, span, "a `once` function value is consumed by its call and cannot be called through a view", .{});
-        if (kind == .fn_mut and !self.writableBase(c.callee)) try self.err(.borrow_conflict, span, "calling `mut` function value requires a mutable binding or `&mut` view", .{});
+        if (kind == .fn_mut and !self.writableAutoBase(c.callee)) try self.err(.borrow_conflict, span, "calling `mut` function value requires a mutable binding or `&mut` view", .{});
         if (is_unsafe and !self.in_unsafe) try self.err(.unsafe_required, span, "unsafe function call requires unsafe block", .{});
         if (c.args.len != params.len) try self.err(.type_mismatch, span, "wrong function argument count", .{});
         for (c.args[0..@min(c.args.len, params.len)], 0..) |a, i| {
@@ -1995,9 +2011,18 @@ const Checker = struct {
     }
 
     fn autoDeref(self: *const Checker, ty: MonoTypeId) MonoTypeId {
+        return self.autoDerefPath(ty).ty;
+    }
+
+    fn autoDerefPath(self: *const Checker, ty: MonoTypeId) struct { ty: MonoTypeId, shared: bool } {
         var cur = self.unifier.resolveMono(ty);
-        for (0..8) |_| cur = self.unifier.resolveMono(self.out.type_arena.autoDerefInner(cur) orelse return cur);
-        return cur;
+        var shared = false;
+        for (0..8) |_| {
+            const m = self.out.type_arena.getMono(cur);
+            if (m == .ref_ty and m.ref_ty.kind == .shared) shared = true;
+            cur = self.unifier.resolveMono(self.out.type_arena.autoDerefInner(cur) orelse break);
+        }
+        return .{ .ty = cur, .shared = shared };
     }
 
     const scrutinee_msg = "pattern type differs from match scrutinee";

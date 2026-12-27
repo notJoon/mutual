@@ -362,6 +362,7 @@ pub const Interpreter = struct {
             .binary => |b| blk: {
                 const lv = try self.evalOp(fi, f, b.lhs);
                 const rval = try self.evalOp(fi, f, b.rhs);
+                if (lv == .unit and rval == .unit and (b.op == .eq or b.op == .ne)) break :blk .{ .bool_val = b.op == .eq };
                 if (lv == .bool_val and rval == .bool_val) {
                     const l = @intFromBool(lv.bool_val);
                     const r = @intFromBool(rval.bool_val);

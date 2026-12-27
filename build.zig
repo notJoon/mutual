@@ -41,6 +41,11 @@ pub fn build(b: *std.Build) void {
     const parity = b.step("test-native", "Compare interpreter and optimized native stdout (requires clang)");
     test_step.dependOn(parity);
     for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "tests/soundness/must_output/try_tail_box.mt", "42\n" },
+        .{ "tests/soundness/must_output/trait_free.mt", "3\n" },
+        .{ "tests/soundness/must_output/unit_eq.mt", "true\n" },
+        .{ "tests/soundness/must_output/range_mut_value.mt", "6\n" },
+        .{ "tests/soundness/must_output/generic_method_rename.mt", "7\n" },
         .{ "tests/soundness/must_output/trait_put.mt", "42\n" },
         .{ "tests/soundness/must_output/trait_second_arg.mt", "2\n" },
         .{ "tests/soundness/must_output/trait_function.mt", "2\n" },
@@ -216,6 +221,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "borrow_conflict",
+            \\check/shared_auto_field check/shared_auto_index check/shared_auto_receiver check/holder_mut_arg check/holder_mut_receiver sema/range_mut_borrow
             \\check/p07c check/p07ctl check/p08b check/p08c check/p09a check/p09ctl check/p10a check/p10ctl check/p11_0 check/p11_1 check/p11_ctrl_diff check/p16b check/p16c check/p16d
             \\check/autoderef_alias check/become_implicit_local check/implicit_borrow_origin check/two_phase_through_view
             \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/e01_closure_shared_noncopy check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
@@ -242,6 +248,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "linear_not_consumed",
+            \\check/try_tail_linear
             \\check/try_linear_unused
             \\check/b12_linear_struct_pat check/b13_linear_variant_wild check/f21_out_over_linear
             \\check/i01_tuple_wild_linear design/p05_out_over_linear design/p06_linear_temp_field
@@ -273,6 +280,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             "type_mismatch",
+            \\sema/generic_method_return sema/generic_method_order
             \\check/p08a check/p08ctl check/p08f check/p08h
             \\sema/a01_ctor_args sema/a04_enum_param_confuse sema/a05_unknown_field sema/a07_while_cond
             \\sema/a09_array sema/a10_neg_unsigned sema/a11_wrong_enum_match sema/a14_bare_variant
@@ -302,6 +310,11 @@ pub fn build(b: *std.Build) void {
         \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call sema/e02_fn_kinds sema/c14_fnvalue_generic
     , null);
     for ([_]struct { []const u8, []const u8 }{
+        .{ "try_tail_box", "42\n" },
+        .{ "trait_free", "3\n" },
+        .{ "unit_eq", "true\n" },
+        .{ "range_mut_value", "6\n" },
+        .{ "generic_method_rename", "7\n" },
         .{ "b06_nested_tuple", "2\n" },
         .{ "c11_struct_pat_field", "3\n" },
         .{ "box_field_index", "42\n" },

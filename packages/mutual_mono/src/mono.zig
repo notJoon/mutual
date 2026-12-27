@@ -363,9 +363,15 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         defer reuse_pts.deinit(gpa);
         for (checked.cell_reuses) |cr| if (cr.fn_id == f.id) try reuse_pts.append(gpa, cr.box_new_point);
         const mem = inspectMemEffects(f);
+        const name = interner.resolve(f.name);
         try out.fns.append(gpa, .{
             .source_fn = item.source,
-            .mangled_name = if (f.is_closure_body) try std.fmt.allocPrint(arena, "closure.{d}", .{index}) else if (item.args.len == 0 and !sharesName(checked.nir_mod, f)) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
+            .mangled_name = if (f.is_extern) name else if (f.is_closure_body)
+                try std.fmt.allocPrint(arena, "closure.{d}", .{index})
+            else if (item.args.len == 0 and !sharesName(checked.nir_mod, f))
+                if (std.mem.eql(u8, name, "main")) name else try std.fmt.allocPrint(arena, ".mutual.fn.{s}", .{name})
+            else
+                try std.fmt.allocPrint(arena, ".mutual.fn.{s}.inst.{d}", .{ name, index }),
             .nir_fn = f,
             .is_pure = mem.is_pure,
             .is_readonly = mem.is_readonly,

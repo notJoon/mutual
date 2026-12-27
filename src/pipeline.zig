@@ -76,7 +76,6 @@ pub const CompileUnit = struct {
             const main = self.mainId().?;
             for (self.mono_mod.?.fns.items) |*f| {
                 if (f.source_fn == main) f.mangled_name = ".mutual.main";
-                if (std.mem.eql(u8, f.mangled_name, "printf")) f.mangled_name = ".mutual.printf";
             }
         }
         self.llvm_art = codegen.emitLlvmIr(gpa, &self.mono_mod.?, &self.interner) catch |e| switch (e) {
@@ -117,7 +116,7 @@ pub const CompileUnit = struct {
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
                     else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
-                        .int_ty, .bool_ty, .char_ty => true,
+                        .int_ty, .bool_ty, .char_ty, .unit => true,
                         // Decided per instance after monomorphisation (`checkNativeInstances`).
                         .type_param => true,
                         else => false,
@@ -148,7 +147,7 @@ pub const CompileUnit = struct {
                 const what: ?[]const u8 = switch (st.kind) {
                     .assign => |a| switch (a.rvalue) {
                         .binary => |b| switch (ta.getMono(b.operand_ty)) {
-                            .int_ty, .bool_ty, .char_ty => null,
+                            .int_ty, .bool_ty, .char_ty, .unit => null,
                             else => "this comparison",
                         },
                         // Calls through a value use `tailcc`, which an `extern` body does not.
