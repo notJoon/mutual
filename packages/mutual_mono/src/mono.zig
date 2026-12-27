@@ -6,6 +6,7 @@ const check = @import("mutual_check");
 
 pub const MonoFn = struct {
     source_fn: types.FnId,
+    is_entry: bool,
     mangled_name: []const u8,
     nir_fn: *const nir.NirFn,
     is_pure: bool,
@@ -312,7 +313,7 @@ fn instanceFor(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.Nir
     return @fromBackingInt(@intCast(queue.items.len - 1));
 }
 
-pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModule, ta: *types.TypeArena, interner: *const base.Interner, diags: *base.DiagnosticBag) !MonoModule {
+pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModule, main: ?types.FnId, ta: *types.TypeArena, interner: *const base.Interner, diags: *base.DiagnosticBag) !MonoModule {
     var out = MonoModule{ .checked = checked, .type_arena = ta, .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer out.deinit(gpa);
     const arena = out.arena.allocator();
@@ -364,12 +365,14 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         for (checked.cell_reuses) |cr| if (cr.fn_id == f.id) try reuse_pts.append(gpa, cr.box_new_point);
         const mem = inspectMemEffects(f);
         const name = interner.resolve(f.name);
+        const is_entry = item.source == main;
         try out.fns.append(gpa, .{
             .source_fn = item.source,
+            .is_entry = is_entry,
             .mangled_name = if (f.is_extern) name else if (f.is_closure_body)
                 try std.fmt.allocPrint(arena, "closure.{d}", .{index})
             else if (item.args.len == 0 and !sharesName(checked.nir_mod, f))
-                if (std.mem.eql(u8, name, "main")) name else try std.fmt.allocPrint(arena, ".mutual.fn.{s}", .{name})
+                if (is_entry) name else try std.fmt.allocPrint(arena, ".mutual.fn.{s}", .{name})
             else
                 try std.fmt.allocPrint(arena, ".mutual.fn.{s}.inst.{d}", .{ name, index }),
             .nir_fn = f,

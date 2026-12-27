@@ -594,7 +594,7 @@ const Checker = struct {
                 continue;
             }
             const tname = ref.named.path[ref.named.path.len - 1];
-            const args = try self.lowerTypeList(ref.named.args, false);
+            const args = try self.lowerTypeList(ref.named.args);
             const generics = try self.lowerGenericParams(im.generic_params);
             for (self.out.trait_impls.items) |ex| if (ex.trait == tname and try self.instancesOverlap(ex, args, generics.len)) {
                 try self.err(.overlapping_impl, im.span, "conflicting trait implementation for same type", .{});
@@ -640,9 +640,13 @@ const Checker = struct {
         defer self.gpa.free(left);
         const right = try self.freshSubst(count);
         defer self.gpa.free(right);
-        for (ex.args, args) |a, b| {
+        return self.unifyInstanceArgs(ex.args, left, args, right);
+    }
+
+    fn unifyInstanceArgs(self: *Checker, patterns: []const MonoTypeId, left: []const unify_mod.SubstEntry, args: []const MonoTypeId, right: ?[]const unify_mod.SubstEntry) !bool {
+        for (patterns[0..args.len], args) |a, b| {
             const x = try self.unifier.substMono(a, left);
-            const y = try self.unifier.substMono(b, right);
+            const y = if (right) |r| try self.unifier.substMono(b, r) else b;
             self.unifier.unifyMono(x, y) catch |failure| switch (failure) {
                 error.OutOfMemory => return failure,
                 else => return false,
@@ -758,15 +762,10 @@ const Checker = struct {
 
     // A bare bound constrains the receiver. A call supplies the remaining trait arguments.
     fn hasInstance(self: *Checker, trait: SymbolId, args: []const MonoTypeId) anyerror!bool {
-        candidates: for (self.out.trait_impls.items) |im| if (im.trait == trait and im.args.len >= args.len) {
+        for (self.out.trait_impls.items) |im| if (im.trait == trait and im.args.len >= args.len) {
             const subst = try self.freshSubst(im.generics.len);
             defer self.gpa.free(subst);
-            for (im.args[0..args.len], args) |pat, ty| {
-                self.unifier.unifyMono(try self.unifier.substMono(pat, subst), ty) catch |failure| switch (failure) {
-                    error.OutOfMemory => return failure,
-                    else => continue :candidates,
-                };
-            }
+            if (!try self.unifyInstanceArgs(im.args, subst, args, null)) continue;
             for (im.generics, subst) |gp, s| {
                 if (!try self.boundsHold(gp, self.unifier.resolveMono(s.repl))) break;
             } else return true;
@@ -907,7 +906,7 @@ const Checker = struct {
     fn lowerCallableBound(self: *Checker, b: ast_mod.TypeBound) !?types.CallableBound {
         if (b.path.len == 0 or b.fn_params == null) return null;
         const n = self.interner.resolve(b.path[0]);
-        return .{ .kind = if (std.mem.eql(u8, n, "FnMut")) .fn_mut else if (std.mem.eql(u8, n, "FnOnce")) .fn_once else .fn_shared, .params = try self.lowerTypeList(b.fn_params.?, true), .ret = if (b.fn_ret) |fr| try self.lowerTypeExpr(fr) else .unit };
+        return .{ .kind = if (std.mem.eql(u8, n, "FnMut")) .fn_mut else if (std.mem.eql(u8, n, "FnOnce")) .fn_once else .fn_shared, .params = try self.lowerParamList(b.fn_params.?), .ret = if (b.fn_ret) |fr| try self.lowerTypeExpr(fr) else .unit };
     }
 
     fn lowerGenericParams(self: *Checker, params: []const ast_mod.GenericParam) ![]const types.GenericParamDef {
@@ -956,10 +955,17 @@ const Checker = struct {
         return self.lowerTypeExpr(tid);
     }
 
-    fn lowerTypeList(self: *Checker, tids: []const ast_mod.TypeExprId, params: bool) anyerror![]const MonoTypeId {
+    fn lowerTypeList(self: *Checker, tids: []const ast_mod.TypeExprId) anyerror![]const MonoTypeId {
         const list = try self.gpa.alloc(MonoTypeId, tids.len);
         defer self.gpa.free(list);
-        for (tids, 0..) |t, i| list[i] = if (params) try self.lowerParamType(t) else try self.lowerTypeExpr(t);
+        for (tids, 0..) |t, i| list[i] = try self.lowerTypeExpr(t);
+        return self.out.type_arena.dupeSlice(MonoTypeId, list);
+    }
+
+    fn lowerParamList(self: *Checker, tids: []const ast_mod.TypeExprId) anyerror![]const MonoTypeId {
+        const list = try self.gpa.alloc(MonoTypeId, tids.len);
+        defer self.gpa.free(list);
+        for (tids, 0..) |t, i| list[i] = try self.lowerParamType(t);
         return self.out.type_arena.dupeSlice(MonoTypeId, list);
     }
 
@@ -986,10 +992,10 @@ const Checker = struct {
             .raw_ptr => |p| self.addMono(.{ .raw_ptr = .{ .is_mut = p.is_mut, .inner = try self.lowerTypeExpr(p.inner) } }),
             .slice => |s| self.addMono(.{ .slice = try self.lowerTypeExpr(s) }),
             .array => |a| self.addMono(.{ .array = .{ .elem = try self.lowerTypeExpr(a.elem), .len = if (self.ast.exprs.items[a.len.index()].kind == .int_lit) self.ast.exprs.items[a.len.index()].kind.int_lit else 0 } }),
-            .tuple => |es| self.addMono(.{ .tuple = try self.lowerTypeList(es, false) }),
-            .fn_ptr => |fp| self.addMono(.{ .fn_mono = .{ .kind = .fn_shared, .callable = .fn_ptr, .params = try self.lowerTypeList(fp.params, true), .ret = if (fp.ret) |r| try self.lowerTypeExpr(r) else .unit } }),
+            .tuple => |es| self.addMono(.{ .tuple = try self.lowerTypeList(es) }),
+            .fn_ptr => |fp| self.addMono(.{ .fn_mono = .{ .kind = .fn_shared, .callable = .fn_ptr, .params = try self.lowerParamList(fp.params), .ret = if (fp.ret) |r| try self.lowerTypeExpr(r) else .unit } }),
             .named => |n| blk: {
-                const args = try self.lowerTypeList(n.args, false);
+                const args = try self.lowerTypeList(n.args);
                 break :blk switch (self.resolved.type_res[tid.index()]) {
                     .primitive_bool => .bool_ty,
                     .primitive_char => .char_ty,

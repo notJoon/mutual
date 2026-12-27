@@ -19,6 +19,7 @@ pub const CompileUnit = struct {
     ast: ?syntax.Ast = null,
     resolved: ?resolve.ResolvedModule = null,
     typed: ?sema.TypedModule = null,
+    main_id: ?types.FnId = null,
     nir_mod: ?nir.NirModule = null,
     checked: ?check.CheckedNirModule = null,
     mono_mod: ?mono.MonoModule = null,
@@ -53,6 +54,7 @@ pub const CompileUnit = struct {
         if (self.diags.hasErrors()) return;
         self.typed = try sema.typecheckModule(gpa, &self.ast.?, &self.resolved.?, &self.interner, &self.diags);
         if (self.diags.hasErrors()) return;
+        self.main_id = self.mainId();
         if (output != .analysis) {
             try self.checkExecutable(gpa, fid, output);
             if (self.diags.hasErrors()) return;
@@ -65,7 +67,7 @@ pub const CompileUnit = struct {
             if (d.severity == .@"error") d.severity = .warning;
         };
         if (self.diags.hasErrors()) return;
-        self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
+        self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, self.main_id, &self.typed.?.type_arena, &self.interner, &self.diags);
         if (self.diags.hasErrors() or output == .interpreter or output == .oracle) return;
         if (output != .analysis) try self.checkNativeInstances(gpa);
         if (self.diags.hasErrors()) return;
@@ -73,9 +75,8 @@ pub const CompileUnit = struct {
             for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
                 st.name = try self.interner.intern(gpa, ".mutual.printf");
             };
-            const main = self.mainId().?;
             for (self.mono_mod.?.fns.items) |*f| {
-                if (f.source_fn == main) f.mangled_name = ".mutual.main";
+                if (f.is_entry) f.mangled_name = ".mutual.main";
             }
         }
         self.llvm_art = codegen.emitLlvmIr(gpa, &self.mono_mod.?, &self.interner) catch |e| switch (e) {
@@ -100,7 +101,7 @@ pub const CompileUnit = struct {
         const resolved = &self.resolved.?;
         const typed = &self.typed.?;
         var valid_main = false;
-        if (self.mainId()) |id| {
+        if (self.main_id) |id| {
             const f = typed.getFn(id);
             const ret = typed.type_arena.getMono(f.ret_type);
             valid_main = f.body != null and f.param_types.len == 0 and f.generic_params.len == 0 and (ret == .int_ty or ret == .bool_ty or ret == .unit);
@@ -136,7 +137,7 @@ pub const CompileUnit = struct {
     }
 
     pub fn mainType(self: *const CompileUnit) types.MonoType {
-        return self.typed.?.type_arena.getMono(self.typed.?.getFn(self.mainId().?).ret_type);
+        return self.typed.?.type_arena.getMono(self.typed.?.getFn(self.main_id.?).ret_type);
     }
 
     /// What native code cannot do yet, decided per instance (a generic comparison needs its `t`).
@@ -163,7 +164,6 @@ pub const CompileUnit = struct {
 
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {
         const mod = &(self.nir_mod orelse return error.MissingNir);
-        const fid = self.mainId() orelse return error.MissingMain;
         // Run the monomorphised instances, like native code: a `t: Ord` comparison needs to know `t`.
         const mm = &(self.mono_mod orelse return error.MissingNir);
         var view = mod.*;
@@ -172,7 +172,7 @@ pub const CompileUnit = struct {
         var main_i: ?types.FnId = null;
         for (mm.fns.items, 0..) |mf, i| {
             try view.fns.append(gpa, mf.nir_fn.*);
-            if (mf.source_fn == fid) main_i = @fromBackingInt(@intCast(i));
+            if (mf.is_entry) main_i = @fromBackingInt(@intCast(i));
         }
         var vm = try interp.Interpreter.init(gpa, &view, fuel);
         defer vm.deinit();

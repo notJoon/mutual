@@ -179,9 +179,25 @@ const FnLowerer = struct {
         return l.usage != .copy and l.pass_mode == .owned;
     }
 
+    fn trackInScope(self: *FnLowerer, id: ir.NirLocalId) !void {
+        if (self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, id);
+    }
+
+    fn releaseTemp(self: *FnLowerer, id: ir.NirLocalId) void {
+        var i = self.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const locals = &self.scopes.items[i].locals;
+            if (std.mem.findScalarLast(ir.NirLocalId, locals.items, id)) |idx| {
+                _ = locals.orderedRemove(idx);
+                return;
+            }
+        }
+    }
+
     fn allocTemp(self: *FnLowerer, ty: MonoTypeId, span: Span) !ir.NirLocalId {
         const id = try self.addLocal(.empty, ty, false, 0, true, span);
-        if (self.ownsTemp(id) and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, id);
+        if (self.ownsTemp(id)) try self.trackInScope(id);
         return id;
     }
 
@@ -343,19 +359,16 @@ const FnLowerer = struct {
 
     fn findFieldIndex(self: *const FnLowerer, base_ty: MonoTypeId, fname: SymbolId) u16 {
         var cur = base_ty;
-        for (0..4) |_| switch (self.typed.type_arena.getMono(cur)) {
-            .ref_ty => |r| cur = r.inner,
-            .named => |n| {
-                const td = self.typed.type_arena.getTypeDef(n.def);
-                if (td.builtin == .box_ty and n.args.len >= 1) {
-                    cur = n.args[0];
-                    continue;
-                }
-                for (td.fields, 0..) |fd, i| if (fd.name == fname) return @intCast(i);
+        const arena = &self.typed.type_arena;
+        for (0..4) |_| {
+            cur = arena.autoDerefInner(cur) orelse {
+                const m = arena.getMono(cur);
+                if (m == .named) for (arena.getTypeDef(m.named.def).fields, 0..) |fd, i| {
+                    if (fd.name == fname) return @intCast(i);
+                };
                 return 0;
-            },
-            else => return 0,
-        };
+            };
+        }
         return 0;
     }
 
@@ -467,8 +480,8 @@ const FnLowerer = struct {
         if (self.typed.implicit_borrows.get(eid)) |ref_ty| {
             const orig_ty = self.typed.expr_types[eid.index()];
             var p = (try self.lowerPlace(eid)) orelse blk: {
-                const tmp = try self.stageVal(try self.lowerExprInner(eid), orig_ty, true, expr.span);
-                if (self.scopes.items.len > 0 and !self.ownsTemp(tmp)) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                const tmp = try self.stageVal(try self.lowerExprInner(eid), orig_ty, false, expr.span);
+                try self.trackInScope(tmp);
                 break :blk ir.Place.local(tmp);
             };
             if (self.typed.type_arena.passModeOf(orig_ty) == .mut_view) p = try self.appendProj(p, .deref);
@@ -661,7 +674,7 @@ const FnLowerer = struct {
                 };
                 const res_tmp = try self.stageVal(if (blk.tail) |t| try self.lowerExpr(t) else .{ .constant = .unit }, ty, false, expr.span);
                 try self.popScope(expr.span);
-                if (self.ownsTemp(res_tmp) and self.scopes.items.len > 0) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, res_tmp);
+                if (self.ownsTemp(res_tmp)) try self.trackInScope(res_tmp);
                 return self.operandForPlace(ir.Place.local(res_tmp), ty);
             },
             .if_expr => |ife| {
@@ -814,11 +827,8 @@ const FnLowerer = struct {
                     args[i] = self.operandForPlace(ir.Place.local(staged), self.valueType(a));
                 }
                 // Only after every argument succeeds can owned values leave the frame's cleanup scope.
-                for (args) |*arg| if (arg.place()) |p| {
-                    if (self.ownsTemp(p.root.local)) {
-                        const arg_ty = self.locals.items[p.root.local.index()].ty;
-                        arg.* = .{ .move = ir.Place.local(try self.stageVal(arg.*, arg_ty, false, expr.span)) };
-                    }
+                for (args) |arg| if (arg.place()) |p| {
+                    if (self.ownsTemp(p.root.local)) self.releaseTemp(p.root.local);
                 };
                 try self.emitAllScopesExit(expr.span);
                 self.terminate(.{ .span = expr.span, .kind = .{ .tail_call = .{ .callee = callee, .type_args = self.typed.call_type_args.get(be) orelse &.{}, .args = try self.mod.arena.allocator().dupe(ir.Operand, args) } } });
@@ -1168,7 +1178,7 @@ const FnLowerer = struct {
         const lty = self.typed.local_types[rlid.index()];
         const nlid = try self.addLocal(name, lty, false, 0, is_mut, local_span);
         try self.resolve_to_nir.put(self.gpa, rlid, nlid);
-        if (peek) self.locals.items[nlid.index()].guard_binder = true else try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, nlid);
+        if (peek) self.locals.items[nlid.index()].guard_binder = true else try self.trackInScope(nlid);
         const op = init_op orelse return;
         try self.emitAssignLocal(nlid, .{ .use = if (op.place()) |p| (if (peek) ir.Operand{ .copy = p } else self.operandForPlace(p, lty)) else op }, bind_span);
     }
@@ -1211,7 +1221,7 @@ const FnLowerer = struct {
                     if (pb.staged != null) try self.addFieldPath(cp);
                     try self.lowerPatternBind(e, self.compOp(init_op.?, cp, cty), cty, peek, span);
                 }
-                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.trackInScope(tmp);
             },
             .struct_pat => |sp| {
                 const pb = try self.patternBase(pid, init_op, ty, peek, span);
@@ -1239,7 +1249,7 @@ const FnLowerer = struct {
                         if (li.name == f.name and li.span.start == f.span.start) try self.bindLocal(rlid, f.name, false, fop, peek, f.span, span);
                     };
                 }
-                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.scopes.items[self.scopes.items.len - 1].locals.append(self.gpa, tmp);
+                if (pb.staged) |tmp| if (owes or self.locals.items[tmp.index()].usage == .affine) try self.trackInScope(tmp);
             },
         }
     }

@@ -28,12 +28,8 @@ pub fn emitLlvmIr(gpa: std.mem.Allocator, mmod: *const mono.MonoModule, interner
         }
     }
     if (mmod.checked.nir_mod.statics.items.len > 0) try buf.appendSlice(gpa, "\n");
-    var declared: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var keys = declared.keyIterator();
-        while (keys.next()) |key| gpa.free(key.*);
-        declared.deinit(gpa);
-    }
+    var declared = std.BufSet.init(gpa);
+    defer declared.deinit();
     var str_count: u32 = 0;
     var drops: std.AutoArrayHashMapUnmanaged(MonoTypeId, void) = .empty;
     defer drops.deinit(gpa);
@@ -101,7 +97,7 @@ const FnEmitter = struct {
     interner: *const base.Interner,
     buf: *std.ArrayList(u8),
     strings: *std.ArrayList(u8),
-    declared: *std.StringHashMapUnmanaged(void),
+    declared: *std.BufSet,
     str_count: *u32,
     drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
     vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void),
@@ -111,14 +107,10 @@ const FnEmitter = struct {
     entry: std.ArrayList(u8) = .empty,
 
     /// Declares an intrinsic once per module (`sig` is `<ret> @<name>(<params>)`).
-    fn declare(self: *FnEmitter, name: []const u8, sig: []const u8) !void {
+    fn declare(self: *FnEmitter, name: []const u8, comptime sig: []const u8, t: []const u8) !void {
         if (self.declared.contains(name)) return;
-        const key = try self.gpa.dupe(u8, name);
-        self.declared.put(self.gpa, key, {}) catch |err| {
-            self.gpa.free(key);
-            return err;
-        };
-        try self.strings.print(self.gpa, "declare {s} nounwind\n", .{sig});
+        try self.declared.insert(name);
+        try self.strings.print(self.gpa, "declare " ++ sig ++ " nounwind\n", .{ t, name, t, t });
     }
     fn ta(self: *const FnEmitter) *types.TypeArena {
         return self.mmod.type_arena;
@@ -362,7 +354,7 @@ const FnEmitter = struct {
                     return self.val("insertvalue {{ ptr, ptr }} {s}, ptr @mutual.vt.{d}, 1", .{ half, @backingInt(self.pointee(a.ty)) });
                 }
                 if (self.ta().getMono(want) == .fn_mono and self.ta().getMono(a.ty) == .closure)
-                    return std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, try self.closureBody(a.ty))});
+                    return std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, try self.closureBody(a.ty))});
                 if (mono.isFat(self.ta(), want) and !mono.isFat(self.ta(), a.ty) and self.isPtrLike(a.ty)) {
                     const target = try self.load(a.ty, a.ptr);
                     return self.fatOf(.{ .ptr = target, .ty = self.pointee(a.ty) });
@@ -393,14 +385,14 @@ const FnEmitter = struct {
                     .sub => "sub",
                     else => "mul",
                 }, t });
-                try self.declare(name, try std.fmt.allocPrint(self.a, "{{ {s}, i1 }} @{s}({s}, {s})", .{ t, name, t, t }));
+                try self.declare(name, "{{ {s}, i1 }} @{s}({s}, {s})", t);
                 const pair = try self.val("call {{ {s}, i1 }} @{s}({s} {s}, {s} {s})", .{ t, name, t, lhs, t, rhs });
                 try self.trapIf(try self.val("extractvalue {{ {s}, i1 }} {s}, 1", .{ t, pair }));
                 return self.val("extractvalue {{ {s}, i1 }} {s}, 0", .{ t, pair });
             },
             .add_sat, .sub_sat => {
                 const name = try std.fmt.allocPrint(self.a, "llvm.{s}{s}.sat.{s}", .{ if (it.signed) "s" else "u", if (op == .add_sat) "add" else "sub", t });
-                try self.declare(name, try std.fmt.allocPrint(self.a, "{s} @{s}({s}, {s})", .{ t, name, t, t }));
+                try self.declare(name, "{s} @{s}({s}, {s})", t);
                 return self.val("call {s} @{s}({s} {s}, {s} {s})", .{ t, name, t, lhs, t, rhs });
             },
             .div, .rem => {
@@ -447,7 +439,7 @@ const FnEmitter = struct {
     }
 
     fn emitCall(self: *FnEmitter, cmf: *const mono.MonoFn, args: []const nir.Operand, dest: ?nir.Place, is_tail: bool) !void {
-        return self.emitCallSig(try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, cmf)}), try self.sigOf(cmf), &.{}, args, dest, is_tail);
+        return self.emitCallSig(try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, cmf)}), try self.sigOf(cmf), &.{}, args, dest, is_tail);
     }
 
     /// A call of `callee` (a symbol or a pointer value): `pre` goes first as given, then `args` for
@@ -558,7 +550,7 @@ const FnEmitter = struct {
             .closure => {
                 if (is_tail) return error.UnsupportedNative;
                 const body = try self.closureBody(pt);
-                const callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, body)});
+                const callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, body)});
                 var sig = try self.sigOf(body);
                 switch (body.nir_fn.env) {
                     .none => try self.emitCallSig(callee, sig, &.{}, args, dest, false),
@@ -657,7 +649,7 @@ const FnEmitter = struct {
             var call_raw: std.ArrayList(Raw) = .empty;
             var cc_tail = true;
             if (body) |b| {
-                callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, b)});
+                callee = try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, b)});
                 cc_tail = b.tailcc;
                 switch (b.nir_fn.env) {
                     .none => {},
@@ -775,7 +767,7 @@ const FnEmitter = struct {
                     .fn_ref => |r| {
                         const target = &self.mmod.fns.items[r.fn_id.index()];
                         if (!target.nir_fn.has_body) return error.UnsupportedNative;
-                        try self.store(dty, try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, self.mmod, target)}), d.ptr);
+                        try self.store(dty, try std.fmt.allocPrint(self.a, "@{s}", .{try symbol(self.a, target)}), d.ptr);
                     },
                 }
             },
@@ -900,9 +892,8 @@ fn derefsOnlyPtrArgs(mmod: *const mono.MonoModule, f: *const nir.NirFn) bool {
 /// (`MonoFn.tailcc`), under which `musttail` holds whatever the two signatures. Other bodies keep
 /// the C convention: LLVM's -O0 code for `tailcc` passes byte-array arguments on the stack wrongly.
 /// An entry point in the set keeps its C name and convention through a shim around the `tailcc` body.
-fn isEntry(mmod: *const mono.MonoModule, mf: *const mono.MonoFn) bool {
-    _ = mmod;
-    return mf.tailcc and (std.mem.eql(u8, mf.mangled_name, "main") or std.mem.eql(u8, mf.mangled_name, ".mutual.main"));
+fn isEntry(mf: *const mono.MonoFn) bool {
+    return mf.tailcc and mf.is_entry;
 }
 
 /// How a parameter crosses a call. An aggregate goes as 8-byte words (`[K x i64]`), not as its
@@ -925,11 +916,11 @@ fn retByPtrTy(a: std.mem.Allocator, ta: *const types.TypeArena, ret: MonoTypeId)
     return (try llvmTypeStr(a, ta, ret))[0] == '[';
 }
 
-fn symbol(a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn) ![]const u8 {
-    return if (isEntry(mmod, mf)) std.fmt.allocPrint(a, "{s}.tc", .{mf.mangled_name}) else mf.mangled_name;
+fn symbol(a: std.mem.Allocator, mf: *const mono.MonoFn) ![]const u8 {
+    return if (isEntry(mf)) std.fmt.allocPrint(a, "{s}.tc", .{mf.mangled_name}) else mf.mangled_name;
 }
 
-fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), declared: *std.StringHashMapUnmanaged(void), str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), spill_words: *u32) !void {
+fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.MonoModule, mf: *const mono.MonoFn, interner: *const base.Interner, buf: *std.ArrayList(u8), strings: *std.ArrayList(u8), declared: *std.BufSet, str_count: *u32, drops: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), vtables: *std.AutoArrayHashMapUnmanaged(MonoTypeId, void), spill_words: *u32) !void {
     const f = mf.nir_fn;
     const ta = mmod.type_arena;
     const rty = if (mf.ret_is_zst) "void" else try llvmTypeStr(a, ta, f.ret_type);
@@ -942,7 +933,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
         const no_alias = mf.param_noalias[pi] and std.mem.eql(u8, pty, "ptr");
         try raws.append(a, .{ .ty = pty, .v = try std.fmt.allocPrint(a, "%p{d}", .{pi}), .words = em.words(f.param(pi).ty), .attr = if (no_alias) "noalias " else "" });
     }
-    if (isEntry(mmod, mf)) {
+    if (isEntry(mf)) {
         // The C-convention shim keeps the entry point's name and calls the `tailcc` body.
         var cparams: std.ArrayList(u8) = .empty;
         var unused: std.ArrayList(u8) = .empty;
@@ -962,7 +953,7 @@ fn emitFunction(gpa: std.mem.Allocator, a: std.mem.Allocator, mmod: *const mono.
     var params: std.ArrayList(u8) = .empty;
     var param_loads: std.ArrayList(u8) = .empty;
     try em.receiveParams(&params, &param_loads, by_ptr, raws.items, mf.tailcc);
-    try buf.print(gpa, "{s} {s}{s} @{s}({s}", .{ if (f.has_body) "define" else "declare", if (mf.tailcc) "tailcc " else "", if (by_ptr) "void" else rty, try symbol(a, mmod, mf), params.items });
+    try buf.print(gpa, "{s} {s}{s} @{s}({s}", .{ if (f.has_body) "define" else "declare", if (mf.tailcc) "tailcc " else "", if (by_ptr) "void" else rty, try symbol(a, mf), params.items });
     var reads_arg = false;
     // A result returned through `%ret` is a write to argument memory.
     var writes_arg = by_ptr;

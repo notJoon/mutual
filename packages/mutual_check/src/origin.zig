@@ -204,12 +204,13 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                             .reborrow => |rb| .{ rb.place, rb.kind, false },
                             else => unreachable,
                         };
+                        const two_phase_local = if (two_phase and a.dest.root == .local) a.dest.root.local else null;
                         const vd = viewDerefs(mod, f, place);
                         // No view deref: the loan is on the root's own storage. If the first deref could not be
                         // classified, keep that loan in addition to the ones derived on the referents.
                         if (a.rvalue == .borrow and (vd.n == 0 or !vd.first_certain)) {
                             const lid: LoanId = @intCast(loans.items.len);
-                            try loans.append(gpa, .{ .id = lid, .kind = .{ .concrete = .{ .place = place, .borrow_kind = kind, .creation_point = stmt.point, .two_phase_local = if (two_phase and a.dest.root == .local) a.dest.root.local else null } } });
+                            try loans.append(gpa, .{ .id = lid, .kind = .{ .concrete = .{ .place = place, .borrow_kind = kind, .creation_point = stmt.point, .two_phase_local = two_phase_local } } });
                             if (dest_o != .none) try seeds.append(gpa, .{ .origin = @backingInt(dest_o), .loan = lid });
                         }
                         // Each view deref moves the borrowed memory to a referent: one level through the origin of
@@ -217,7 +218,7 @@ pub fn analyzeOrigin(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *cons
                         if (dest_o != .none) for (vd.idx[0..vd.n], 0..) |d, level| {
                             const li = place.root.local.index();
                             const src: nir.OriginVarId = if (level > 0) cv[li] else if (d == 0 and active[li] != .none) active[li] else viewOriginVar(f, place, d);
-                            if (src != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = place.projs[d + 1 ..], .point = stmt.point, .kind = kind, .two_phase_local = if (two_phase and a.dest.root == .local) a.dest.root.local else null });
+                            if (src != .none) try projects.append(gpa, .{ .src = @backingInt(src), .dest = @backingInt(dest_o), .path = place.projs[d + 1 ..], .point = stmt.point, .kind = kind, .two_phase_local = two_phase_local });
                         };
                         // What the new view can reach through its pointee.
                         if (place.root == .local) {

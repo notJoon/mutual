@@ -8,12 +8,12 @@ pub const InterpError = error{ DynamicAliasViolation, DynamicUseAfterFree, Dynam
 pub const MemAddr = struct {
     frame_id: u32,
     slot: u32,
-    fields: []const usize = &.{},
+    fields: []const u32 = &.{},
     /// Pseudo frame for `Box` cells: `slot` indexes the heap.
     pub const heap_frame: u32 = std.math.maxInt(u32);
     pub fn overlaps(a: MemAddr, b: MemAddr) bool {
         const n = @min(a.fields.len, b.fields.len);
-        return a.frame_id == b.frame_id and a.slot == b.slot and std.mem.eql(usize, a.fields[0..n], b.fields[0..n]);
+        return a.frame_id == b.frame_id and a.slot == b.slot and std.mem.eql(u32, a.fields[0..n], b.fields[0..n]);
     }
 };
 
@@ -455,7 +455,7 @@ pub const Interpreter = struct {
             .static_var => |sid| .{ .frame_id = 0, .slot = @backingInt(sid) },
         };
         for (p.projs) |proj| {
-            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), usize, &.{ addr.fields, &.{proj.field.index} }) else if (proj == .index) {
+            if (proj == .field) addr.fields = try std.mem.concat(self.val_arena.allocator(), u32, &.{ addr.fields, &.{proj.field.index} }) else if (proj == .index) {
                 const iv = self.frames.items[fi].slots[@backingInt(proj.index)];
                 if (iv != .int) return error.DynamicUninitializedRead;
                 const arr = (try self.resolveAddr(addr)).*;
@@ -466,7 +466,7 @@ pub const Interpreter = struct {
                     break :blk IntRange.of(arena.getMono(ty).int_ty).value(iv.int);
                 } else iv.int;
                 if (idx < 0 or idx >= arr.aggregate.fields.len) return error.DynamicTrapAbort;
-                addr.fields = try std.mem.concat(self.val_arena.allocator(), usize, &.{ addr.fields, &.{@intCast(idx)} });
+                addr.fields = try std.mem.concat(self.val_arena.allocator(), u32, &.{ addr.fields, &.{@intCast(idx)} });
             } else if (proj == .deref) {
                 const v = (try self.resolveAddr(addr)).*;
                 if (v == .ref_val) {

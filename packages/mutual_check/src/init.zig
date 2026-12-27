@@ -30,16 +30,14 @@ pub const InitResult = struct {
 /// Number of sibling components addressable by `.field` on a value of type `ty` (0 if unknown).
 fn fieldCount(arena: *const types.TypeArena, ty: types.MonoTypeId) usize {
     var cur = ty;
-    for (0..8) |_| switch (arena.getMono(cur)) {
-        .ref_ty => |r| cur = r.inner,
-        .tuple => |es| return es.len,
-        .closure => |c| return arena.getClosure(c.id).field_types.len,
-        .named => |n| {
-            const td = arena.getTypeDef(n.def);
-            if ((td.builtin == .box_ty) and n.args.len >= 1) cur = n.args[0] else return td.fields.len;
-        },
-        else => return 0,
-    };
+    for (0..8) |_| {
+        cur = arena.autoDerefInner(cur) orelse return switch (arena.getMono(cur)) {
+            .tuple => |es| es.len,
+            .closure => |c| arena.getClosure(c.id).field_types.len,
+            .named => |n| arena.getTypeDef(n.def).fields.len,
+            else => 0,
+        };
+    }
     return 0;
 }
 
@@ -216,17 +214,21 @@ fn applyCallOutInit(paths: []const nir.Place, off: usize, mod: *const nir.NirMod
     } else for (sum.init.items) |it| Ctx.mark(paths, off, f, args, it.out_param, cm, cy);
 }
 
+fn needsRefill(paths: []const nir.Place, off: usize, li: usize, cm: BitSet) bool {
+    for (paths, 0..) |p, pi| {
+        if (p.root == .local and p.root.local.index() == li and p.projs.len > 0 and p.projs[0] == .deref and !cm.isSet(off + pi)) return true;
+    }
+    return false;
+}
+
 fn checkRetParams(gpa: std.mem.Allocator, paths: []const nir.Place, f: *const nir.NirFn, cm: BitSet, lc: usize, sc: usize, span: base.Span, interner: *const base.Interner, db: *base.DiagnosticBag) !void {
     for (f.locals, 0..) |l, li| {
         if (!l.is_param) continue;
         if (l.pass_mode == .out_view and !cm.isSet(li)) {
             try db.addError(gpa, .out_param_uninit, span, "`&out` parameter `{s}` is not initialized on all return paths", .{interner.resolve(l.name)});
-        } else if (l.pass_mode == .mut_view) for (paths, 0..) |p, pi| {
-            if (p.root == .local and p.root.local.index() == li and p.projs.len > 0 and p.projs[0] == .deref and !cm.isSet(lc + sc + pi)) {
-                try db.addError(gpa, .mut_ref_uninit_on_return, span, "`&mut` parameter `{s}` target left uninitialized on return", .{interner.resolve(l.name)});
-                break;
-            }
-        };
+        } else if (l.pass_mode == .mut_view and needsRefill(paths, lc + sc, li, cm)) {
+            try db.addError(gpa, .mut_ref_uninit_on_return, span, "`&mut` parameter `{s}` target left uninitialized on return", .{interner.resolve(l.name)});
+        }
     }
 }
 
@@ -298,10 +300,12 @@ fn checkOp(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const nir.Nir
         matched = true;
         ok = ok and set;
     };
-    if (!(ok and pointee_ok)) if (diags) |db| {
-        const name = placeName(f, place);
-        if (name != .empty) try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(name)});
-    };
+    if (!(ok and pointee_ok)) if (diags) |db| try reportMoved(gpa, f, place, span, interner, db);
+}
+
+fn reportMoved(gpa: std.mem.Allocator, f: *const nir.NirFn, place: nir.Place, span: base.Span, interner: ?*const base.Interner, db: *base.DiagnosticBag) !void {
+    const name = placeName(f, place);
+    if (name != .empty) try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{interner.?.resolve(name)});
 }
 
 fn updatePlace(paths: []const nir.Place, off: usize, f: *const nir.NirFn, p: nir.Place, must: *BitSet, may: *BitSet, init: bool) void {
@@ -415,12 +419,9 @@ fn checkWrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod:
     if (dl.is_param and dest.projs.len == 0) {
         if (dl.pass_mode == .out_view)
             try db.addError(gpa, .out_param_uninit, span, "cannot rebind an `&out` parameter", .{});
-        if (dl.pass_mode == .mut_view) for (paths, 0..) |p, pi| {
-            if (p.root.eql(dest.root) and isPointeeLeaf(f, p) and !cm.isSet(off + pi)) {
-                try db.addError(gpa, .mut_ref_uninit_on_return, span, "refill the target before reassigning `{s}`", .{intr.?.resolve(dl.name)});
-                break;
-            }
-        };
+        if (dl.pass_mode == .mut_view and needsRefill(paths, off, dl.id.index(), cm)) {
+            try db.addError(gpa, .mut_ref_uninit_on_return, span, "refill the target before reassigning `{s}`", .{intr.?.resolve(dl.name)});
+        }
     }
     // Each dereference reads its pointer. Only the first can be the caller's empty slot.
     for (dest.projs, 0..) |pr, i| {
@@ -430,8 +431,7 @@ fn checkWrite(gpa: std.mem.Allocator, paths: []const nir.Place, off: usize, mod:
             if (dl.is_param and dl.pass_mode == .out_view) continue;
             if (cm.isSet(dl.id.index())) continue;
         } else if (placeMayInit(paths, off, f.locals.len, ptr, cm)) continue;
-        const name = placeName(f, ptr);
-        if (name != .empty) try db.addError(gpa, .use_of_moved_value, span, "use of moved or uninitialized value `{s}`", .{intr.?.resolve(name)});
+        try reportMoved(gpa, f, ptr, span, intr, db);
         break;
     }
     if (dest.projs.len == 0) {

@@ -253,13 +253,8 @@ pub const ResolvedPlace = struct { ty: MonoTypeId, type_args: []const MonoTypeId
 
 pub fn derefType(arena: *const types.TypeArena, ty: MonoTypeId) ?MonoTypeId {
     return switch (arena.getMono(ty)) {
-        .ref_ty => |r| r.inner,
         .raw_ptr => |p| p.inner,
-        .named => |n| blk: {
-            const bk = arena.getTypeDef(n.def).builtin;
-            break :blk if ((bk == .box_ty) and n.args.len >= 1) n.args[0] else null;
-        },
-        else => null,
+        else => arena.autoDerefInner(ty),
     };
 }
 
@@ -274,17 +269,10 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
         },
         .field => |fd| blk: {
             const fi = fd.index;
-            while (true) switch (arena.getMono(ty)) {
-                .ref_ty => |r| ty = r.inner,
-                .named => |n| {
-                    const bk = arena.getTypeDef(n.def).builtin;
-                    if ((bk == .box_ty) and n.args.len >= 1) {
-                        ty = n.args[0];
-                        args = &.{};
-                    } else break;
-                },
-                else => break,
-            };
+            while (arena.autoDerefInner(ty)) |inner| {
+                if (arena.getMono(ty) == .named) args = &.{};
+                ty = inner;
+            }
             switch (arena.getMono(ty)) {
                 .tuple => |es| break :blk if (fi < es.len) .{ .ty = es[fi], .type_args = args } else null,
                 // A closure's environment is laid out like a tuple of its capture fields.

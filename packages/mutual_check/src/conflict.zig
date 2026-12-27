@@ -71,6 +71,17 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
     var scope = try Scope.init(gpa, f);
     defer scope.deinit(gpa);
 
+    const ReservedBorrow = struct { place: nir.Place, point: nir.StmtPoint };
+    const borrows = try gpa.alloc(?ReservedBorrow, f.locals.len);
+    defer gpa.free(borrows);
+    @memset(borrows, null);
+    for (f.blocks) |blk| for (blk.stmts) |st| if (st.kind == .assign) {
+        const a = st.kind.assign;
+        if (a.rvalue != .borrow or !a.rvalue.borrow.two_phase or a.dest.root != .local or a.dest.projs.len != 0) continue;
+        const slot = &borrows[a.dest.root.local.index()];
+        if (slot.* == null) slot.* = .{ .place = a.rvalue.borrow.place, .point = st.point };
+    };
+
     const OpCtx = struct {
         gpa: std.mem.Allocator,
         mod: *const nir.NirModule,
@@ -81,6 +92,14 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         span: base.Span,
         interner: *const base.Interner,
         diags: *DiagnosticBag,
+        fn at(c: @This(), reach: *const Scope, live: *const liveness_mod.LivenessResult, views: BitSet, site: anytype) @This() {
+            var ctx = c;
+            ctx.span = site.span;
+            computeLiveLoans(c.f, c.origin_res, live, views, null, &ctx.live_loans);
+            reach.filter(c.origin_res, site.point, &ctx.live_loans);
+            return ctx;
+        }
+
         fn argument(c: @This(), op: nir.Operand) !void {
             try c.go(op);
             const p = op.place() orelse return;
@@ -109,6 +128,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
         }
     };
 
+    const ops = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = .dummy, .interner = interner, .diags = diags };
     for (f.blocks, 0..) |blk, bi| {
         if (vc > 0) live_views.copyFrom(live_res.live_out.row(bi));
         reserved.clearAll();
@@ -123,9 +143,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 try checkParamContentEscape(gpa, f, origin_res, blk.terminator.span, diags);
                 liveness_mod.markCallee(f, live_res.local_to_view, tc.callee, &live_views);
                 for (tc.args) |a| liveness_mod.markOp(live_res.local_to_view, a, &live_views);
-                computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
-                scope.filter(origin_res, blk.terminator.point, &live_loans);
-                const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = blk.terminator.span, .interner = interner, .diags = diags };
+                const ctx = ops.at(&scope, live_res, live_views, blk.terminator);
                 for (tc.args) |op| try ctx.argument(op);
             },
             .branch => |br| liveness_mod.markOp(live_res.local_to_view, br.cond, &live_views),
@@ -138,15 +156,14 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
             i -= 1;
             const stmt = blk.stmts[i];
             // All arguments coexist at entry to the call, including their last uses.
-            if (stmt.kind == .call) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
-            computeLiveLoans(f, origin_res, live_res, live_views, null, &live_loans);
-            scope.filter(origin_res, stmt.point, &live_loans);
-            const ctx = OpCtx{ .gpa = gpa, .mod = mod, .f = f, .live_loans = live_loans, .origin_res = origin_res, .reserved = reserved, .span = stmt.span, .interner = interner, .diags = diags };
+            const step: enum { before, after, none } = if (vc == 0) .none else if (stmt.kind == .call) .before else .after;
+            if (step == .before) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
+            const ctx = ops.at(&scope, live_res, live_views, stmt);
             switch (stmt.kind) {
                 .activate_two_phase => |lid| {
                     // The reserved place comes from the borrow itself: one made through a view has no
                     // concrete loan of its own, but activating it is still an exclusive use of that place.
-                    if (reservedBorrow(f, lid)) |rb|
+                    if (borrows[lid.index()]) |rb|
                         try checkAccess(gpa, mod, f, rb.place, .exclusive_borrow, live_loans, origin_res, reserved, rb.point, stmt.span, interner, diags);
                     reserved.set(lid.index());
                 },
@@ -189,7 +206,7 @@ pub fn checkConflicts(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *con
                 },
                 .nop => {},
             }
-            if (vc > 0 and stmt.kind != .call) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
+            if (step == .after) liveness_mod.stepStmtBackward(f, stmt, live_res.local_to_view, &live_views);
         }
     }
 }
@@ -310,7 +327,7 @@ fn conflictingLoan(gpa: std.mem.Allocator, place: nir.Place, access: AccessKind,
     var live_anc: origin_mod.Ancestors = .empty;
     defer live_anc.deinit(gpa);
     for (origin_res.local_loan_csr.slice(place.root.local.index())) |lid| {
-        if ((through != null and through.?.contains(lid)) or !live_loans.isSet(lid)) continue;
+        if (!live_loans.isSet(lid) or (through != null and through.?.contains(lid))) continue;
         const loan = origin_res.loans[lid];
         if (loan.kind != .concrete) continue;
         const c = loan.kind.concrete;
@@ -327,16 +344,6 @@ fn conflictingLoan(gpa: std.mem.Allocator, place: nir.Place, access: AccessKind,
         const is_read = access == .read or access == .shared_borrow;
         if (if (c.borrow_kind == .shared) !is_read else (!is_read or !is_res)) return c.borrow_kind;
     }
-    return null;
-}
-
-/// The two-phase borrow that reserved `lid`, and where it was made.
-fn reservedBorrow(f: *const nir.NirFn, lid: nir.NirLocalId) ?struct { place: nir.Place, point: nir.StmtPoint } {
-    for (f.blocks) |blk| for (blk.stmts) |st| if (st.kind == .assign) {
-        const a = st.kind.assign;
-        if (a.rvalue == .borrow and a.rvalue.borrow.two_phase and a.dest.root == .local and a.dest.projs.len == 0 and a.dest.root.local == lid)
-            return .{ .place = a.rvalue.borrow.place, .point = st.point };
-    };
     return null;
 }
 
