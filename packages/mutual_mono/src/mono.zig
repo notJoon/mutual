@@ -4,19 +4,6 @@ const types = @import("mutual_types");
 const nir = @import("mutual_nir");
 const check = @import("mutual_check");
 
-pub const FieldLayout = struct { source_index: u16, name: base.SymbolId, ty: types.MonoTypeId, byte_offset: u32 = 0 };
-pub const TypeLayout = struct {
-    def_id: types.TypeDefId,
-    size_bytes: u32,
-    align_bytes: u32,
-    is_zst: bool,
-    fields: []FieldLayout,
-    pub fn deinit(self: *TypeLayout, gpa: std.mem.Allocator) void {
-        if (self.fields.len > 0) gpa.free(self.fields);
-    }
-};
-pub const WitnessTable = struct { type_name: []const u8, size_bytes: u32, align_bytes: u32 };
-
 pub const MonoFn = struct {
     source_fn: types.FnId,
     mangled_name: []const u8,
@@ -31,51 +18,58 @@ pub const MonoFn = struct {
 
 pub const MonoModule = struct {
     checked: *const check.CheckedNirModule,
-    type_arena: *const types.TypeArena,
-    layouts: std.ArrayList(TypeLayout) = .empty,
+    /// Mutable so code generation can substitute field types of generic instances.
+    type_arena: *types.TypeArena,
     fns: std.ArrayList(MonoFn) = .empty,
-    witnesses: std.ArrayList(WitnessTable) = .empty,
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *MonoModule, gpa: std.mem.Allocator) void {
-        for (self.layouts.items) |*l| l.deinit(gpa);
-        self.layouts.deinit(gpa);
         for (self.fns.items) |f| {
             gpa.free(f.param_noalias);
             gpa.free(f.param_is_zst);
             gpa.free(f.cell_reuse_points);
         }
         self.fns.deinit(gpa);
-        self.witnesses.deinit(gpa);
         self.arena.deinit();
     }
 
-    pub fn layoutOf(self: *const MonoModule, def_id: types.TypeDefId) ?*const TypeLayout {
-        for (self.layouts.items) |*l| if (l.def_id == def_id) return l;
-        return null;
-    }
 };
 
 pub const SizeAlign = struct { size: u32, align_b: u32, bits: u16 = 0 };
 
+/// The type arguments in force while looking inside a generic type: a field's type parameter `i`
+/// means `args[i]`, read in the enclosing environment `outer`. Layout never builds new types, so it
+/// sees through any nesting (`[t; 2]`, `Option<t>`) of an instance's arguments.
+const Env = struct { args: []const types.MonoTypeId, outer: ?*const Env = null };
+
+/// `ty` with its outermost type parameters looked up, and the environment its own parts are read in.
+fn resolve(arena: *const types.TypeArena, ty: types.MonoTypeId, env: ?*const Env) struct { ty: types.MonoTypeId, env: ?*const Env } {
+    var t = ty;
+    var e = env;
+    while (arena.getMono(t) == .type_param) {
+        const cur = e orelse break;
+        const i = arena.getMono(t).type_param.index;
+        if (i >= cur.args.len) break;
+        t = cur.args[i];
+        e = cur.outer;
+    }
+    return .{ .ty = t, .env = e };
+}
+
 /// A `&[T]`/`&str` (or `*const [T]`) is a pointer and a length; every other view is one pointer.
 pub fn isFat(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
+    return isFatIn(arena, ty, null);
+}
+fn isFatIn(arena: *const types.TypeArena, ty: types.MonoTypeId, env: ?*const Env) bool {
     const inner = switch (arena.getMono(ty)) {
         .ref_ty => |r| r.inner,
         .raw_ptr => |p| p.inner,
         else => return false,
     };
-    return switch (arena.getMono(inner)) {
+    return switch (arena.getMono(resolve(arena, inner, env).ty)) {
         .slice, .str_ty => true,
         else => false,
     };
-}
-
-/// A field's declared type with the containing type's arguments put in.
-/// ponytail: only a bare type parameter is substituted (as in `stepProjection`); `[t; 4]` would need `TypeArena.substitute`.
-pub fn argOf(arena: *const types.TypeArena, fty: types.MonoTypeId, args: []const types.MonoTypeId) types.MonoTypeId {
-    const m = arena.getMono(fty);
-    return if (m == .type_param and m.type_param.index < args.len) args[m.type_param.index] else fty;
 }
 
 /// Byte layout of every value type; code generation lays memory out by it and nothing else.
@@ -83,43 +77,86 @@ pub fn argOf(arena: *const types.TypeArena, fty: types.MonoTypeId, args: []const
 /// position: payload field `i` sits at the same offset in every variant, so a place reaches it
 /// without first asking which variant is active.
 pub fn computeSizeAlign(arena: *const types.TypeArena, ty: types.MonoTypeId) SizeAlign {
+    return sizeIn(arena, ty, null);
+}
+
+fn sizeIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const Env) SizeAlign {
+    const r = resolve(arena, ty0, env0);
+    const ty = r.ty;
+    const env = r.env;
     return switch (arena.getMono(ty)) {
         .unit, .never => .{ .size = 0, .align_b = 1 },
         .bool_ty => .{ .size = 1, .align_b = 1, .bits = 1 },
         .char_ty => .{ .size = 4, .align_b = 4, .bits = 32 },
         .str_ty, .slice => .{ .size = 16, .align_b = 8, .bits = 128 },
-        .ref_ty, .raw_ptr => if (isFat(arena, ty)) .{ .size = 16, .align_b = 8, .bits = 128 } else .{ .size = 8, .align_b = 8, .bits = 64 },
+        .ref_ty, .raw_ptr => if (isFatIn(arena, ty, env)) .{ .size = 16, .align_b = 8, .bits = 128 } else .{ .size = 8, .align_b = 8, .bits = 64 },
         .int_ty => |it| blk: {
             const bytes: u32 = (@as(u32, it.bits) + 7) / 8;
             break :blk .{ .size = bytes, .align_b = if (bytes <= 1) 1 else if (bytes <= 2) 2 else if (bytes <= 4) 4 else 8, .bits = it.bits };
         },
         .array => |a| blk: {
-            const e = computeSizeAlign(arena, a.elem);
+            const e = sizeIn(arena, a.elem, env);
             break :blk .{ .size = e.size * @as(u32, @intCast(a.len)), .align_b = e.align_b };
         },
-        .tuple => |es| seqLayout(arena, es, &.{}, es.len).whole,
+        .tuple => |es| seqLayout(arena, es, env, es.len).whole,
         .named => |n| blk: {
             const td = arena.getTypeDef(n.def);
             if (td.builtin == .box_ty or td.builtin == .mmio_ty) break :blk .{ .size = 8, .align_b = 8, .bits = 64 };
             if (td.builtin == .vec_ty) break :blk .{ .size = 24, .align_b = 8, .bits = 192 };
-            if (td.builtin == .reg_ty and n.args.len >= 1) break :blk computeSizeAlign(arena, n.args[0]);
-            if (td.kind == .enum_def) break :blk enumColumn(arena, td, n.args, null).whole;
-            break :blk seqLayout(arena, td.fields, n.args, td.fields.len).whole;
+            const inner: Env = .{ .args = n.args, .outer = env };
+            if (td.builtin == .reg_ty and n.args.len >= 1) break :blk sizeIn(arena, n.args[0], env);
+            if (td.kind == .enum_def) break :blk enumColumn(arena, td, &inner, null).whole;
+            break :blk seqLayout(arena, td.fields, &inner, td.fields.len).whole;
         },
         else => .{ .size = 8, .align_b = 8, .bits = 64 },
+    };
+}
+
+/// Does a value of this type own a Box (so dropping it frees something)?
+pub fn ownsBox(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
+    return ownsBoxIn(arena, ty, null);
+}
+fn ownsBoxIn(arena: *const types.TypeArena, ty0: types.MonoTypeId, env0: ?*const Env) bool {
+    const r = resolve(arena, ty0, env0);
+    return switch (arena.getMono(r.ty)) {
+        .array => |arr| arr.len > 0 and ownsBoxIn(arena, arr.elem, r.env),
+        .tuple => |es| for (es) |e| (if (ownsBoxIn(arena, e, r.env)) break true) else false,
+        .named => |n| blk: {
+            const td = arena.getTypeDef(n.def);
+            if (td.builtin == .box_ty) break :blk true;
+            if (td.builtin != .none and td.builtin != .option_ty and td.builtin != .result_ty) break :blk false;
+            const inner: Env = .{ .args = n.args, .outer = r.env };
+            for (td.fields) |f| if (ownsBoxIn(arena, f.ty, &inner)) break :blk true;
+            for (td.variants) |v| for (v.fields) |f| if (ownsBoxIn(arena, f.ty, &inner)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Does a type parameter survive in `ty`? None may reach code generation: its layout would be a guess.
+pub fn hasTypeParam(arena: *const types.TypeArena, ty: types.MonoTypeId) bool {
+    return switch (arena.getMono(ty)) {
+        .type_param, .type_var => true,
+        inline .ref_ty, .raw_ptr => |p| hasTypeParam(arena, p.inner),
+        .array => |a| hasTypeParam(arena, a.elem),
+        .slice => |e| hasTypeParam(arena, e),
+        .tuple => |es| for (es) |e| (if (hasTypeParam(arena, e)) break true) else false,
+        .named => |n| for (n.args) |e| (if (hasTypeParam(arena, e)) break true) else false,
+        else => false,
     };
 }
 
 const Placed = struct { whole: SizeAlign, offset: u32 = 0 };
 
 /// Lays out tuple elements or struct fields in order; `offset` is that of element `upto`.
-fn seqLayout(arena: *const types.TypeArena, tys: anytype, args: []const types.MonoTypeId, upto: usize) Placed {
+fn seqLayout(arena: *const types.TypeArena, tys: anytype, env: ?*const Env, upto: usize) Placed {
     var off: u32 = 0;
     var max_a: u32 = 1;
     var at: u32 = 0;
     for (tys, 0..) |item, i| {
         const t = if (@TypeOf(item) == types.FieldDef) item.ty else item;
-        const sa = computeSizeAlign(arena, argOf(arena, t, args));
+        const sa = sizeIn(arena, t, env);
         max_a = @max(max_a, sa.align_b);
         off = alignUp(off, sa.align_b);
         if (i == upto) at = off;
@@ -129,7 +166,7 @@ fn seqLayout(arena: *const types.TypeArena, tys: anytype, args: []const types.Mo
 }
 
 /// The enum layout, and the offset of payload column `col` when given.
-fn enumColumn(arena: *const types.TypeArena, td: *const types.TypeDef, args: []const types.MonoTypeId, col: ?usize) Placed {
+fn enumColumn(arena: *const types.TypeArena, td: *const types.TypeDef, env: ?*const Env, col: ?usize) Placed {
     var cols: usize = 0;
     for (td.variants) |v| cols = @max(cols, v.fields.len);
     var off: u32 = 4;
@@ -139,7 +176,7 @@ fn enumColumn(arena: *const types.TypeArena, td: *const types.TypeDef, args: []c
         var size: u32 = 0;
         var al: u32 = 1;
         for (td.variants) |v| if (c < v.fields.len) {
-            const sa = computeSizeAlign(arena, argOf(arena, v.fields[c].ty, args));
+            const sa = sizeIn(arena, v.fields[c].ty, env);
             size = @max(size, sa.size);
             al = @max(al, sa.align_b);
         };
@@ -151,18 +188,23 @@ fn enumColumn(arena: *const types.TypeArena, td: *const types.TypeDef, args: []c
     return .{ .whole = .{ .size = alignUp(off, max_a), .align_b = max_a }, .offset = at };
 }
 
-/// Type and byte offset of field `index` (of `variant`, for an enum) inside a value of type `ty`.
-pub fn fieldAt(arena: *const types.TypeArena, ty: types.MonoTypeId, variant: u16, index: u16) ?struct { ty: types.MonoTypeId, offset: u32 } {
+/// Type and byte offset of field `index` (of `variant`, for an enum) inside a value of the
+/// concrete type `ty`. The field type is the declared one with the type's arguments substituted.
+pub fn fieldAt(arena: *types.TypeArena, gpa: std.mem.Allocator, ty: types.MonoTypeId, variant: u16, index: u16) !?struct { ty: types.MonoTypeId, offset: u32 } {
     switch (arena.getMono(ty)) {
-        .tuple => |es| return if (index < es.len) .{ .ty = es[index], .offset = seqLayout(arena, es, &.{}, index).offset } else null,
+        .tuple => |es| return if (index < es.len) .{ .ty = es[index], .offset = seqLayout(arena, es, null, index).offset } else null,
         .named => |n| {
             const td = arena.getTypeDef(n.def);
+            const env: Env = .{ .args = n.args };
+            const map = try gpa.alloc(types.SubstEntry, n.args.len);
+            defer gpa.free(map);
+            for (n.args, map, 0..) |a, *m, i| m.* = .{ .idx = @intCast(i), .repl = a };
             if (td.kind == .enum_def) {
                 if (variant >= td.variants.len or index >= td.variants[variant].fields.len) return null;
-                return .{ .ty = argOf(arena, td.variants[variant].fields[index].ty, n.args), .offset = enumColumn(arena, td, n.args, index).offset };
+                return .{ .ty = try arena.substitute(gpa, td.variants[variant].fields[index].ty, map, &.{}), .offset = enumColumn(arena, td, &env, index).offset };
             }
             if (index >= td.fields.len) return null;
-            return .{ .ty = argOf(arena, td.fields[index].ty, n.args), .offset = seqLayout(arena, td.fields, n.args, index).offset };
+            return .{ .ty = try arena.substitute(gpa, td.fields[index].ty, map, &.{}), .offset = seqLayout(arena, td.fields, &env, index).offset };
         },
         else => return null,
     }
@@ -247,12 +289,6 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
     var out = MonoModule{ .checked = checked, .type_arena = ta, .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer out.deinit(gpa);
     const arena = out.arena.allocator();
-
-    for (ta.type_defs.items) |td| if (td.builtin == .none) {
-        const layout = try layoutTypeDef(gpa, ta, &td);
-        try out.layouts.append(gpa, layout);
-        try out.witnesses.append(gpa, .{ .type_name = try arena.dupe(u8, interner.resolve(td.name)), .size_bytes = layout.size_bytes, .align_bytes = layout.align_bytes });
-    };
 
     var queue: std.ArrayList(Instance) = .empty;
     for (checked.nir_mod.fns.items) |f| if (f.generic_param_count == 0) try queue.append(arena, .{ .source = f.id, .args = &.{}, .parent = null });
@@ -342,44 +378,24 @@ fn inspectMemEffects(f: *const nir.NirFn) struct { is_pure: bool, is_readonly: b
     return .{ .is_pure = !write_or_call and !read, .is_readonly = !write_or_call };
 }
 
-fn layoutTypeDef(gpa: std.mem.Allocator, arena: *const types.TypeArena, td: *const types.TypeDef) !TypeLayout {
-    const flayouts = try gpa.alloc(FieldLayout, td.fields.len);
-    errdefer gpa.free(flayouts);
-    for (td.fields, 0..) |f, i| flayouts[i] = .{ .source_index = @intCast(i), .name = f.name, .ty = f.ty };
-    if (td.layout == .default) {
-        const Ctx = struct {
-            arena: *const types.TypeArena,
-            pub fn lessThan(ctx: @This(), a: FieldLayout, b: FieldLayout) bool {
-                return computeSizeAlign(ctx.arena, a.ty).align_b > computeSizeAlign(ctx.arena, b.ty).align_b;
-            }
-        };
-        std.mem.sort(FieldLayout, flayouts, Ctx{ .arena = arena }, Ctx.lessThan);
-    }
-    var off: u32 = 0;
-    var max_a: u32 = 1;
-    for (flayouts) |*fl| {
-        const sa = computeSizeAlign(arena, fl.ty);
-        max_a = @max(max_a, sa.align_b);
-        off = alignUp(off, sa.align_b);
-        fl.byte_offset = off;
-        off += sa.size;
-    }
-    const total = alignUp(off, max_a);
-    return .{ .def_id = td.id, .size_bytes = total, .align_bytes = max_a, .is_zst = total == 0, .fields = flayouts };
-}
-
-test "Layout engine supports reordered struct, C-ABI extern struct, and ZST tokens" {
+test "layout: declaration order, nested generic arguments, zero-sized types" {
     const gpa = std.testing.allocator;
     var arena = try types.TypeArena.init(gpa);
     defer arena.deinit(gpa);
-    const flds = [_]types.FieldDef{ .{ .name = .empty, .ty = .u8_ty }, .{ .name = .empty, .ty = .u64_ty }, .{ .name = .empty, .ty = .u8_ty } };
-    var dl = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(1)), .name = .empty, .kind = .struct_def, .layout = .default, .fields = &flds });
-    defer dl.deinit(gpa);
-    var el = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(2)), .name = .empty, .kind = .struct_def, .layout = .@"extern", .fields = &flds });
-    defer el.deinit(gpa);
-    var zl = try layoutTypeDef(gpa, &arena, &.{ .id = @fromBackingInt(@intCast(3)), .name = .empty, .kind = .struct_def, .is_linear = true, .fields = &.{} });
-    defer zl.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 16), dl.size_bytes);
-    try std.testing.expectEqual(@as(u32, 24), el.size_bytes);
-    try std.testing.expect(zl.is_zst and zl.size_bytes == 0);
+    // type W<t>(tag: u8, xs: [t; 2], after: u8) at t = u8: the array is 2 bytes, not 2 * 8.
+    const t0 = try arena.addMono(gpa, .{ .type_param = .{ .owner = 0, .index = 0, .name = .empty } });
+    const arr_t = try arena.addMono(gpa, .{ .array = .{ .elem = t0, .len = 2 } });
+    const flds = [_]types.FieldDef{ .{ .name = .empty, .ty = .u8_ty }, .{ .name = .empty, .ty = arr_t }, .{ .name = .empty, .ty = .u8_ty } };
+    const w = try arena.addTypeDef(gpa, .{ .id = undefined, .name = .empty, .kind = .struct_def, .fields = &flds });
+    const w_u8 = try arena.addMono(gpa, .{ .named = .{ .def = w, .args = &.{.u8_ty} } });
+    const w_u64 = try arena.addMono(gpa, .{ .named = .{ .def = w, .args = &.{.u64_ty} } });
+    try std.testing.expectEqual(@as(u32, 4), computeSizeAlign(&arena, w_u8).size);
+    try std.testing.expectEqual(@as(u32, 32), computeSizeAlign(&arena, w_u64).size);
+    const after = (try fieldAt(&arena, gpa, w_u8, 0, 2)).?;
+    try std.testing.expectEqual(@as(u32, 3), after.offset);
+    const xs = (try fieldAt(&arena, gpa, w_u8, 0, 1)).?;
+    try std.testing.expect(!hasTypeParam(&arena, xs.ty));
+    try std.testing.expectEqual(@as(u32, 2), computeSizeAlign(&arena, xs.ty).size);
+    const empty = try arena.addTypeDef(gpa, .{ .id = undefined, .name = .empty, .kind = .struct_def, .fields = &.{} });
+    try std.testing.expectEqual(@as(u32, 0), computeSizeAlign(&arena, try arena.addMono(gpa, .{ .named = .{ .def = empty, .args = &.{} } })).size);
 }

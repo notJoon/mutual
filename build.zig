@@ -45,6 +45,9 @@ pub fn build(b: *std.Build) void {
         .{ "examples/programs/json.mt", "535520970\n" },
         .{ "tests/soundness/must_output/box_receiver.mt", "42\n" },
         .{ "tests/soundness/must_output/box_wildcard_drop.mt", "10\n" },
+        .{ "tests/soundness/must_output/generic_nested_array.mt", "5200100\n" },
+        .{ "tests/soundness/must_output/generic_nested_tuple.mt", "9400300\n" },
+        .{ "tests/soundness/must_output/generic_nested_option.mt", "7042\n" },
         .{ "tests/soundness/must_output/trait_dispatch.mt", "214\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
@@ -194,6 +197,9 @@ pub fn build(b: *std.Build) void {
         .{ "struct_ctor_call", "35\n" },
         .{ "box_receiver", "42\n" },
         .{ "box_wildcard_drop", "10\n" },
+        .{ "generic_nested_array", "5200100\n" },
+        .{ "generic_nested_tuple", "9400300\n" },
+        .{ "generic_nested_option", "7042\n" },
         .{ "string_escapes", "10344\n" },
         .{ "closure_apply_capture", "42\n" },
         .{ "closure_two_types", "22\n" },
