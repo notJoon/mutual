@@ -149,6 +149,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/soundness/must_output/become_many_args.mt", "17235\n" },
         .{ "tests/soundness/must_output/dyn_in_aggregates.mt", "207\n" },
         .{ "tests/soundness/must_output/dyn_reborrow.mt", "1069\n" },
+        .{ "tests/soundness/must_output/double_ref_slice_len.mt", "5\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
         interp.addArgs(&.{"run"});
@@ -471,6 +472,17 @@ pub fn build(b: *std.Build) void {
         \\sema/d36_ok_generic
     , null);
     addKnownCases(b, known, exe, known_dir ++ "must_reject/", "extra/ty_q10_f", "type_mismatch");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "uninit_out_fieldwise", "42\n" },
+        .{ "uninit_out_nested", "42\n" },
+    }) |case| {
+        const run_case = b.addRunArtifact(exe);
+        run_case.setName(b.fmt("known_failures/must_output {s}", .{case[0]}));
+        run_case.addArg("run");
+        run_case.addFileArg(b.path(b.fmt(known_dir ++ "must_output/{s}.mt", .{case[0]})));
+        run_case.expectStdOutEqual(case[1]);
+        known.dependOn(&run_case.step);
+    }
 
     for (imports) |imp| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = imp.module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib_mod })).step);
