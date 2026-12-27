@@ -145,6 +145,8 @@ pub const ClosureInfo = struct {
     owner: FnId = .none,
     /// The closure's body, lowered as a function of its own (appended after the module's functions).
     body: FnId = .none,
+    /// The body's environment parameter: `&C`, `&mut C` or `C` by the closure's kind; `unit` when it captures nothing.
+    env_type: MonoTypeId = .unit,
     /// Placed where a callable bound, `dyn` or `fn` is expected: callers know only the bound, so
     /// the body's flows are restricted (rule 37).
     in_bound: bool = false,

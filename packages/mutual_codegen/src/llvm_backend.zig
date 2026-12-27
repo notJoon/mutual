@@ -478,6 +478,7 @@ const FnEmitter = struct {
                         if (self.isPtrLike(src.ty)) src = try self.deref(src);
                         try self.store(dty, src.len orelse self.arrayLen(src.ty) orelse return error.UnsupportedNative, d.ptr);
                     },
+                    .fn_ref => return error.UnsupportedNative,
                     .mmio_read => |mp| {
                         const sp = try self.addr(mp);
                         try self.store(dty, try self.val("load volatile {s}, ptr {s}", .{ try self.ty(dty), sp.ptr }), d.ptr);

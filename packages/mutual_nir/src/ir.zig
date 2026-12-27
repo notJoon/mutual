@@ -128,7 +128,10 @@ pub const Rvalue = union(enum) {
     unary: struct { operand_ty: MonoTypeId = .u64_ty, op: UnOp, operand: Operand },
     borrow: struct { kind: BorrowKind, place: Place, two_phase: bool = false },
     reborrow: struct { kind: BorrowKind, source_view: NirLocalId, place: Place },
-    aggregate: struct { type_def: TypeDefId = .none, variant_index: u16 = 0, fields: []const Operand, is_view_struct: bool = false, is_closure: bool = false },
+    /// A closure value's `body` is the function its calls run (an instance index after monomorphisation).
+    aggregate: struct { type_def: TypeDefId = .none, variant_index: u16 = 0, fields: []const Operand, is_view_struct: bool = false, is_closure: bool = false, body: FnId = .none },
+    /// A named function used as a value (a `fn` pointer); an instance index after monomorphisation.
+    fn_ref: struct { fn_id: FnId, type_args: []const MonoTypeId = &.{} },
     box_new: struct { inner: Operand, type_def: TypeDefId = .none },
     mmio_read: Place,
     len_of: Place,
@@ -158,9 +161,9 @@ pub const CallCallee = union(enum) {
     direct: FnId,
     /// A call through a function value kept at `place` (a `fn` pointer, a `dyn`, or a value whose type is
     /// a type parameter with an arrow bound). `kind` is how the call uses the value (rule 33): `fn_shared`
-    /// reads it, `fn_mut` uses it exclusively, `fn_once` consumes it. When monomorphisation finds the value
-    /// is a closure, `target` is that closure's body instance.
-    value: struct { place: Place, kind: types.FnTraitKind, target: FnId = .none },
+    /// reads it, `fn_mut` uses it exclusively, `fn_once` consumes it. The value itself says what runs: a
+    /// `fn_ref` or a closure aggregate (whose `body` monomorphisation resolved).
+    value: struct { place: Place, kind: types.FnTraitKind },
     intrinsic: IntrinsicKind,
 
     /// The local holding the function value being called, if the call goes through one.
@@ -211,6 +214,9 @@ pub const NirFn = struct {
     ret_type: MonoTypeId = .unit,
     ret_is_view: bool = false,
     declared_bounds: types.DeclaredBounds = .{},
+    /// A closure body: how it receives its environment (parameter 0), `none` when it captures nothing.
+    env: enum { none, shared, exclusive, owned } = .none,
+    is_closure_body: bool = false,
     locals: []NirLocal = &.{},
     blocks: []BasicBlock = &.{},
     succ_csr: Csr(u32) = .{},
@@ -272,6 +278,11 @@ pub fn stepProjection(arena: *const types.TypeArena, cur: ResolvedPlace, proj: P
             };
             switch (arena.getMono(ty)) {
                 .tuple => |es| break :blk if (fi < es.len) .{ .ty = es[fi], .type_args = args } else null,
+                // A closure's environment is laid out like a tuple of its capture fields.
+                .closure => |c| {
+                    const fts = arena.getClosure(c.id).field_types;
+                    break :blk if (fi < fts.len) .{ .ty = arena.closureArg(fts[fi], c.args), .type_args = c.args } else null;
+                },
                 .named => |n| {
                     const td = arena.getTypeDef(n.def);
                     if (fi >= td.fields.len) break :blk null;

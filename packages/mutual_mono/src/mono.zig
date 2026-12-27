@@ -198,9 +198,24 @@ fn matchTarget(ta: *const types.TypeArena, pat: types.MonoTypeId, ty: types.Mono
 
 fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.NirModule, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, call: anytype, span: base.Span, diags: *base.DiagnosticBag) !bool {
     if (call.callee != .direct) return true;
-    var source = call.callee.direct;
-    var args = try arena.alloc(types.MonoTypeId, call.type_args.len);
-    for (call.type_args, args) |ty, *arg| arg.* = try ta.substitute(gpa, ty, subst, &.{});
+    const inst = try instanceFor(ta, gpa, mod, queue, parent, subst, arena, call.callee.direct, call.type_args, span, diags) orelse return false;
+    call.callee.direct = inst;
+    return true;
+}
+
+/// The instance of `source_in` for `type_args` (written in the caller's terms), queued if new. A closure
+/// body called or built with no type arguments shares its owner's, which are the caller's own.
+fn instanceFor(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.NirModule, queue: *std.ArrayList(Instance), parent: usize, subst: []const types.SubstEntry, arena: std.mem.Allocator, source_in: types.FnId, type_args: []const types.MonoTypeId, span: base.Span, diags: *base.DiagnosticBag) !?types.FnId {
+    var source = source_in;
+    const target = mod.getFn(source);
+    var args: []types.MonoTypeId = undefined;
+    if (target.is_closure_body and type_args.len == 0) {
+        args = try arena.alloc(types.MonoTypeId, target.generic_param_count);
+        for (args, 0..) |*a, i| a.* = if (i < queue.items[parent].args.len) queue.items[parent].args[i] else .unit;
+    } else {
+        args = try arena.alloc(types.MonoTypeId, type_args.len);
+        for (type_args, args) |ty, *arg| arg.* = try ta.substituteInstance(gpa, ty, subst);
+    }
     // A call through a trait bound goes to the method of the instance for the now known receiver type.
     for (mod.dispatch) |d| if (d.decl == source) {
         const pick = for (d.cands) |c| {
@@ -209,7 +224,7 @@ fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.
             if (args.len > 0 and matchTarget(ta, c.target, args[0], binds)) break .{ c, binds };
         } else {
             try diags.addError(gpa, .trait_not_implemented, span, "no instance provides this trait method for the type it is called on", .{});
-            return false;
+            return null;
         };
         const inst_args = try arena.alloc(types.MonoTypeId, pick[1].len + (args.len - d.trait_params));
         for (pick[1], inst_args[0..pick[1].len]) |b, *a| a.* = b orelse .unit;
@@ -218,18 +233,14 @@ fn specializeCall(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.
         args = inst_args;
         break;
     };
-    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) {
-        call.callee.direct = @fromBackingInt(@intCast(i));
-        return true;
-    };
+    for (queue.items, 0..) |it, i| if (it.source == source and args.len == it.args.len and ta.sameTypes(args, it.args)) return @fromBackingInt(@intCast(i));
     var anc: ?usize = parent;
     while (anc) |i| : (anc = queue.items[i].parent) if (queue.items[i].source == source) {
         try diags.addError(gpa, .polymorphic_recursion_requires_dyn, span, "polymorphic recursion requires dyn", .{});
-        return false;
+        return null;
     };
-    call.callee.direct = @fromBackingInt(@intCast(queue.items.len));
     try queue.append(arena, .{ .source = source, .args = args, .parent = parent });
-    return true;
+    return @fromBackingInt(@intCast(queue.items.len - 1));
 }
 
 pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModule, ta: *types.TypeArena, interner: *const base.Interner, diags: *base.DiagnosticBag) !MonoModule {
@@ -255,20 +266,25 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         const subst = try arena.alloc(types.SubstEntry, item.args.len);
         for (item.args, 0..) |arg, i| subst[i] = .{ .idx = @intCast(i), .repl = arg };
         f.locals = try arena.dupe(nir.NirLocal, src.locals);
-        for (f.locals) |*l| l.ty = try ta.substitute(gpa, l.ty, subst, &.{});
-        f.ret_type = try ta.substitute(gpa, f.ret_type, subst, &.{});
+        for (f.locals) |*l| l.ty = try ta.substituteInstance(gpa, l.ty, subst);
+        f.ret_type = try ta.substituteInstance(gpa, f.ret_type, subst);
         f.blocks = try arena.dupe(nir.BasicBlock, src.blocks);
         for (f.blocks) |*bb| {
             bb.stmts = try arena.dupe(nir.Stmt, bb.stmts);
             for (bb.stmts) |*st| {
                 if (st.kind == .call and !try specializeCall(ta, gpa, checked.nir_mod, &queue, index, subst, arena, &st.kind.call, st.span, diags)) return out;
                 if (st.kind == .assign) switch (st.kind.assign.rvalue) {
-                    inline .binary, .unary => |*op| op.operand_ty = try ta.substitute(gpa, op.operand_ty, subst, &.{}),
+                    inline .binary, .unary => |*op| op.operand_ty = try ta.substituteInstance(gpa, op.operand_ty, subst),
+                    // What a function value or a closure calls is an instance too.
+                    .fn_ref => |*r| r.fn_id = try instanceFor(ta, gpa, checked.nir_mod, &queue, index, subst, arena, r.fn_id, r.type_args, st.span, diags) orelse return out,
+                    .aggregate => |*ag| if (ag.body != .none) {
+                        ag.body = try instanceFor(ta, gpa, checked.nir_mod, &queue, index, subst, arena, ag.body, &.{}, st.span, diags) orelse return out;
+                    },
                     else => {},
                 };
             }
             if (bb.terminator.kind == .tail_call and !try specializeCall(ta, gpa, checked.nir_mod, &queue, index, subst, arena, &bb.terminator.kind.tail_call, bb.terminator.span, diags)) return out;
-            if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try ta.substitute(gpa, bb.terminator.kind.switch_int.discr_ty, subst, &.{});
+            if (bb.terminator.kind == .switch_int) bb.terminator.kind.switch_int.discr_ty = try ta.substituteInstance(gpa, bb.terminator.kind.switch_int.discr_ty, subst);
         }
 
         const param_noalias = try gpa.alloc(bool, f.param_count);
@@ -286,7 +302,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
         const mem = inspectMemEffects(f);
         try out.fns.append(gpa, .{
             .source_fn = item.source,
-            .mangled_name = if (item.args.len == 0 and !sharesName(checked.nir_mod, f)) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
+            .mangled_name = if (f.is_closure_body) try std.fmt.allocPrint(arena, "closure.{d}", .{index}) else if (item.args.len == 0 and !sharesName(checked.nir_mod, f)) interner.resolve(f.name) else try std.fmt.allocPrint(arena, "{s}.inst.{d}", .{ interner.resolve(f.name), index }),
             .nir_fn = f,
             .is_pure = mem.is_pure,
             .is_readonly = mem.is_readonly,
@@ -302,7 +318,7 @@ pub fn monomorphize(gpa: std.mem.Allocator, checked: *const check.CheckedNirModu
 /// Instance methods of one trait (and same-named local functions) share a source name; only a name
 /// that is unique among bodied functions can be the symbol as is.
 fn sharesName(mod: *const nir.NirModule, f: *const nir.NirFn) bool {
-    for (mod.fns.items) |g| if (g.id != f.id and g.name == f.name and g.has_body) return true;
+    for (mod.fns.items) |g| if (g.id != f.id and g.name == f.name and g.has_body and !g.is_closure_body) return true;
     return false;
 }
 

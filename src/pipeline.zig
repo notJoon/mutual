@@ -100,15 +100,13 @@ pub const CompileUnit = struct {
             .int_lit, .bool_lit => {},
             else => try self.diags.addError(gpa, .unsupported_feature, item.span, "execution requires a literal static initializer", .{}),
         };
-        var callees = try std.DynamicBitSetUnmanaged.initEmpty(gpa, ast.exprs.items.len);
-        defer callees.deinit(gpa);
-        for (ast.exprs.items) |e| if (e.kind == .call) callees.set(e.kind.call.callee.index());
         for (ast.exprs.items, 0..) |e, i| {
             const ok = switch (e.kind) {
-                .try_op, .for_expr, .closure => false,
+                .try_op, .for_expr => false,
                 .string_lit, .index, .become_expr, .break_expr, .continue_expr, .loop_expr, .while_expr, .tuple_lit, .array_lit, .array_repeat, .struct_lit, .field => true,
                 .method_call => |mc| typed.method_targets.contains(@fromBackingInt(@intCast(i))) or std.mem.eql(u8, self.interner.resolve(mc.method), "len"),
-                .path => resolved.expr_res[i] != .def or resolved.getDef(resolved.expr_res[i].def).kind != .fn_def or callees.isSet(i),
+                // A named function as a value needs a body to point at.
+                .path => resolved.expr_res[i] != .def or typed.def_to_fn.get(resolved.expr_res[i].def) == null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).body != null or typed.getFn(typed.def_to_fn.get(resolved.expr_res[i].def).?).dispatch,
                 .binary => |b| switch (b.op) {
                     .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => true,
                     else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
@@ -120,8 +118,7 @@ pub const CompileUnit = struct {
                 },
                 .call => |c| blk: {
                     const cr = resolved.expr_res[c.callee.index()];
-                    if (cr == .builtin) break :blk true;
-                    if (cr != .def) break :blk false;
+                    if (cr != .def) break :blk true;
                     const fid = typed.def_to_fn.get(cr.def) orelse break :blk true;
                     break :blk typed.getFn(fid).body != null or typed.getFn(fid).dispatch;
                 },
@@ -149,6 +146,7 @@ pub const CompileUnit = struct {
                             else => "this comparison",
                         },
                         .aggregate => |ag| if (ag.is_closure) "a closure" else null,
+                        .fn_ref => "a function value",
                         else => null,
                     },
                     .call => |c| switch (c.callee) {

@@ -31,7 +31,42 @@ pub fn lowerToNir(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const Reso
 
     var call_edges: std.ArrayList(Csr(u32).Edge) = .empty;
     defer call_edges.deinit(gpa);
-    for (typed.fns.items) |fi| try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, &call_edges));
+    for (typed.fns.items) |fi| try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, null, &call_edges));
+    // Each closure body is a function of its own, numbered after the module's (`ClosureInfo.body`).
+    const closure_exprs = try gpa.alloc(?ast_mod.ExprId, typed.type_arena.closures.items.len);
+    defer gpa.free(closure_exprs);
+    @memset(closure_exprs, null);
+    var ce_it = typed.expr_closure.iterator();
+    while (ce_it.next()) |e| closure_exprs[e.value_ptr.index()] = e.key_ptr.*;
+    for (typed.type_arena.closures.items, closure_exprs) |ci, eid_opt| {
+        const eid = eid_opt orelse return error.MissingClosureExpr;
+        const cl = ast.exprs.items[eid.index()].kind.closure;
+        if (ci.owner == .none) {
+            try mod.fns.append(gpa, .{ .id = ci.body, .name = .empty, .span = ast.exprs.items[eid.index()].span, .is_closure_body = true });
+            continue;
+        }
+        var fi = typed.getFn(ci.owner).*;
+        const has_env = ci.env_type != .unit;
+        const ptys = try mod.arena.allocator().alloc(MonoTypeId, ci.param_types.len + @intFromBool(has_env));
+        if (has_env) ptys[0] = ci.env_type;
+        @memcpy(ptys[@intFromBool(has_env)..], ci.param_types);
+        const plocals = try mod.arena.allocator().alloc(resolve.LocalId, cl.params.len);
+        for (cl.params, plocals) |cp, *pl| pl.* = for (resolved.locals.items) |li| {
+            if (li.name == cp.name and li.span.start == cp.span.start and li.span.end == cp.span.end) break li.id;
+        } else return error.MissingClosureParam;
+        fi.id = ci.body;
+        fi.span = ast.exprs.items[eid.index()].span;
+        fi.is_pub = false;
+        fi.is_extern = false;
+        fi.is_method = false;
+        fi.dispatch = false;
+        fi.param_types = ptys;
+        fi.param_locals = plocals;
+        fi.ret_type = ci.ret_type;
+        fi.declared_bounds = .{};
+        fi.body = cl.body;
+        try mod.fns.append(gpa, try lowerFn(gpa, ast, resolved, typed, interner, &mod, fi, ci.id, &call_edges));
+    }
     mod.call_graph_csr = try Csr(u32).buildFromEdges(gpa, mod.fns.items.len, call_edges.items);
     mod.dispatch = try dispatchTable(mod.arena.allocator(), ast, resolved, typed);
     return mod;
@@ -69,6 +104,10 @@ const FnLowerer = struct {
     locals: std.ArrayList(ir.NirLocal) = .empty,
     field_paths: std.ArrayList(ir.Place) = .empty,
     resolve_to_nir: std.AutoHashMapUnmanaged(resolve.LocalId, ir.NirLocalId) = .empty,
+    /// In a closure body: where each captured binding lives in the environment.
+    captures: std.AutoHashMapUnmanaged(resolve.LocalId, ir.Place) = .empty,
+    /// Parameters, the environment of a closure body included; they are locals `0..n_params`.
+    n_params: usize = 0,
     blocks: std.ArrayList(RawBlock) = .empty,
     cur_block: u32 = 0,
     scopes: std.ArrayList(ScopeFrame) = .empty,
@@ -79,6 +118,7 @@ const FnLowerer = struct {
         self.locals.deinit(self.gpa);
         self.field_paths.deinit(self.gpa);
         self.resolve_to_nir.deinit(self.gpa);
+        self.captures.deinit(self.gpa);
         for (self.blocks.items) |*b| b.stmts.deinit(self.gpa);
         self.blocks.deinit(self.gpa);
         for (self.scopes.items) |*s| s.locals.deinit(self.gpa);
@@ -199,7 +239,7 @@ const FnLowerer = struct {
         }
     }
     fn emitParamExits(self: *FnLowerer, span: Span) !void {
-        var pi = self.fn_info.param_locals.len;
+        var pi = self.n_params;
         while (pi > 0) {
             pi -= 1;
             const lid = ir.NirLocalId.from(pi);
@@ -238,7 +278,7 @@ const FnLowerer = struct {
     fn lowerPlace(self: *FnLowerer, eid: ast_mod.ExprId) anyerror!?ir.Place {
         switch (self.ast.exprs.items[eid.index()].kind) {
             .path => switch (self.resolved.expr_res[eid.index()]) {
-                .local => |lid| return if (self.resolve_to_nir.get(lid)) |n| ir.Place.local(n) else null,
+                .local => |lid| return self.localPlace(lid),
                 .def => |did| return if (self.typed.def_to_static.get(did)) |sid| ir.Place.staticVar(sid) else null,
                 else => return null,
             },
@@ -277,6 +317,12 @@ const FnLowerer = struct {
             },
             else => return null,
         }
+    }
+
+    /// A binding of this function, or a capture of the closure body being lowered.
+    fn localPlace(self: *const FnLowerer, lid: resolve.LocalId) ?ir.Place {
+        if (self.resolve_to_nir.get(lid)) |n| return ir.Place.local(n);
+        return self.captures.get(lid);
     }
 
     /// Type of the value a `let` initialiser yields (the borrowed type when sema inserted an implicit borrow).
@@ -405,6 +451,13 @@ const FnLowerer = struct {
             .unit_lit => return .{ .constant = .unit },
             .path, .field, .index => {
                 if (try self.lowerPlace(eid)) |p| return self.operandForPlace(p, ty);
+                // A named function as a value.
+                if (expr.kind == .path and self.resolved.expr_res[eid.index()] == .def) if (self.typed.def_to_fn.get(self.resolved.expr_res[eid.index()].def)) |fid| {
+                    try self.addCallEdge(fid);
+                    const dest = try self.allocTemp(ty, expr.span);
+                    try self.emitAssignLocal(dest, .{ .fn_ref = .{ .fn_id = fid, .type_args = self.typed.call_type_args.get(eid) orelse &.{} } }, expr.span);
+                    return .{ .copy = ir.Place.local(dest) };
+                };
                 // A payload-free variant is a value of its enum, not unit.
                 if (expr.kind == .path) if (self.variantOf(self.resolved.expr_res[eid.index()])) |vi| return self.emitAggregate(ty, .none, vi, &.{}, false, false, expr.span);
                 return .{ .constant = .unit };
@@ -647,19 +700,23 @@ const FnLowerer = struct {
             .while_expr => |we| return self.lowerLoop(we.cond, null, we.body, ty, expr.span),
             .loop_expr => |body_e| return self.lowerLoop(null, null, body_e, ty, expr.span),
             .for_expr => |fe| return self.lowerLoop(null, .{ .pat = fe.pattern, .iter = fe.iter }, fe.body, ty, expr.span),
-            .closure => |cl| {
-                var caps: std.ArrayList(ir.Operand) = .empty;
-                defer caps.deinit(self.gpa);
-                if (self.typed.expr_closure.get(eid)) |cid| if (self.typed.closure_captures.get(cid)) |entries| for (entries) |ce| {
-                    if (self.resolve_to_nir.get(ce.local)) |nlid| {
-                        _ = cl;
-                        if (ce.mode == .by_ref or ce.mode == .by_mut) {
-                            const btmp = try self.emitViewBorrowTemp(ir.Place.local(nlid), if (ce.mode == .by_mut) .exclusive else .shared, false, ty, expr.span);
-                            try caps.append(self.gpa, if (ce.mode == .by_mut) .{ .move = ir.Place.local(btmp) } else .{ .copy = ir.Place.local(btmp) });
-                        } else try caps.append(self.gpa, self.operandForPlace(ir.Place.local(nlid), ce.ty));
-                    }
-                };
-                return self.emitAggregate(ty, .none, 0, caps.items, false, true, expr.span);
+            .closure => {
+                // The environment: each capture copied, moved, or borrowed (rule 35), in capture order.
+                const cid = self.typed.expr_closure.get(eid) orelse return error.MissingClosureExpr;
+                const ci = self.typed.type_arena.getClosure(cid);
+                const entries = self.typed.closure_captures.get(cid) orelse &.{};
+                const caps = try self.mod.arena.allocator().alloc(ir.Operand, entries.len);
+                for (entries, caps, 0..) |ce, *op, i| {
+                    const p = self.localPlace(ce.local) orelse return error.MissingCapture;
+                    op.* = switch (ce.mode) {
+                        .by_ref => try self.lowerBorrow(p, ci.field_types[i], .shared, expr.span),
+                        .by_mut => try self.lowerBorrow(p, ci.field_types[i], .exclusive, expr.span),
+                        .copy, .by_value => self.operandForPlace(p, ce.ty),
+                    };
+                }
+                const dest = try self.allocTemp(ty, expr.span);
+                try self.emitAssignLocal(dest, .{ .aggregate = .{ .fields = caps, .is_closure = true, .body = ci.body } }, expr.span);
+                return self.operandForPlace(ir.Place.local(dest), ty);
             },
             .return_expr => |rv| {
                 _ = try self.emitReturn(if (rv) |e| try self.lowerExpr(e) else .{ .constant = .unit }, true, expr.span);
@@ -691,12 +748,15 @@ const FnLowerer = struct {
                         try self.addCallEdge(fid);
                         break :blk ir.CallCallee{ .direct = fid };
                     } else null,
-                    // The function value is staged like an argument: its own local ends with the frame.
-                    .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| blk: {
+                    // A `fn` pointer (rule 40; sema rejects closures and other callables). The value is
+                    // staged like an argument: its own local ends with the frame.
+                    else => blk: {
                         const cty = self.typed.expr_types[c.callee.index()];
-                        break :blk ir.CallCallee{ .value = .{ .place = ir.Place.local(try self.stageVal(self.operandForPlace(ir.Place.local(nlid), cty), cty, false, expr.span)), .kind = self.calleeKind(cty) } };
-                    } else null,
-                    else => null,
+                        const m = self.typed.type_arena.getMono(cty);
+                        if (m != .fn_mono or m.fn_mono.callable != .fn_ptr) break :blk null;
+                        const fv = try self.lowerExpr(c.callee);
+                        break :blk ir.CallCallee{ .value = .{ .place = ir.Place.local(try self.stageVal(fv, cty, false, expr.span)), .kind = m.fn_mono.kind } };
+                    },
                 };
                 const callee = callee_opt orelse {
                     _ = try self.emitReturn(try self.lowerExpr(be), true, expr.span);
@@ -723,6 +783,39 @@ const FnLowerer = struct {
                 return .{ .constant = .unit };
             },
         }
+    }
+
+    /// The callee of a call through a value. Views and Boxes in front of the callable are looked through
+    /// (rule 33). A closure whose type is known here is called directly: its body gets the environment
+    /// as a view of the closure (`shared`, `mut`) or the closure itself (`once`), so the borrow checker
+    /// sees both the borrow of the closure and the body's own summary. Anything else (a `fn` pointer, a
+    /// `dyn`, a type parameter with an arrow bound) is called through the value at run time.
+    fn valueCallee(self: *FnLowerer, callee_e: ast_mod.ExprId, span: Span) !struct { callee: ir.CallCallee, env: ?ir.Operand = null } {
+        const arena = &self.typed.type_arena;
+        var p = try self.lowerPlaceOrStage(callee_e);
+        var cty = self.typed.expr_types[callee_e.index()];
+        for (0..4) |_| switch (arena.getMono(cty)) {
+            .ref_ty => |r| {
+                p = try self.appendProj(p, .deref);
+                cty = r.inner;
+            },
+            .named => |n| if (arena.getTypeDef(n.def).builtin == .box_ty and n.args.len == 1) {
+                p = try self.appendProj(p, .deref);
+                cty = n.args[0];
+            } else break,
+            else => break,
+        };
+        if (arena.getMono(cty) == .closure) {
+            const ci = arena.getClosure(arena.getMono(cty).closure.id);
+            try self.addCallEdge(ci.body);
+            const env: ?ir.Operand = if (ci.env_type == .unit) null else switch (ci.kind) {
+                .fn_shared => try self.lowerBorrow(p, ci.env_type, .shared, span),
+                .fn_mut => try self.lowerBorrow(p, ci.env_type, .exclusive, span),
+                .fn_once => .{ .move = p },
+            };
+            return .{ .callee = .{ .direct = ci.body }, .env = env };
+        }
+        return .{ .callee = .{ .value = .{ .place = p, .kind = self.calleeKind(cty) } } };
     }
 
     /// How a call uses the function value it goes through (rule 33): from its type, or its bound for a type parameter.
@@ -788,22 +881,25 @@ const FnLowerer = struct {
             return self.emitAggregate(ty, .none, vi, fields, self.typed.type_arena.isViewKind(ty), false, span);
         }
         var callee: ir.CallCallee = .{ .intrinsic = .panic_abort };
-        switch (res) {
-            .def => |did| if (self.typed.def_to_fn.get(did)) |fid| {
-                callee = .{ .direct = fid };
-                try self.addCallEdge(fid);
-            },
-            .local => |lid| if (self.resolve_to_nir.get(lid)) |nlid| {
-                callee = .{ .value = .{ .place = ir.Place.local(nlid), .kind = self.calleeKind(self.typed.expr_types[c.callee.index()]) } };
-            },
-            else => {},
+        var env_arg: ?ir.Operand = null;
+        const named_fn: ?types.FnId = if (res == .def) self.typed.def_to_fn.get(res.def) else null;
+        if (named_fn) |fid| {
+            callee = .{ .direct = fid };
+            try self.addCallEdge(fid);
+        } else {
+            const vc = try self.valueCallee(c.callee, span);
+            callee = vc.callee;
+            env_arg = vc.env;
         }
-        const arg_ops = try self.gpa.alloc(ir.Operand, c.args.len);
-        defer self.gpa.free(arg_ops);
+        const n_env = @intFromBool(env_arg != null);
+        const all_ops = try self.gpa.alloc(ir.Operand, c.args.len + n_env);
+        defer self.gpa.free(all_ops);
+        if (env_arg) |e| all_ops[0] = e;
+        const arg_ops = all_ops[n_env..];
         for (c.args, 0..) |a, i| {
             const arg = self.ast.exprs.items[a.index()];
             const arg_ty = self.typed.expr_types[a.index()];
-            if (callee == .direct and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
+            if (named_fn != null and arg.kind == .path and i < self.typed.getFn(callee.direct).param_types.len and self.typed.type_arena.passModeOf(arg_ty) == .mut_view and self.typed.type_arena.passModeOf(self.typed.getFn(callee.direct).param_types[i]) == .mut_view) {
                 if (try self.lowerPlace(a)) |p| {
                     arg_ops[i] = try self.lowerBorrow(.{ .root = p.root, .projs = &.{.deref} }, arg_ty, .exclusive, arg.span);
                     continue;
@@ -811,8 +907,8 @@ const FnLowerer = struct {
             }
             arg_ops[i] = try self.lowerArg(a);
         }
-        const dest = try self.emitCallStmt(eid, callee, arg_ops, ty, span);
-        if (callee == .direct and self.typed.type_arena.propsOf(ty).escape) {
+        const dest = try self.emitCallStmt(eid, callee, all_ops, ty, span);
+        if (named_fn != null and self.typed.type_arena.propsOf(ty).escape) {
             for (self.typed.getFn(callee.direct).param_types) |param| {
                 const pt = self.typed.type_arena.getMono(param);
                 if (pt == .ref_ty and !self.typed.type_arena.propsOf(pt.ref_ty.inner).escape) break;
@@ -1147,7 +1243,8 @@ fn forTermTargets(term: *ir.Terminator, ctx: anytype, comptime cb: anytype) !voi
     }
 }
 
-fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner, mod: *ir.NirModule, fn_info: sema.TypedFnInfo, call_edges: *std.ArrayList(Csr(u32).Edge)) !ir.NirFn {
+/// `closure`: `fn_info` describes that closure's body, whose parameter 0 is its environment when it captures.
+fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedModule, typed: *const TypedModule, interner: *const base.Interner, mod: *ir.NirModule, fn_info: sema.TypedFnInfo, closure: ?types.ClosureId, call_edges: *std.ArrayList(Csr(u32).Edge)) !ir.NirFn {
     var out: ir.NirFn = .{
         .id = fn_info.id,
         .name = fn_info.name,
@@ -1164,10 +1261,37 @@ fn lowerFn(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const ResolvedMod
     var l = FnLowerer{ .gpa = gpa, .ast = ast, .resolved = resolved, .typed = typed, .interner = interner, .mod = mod, .fn_info = fn_info, .call_edges = call_edges };
     defer l.deinit();
 
-    for (fn_info.param_locals, 0..) |rlid, pi| {
+    var first: usize = 0;
+    if (closure) |cid| {
+        const ci = typed.type_arena.getClosure(cid);
+        out.is_closure_body = true;
+        if (ci.env_type != .unit) {
+            out.env = switch (ci.kind) {
+                .fn_shared => .shared,
+                .fn_mut => .exclusive,
+                .fn_once => .owned,
+            };
+            const env = try l.addLocal(.empty, ci.env_type, true, 0, false, fn_info.span);
+            first = 1;
+            // A capture is field `i` of the environment, behind the environment view unless the body owns it;
+            // a capture held by view is reached through that view.
+            const entries = typed.closure_captures.get(cid) orelse &.{};
+            for (entries, 0..) |ce, i| {
+                var projs: std.ArrayList(ir.Projection) = .empty;
+                defer projs.deinit(gpa);
+                if (out.env != .owned) try projs.append(gpa, .deref);
+                try projs.append(gpa, .{ .field = .{ .index = @intCast(i) } });
+                if (ce.mode == .by_ref or ce.mode == .by_mut) try projs.append(gpa, .deref);
+                try l.captures.put(gpa, ce.local, try l.dupPlace(.{ .local = env }, projs.items));
+            }
+        }
+    }
+    for (fn_info.param_locals, 0..) |rlid, i| {
         const li = resolved.getLocal(rlid);
+        const pi = i + first;
         try l.resolve_to_nir.put(gpa, rlid, try l.addLocal(li.name, if (pi < fn_info.param_types.len) fn_info.param_types[pi] else MonoTypeId.unit, true, @intCast(pi), li.is_mut, li.span));
     }
+    l.n_params = fn_info.param_locals.len + first;
     const body_eid = fn_info.body orelse {
         out.locals = try l.locals.toOwnedSlice(gpa);
         out.origin_var_count = l.next_origin;

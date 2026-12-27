@@ -28,7 +28,12 @@ pub const Value = union(enum) {
     bool_val: bool,
     ref_val: struct { target: MemAddr, kind: nir.BorrowKind, borrow_id: u32 },
     box_ptr: u32,
-    aggregate: struct { variant: u16, fields: []Value },
+    /// A function value: the instance it calls.
+    fn_ref: u32,
+    /// `code`: for a closure, the instance of its body (`no_code` otherwise).
+    aggregate: struct { variant: u16, fields: []Value, code: u32 = no_code },
+
+    pub const no_code = std.math.maxInt(u32);
 
     /// Does a partially moved value still hold anything?
     fn anyLive(self: Value) bool {
@@ -91,59 +96,116 @@ pub const Interpreter = struct {
     }
 
     pub fn runFunction(self: *Interpreter, fn_id: types.FnId, args: []const Value) InterpError!Value {
-        const f = self.mod.getFn(fn_id);
-        if (!f.has_body or f.blocks.len == 0) return .unit;
-        const fid = self.next_frame_id;
-        self.next_frame_id += 1;
-        try self.frames.ensureUnusedCapacity(self.gpa, 1);
-        const slots = try self.gpa.alloc(Value, f.locals.len);
-        @memset(slots, .uninit);
-        for (args, 0..) |a, i| if (i < slots.len) {
-            slots[i] = a;
-        };
-        const fi = self.frames.items.len;
-        self.frames.appendAssumeCapacity(.{ .id = fid, .fn_id = fn_id, .slots = slots });
-        defer self.frames.items[fi].alive = false;
+        // `become` replaces the running frame: the loop starts the target in a fresh frame, so a chain
+        // of tail calls runs in constant interpreter stack, as it does natively.
+        var cur_fn = fn_id;
+        var cur_args = args;
+        var owned_args: ?[]Value = null;
+        defer if (owned_args) |oa| self.gpa.free(oa);
+        frames: while (true) {
+            const f = self.mod.getFn(cur_fn);
+            if (!f.has_body or f.blocks.len == 0) return .unit;
+            const fid = self.next_frame_id;
+            self.next_frame_id += 1;
+            try self.frames.ensureUnusedCapacity(self.gpa, 1);
+            const slots = try self.gpa.alloc(Value, f.locals.len);
+            @memset(slots, .uninit);
+            for (cur_args, 0..) |a, i| if (i < slots.len) {
+                slots[i] = a;
+            };
+            const fi = self.frames.items.len;
+            self.frames.appendAssumeCapacity(.{ .id = fid, .fn_id = cur_fn, .slots = slots });
+            defer self.frames.items[fi].alive = false;
 
-        var cur_bb: usize = 0;
-        while (true) {
-            if (self.fuel == 0) return error.FuelExhausted;
-            self.fuel -= 1;
-            const blk = f.blocks[cur_bb];
-            for (blk.stmts) |stmt| try self.execStmt(fi, f, stmt);
-            switch (blk.terminator.kind) {
-                .goto => |bb| cur_bb = bb.index(),
-                .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) {
-                    .bool_val => |b| b,
-                    .int => |n| n != 0,
-                    else => false,
-                }) br.then_bb.index() else br.else_bb.index(),
-                .switch_int => |sw| {
-                    const d_int: u64 = switch (try self.evalOp(fi, f, sw.discr)) {
-                        .int => |n| n,
-                        .aggregate => |ag| ag.variant,
-                        .bool_val => |v| @intFromBool(v),
-                        else => 0,
-                    };
-                    cur_bb = sw.otherwise.index();
-                    for (sw.values, 0..) |v, i| if (v == d_int and i < sw.targets.len) {
-                        cur_bb = sw.targets[i].index();
-                        break;
-                    };
-                },
-                .return_val => |rv| {
-                    const val: Value = if (rv) |op| try self.evalOp(fi, f, op) else .unit;
-                    if (val == .ref_val and (val.ref_val.target.frame_id == fid or self.borrows.items[val.ref_val.borrow_id].expired_target)) return error.DynamicUseAfterFree;
-                    return val;
-                },
-                .tail_call => |tc| {
-                    if (tc.callee != .direct) return .unit;
-                    const targs = try self.evalArgs(fi, f, tc.args);
-                    defer self.gpa.free(targs);
-                    return self.runFunction(tc.callee.direct, targs);
-                },
-                .abort => return error.DynamicTrapAbort,
+            var cur_bb: usize = 0;
+            while (true) {
+                if (self.fuel == 0) return error.FuelExhausted;
+                self.fuel -= 1;
+                const blk = f.blocks[cur_bb];
+                for (blk.stmts) |stmt| try self.execStmt(fi, f, stmt);
+                switch (blk.terminator.kind) {
+                    .goto => |bb| cur_bb = bb.index(),
+                    .branch => |br| cur_bb = if (switch (try self.evalOp(fi, f, br.cond)) {
+                        .bool_val => |bv| bv,
+                        .int => |n| n != 0,
+                        else => false,
+                    }) br.then_bb.index() else br.else_bb.index(),
+                    .switch_int => |sw| {
+                        const d_int: u64 = switch (try self.evalOp(fi, f, sw.discr)) {
+                            .int => |n| n,
+                            .aggregate => |ag| ag.variant,
+                            .bool_val => |v| @intFromBool(v),
+                            else => 0,
+                        };
+                        cur_bb = sw.otherwise.index();
+                        for (sw.values, 0..) |v, i| if (v == d_int and i < sw.targets.len) {
+                            cur_bb = sw.targets[i].index();
+                            break;
+                        };
+                    },
+                    .return_val => |rv| {
+                        const val: Value = if (rv) |op| try self.evalOp(fi, f, op) else .unit;
+                        if (val == .ref_val and (val.ref_val.target.frame_id == fid or self.borrows.items[val.ref_val.borrow_id].expired_target)) return error.DynamicUseAfterFree;
+                        return val;
+                    },
+                    .tail_call => |tc| {
+                        const targs = try self.evalArgs(fi, f, tc.args);
+                        const target: types.FnId = switch (tc.callee) {
+                            .direct => |cid| cid,
+                            .value => |v| switch (try self.readPlace(fi, v.place)) {
+                                .fn_ref => |id| @fromBackingInt(id),
+                                else => {
+                                    defer self.gpa.free(targs);
+                                    return self.callValue(fi, f, v.place, v.kind, targs);
+                                },
+                            },
+                            .intrinsic => {
+                                self.gpa.free(targs);
+                                return error.UnsupportedOperation;
+                            },
+                        };
+                        if (owned_args) |oa| self.gpa.free(oa);
+                        owned_args = targs;
+                        cur_args = targs;
+                        cur_fn = target;
+                        continue :frames;
+                    },
+                    .abort => return error.DynamicTrapAbort,
+                }
             }
+        }
+    }
+
+    /// A call through the function value at `place`. A closure gets its environment as its body
+    /// expects it (a view of the value, or the value itself); a `once` call consumes the value.
+    fn callValue(self: *Interpreter, fi: usize, f: *const nir.NirFn, place: nir.Place, kind: types.FnTraitKind, args: []const Value) InterpError!Value {
+        const cv = try self.readPlace(fi, place);
+        switch (cv) {
+            .fn_ref => |id| return self.runFunction(@fromBackingInt(id), args),
+            .aggregate => |ag| {
+                if (ag.code == Value.no_code) return error.UnsupportedOperation;
+                const body = self.mod.getFn(@fromBackingInt(ag.code));
+                const full = try self.gpa.alloc(Value, args.len + @intFromBool(body.env != .none));
+                defer self.gpa.free(full);
+                @memcpy(full[full.len - args.len ..], args);
+                switch (body.env) {
+                    .none => {},
+                    .shared, .exclusive => full[0] = try self.evalRvalue(fi, f, place, .{ .borrow = .{ .kind = if (body.env == .shared) .shared else .exclusive, .place = place } }),
+                    .owned => full[0] = try self.evalOp(fi, f, .{ .move = place }),
+                }
+                const res = try self.runFunction(@fromBackingInt(ag.code), full);
+                // A `once` call of a closure that does not consume its environment itself still uses it up.
+                if (kind == .fn_once and body.env != .owned) {
+                    var through: ?u32 = null;
+                    const addr = try self.addrOfPlace(fi, place, &through);
+                    try self.checkDynamic(addr, through, true);
+                    const slot = try self.resolveAddr(addr);
+                    self.release(slot.*);
+                    slot.* = .uninit;
+                }
+                return res;
+            },
+            else => return error.UnsupportedOperation,
         }
     }
 
@@ -169,7 +231,7 @@ pub const Interpreter = struct {
                         .int_widen, .int_narrow, .int_wrap => try self.convertInt(f, ik, c.args[0], c.dest, avals[0]),
                         else => .unit,
                     },
-                    else => .unit,
+                    .value => |v| try self.callValue(fi, f, v.place, v.kind, avals),
                 };
                 try self.writePlace(fi, c.dest, res);
             },
@@ -345,8 +407,9 @@ pub const Interpreter = struct {
             .aggregate => |ag| blk: {
                 const fvals = try self.val_arena.allocator().alloc(Value, ag.fields.len);
                 for (ag.fields, 0..) |op, i| fvals[i] = try self.evalOp(fi, f, op);
-                break :blk .{ .aggregate = .{ .variant = ag.variant_index, .fields = fvals } };
+                break :blk .{ .aggregate = .{ .variant = ag.variant_index, .fields = fvals, .code = if (ag.body == .none) Value.no_code else @backingInt(ag.body) } };
             },
+            .fn_ref => |r| .{ .fn_ref = @backingInt(r.fn_id) },
             .box_new => |bn| blk: {
                 const idx: u32 = @intCast(self.heap.items.len);
                 try self.heap.append(self.gpa, try self.evalOp(fi, f, bn.inner));
@@ -456,7 +519,7 @@ pub const Interpreter = struct {
         if (v != .aggregate) return v;
         const fvals = try self.val_arena.allocator().alloc(Value, v.aggregate.fields.len);
         for (v.aggregate.fields, fvals) |fv, *d| d.* = try self.dupe(fv);
-        return .{ .aggregate = .{ .variant = v.aggregate.variant, .fields = fvals } };
+        return .{ .aggregate = .{ .variant = v.aggregate.variant, .fields = fvals, .code = v.aggregate.code } };
     }
 
     /// `&out` keeps an aggregate's shape so the callee can fill it field by field.

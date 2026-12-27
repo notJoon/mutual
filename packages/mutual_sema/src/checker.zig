@@ -46,15 +46,36 @@ pub fn typecheckModule(gpa: std.mem.Allocator, ast: *const Ast, resolved: *const
         const fid: ?FnId = switch (expr.kind) {
             .call => |call| if (resolved.expr_res[call.callee.index()] == .def) out.def_to_fn.get(resolved.expr_res[call.callee.index()].def) else null,
             .method_call => out.method_targets.get(e.key_ptr.*),
+            .path => if (resolved.expr_res[e.key_ptr.index()] == .def) out.def_to_fn.get(resolved.expr_res[e.key_ptr.index()].def) else null,
             else => null,
         };
         if (fid) |f_id| for (e.value_ptr.*, out.getFn(f_id).generic_params) |*arg, param| {
             arg.* = try c.unifier.resolveDeep(arg.*);
+            if (expr.kind == .path and c.hasTypeVar(arg.*)) {
+                try diags.addError(gpa, .type_mismatch, expr.span, "cannot infer the type arguments of this function value; give its type", .{});
+                break;
+            }
             try c.checkBounds(param, arg.*, expr.span);
         };
     }
     for (out.expr_types) |*ty| ty.* = try c.unifier.resolveDeep(ty.*);
     for (out.local_types) |*ty| ty.* = try c.unifier.resolveDeep(ty.*);
+    // Closure bodies are lowered as functions numbered after the module's own.
+    for (out.type_arena.closures.items, 0..) |*ci, i| {
+        const a = out.arena.allocator();
+        inline for (.{ "param_types", "capture_types", "field_types" }) |name| {
+            const tys = try a.dupe(MonoTypeId, @field(ci, name));
+            for (tys) |*t| t.* = try c.unifier.resolveDeep(t.*);
+            @field(ci, name) = tys;
+        }
+        ci.ret_type = try c.unifier.resolveDeep(ci.ret_type);
+        ci.env_type = try c.unifier.resolveDeep(ci.env_type);
+        ci.body = @fromBackingInt(@intCast(out.fns.items.len + i));
+    }
+    var cap_it = out.closure_captures.valueIterator();
+    while (cap_it.next()) |entries| for (@constCast(entries.*)) |*e| {
+        e.ty = try c.unifier.resolveDeep(e.ty);
+    };
     for (out.fns.items) |f| {
         for (f.param_types) |pt| try c.checkTypeArgs(pt, f.span);
         try c.checkTypeArgs(f.ret_type, f.span);
@@ -1364,8 +1385,21 @@ const Checker = struct {
                 .def => |did| blk: {
                     if (self.out.def_to_static.get(did)) |sid| break :blk self.out.getStatic(sid).ty;
                     if (self.out.def_to_fn.get(did)) |fid| {
+                        // A named function as a value is a `fn` pointer (rule 39); a generic one is
+                        // instantiated here, its type arguments inferred like a call's.
                         const f = self.out.getFn(fid);
-                        break :blk try self.addMono(.{ .fn_mono = .{ .is_unsafe = f.is_extern, .params = f.param_types, .ret = f.ret_type } });
+                        if (f.generic_params.len == 0) break :blk try self.addMono(.{ .fn_mono = .{ .is_unsafe = f.is_extern, .params = f.param_types, .ret = f.ret_type } });
+                        const subst = try self.gpa.alloc(unify_mod.SubstEntry, f.generic_params.len);
+                        defer self.gpa.free(subst);
+                        const ta = try self.out.arena.allocator().alloc(MonoTypeId, subst.len);
+                        for (subst, ta, 0..) |*s, *a, i| {
+                            a.* = try self.unifier.freshVar();
+                            s.* = .{ .idx = @intCast(i), .repl = a.* };
+                        }
+                        try self.out.call_type_args.put(self.gpa, eid, ta);
+                        const ps = try self.out.arena.allocator().alloc(MonoTypeId, f.param_types.len);
+                        for (f.param_types, ps) |p, *q| q.* = try self.unifier.substMono(p, subst);
+                        break :blk try self.addMono(.{ .fn_mono = .{ .is_unsafe = f.is_extern, .params = ps, .ret = try self.unifier.substMono(f.ret_type, subst) } });
                     }
                     const di = self.resolved.getDef(did);
                     if (di.kind == .variant_def and di.parent_def != .none) if (self.out.def_to_typedef.get(di.parent_def)) |td| {
@@ -1665,6 +1699,14 @@ const Checker = struct {
             },
             .become_expr => |be| blk: {
                 try self.unifyOrErr(try self.inferMono(be), self.cur_fn_ret, .type_mismatch, expr.span, "`become` tail call return type mismatch");
+                // Rule 40: the target is a function known statically or a `fn` pointer, never a closure,
+                // a `dyn` or a value whose type is only bounded by an arrow.
+                if (self.ast.exprs.items[be.index()].kind == .call) {
+                    const callee = self.ast.exprs.items[be.index()].kind.call.callee;
+                    const named = self.resolved.expr_res[callee.index()] == .def and self.out.def_to_fn.get(self.resolved.expr_res[callee.index()].def) != null;
+                    const cm = self.out.type_arena.getMono(self.unifier.resolveMono(self.out.expr_types[callee.index()]));
+                    if (!named and (cm != .fn_mono or cm.fn_mono.callable != .fn_ptr) and cm != .err_ty) try self.err(.type_mismatch, expr.span, "`become` can only call a named function or a `fn` pointer (rule 40)", .{});
+                }
                 break :blk .never;
             },
             .ascribe => |asc| blk: {
@@ -2347,6 +2389,11 @@ const Checker = struct {
         try self.out.closure_captures.put(self.gpa, cid, caps);
         // No type arguments yet: monomorphisation puts in the owner instance's (`TypeArena.substituteInstance`).
         const cm = try self.addMono(.{ .closure = .{ .id = cid } });
+        arena.closures.items[cid.index()].env_type = if (n == 0) .unit else switch (kind) {
+            .fn_shared => try self.addRef(.shared, cm),
+            .fn_mut => try self.addRef(.exclusive, cm),
+            .fn_once => cm,
+        };
         self.out.expr_types[eid.index()] = cm;
         return cm;
     }

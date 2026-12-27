@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
+            \\check/c01_trait_flow extra/fc_trait_dispatch_alias check/e01_closure_shared_noncopy check/a01_moved_param_view check/a03_view_field_store check/a04_nested_view_content
             \\check/a04b_nested_view_write check/a05_move_through_local_mut check/a06_move_via_moved_param
             \\check/a07_closure_ret_capture check/b14_move_out_shared check/b14b_move_out_shared_deref
             \\check/b19_holder_field_reborrow check/c16_field_content check/c17_store_field
@@ -149,7 +149,7 @@ pub fn build(b: *std.Build) void {
         \\check/fc_step_then_move check/fc_loop_move_step
         \\check/e07_mut_param_moved_view_false_pos check/f01_out_forward check/f02_try_local
         \\sema/a30_pat_alternatives sema/recursive_box_props sema/b02_generic_struct sema/b05_inst_generic sema/b19_coh sema/c09_ret_paths
-        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call
+        \\sema/d03_copy_bound sema/d04_generic_enum_ok sema/d05_copy_bound_fn sema/b25c_trait_bound_call sema/c14_fnvalue_generic
     , null);
     for ([_]struct { []const u8, []const u8 }{
         .{ "b06_nested_tuple", "2\n" },
@@ -302,11 +302,11 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{
             "borrow_conflict",
-            \\check/e01_closure_shared_noncopy design/p10_temp_borrow
+            \\design/p10_temp_borrow
         },
     }) |group| addKnownCases(b, known, exe, known_dir ++ "must_reject/", group[1], group[0]);
     addKnownCases(b, known, exe, known_dir ++ "must_accept/",
-        \\sema/b23_assoc sema/c14_fnvalue_generic
+        \\sema/b23_assoc
         \\sema/d36_ok_generic sema/e02_fn_kinds
     , null);
     // Holes the design analyses found that are still open. The expected diagnostics are provisional.
