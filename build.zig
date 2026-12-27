@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .{ "tests/scalar/wide.mt", "4294967338\n" },
         .{ "tests/scalar/signed.mt", "-128\n" },
         .{ "tests/scalar/borrow_call.mt", "42\n" },
+        .{ "tests/scalar/generic_ord.mt", "703\n" },
         .{ "tests/scalar/two_instances.mt", "7\n" },
     }) |case| {
         const interp = b.addRunArtifact(exe);
@@ -183,6 +184,7 @@ pub fn build(b: *std.Build) void {
         .{ "int_conversions", "705033252\n" },
         .{ "option_match", "37\n" },
         .{ "strings", "504042\n" },
+        .{ "generic_ord", "1763\n" },
         .{ "string_escapes", "10344\n" },
     }) |case| {
         const run_case = b.addRunArtifact(exe);

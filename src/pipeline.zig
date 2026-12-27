@@ -67,6 +67,8 @@ pub const CompileUnit = struct {
         if (self.diags.hasErrors()) return;
         self.mono_mod = try mono.monomorphize(gpa, &self.checked.?, &self.typed.?.type_arena, &self.interner, &self.diags);
         if (self.diags.hasErrors() or output == .interpreter or output == .oracle) return;
+        try self.checkNativeInstances(gpa);
+        if (self.diags.hasErrors()) return;
         if (output == .standalone) {
             for (self.nir_mod.?.statics.items) |*st| if (std.mem.eql(u8, self.interner.resolve(st.name), "printf")) {
                 st.name = try self.interner.intern(gpa, ".mutual.printf");
@@ -109,6 +111,8 @@ pub const CompileUnit = struct {
                     else => switch (typed.type_arena.getMono(typed.expr_types[b.lhs.index()])) {
                         .int_ty, .bool_ty => true,
                         .char_ty => !native,
+                        // Decided per instance after monomorphisation (`checkNativeInstances`).
+                        .type_param => true,
                         else => false,
                     },
                 },
@@ -136,13 +140,36 @@ pub const CompileUnit = struct {
         unreachable;
     }
 
+    /// Native code compares only integers and `bool`; a generic comparison is checked per instance.
+    fn checkNativeInstances(self: *CompileUnit, gpa: std.mem.Allocator) !void {
+        const ta = &self.typed.?.type_arena;
+        for (self.mono_mod.?.fns.items) |mf| for (mf.nir_fn.blocks) |bb| for (bb.stmts) |st| {
+            if (st.kind != .assign or st.kind.assign.rvalue != .binary) continue;
+            switch (ta.getMono(st.kind.assign.rvalue.binary.operand_ty)) {
+                .int_ty, .bool_ty => {},
+                else => try self.diags.addError(gpa, .unsupported_feature, st.span, "this comparison is not implemented for native code", .{}),
+            }
+        };
+    }
+
     pub fn runMainInterp(self: *const CompileUnit, gpa: std.mem.Allocator, fuel: u64) !interp.Value {
         const mod = &(self.nir_mod orelse return error.MissingNir);
         const fid: types.FnId = for (mod.fns.items) |*f| {
             if (std.mem.eql(u8, self.interner.resolve(f.name), "main")) break f.id;
         } else return error.MissingMain;
-        var vm = try interp.Interpreter.init(gpa, mod, fuel);
+        _ = fid;
+        // Run the monomorphised instances, like native code: a `t: Ord` comparison needs to know `t`.
+        const mm = &(self.mono_mod orelse return error.MissingNir);
+        var view = mod.*;
+        view.fns = .empty;
+        defer view.fns.deinit(gpa);
+        var main_i: usize = 0;
+        for (mm.fns.items, 0..) |mf, i| {
+            try view.fns.append(gpa, mf.nir_fn.*);
+            if (std.mem.eql(u8, mf.mangled_name, "main")) main_i = i;
+        }
+        var vm = try interp.Interpreter.init(gpa, &view, fuel);
         defer vm.deinit();
-        return vm.runFunction(fid, &.{});
+        return vm.runFunction(@fromBackingInt(@intCast(main_i)), &.{});
     }
 };
