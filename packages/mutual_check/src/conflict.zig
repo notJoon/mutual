@@ -250,7 +250,7 @@ fn isMutRef(mod: *const nir.NirModule, f: *const nir.NirFn, p: nir.Place) bool {
     };
 }
 
-/// ponytail: for a projected field the check uses every exclusive loan the root holds, because a
+/// For a projected field the check uses every exclusive loan the root holds, because a
 /// local's held loans are not tracked per field; a holder with two `&mut` fields can be over-rejected.
 fn checkMovedViewContents(gpa: std.mem.Allocator, mod: *const nir.NirModule, f: *const nir.NirFn, local: nir.NirLocalId, projected: bool, live_loans: BitSet, origin_res: *const origin_mod.OriginResult, reserved: BitSet, span: base.Span, interner: *const base.Interner, diags: *DiagnosticBag) !void {
     const vl = f.getLocal(local);

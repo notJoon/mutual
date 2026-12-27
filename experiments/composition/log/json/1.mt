@@ -59,7 +59,7 @@ fn digit(c: u8) -> u64 {
     }
 }
 
--- Reads at least one digit into `n`. ponytail: leading zeros accepted, overflow traps.
+-- Reads at least one digit into `n`. Leading zeros accepted, overflow traps.
 fn scan_digits(src: &[u8], pos: &mut usize, n: &out u64) -> bool {
     n := 0
     start = *pos

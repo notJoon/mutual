@@ -60,7 +60,7 @@ pub const CompileUnit = struct {
         self.nir_mod = try nir.lowerToNir(gpa, &self.ast.?, &self.resolved.?, &self.typed.?, &self.interner);
         const before_check = self.diags.items.items.len;
         self.checked = try check.checkModule(gpa, &self.nir_mod.?, &self.interner, &self.diags);
-        // ponytail: experiment-only mode; borrow-check errors become warnings so the dynamic oracle still runs.
+        // Experiment-only mode; borrow-check errors become warnings so the dynamic oracle still runs.
         if (output == .oracle) for (self.diags.items.items[before_check..]) |*d| {
             if (d.severity == .@"error") d.severity = .warning;
         };

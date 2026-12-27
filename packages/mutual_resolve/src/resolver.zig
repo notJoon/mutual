@@ -539,7 +539,7 @@ const Resolver = struct {
         const pat = self.ast.patterns.items[pid.index()];
         switch (pat.kind) {
             .literal => |e| if (self.ast.exprs.items[e.index()].kind != .char_lit) try self.diags.addError(self.gpa, .unsupported_feature, pat.span, "binding or matching this pattern is not implemented", .{}),
-            // ponytail: alternatives are top-level and binder-free (`A | B -> ...`); binders in them would need one local per name across all alternatives.
+            // Alternatives are top-level and binder-free (`A | B -> ...`); binders in them would need one local per name across all alternatives.
             .alternatives => |alts| for (alts) |a| {
                 switch (self.ast.patterns.items[a.index()].kind) {
                     .path, .int_lit, .bool_lit, .wildcard, .literal => try self.resolvePattern(a),

@@ -421,7 +421,7 @@ const Checker = struct {
                 const prev = self.cur_self_type;
                 self.cur_self_type = try self.traitSelf();
                 defer self.cur_self_type = prev;
-                // ponytail: a default body is not compiled; an instance must define every method it is called with.
+                // A default body is not compiled; an instance must define every method it is called with.
                 var decl = td.methods[d.sub_index];
                 decl.body = null;
                 const self_param = [_]ast_mod.GenericParam{.{ .name = try self.interner.intern(self.gpa, "Self"), .span = td.span }};
@@ -661,7 +661,7 @@ const Checker = struct {
                 try self.err(.type_mismatch, fi.span, msg, .{name});
                 continue;
             }
-            // ponytail: a method with its own type parameters is compared by arity only; the two parameter
+            // A method with its own type parameters is compared by arity only; the two parameter
             // lists have different owners. Rename one side onto the other when generic trait methods are used.
             if (tm.generic_params.len != 0) continue;
             const sig = try self.traitMethodSig(tm, subst);
@@ -696,7 +696,7 @@ const Checker = struct {
     }
 
     /// Structural match with type parameters of `pat_in` as wildcards; with `both`, those of `ty_in` too (overlap).
-    /// ponytail: a repeated parameter is not required to match consistently and array lengths are ignored,
+    /// A repeated parameter is not required to match consistently and array lengths are ignored,
     /// so this over-approximates; callers treat a match as "may apply" and unify afterwards.
     fn typesOverlap(self: *const Checker, pat_in: MonoTypeId, ty_in: MonoTypeId, both: bool) bool {
         const a = self.out.type_arena.getMono(self.unifier.resolveMono(pat_in));
@@ -756,7 +756,7 @@ const Checker = struct {
 
     /// Whether `ty` implements the trait named `trait`. Unknown and error types pass; they are reported elsewhere.
     fn satisfies(self: *Checker, ty_in: MonoTypeId, trait: SymbolId) anyerror!bool {
-        // ponytail: depth cap instead of cycle detection; a blanket instance bounded by its own trait recurses forever.
+        // Depth cap instead of cycle detection; a blanket instance bounded by its own trait recurses forever.
         if (self.alias_depth >= 16) return false;
         self.alias_depth += 1;
         defer self.alias_depth -= 1;
@@ -768,7 +768,7 @@ const Checker = struct {
             .type_param => |tp| return self.paramBound(tp, trait) != null or (std.mem.eql(u8, self.interner.resolve(trait), "Eq") and self.paramBound(tp, try self.interner.intern(self.gpa, "Ord")) != null),
             else => {},
         }
-        // ponytail: `Ord` is the comparison operators' bound and those are only defined on scalars,
+        // `Ord` is the comparison operators' bound and those are only defined on scalars,
         // so a user `instance Ord<T>` does not count until operators dispatch to instances.
         if (std.mem.eql(u8, self.interner.resolve(trait), "Ord")) return m == .int_ty or m == .bool_ty or m == .char_ty;
         if (std.mem.eql(u8, self.interner.resolve(trait), "Eq")) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
@@ -959,7 +959,7 @@ const Checker = struct {
     fn lowerCallableBoundsMono(self: *Checker, bounds: []const ast_mod.TypeBound, callable: types.CallableKind) anyerror!MonoTypeId {
         const escape = for (bounds) |b| (if (!b.relaxed and b.path.len > 0 and std.mem.eql(u8, self.interner.resolve(b.path[0]), "Escape")) break true) else false;
         for (bounds) |b| if (try self.lowerCallableBound(b)) |cb| return self.addMono(.{ .fn_mono = .{ .kind = cb.kind, .callable = callable, .escape = escape, .params = cb.params, .ret = cb.ret } });
-        // ponytail: a non-callable `dyn Trait` has no representation and nothing coerces to it, so each
+        // A non-callable `dyn Trait` has no representation and nothing coerces to it, so each
         // occurrence is a distinct opaque, non-Escape type: it can be named in a signature but no value
         // has it. Replace with a real trait-object type when `dyn` is designed.
         self.opaque_types += 1;
@@ -1015,7 +1015,7 @@ const Checker = struct {
                         const span = self.ast.types.items[tid.index()].span;
                         if (di.kind == .type_alias_def and di.ast_item != .none) {
                             const ta = self.ast.items.items[di.ast_item.index()].kind.type_alias;
-                            // ponytail: depth cap instead of a visited set; aliases nested deeper than 16 are reported as cyclic.
+                            // Depth cap instead of a visited set; aliases nested deeper than 16 are reported as cyclic.
                             if (self.alias_depth >= 16 or args.len != ta.generic_params.len) {
                                 try self.err(.type_mismatch, span, "alias `{s}` is cyclic or has the wrong number of type arguments", .{self.interner.resolve(di.name)});
                                 break :tr .err_ty;

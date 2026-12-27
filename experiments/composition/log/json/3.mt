@@ -60,7 +60,7 @@ fn digit(c: u8) -> u64 {
     }
 }
 
--- Reads at least one digit into `n`. ponytail: leading zeros accepted, overflow traps.
+-- Reads at least one digit into `n`. Leading zeros accepted, overflow traps.
 fn scan_digits(src: &[u8], pos: &mut usize, n: &out u64) -> bool {
     *n := 0
     start = *pos
@@ -242,7 +242,7 @@ fn parse(src: &[u8]) -> Res<Json> {
 }
 
 -- ---------- tree walks ----------
--- ponytail: the walks consume the tree and the lookup re-parses, because `&x` payload binders do
+-- The walks consume the tree and the lookup re-parses, because `&x` payload binders do
 -- not execute. This moves out of Box with `*b` (see bugs/json_4.mt); borrow instead once they do.
 
 fn mix(h: u64, v: u64) -> u64 = (h * 31 + v) % 1000000007

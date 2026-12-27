@@ -179,7 +179,7 @@ const FnLowerer = struct {
 
     fn emit(self: *FnLowerer, stmt: ir.Stmt) !void {
         // `+ - *` trap on overflow. How mutualc itself was built must not change a program's meaning.
-        // ponytail: no release mode for user programs yet; add a flag that maps these to `*_wrap`.
+        // No release mode for user programs yet; add a flag that maps these to `*_wrap`.
         if (self.blocks.items[self.cur_block].terminator == null) try self.blocks.items[self.cur_block].stmts.append(self.gpa, stmt);
     }
 
@@ -988,7 +988,7 @@ const FnLowerer = struct {
     }
 
     /// Type of component `i` of `ty` destructured as a tuple or struct (`variant` null) or as that enum variant.
-    /// ponytail: only a bare type-parameter field is substituted; a nested generic field keeps its raw
+    /// Only a bare type-parameter field is substituted; a nested generic field keeps its raw
     /// parameters. Binders take sema's local types, so this only steers how unbound components are treated.
     fn compTy(self: *const FnLowerer, ty: ?MonoTypeId, variant: ?u16, i: usize) ?MonoTypeId {
         const arena = &self.typed.type_arena;

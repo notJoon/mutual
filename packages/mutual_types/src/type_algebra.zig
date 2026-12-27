@@ -392,7 +392,7 @@ pub const TypeArena = struct {
                     else => {},
                 }
                 // A field that is just a type parameter contributes through the matching argument below.
-                // ponytail: only a bare parameter; one nested in a field type (`Box<t>`) still counts by its bounds.
+                // Only a bare parameter; one nested in a field type (`Box<t>`) still counts by its bounds.
                 for (def.fields) |f| if (self.getMono(f.ty) != .type_param) {
                     p = p.combineField(self.propsOfDepthIn(stack, f.ty, depth + 1));
                 };
@@ -411,7 +411,7 @@ pub const TypeArena = struct {
     }
 
     /// A closure environment field type with a bare owner type parameter replaced by its argument.
-    /// ponytail: a parameter nested in a field type (`&t`) keeps its bounds' props; mono substitutes fully.
+    /// A parameter nested in a field type (`&t`) keeps its bounds' props; mono substitutes fully.
     pub fn closureArg(self: *const TypeArena, ft: MonoTypeId, args: []const MonoTypeId) MonoTypeId {
         const m = self.getMono(ft);
         return if (m == .type_param and m.type_param.index < args.len) args[m.type_param.index] else ft;

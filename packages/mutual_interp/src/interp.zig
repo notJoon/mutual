@@ -563,7 +563,7 @@ pub const Interpreter = struct {
 
     /// Drop ids whose borrow can no longer change state. Runs only when a borrow is created,
     /// never while `live` is being iterated.
-    /// ponytail: a shared borrow made on every loop iteration stays live until its target's scope
+    /// A shared borrow made on every loop iteration stays live until its target's scope
     /// ends, so such loops are still quadratic; collecting tags no value refers to would fix that.
     fn pruneLive(self: *Interpreter) void {
         var w: usize = 0;

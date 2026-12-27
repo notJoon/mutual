@@ -444,7 +444,7 @@ fn transferBlock(gpa: std.mem.Allocator, paths: []const nir.Place, mod: *const n
                 if (diags) |db| if (a.dest.root == .local) {
                     const dl = f.getLocal(a.dest.root.local);
                     // Storing behind a view or a Box needs the pointer itself; a hole in the pointee is what the store fills.
-                    // ponytail: a Box has no bit of its own, so it counts as present while any part of it is
+                    // A Box has no bit of its own, so it counts as present while any part of it is
                     // definitely initialised; a Box emptied field by field is treated as gone (strict).
                     const first_deref = for (a.dest.projs, 0..) |pr, i| {
                         if (pr == .deref) break i;
