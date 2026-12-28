@@ -24,7 +24,7 @@ def Ev.key : Ev → Option (Option Tag × Path × Mode)
 
 theorem Ev.hits_iff {e : Ev} {t p m} :
     e.hits t p m = true ↔
-      ∃ a q m', e.key = some (a, q, m') ∧ actsFor a t = false ∧ overlap p q = true ∧ m.clash m' = true := by
+      ∃ a q m', e.key = some (a, q, m') ∧ authorized a t m' m = false ∧ overlap p q = true ∧ m.clash m' = true := by
   cases e <;> simp [Ev.hits, Ev.key, and_assoc]
 
 theorem Mode.clash_comm (a b : Mode) : a.clash b = b.clash a := by
@@ -63,16 +63,21 @@ theorem hits_coarse {e e' : Ev} {t p m a a' b x r} {m₁ m₂ : Mode}
   rw [he] at hk
   simp only [Option.some.injEq, Prod.mk.injEq] at hk
   obtain ⟨rfl, rfl, rfl⟩ := hk
-  exact Ev.hits_iff.2 ⟨a', b ++ r, m₂, he', ha hne, overlap_mono hov hr, Mode.clash_mono hcl hm⟩
+  refine Ev.hits_iff.2 ⟨a', b ++ r, m₂, he', ?_, overlap_mono hov hr, Mode.clash_mono hcl hm⟩
+  cases t <;> simp only [authorized, Bool.and_eq_false_iff, Bool.and_true] at hne ⊢
+  · rcases hne with h | h
+    · exact Or.inl (ha h)
+    · apply Or.inr
+      cases h₂ : m₂.le m with
+      | false => rfl
+      | true => simp [Mode.le_trans hm h₂] at h
+  · exact ha hne
 
 /-! ## Targets -/
 
-theorem target_eq (pg : Prog) (b : Bool) (a : Acc) :
-    target pg b a = (viaOf pg b a.slot, base pg a.slot ++ a.path) := rfl
-
 theorem accEv_key (pg : Prog) (b : Bool) (a : Acc) :
     (accEv pg b a).key = some (viaOf pg b a.slot, base pg a.slot ++ a.path, a.mode) := by
-  simp [accEv, target_eq, Ev.key]
+  simp [accEv, target, Ev.key]
 
 @[simp] theorem viaOf_user (pg : Prog) (b : Bool) (s v : Nat) :
     actsFor (viaOf pg b s) (.user v) = (parent pg s == some v) := by
@@ -109,7 +114,7 @@ def createOf (pg : Prog) (a : Acc) : Ev := .create (slotTag pg a.slot) (base pg 
 
 theorem mem_createEvs {pg : Prog} {l e} :
     e ∈ createEvs pg l ↔ ∃ a ∈ l, validSlot pg a.slot = true ∧ e = createOf pg a := by
-  simp only [createEvs, mem_map, mem_filter, target_eq, createOf]
+  simp only [createEvs, mem_map, mem_filter, target, createOf]
   constructor
   · rintro ⟨a, ⟨ha, hp⟩, rfl⟩; exact ⟨a, ha, hp, rfl⟩
   · rintro ⟨a, ha, hp, rfl⟩; exact ⟨a, ⟨ha, hp⟩, rfl⟩
@@ -137,6 +142,28 @@ theorem Q_tmp_use {pg : Prog} {u s} (h : u ∈ pg.post.map (stmtEv pg)) : u.isUs
 theorem accEv_ne_create (pg : Prog) (b : Bool) (a : Acc) (t p m) : accEv pg b a ≠ .create t p m := by
   simp [accEv]
 
+theorem mem_inline {pg : Prog} {e} :
+    e ∈ pg.body.flatMap (inlineEvs pg) ↔
+      ∃ a ∈ pg.body, e = accEv pg false a ∨ ∃ v, parent pg a.slot = some v ∧ e = .touch (.user v) := by
+  simp [inlineEvs]
+  simp [eq_comm]
+
+theorem inline_use_view {pg : Prog} {u v} (hu : u ∈ pg.body.flatMap (inlineEvs pg))
+    (huse : u.isUseOf (.user v) = true) : Arg.view v ∈ pg.args := by
+  obtain ⟨a, _, rfl | ⟨w, hp, rfl⟩⟩ := mem_inline.1 hu
+  · exact isUseOf_user_accEv huse
+  · simp only [Ev.isUseOf, beq_iff_eq, Tag.user.injEq] at huse
+    apply isUseOf_user_accEv (b := false) (a := a)
+    change actsFor (viaOf pg false a.slot) (.user v) = true
+    simp [hp, huse]
+
+theorem inline_no_create {pg : Prog} {t p m} :
+    Ev.create t p m ∉ pg.body.flatMap (inlineEvs pg) := by
+  intro h
+  obtain ⟨a, _, h | ⟨_, _, h⟩⟩ := mem_inline.1 h
+  · exact accEv_ne_create _ _ _ _ _ _ h.symm
+  · contradiction
+
 /-! ## Uses of caller views inside the call -/
 
 /-- In the summary trace every view argument is touched at the end of the call. -/
@@ -155,34 +182,30 @@ theorem call_no_looser (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
   apply viol_transfer
   · intro t p m e u hcP he hu hpos
     obtain ⟨v₀, rfl⟩ := P_create hcP
-    have heM : e ∈ pg.body.map (accEv pg false) := by
+    have heM : e ∈ pg.body.flatMap (inlineEvs pg) := by
       rcases hpos with h | h
       · exact h.subset (by simp)
       · exact h.1
-    obtain ⟨a, ha, rfl⟩ := mem_map.1 heM
+    obtain ⟨a, ha, rfl | ⟨_, _, rfl⟩⟩ := mem_inline.1 heM
+    case inr => simp [Ev.hits] at he
     obtain ⟨s, hs, hslot, hpre, hm⟩ := hc a ha
     have he' : (accEv pg true s).hits (.user v₀) p m = true :=
       hits_coarse (accEv_key pg false a) (by rw [accEv_key, hslot]) (by simp) hpre hm he
     have hy : ∃ u' ∈ touchViews pg ++ pg.post.map (stmtEv pg), u'.isUseOf (.user v₀) = true := by
       rcases hpos with h | ⟨_, huQ⟩
-      · have huM : u ∈ pg.body.map (accEv pg false) := h.subset (by simp)
-        obtain ⟨b, _, rfl⟩ := mem_map.1 huM
-        exact ⟨_, mem_append_left _ (touchViews_mem (isUseOf_user_accEv hu)), by simp [Ev.isUseOf]⟩
+      · have huM : u ∈ pg.body.flatMap (inlineEvs pg) := h.subset (by simp)
+        exact ⟨_, mem_append_left _ (touchViews_mem (inline_use_view huM hu)), by simp [Ev.isUseOf]⟩
       · exact ⟨u, mem_append_right _ huQ, hu⟩
     obtain ⟨u', hu'm, hu'⟩ := hy
     exact ⟨_, u', he', hu', summary_mid_split pg sum (mem_append_right _ (mem_map_of_mem hs)) hu'm⟩
   · intro t p m u hcP hu huse
     obtain ⟨v₀, rfl⟩ := P_create hcP
-    obtain ⟨b, _, rfl⟩ := mem_map.1 hu
-    exact ⟨_, mem_append_left _ (mem_append_right _ (touchViews_mem (isUseOf_user_accEv huse))),
+    exact ⟨_, mem_append_left _ (mem_append_right _ (touchViews_mem (inline_use_view hu huse))),
       by simp [Ev.isUseOf]⟩
   · intro t p m e u _ _ h
-    have : Ev.create t p m ∈ pg.body.map (accEv pg false) := h.subset (by simp)
-    obtain ⟨a, _, ha⟩ := mem_map.1 this
-    exact absurd ha (accEv_ne_create _ _ _ _ _ _)
+    exact False.elim (inline_no_create (t := t) (p := p) (m := m) (h.subset (by simp)))
   · intro t p m u h
-    obtain ⟨a, _, ha⟩ := mem_map.1 h
-    exact absurd ha (accEv_ne_create _ _ _ _ _ _)
+    exact False.elim (inline_no_create h)
 
 /-! ## Theorem 2: soundness of the call checker against the runtime -/
 
@@ -222,7 +245,7 @@ theorem createOf_hits {pg : Prog} {a b : Acc}
     (hs : a.slot ≠ b.slot) (hov : overlap (base pg a.slot ++ a.path) (base pg b.slot ++ b.path) = true)
     (hcl : a.mode.clash b.mode = true) :
     (createOf pg b).hits (slotTag pg a.slot) (base pg a.slot ++ a.path) a.mode = true :=
-  Ev.hits_iff.2 ⟨_, _, _, createOf_key pg b, by simp [slotTag, actsFor, Ne.symm hs], hov, hcl⟩
+  Ev.hits_iff.2 ⟨_, _, _, createOf_key pg b, by simp [authorized, slotTag, actsFor, Ne.symm hs], hov, hcl⟩
 
 /-- Coarsen both sides of a conflict between two body accesses. -/
 theorem conflict_coarse {pg : Prog} {a b sa sb : Acc}
@@ -310,7 +333,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
         obtain ⟨_, _, _, hk, hne, hov, hcl⟩ := Ev.hits_iff.1 he
         simp only [createOf_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        have hab : a.slot ≠ b.slot := fun h => by simp [actsFor, slotTag, h] at hne
+        have hab : a.slot ≠ b.slot := fun h => by simp [authorized, actsFor, slotTag, h] at hne
         obtain ⟨sb, hsb, hslotb, hpreb, hmb⟩ := hc b hb
         have hpsb : validSlot pg sb.slot = true := hslotb ▸ hpb
         have hcS' : createOf pg sb ∈ createEvs pg sum := mem_createEvs.2 ⟨sb, hsb, hpsb, rfl⟩
@@ -333,7 +356,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
         obtain ⟨sb, hsb, hslotb, hpreb, hmb⟩ := hc b hb
         obtain ⟨hov', hcl'⟩ := conflict_coarse hslota hprea hma hslotb hpreb hmb hov hcl
         have hhit : (accEv pg true sb).hits (slotTag pg sa.slot) (base pg sa.slot ++ sa.path) sa.mode = true :=
-          Ev.hits_iff.2 ⟨_, _, _, accEv_key pg true sb, by rw [hslotb, hslota]; exact hne, hov', hcl'⟩
+          Ev.hits_iff.2 ⟨_, _, _, accEv_key pg true sb, by simpa [authorized, slotTag, hslotb, hslota] using hne, hov', hcl'⟩
         exact ⟨_, _, _, _, _, hhit, by simp [Ev.isUseOf],
           tail_ca hcS (mem_map_of_mem hsb) (touchTmps_mem hpsa)⟩
     · obtain ⟨_, rfl⟩ := mem_touchTmps h'; simp [Ev.hits] at he
@@ -418,7 +441,7 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
           (by rw [viaOf_user]; exact id) (prefix_refl _) (Mode.le_refl _) he
       · exact hits_coarse (accEv_key pg true s) (accEv_key pg false s) (by simp)
           (prefix_refl _) (Mode.le_refl _) he
-    exact ⟨_, u', hhit, hu', pair_sublist_of_mem (mem_map_of_mem (hx s hs)) hu'm⟩
+    exact ⟨_, u', hhit, hu', pair_sublist_of_mem (mem_inline.2 ⟨s, hx s hs, Or.inl rfl⟩) hu'm⟩
   · intro t p m u hcP hu huse
     obtain ⟨v₀, rfl⟩ := P_create hcP
     obtain ⟨u', hu'm, hu'⟩ := liveOut_use hlive (sumMid_use_view hu huse)
@@ -438,13 +461,13 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
       rcases hcase' with ⟨_, rfl⟩ | rfl
       · simp only [createOf_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        exact ⟨fun h => by simp [actsFor, slotTag, h] at hne, hov, hcl⟩
+        exact ⟨fun h => by simp [authorized, actsFor, slotTag, h] at hne, hov, hcl⟩
       · simp only [accEv_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        exact ⟨fun h => by simp [viaOf, slotTag, actsFor, h] at hne, hov, hcl⟩
+        exact ⟨fun h => by simp [authorized, viaOf, slotTag, actsFor, h] at hne, hov, hcl⟩
     obtain ⟨hne, hov, hcl⟩ := hconf
     have := (all_eq_true.1 ((all_eq_true.1 hdisj) s (hx s hs))) s' (hx s' hs')
-    simp [target_eq, hov, hcl, hne] at this
+    simp [target, hov, hcl, hne] at this
   · intro t p m u hc' hu
     obtain ⟨s, _, _, h'⟩ := sumMid_create hc'
     simp only [createOf, Ev.create.injEq] at h'
@@ -452,51 +475,19 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
 
 /-! ## The verdicts -/
 
-theorem modesOk_summarize (pg : Prog) :
-    modesOk pg (summarize pg.body) = modesOk pg pg.body := by
-  apply Bool.eq_iff_iff.2
-  simp only [modesOk, all_eq_true]
-  constructor
-  · intro h a ha
-    obtain ⟨s, hs, hslot, _, hm⟩ := summarize_covers pg.body a ha
-    have h' := h s hs
-    rw [hslot] at h'
-    cases hp : parent pg a.slot <;> simp only [hp] at h' ⊢
-    exact Mode.le_trans hm h'
-  · intro h s hs
-    exact h s (summarize_exact pg.body s hs)
+private theorem guard_mono {xs ys : List Ev} (h : Viol xs → Viol ys) :
+    (!violates ys) = true → (!violates xs) = true := by
+  simpa only [Bool.not_eq_true', ← Bool.not_eq_true, violates_iff] using mt h
 
-theorem callOk_runtimeOk (pg : Prog) (_hw : wellFormed pg = true) :
-    callOk pg = true → runtimeOk pg = true := by
-  simp only [callOk, runtimeOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
-  rintro ⟨hm, hv⟩
-  refine ⟨hm, ?_⟩
-  cases hr : violates (runtimeTrace pg)
-  · rfl
-  · have := violates_iff.2 (call_sound pg _ (summarize_covers pg.body) (violates_iff.1 hr))
-    simp_all
+theorem callOk_runtimeOk (pg : Prog) : callOk pg = true → runtimeOk pg = true :=
+  guard_mono (call_sound pg _ (summarize_covers pg.body))
 
-theorem callOk_inlineOk (pg : Prog) (_hw : wellFormed pg = true) :
-    callOk pg = true → inlineOk pg = true := by
-  simp only [callOk, inlineOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
-  rintro ⟨hm, hv⟩
-  refine ⟨hm, ?_⟩
-  cases hr : violates (inlineTrace pg)
-  · rfl
-  · have := violates_iff.2 (call_no_looser pg _ (summarize_covers pg.body) (violates_iff.1 hr))
-    simp_all
+theorem callOk_inlineOk (pg : Prog) : callOk pg = true → inlineOk pg = true :=
+  guard_mono (call_no_looser pg _ (summarize_covers pg.body))
 
-theorem verdict_eq (pg : Prog) (hw : wellFormed pg = true)
-    (hlive : viewArgsLiveOut pg = true) (hdisj : slotsDisjoint pg = true) :
-    callOk pg = inlineOk pg := by
-  apply Bool.eq_iff_iff.2
-  refine ⟨callOk_inlineOk pg hw, ?_⟩
-  simp only [callOk, inlineOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
-  rintro ⟨hm, hv⟩
-  refine ⟨hm, ?_⟩
-  cases hs : violates (summaryTrace pg (summarize pg.body))
-  · rfl
-  · have := violates_iff.2 (inline_no_looser pg _ (summarize_exact pg.body) hlive hdisj (violates_iff.1 hs))
-    simp_all
+theorem verdict_eq (pg : Prog) (hlive : viewArgsLiveOut pg = true) (hdisj : slotsDisjoint pg = true) :
+    callOk pg = inlineOk pg :=
+  Bool.eq_iff_iff.2 ⟨callOk_inlineOk pg,
+    guard_mono (inline_no_looser pg _ (summarize_exact pg.body) hlive hdisj)⟩
 
 end Mutual

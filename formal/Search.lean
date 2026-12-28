@@ -51,18 +51,21 @@ def main : IO Unit := do
   let mut found : Array (Option Prog) := props.toArray.map fun _ => none
   let mut count : Array Nat := props.toArray.map fun _ => 0
   let mut total := 0
-  for (pre, seen) in prefixes [0, 1] do
+  let pres := prefixes [0, 1]
+  for seen in (pres.map Prod.snd).eraseDups do
     let scopedCalls := calls seen
-    for post in upTo (seen.map Stmt.use) 2 do
-      for (body, args) in scopedCalls do
-        let pg : Prog := { pre, body, args, post }
-        unless wellFormed pg do
-          throw (IO.userError s!"ill-formed search input: {repr pg}")
-        total := total + 1
-        for i in [0:props.length] do
-          if !(props[i]!.holds pg) then
-            count := count.set! i (count[i]! + 1)
-            if found[i]!.isNone then found := found.set! i (some pg)
+    for (pre, scope) in pres do
+      if scope != seen then continue
+      for post in upTo (seen.map Stmt.use) 2 do
+        for (body, args) in scopedCalls do
+          let pg : Prog := { pre, body, args, post }
+          unless wellFormed pg do
+            throw (IO.userError s!"ill-formed search input: {repr pg}")
+          total := total + 1
+          for i in [0:props.length] do
+            if !(props[i]!.holds pg) then
+              count := count.set! i (count[i]! + 1)
+              if found[i]!.isNone then found := found.set! i (some pg)
   IO.println s!"programs: {total}"
   for i in [0:props.length] do
     IO.println s!"{props[i]!.name}: {count[i]!} counterexamples"

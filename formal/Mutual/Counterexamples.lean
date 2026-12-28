@@ -25,7 +25,7 @@ theorem exclusive_view_two_slots :
 
 theorem readonly_view_write :
     let pg : Prog := ⟨[.borrow 0 [0] .R], [⟨0, [], .W⟩], [.view 0], []⟩
-    wellFormed pg = true ∧ (callOk pg, runtimeOk pg) = (false, false) := by
+    wellFormed pg = true ∧ (callOk pg, runtimeOk pg, inlineOk pg) = (false, false, false) := by
   decide
 
 theorem view_scope :

@@ -11,7 +11,7 @@ Three event traces are compared:
 * `summaryTrace`: what the call checker sees. It uses only the footprint summary,
   never the body.
 
-Acceptance requires every view access to respect its declared mode, and no loan to be hit
+Acceptance requires that no loan be hit
 by a foreign conflicting event before a later use of its owner (`violates = false`).
 -/
 
@@ -93,10 +93,17 @@ def Ev.isUseOf (t : Tag) : Ev → Bool
   | .touch t' => t' == t
   | _ => false
 
+/-- Acting for a caller view also requires permission for the access mode.
+    Temporary tags identify slots, which can have several independent footprint loans. -/
+def authorized (via : Option Tag) (t : Tag) (access loan : Mode) : Bool :=
+  actsFor via t && match t with
+    | .user _ => access.le loan
+    | .tmp .. => true
+
 /-- The event is a foreign access that conflicts with loan `(p, m)` owned by `t`. -/
 def Ev.hits (t : Tag) (p : Path) (m : Mode) : Ev → Bool
-  | .create t' q m' => !actsFor (some t') t && overlap p q && m.clash m'
-  | .acc via q m' => !actsFor via t && overlap p q && m.clash m'
+  | .create t' q m' => !authorized (some t') t m' m && overlap p q && m.clash m'
+  | .acc via q m' => !authorized via t m' m && overlap p q && m.clash m'
   | .touch _ => false
 
 /-- The loan is hit and its owner is used afterwards. -/
@@ -121,12 +128,14 @@ def declaredAfter : List Nat → List Stmt → Option (List Nat)
   | seen, .use v :: rest => if v ∈ seen then declaredAfter seen rest else none
   | seen, .access _ _ :: rest => declaredAfter seen rest
 
+def validSlot (pg : Prog) (s : Nat) : Bool := s < pg.args.length
+
 def wellFormed (pg : Prog) : Bool :=
   match declaredAfter [] pg.pre with
   | none => false
   | some seen =>
     (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
-    pg.body.all (·.slot < pg.args.length) && (declaredAfter seen pg.post).isSome
+    pg.body.all (validSlot pg ·.slot) && (declaredAfter seen pg.post).isSome
 
 /-- Origin and mode of a caller view: its unique declaration in a well-formed program. -/
 def originOf (pg : Prog) (v : Nat) : Path × Mode :=
@@ -160,13 +169,6 @@ def base (pg : Prog) (s : Nat) : Path :=
 def target (pg : Prog) (viaTmp : Bool) (a : Acc) : Option Tag × Path :=
   (viaOf pg viaTmp a.slot, base pg a.slot ++ a.path)
 
-def validSlot (pg : Prog) (s : Nat) : Bool := s < pg.args.length
-
-def modesOk (pg : Prog) (as : List Acc) : Bool :=
-  as.all fun a => match parent pg a.slot with
-    | some v => a.mode.le (originOf pg v).2
-    | none => true
-
 def accEv (pg : Prog) (viaTmp : Bool) (a : Acc) : Ev :=
   .acc (target pg viaTmp a).1 (target pg viaTmp a).2 a.mode
 
@@ -183,8 +185,12 @@ def touchViews (pg : Prog) : List Ev :=
 def wrap (pg : Prog) (mid : List Ev) : List Ev :=
   pg.pre.map (stmtEv pg) ++ mid ++ pg.post.map (stmtEv pg)
 
+/-- The view must be live through the access itself, even at its last use. -/
+def inlineEvs (pg : Prog) (a : Acc) : List Ev :=
+  accEv pg false a :: ((parent pg a.slot).map fun v => Ev.touch (.user v)).toList
+
 def inlineTrace (pg : Prog) : List Ev :=
-  wrap pg (pg.body.map (accEv pg false))
+  wrap pg (pg.body.flatMap (inlineEvs pg))
 
 def runtimeTrace (pg : Prog) : List Ev :=
   wrap pg (createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg)
@@ -206,11 +212,10 @@ def summarize (body : List Acc) : List Acc :=
   j.filter fun e => !j.any fun a =>
     a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode
 
-def inlineOk (pg : Prog) : Bool := modesOk pg pg.body && !violates (inlineTrace pg)
-def runtimeOk (pg : Prog) : Bool := modesOk pg pg.body && !violates (runtimeTrace pg)
+def inlineOk (pg : Prog) : Bool := !violates (inlineTrace pg)
+def runtimeOk (pg : Prog) : Bool := !violates (runtimeTrace pg)
 def callOk (pg : Prog) : Bool :=
-  let sum := summarize pg.body
-  modesOk pg sum && !violates (summaryTrace pg sum)
+  !violates (summaryTrace pg (summarize pg.body))
 
 /-! ## Side conditions of the verdict equivalence (spec §8) -/
 
