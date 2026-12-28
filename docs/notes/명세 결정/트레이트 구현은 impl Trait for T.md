@@ -10,4 +10,11 @@ status: 결정
 - 선언 164개와 테스트·문서를 옮겼다. 진단 문구는 "trait implementation".
 - 관련: [[impl 블록]], [[트레이트 규칙]].
 
+이후 결정해야 하는거 (2026-12-28 작성):
+- 트레이트 구현의 where Self: ..가 거부됩니다.
+- 트레이트 기본 메서드를 호출하면 "no implementation"
+  오류가 납니다.
+- impl Get 다음 줄에 for를 쓰면 오류 메시지가 어색합니다.
+- 제네릭 타입 필드를 거치는 from이 거부됩니다.
+
 출처: 커밋 `b4e3026`, `docs/grammar.md` 규칙 41. `implementation` 브랜치에 구현
