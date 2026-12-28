@@ -6,13 +6,13 @@ Places are field paths. Two places overlap when one is a prefix of the other.
 
 Three event traces are compared:
 * `inlineTrace`: the helper body pasted into the caller (the code before extraction).
-* `runtimeTrace`: the call as it runs. Each place argument becomes a temporary view
+* `runtimeTrace`: the call as it runs. Each argument becomes a temporary view
   that protects the locations the body accesses until the call returns.
 * `summaryTrace`: what the call checker sees. It uses only the footprint summary,
   never the body.
 
-A trace is accepted when no loan is hit by a foreign conflicting event before
-a later use of its owner (`violates = false`).
+Acceptance requires every view access to respect its declared mode, and no loan to be hit
+by a foreign conflicting event before a later use of its owner (`violates = false`).
 -/
 
 namespace Mutual
@@ -51,7 +51,7 @@ structure Acc where
 inductive Arg
   /-- A caller place borrowed at the argument position. -/
   | place (p : Path)
-  /-- A caller view variable passed as is. -/
+  /-- A caller view variable reborrowed for this slot. -/
   | view (v : Nat)
   deriving DecidableEq, Repr
 
@@ -71,7 +71,7 @@ structure Prog where
 
 inductive Tag
   | user (v : Nat)
-  | tmp (s : Nat)
+  | tmp (s : Nat) (parent : Option Nat)
   deriving DecidableEq, Repr
 
 inductive Ev
@@ -80,15 +80,23 @@ inductive Ev
   | touch (t : Tag)
   deriving DecidableEq, Repr
 
+/-- A reborrow acts through its parent, but only its own slot owns the temporary. -/
+def actsFor (via : Option Tag) : Tag → Bool
+  | .user v => match via with
+    | some (.tmp _ parent) => parent == some v
+    | some (.user w) => w == v
+    | none => false
+  | t@(.tmp ..) => via == some t
+
 def Ev.isUseOf (t : Tag) : Ev → Bool
-  | .acc (some t') _ _ => t' == t
+  | .acc via _ _ => actsFor via t
   | .touch t' => t' == t
   | _ => false
 
 /-- The event is a foreign access that conflicts with loan `(p, m)` owned by `t`. -/
 def Ev.hits (t : Tag) (p : Path) (m : Mode) : Ev → Bool
-  | .create t' q m' => t' != t && overlap p q && m.clash m'
-  | .acc via q m' => via != some t && overlap p q && m.clash m'
+  | .create t' q m' => !actsFor (some t') t && overlap p q && m.clash m'
+  | .acc via q m' => !actsFor via t && overlap p q && m.clash m'
   | .touch _ => false
 
 /-- The loan is hit and its owner is used afterwards. -/
@@ -105,7 +113,22 @@ def violates : List Ev → Bool
 
 /-! ## Traces -/
 
-/-- Origin and mode of a caller view: its first borrow in the program. -/
+/-- Check declarations in order, carrying the declared view IDs across the call. -/
+def declaredAfter : List Nat → List Stmt → Option (List Nat)
+  | seen, [] => some seen
+  | seen, .borrow v _ _ :: rest =>
+    if v ∈ seen then none else declaredAfter (v :: seen) rest
+  | seen, .use v :: rest => if v ∈ seen then declaredAfter seen rest else none
+  | seen, .access _ _ :: rest => declaredAfter seen rest
+
+def wellFormed (pg : Prog) : Bool :=
+  match declaredAfter [] pg.pre with
+  | none => false
+  | some seen =>
+    (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
+    pg.body.all (·.slot < pg.args.length) && (declaredAfter seen pg.post).isSome
+
+/-- Origin and mode of a caller view: its unique declaration in a well-formed program. -/
 def originOf (pg : Prog) (v : Nat) : Path × Mode :=
   match (pg.pre ++ pg.post).findSome? (fun
       | .borrow w p m => if w = v then some (p, m) else none
@@ -118,27 +141,41 @@ def stmtEv (pg : Prog) : Stmt → Ev
   | .borrow v p m => .create (.user v) p m
   | .use v => .acc (some (.user v)) (originOf pg v).1 (originOf pg v).2
 
-/-- The caller place an access lands on, and the tag it goes through. -/
-def target (pg : Prog) (viaTmp : Bool) (a : Acc) : Option Tag × Path :=
-  match pg.args[a.slot]? with
-  | some (.place q) => (if viaTmp then some (.tmp a.slot) else none, q ++ a.path)
-  | some (.view v) => (some (.user v), (originOf pg v).1 ++ a.path)
-  | none => (none, a.path)
-
-def isPlaceSlot (pg : Prog) (s : Nat) : Bool :=
+def parent (pg : Prog) (s : Nat) : Option Nat :=
   match pg.args[s]? with
-  | some (.place _) => true
-  | _ => false
+  | some (.view v) => some v
+  | _ => none
+
+def slotTag (pg : Prog) (s : Nat) := Tag.tmp s (parent pg s)
+
+def viaOf (pg : Prog) (viaTmp : Bool) (s : Nat) : Option Tag :=
+  if viaTmp then some (slotTag pg s) else (parent pg s).map Tag.user
+
+def base (pg : Prog) (s : Nat) : Path :=
+  match pg.args[s]? with
+  | some (.place q) => q
+  | some (.view v) => (originOf pg v).1
+  | none => []
+
+def target (pg : Prog) (viaTmp : Bool) (a : Acc) : Option Tag × Path :=
+  (viaOf pg viaTmp a.slot, base pg a.slot ++ a.path)
+
+def validSlot (pg : Prog) (s : Nat) : Bool := s < pg.args.length
+
+def modesOk (pg : Prog) (as : List Acc) : Bool :=
+  as.all fun a => match parent pg a.slot with
+    | some v => a.mode.le (originOf pg v).2
+    | none => true
 
 def accEv (pg : Prog) (viaTmp : Bool) (a : Acc) : Ev :=
   .acc (target pg viaTmp a).1 (target pg viaTmp a).2 a.mode
 
-/-- Loans that protect a place slot for the whole call. -/
+/-- Loans that protect an argument slot for the whole call. -/
 def createEvs (pg : Prog) (as : List Acc) : List Ev :=
-  (as.filter (isPlaceSlot pg ·.slot)).map fun a => .create (.tmp a.slot) (target pg true a).2 a.mode
+  (as.filter (validSlot pg ·.slot)).map fun a => .create (slotTag pg a.slot) (target pg true a).2 a.mode
 
 def touchTmps (pg : Prog) : List Ev :=
-  (List.range pg.args.length).filterMap fun s => if isPlaceSlot pg s then some (.touch (.tmp s)) else none
+  (List.range pg.args.length).map fun s => .touch (slotTag pg s)
 
 def touchViews (pg : Prog) : List Ev :=
   pg.args.filterMap fun | .view v => some (.touch (.user v)) | _ => none
@@ -169,9 +206,11 @@ def summarize (body : List Acc) : List Acc :=
   j.filter fun e => !j.any fun a =>
     a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode
 
-def inlineOk (pg : Prog) : Bool := !violates (inlineTrace pg)
-def runtimeOk (pg : Prog) : Bool := !violates (runtimeTrace pg)
-def callOk (pg : Prog) : Bool := !violates (summaryTrace pg (summarize pg.body))
+def inlineOk (pg : Prog) : Bool := modesOk pg pg.body && !violates (inlineTrace pg)
+def runtimeOk (pg : Prog) : Bool := modesOk pg pg.body && !violates (runtimeTrace pg)
+def callOk (pg : Prog) : Bool :=
+  let sum := summarize pg.body
+  modesOk pg sum && !violates (summaryTrace pg sum)
 
 /-! ## Side conditions of the verdict equivalence (spec §8) -/
 

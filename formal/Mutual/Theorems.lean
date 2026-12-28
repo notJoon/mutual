@@ -24,8 +24,8 @@ def Ev.key : Ev → Option (Option Tag × Path × Mode)
 
 theorem Ev.hits_iff {e : Ev} {t p m} :
     e.hits t p m = true ↔
-      ∃ a q m', e.key = some (a, q, m') ∧ a ≠ some t ∧ overlap p q = true ∧ m.clash m' = true := by
-  cases e <;> simp [Ev.hits, Ev.key, bne_iff_ne, ne_eq, and_assoc]
+      ∃ a q m', e.key = some (a, q, m') ∧ actsFor a t = false ∧ overlap p q = true ∧ m.clash m' = true := by
+  cases e <;> simp [Ev.hits, Ev.key, and_assoc]
 
 theorem Mode.clash_comm (a b : Mode) : a.clash b = b.clash a := by
   cases a <;> cases b <;> rfl
@@ -56,7 +56,7 @@ theorem overlap_mono₂ {b₁ x₁ r₁ b₂ x₂ r₂ : Path} (h : overlap (b�
 /-- A coarser event (same or comparable actor, ancestor place, stronger mode) hits whatever the original hits. -/
 theorem hits_coarse {e e' : Ev} {t p m a a' b x r} {m₁ m₂ : Mode}
     (he : e.key = some (a, b ++ x, m₁)) (he' : e'.key = some (a', b ++ r, m₂))
-    (ha : a ≠ some t → a' ≠ some t) (hr : r <+: x) (hm : m₁.le m₂ = true) :
+    (ha : actsFor a t = false → actsFor a' t = false) (hr : r <+: x) (hm : m₁.le m₂ = true) :
     e.hits t p m = true → e'.hits t p m = true := by
   intro h
   obtain ⟨a₀, q₀, m₀, hk, hne, hov, hcl⟩ := Ev.hits_iff.1 h
@@ -67,56 +67,24 @@ theorem hits_coarse {e e' : Ev} {t p m a a' b x r} {m₁ m₂ : Mode}
 
 /-! ## Targets -/
 
-def base (pg : Prog) (s : Nat) : Path :=
-  match pg.args[s]? with
-  | some (.place q) => q
-  | some (.view v) => (originOf pg v).1
-  | none => []
-
-def viaOf (pg : Prog) (viaTmp : Bool) (s : Nat) : Option Tag :=
-  match pg.args[s]? with
-  | some (.place _) => if viaTmp then some (.tmp s) else none
-  | some (.view v) => some (.user v)
-  | none => none
-
 theorem target_eq (pg : Prog) (b : Bool) (a : Acc) :
-    target pg b a = (viaOf pg b a.slot, base pg a.slot ++ a.path) := by
-  unfold target viaOf base
-  split <;> simp_all
+    target pg b a = (viaOf pg b a.slot, base pg a.slot ++ a.path) := rfl
 
 theorem accEv_key (pg : Prog) (b : Bool) (a : Acc) :
     (accEv pg b a).key = some (viaOf pg b a.slot, base pg a.slot ++ a.path, a.mode) := by
   simp [accEv, target_eq, Ev.key]
 
-theorem viaOf_user {pg : Prog} {b s v} : viaOf pg b s = some (.user v) ↔ pg.args[s]? = some (.view v) := by
-  unfold viaOf
-  split <;> simp_all <;> split <;> simp
-
-theorem viaOf_user_ne {pg : Prog} {b b' s v} (h : viaOf pg b s ≠ some (.user v)) :
-    viaOf pg b' s ≠ some (.user v) := by
-  rwa [Ne, viaOf_user, ← viaOf_user (b := b)]
-
-theorem viaOf_true_tmp {pg : Prog} {s s'} (h : isPlaceSlot pg s = true) :
-    viaOf pg true s = some (.tmp s') ↔ s' = s := by
-  unfold isPlaceSlot at h
-  unfold viaOf
-  split <;> simp_all [eq_comm]
-
-theorem viaOf_true_not_tmp {pg : Prog} {s s'} (h : isPlaceSlot pg s = false) :
-    viaOf pg true s ≠ some (.tmp s') := by
-  unfold isPlaceSlot at h
-  unfold viaOf
-  split <;> simp_all
+@[simp] theorem viaOf_user (pg : Prog) (b : Bool) (s v : Nat) :
+    actsFor (viaOf pg b s) (.user v) = (parent pg s == some v) := by
+  cases b <;> cases hp : parent pg s <;> simp [viaOf, slotTag, actsFor, hp]
 
 theorem isUseOf_user_accEv {pg : Prog} {b a v} (h : (accEv pg b a).isUseOf (.user v) = true) :
     Arg.view v ∈ pg.args := by
-  simp only [accEv, target_eq] at h
-  cases hv : viaOf pg b a.slot with
-  | none => simp [hv, Ev.isUseOf] at h
-  | some t' =>
-    simp only [hv, Ev.isUseOf, beq_iff_eq] at h
-    subst h
-    exact mem_of_getElem? (viaOf_user.1 hv)
+  have h' : actsFor (viaOf pg b a.slot) (.user v) = true := h
+  rw [viaOf_user, beq_iff_eq] at h'
+  unfold parent at h'
+  split at h' <;> simp_all
+  exact mem_of_getElem? (by assumption)
 
 theorem touchViews_mem {pg : Prog} {v} (h : Arg.view v ∈ pg.args) : Ev.touch (.user v) ∈ touchViews pg := by
   unfold touchViews
@@ -129,31 +97,25 @@ theorem mem_touchViews {pg : Prog} {e} (h : e ∈ touchViews pg) : ∃ v, Arg.vi
   | view v => exact ⟨v, hx, by simp at hxe; exact hxe.symm⟩
   | place => simp at hxe
 
-theorem touchTmps_mem {pg : Prog} {s} (h : isPlaceSlot pg s = true) : Ev.touch (.tmp s) ∈ touchTmps pg := by
-  unfold touchTmps
-  refine mem_filterMap.2 ⟨s, mem_range.2 ?_, by simp [h]⟩
-  unfold isPlaceSlot at h
-  split at h
-  · rename_i heq; exact (List.getElem?_eq_some_iff.1 heq).1
-  · simp at h
+theorem touchTmps_mem {pg : Prog} {s} (h : validSlot pg s = true) :
+    Ev.touch (slotTag pg s) ∈ touchTmps pg :=
+  mem_map_of_mem (mem_range.2 (of_decide_eq_true h))
 
-theorem mem_touchTmps {pg : Prog} {e} (h : e ∈ touchTmps pg) : ∃ s, e = .touch (.tmp s) := by
-  unfold touchTmps at h
-  obtain ⟨s, _, hse⟩ := mem_filterMap.1 h
-  split at hse <;> simp_all
-  exact ⟨s, hse.symm⟩
+theorem mem_touchTmps {pg : Prog} {e} (h : e ∈ touchTmps pg) : ∃ s, e = .touch (slotTag pg s) := by
+  obtain ⟨s, _, rfl⟩ := mem_map.1 h
+  exact ⟨s, rfl⟩
 
-def createOf (pg : Prog) (a : Acc) : Ev := .create (.tmp a.slot) (base pg a.slot ++ a.path) a.mode
+def createOf (pg : Prog) (a : Acc) : Ev := .create (slotTag pg a.slot) (base pg a.slot ++ a.path) a.mode
 
 theorem mem_createEvs {pg : Prog} {l e} :
-    e ∈ createEvs pg l ↔ ∃ a ∈ l, isPlaceSlot pg a.slot = true ∧ e = createOf pg a := by
+    e ∈ createEvs pg l ↔ ∃ a ∈ l, validSlot pg a.slot = true ∧ e = createOf pg a := by
   simp only [createEvs, mem_map, mem_filter, target_eq, createOf]
   constructor
   · rintro ⟨a, ⟨ha, hp⟩, rfl⟩; exact ⟨a, ha, hp, rfl⟩
   · rintro ⟨a, ha, hp, rfl⟩; exact ⟨a, ⟨ha, hp⟩, rfl⟩
 
 theorem createOf_key (pg : Prog) (a : Acc) :
-    (createOf pg a).key = some (some (.tmp a.slot), base pg a.slot ++ a.path, a.mode) := rfl
+    (createOf pg a).key = some (some (slotTag pg a.slot), base pg a.slot ++ a.path, a.mode) := rfl
 
 /-! ## Caller events carry no temporaries -/
 
@@ -161,14 +123,14 @@ theorem stmtEv_create {pg : Prog} {st t p m} (h : stmtEv pg st = .create t p m) 
   cases st <;> simp [stmtEv] at h
   exact ⟨_, h.1.symm⟩
 
-theorem stmtEv_tmp_use (pg : Prog) (st : Stmt) (s : Nat) : (stmtEv pg st).isUseOf (.tmp s) = false := by
-  cases st <;> simp [stmtEv, Ev.isUseOf]
+theorem stmtEv_tmp_use (pg : Prog) (st : Stmt) (s : Nat) : (stmtEv pg st).isUseOf (slotTag pg s) = false := by
+  cases st <;> simp [stmtEv, Ev.isUseOf, slotTag, actsFor]
 
 theorem P_create {pg : Prog} {t p m} (h : Ev.create t p m ∈ pg.pre.map (stmtEv pg)) : ∃ v, t = .user v := by
   obtain ⟨st, _, hst⟩ := mem_map.1 h
   exact stmtEv_create hst
 
-theorem Q_tmp_use {pg : Prog} {u s} (h : u ∈ pg.post.map (stmtEv pg)) : u.isUseOf (.tmp s) = false := by
+theorem Q_tmp_use {pg : Prog} {u s} (h : u ∈ pg.post.map (stmtEv pg)) : u.isUseOf (slotTag pg s) = false := by
   obtain ⟨st, _, rfl⟩ := mem_map.1 h
   exact stmtEv_tmp_use pg st s
 
@@ -200,7 +162,7 @@ theorem call_no_looser (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
     obtain ⟨a, ha, rfl⟩ := mem_map.1 heM
     obtain ⟨s, hs, hslot, hpre, hm⟩ := hc a ha
     have he' : (accEv pg true s).hits (.user v₀) p m = true :=
-      hits_coarse (accEv_key pg false a) (by rw [accEv_key, hslot]) (viaOf_user_ne (b' := true)) hpre hm he
+      hits_coarse (accEv_key pg false a) (by rw [accEv_key, hslot]) (by simp) hpre hm he
     have hy : ∃ u' ∈ touchViews pg ++ pg.post.map (stmtEv pg), u'.isUseOf (.user v₀) = true := by
       rcases hpos with h | ⟨_, huQ⟩
       · have huM : u ∈ pg.body.map (accEv pg false) := h.subset (by simp)
@@ -259,8 +221,8 @@ theorem tail_ca {pg : Prog} {sum : List Acc} {x y z : Ev} (hx : x ∈ createEvs 
 theorem createOf_hits {pg : Prog} {a b : Acc}
     (hs : a.slot ≠ b.slot) (hov : overlap (base pg a.slot ++ a.path) (base pg b.slot ++ b.path) = true)
     (hcl : a.mode.clash b.mode = true) :
-    (createOf pg b).hits (.tmp a.slot) (base pg a.slot ++ a.path) a.mode = true :=
-  Ev.hits_iff.2 ⟨_, _, _, createOf_key pg b, by simpa [eq_comm] using hs, hov, hcl⟩
+    (createOf pg b).hits (slotTag pg a.slot) (base pg a.slot ++ a.path) a.mode = true :=
+  Ev.hits_iff.2 ⟨_, _, _, createOf_key pg b, by simp [slotTag, actsFor, Ne.symm hs], hov, hcl⟩
 
 /-- Coarsen both sides of a conflict between two body accesses. -/
 theorem conflict_coarse {pg : Prog} {a b sa sb : Acc}
@@ -296,7 +258,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
           · obtain ⟨_, _, _, rfl⟩ := mem_createEvs.1 h''; simp [createOf, Ev.isUseOf] at hu
           · obtain ⟨b, _, rfl⟩ := mem_map.1 h''
             exact ⟨_, mem_append_left _ (touchViews_mem (isUseOf_user_accEv hu)), by simp [Ev.isUseOf]⟩
-        · obtain ⟨_, rfl⟩ := mem_touchTmps h'; simp [Ev.isUseOf] at hu
+        · obtain ⟨_, rfl⟩ := mem_touchTmps h'; simp [Ev.isUseOf, slotTag] at hu
       · exact ⟨u, mem_append_right _ huQ, hu⟩
     obtain ⟨u', hu'm, hu'⟩ := hy
     rcases mem_append.1 heM with h | h
@@ -304,7 +266,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
       · obtain ⟨a, ha, hpa, rfl⟩ := mem_createEvs.1 h'
         obtain ⟨s, hs, hslot, hpre, hm⟩ := hc a ha
         have hhit : (createOf pg s).hits (.user v₀) p m = true :=
-          hits_coarse (createOf_key pg a) (by rw [createOf_key, hslot]) (by simp) hpre hm he
+          hits_coarse (createOf_key pg a) (by rw [createOf_key, hslot]) id hpre hm he
         exact ⟨_, u', hhit, hu', summary_mid_split pg sum
           (mem_append_left _ (mem_createEvs.2 ⟨s, hs, hslot ▸ hpa, rfl⟩)) hu'm⟩
       · obtain ⟨a, ha, rfl⟩ := mem_map.1 h'
@@ -322,7 +284,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
       · obtain ⟨b, _, rfl⟩ := mem_map.1 h'
         exact ⟨_, mem_append_left _ (mem_append_right _ (touchViews_mem (isUseOf_user_accEv huse))),
           by simp [Ev.isUseOf]⟩
-    · obtain ⟨_, rfl⟩ := mem_touchTmps h; simp [Ev.isUseOf] at huse
+    · obtain ⟨_, rfl⟩ := mem_touchTmps h; simp [Ev.isUseOf, slotTag] at huse
   · -- a temporary loan of the call is hit inside the call
     intro t p m e u he _ h
     have hcM : Ev.create t p m ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg :=
@@ -337,7 +299,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
     simp only [createOf, Ev.create.injEq] at hca
     obtain ⟨rfl, rfl, rfl⟩ := hca
     obtain ⟨sa, hsa, hslota, hprea, hma⟩ := hc a ha
-    have hpsa : isPlaceSlot pg sa.slot = true := hslota ▸ hpa
+    have hpsa : validSlot pg sa.slot = true := hslota ▸ hpa
     have hcS : createOf pg sa ∈ createEvs pg sum := mem_createEvs.2 ⟨sa, hsa, hpsa, rfl⟩
     have heM : e ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg :=
       h.subset (by simp)
@@ -348,14 +310,14 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
         obtain ⟨_, _, _, hk, hne, hov, hcl⟩ := Ev.hits_iff.1 he
         simp only [createOf_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        have hab : a.slot ≠ b.slot := fun h => hne (by rw [h])
+        have hab : a.slot ≠ b.slot := fun h => by simp [actsFor, slotTag, h] at hne
         obtain ⟨sb, hsb, hslotb, hpreb, hmb⟩ := hc b hb
-        have hpsb : isPlaceSlot pg sb.slot = true := hslotb ▸ hpb
+        have hpsb : validSlot pg sb.slot = true := hslotb ▸ hpb
         have hcS' : createOf pg sb ∈ createEvs pg sum := mem_createEvs.2 ⟨sb, hsb, hpsb, rfl⟩
         obtain ⟨hov', hcl'⟩ := conflict_coarse hslota hprea hma hslotb hpreb hmb hov hcl
         have hss : sa.slot ≠ sb.slot := by rw [hslota, hslotb]; exact hab
         have hneq : createOf pg sa ≠ createOf pg sb := by
-          intro heq; simp only [createOf, Ev.create.injEq, Tag.tmp.injEq] at heq; exact hss heq.1
+          intro heq; simp only [createOf, slotTag, Ev.create.injEq, Tag.tmp.injEq] at heq; exact hss heq.1.1
         rcases two_mem_order hcS hcS' hneq with ho | ho
         · exact ⟨_, _, _, _, _, createOf_hits hss hov' hcl', by simp [Ev.isUseOf],
             tail_cc ho (touchTmps_mem hpsa)⟩
@@ -370,7 +332,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
         obtain ⟨rfl, rfl, rfl⟩ := hk
         obtain ⟨sb, hsb, hslotb, hpreb, hmb⟩ := hc b hb
         obtain ⟨hov', hcl'⟩ := conflict_coarse hslota hprea hma hslotb hpreb hmb hov hcl
-        have hhit : (accEv pg true sb).hits (.tmp sa.slot) (base pg sa.slot ++ sa.path) sa.mode = true :=
+        have hhit : (accEv pg true sb).hits (slotTag pg sa.slot) (base pg sa.slot ++ sa.path) sa.mode = true :=
           Ev.hits_iff.2 ⟨_, _, _, accEv_key pg true sb, by rw [hslotb, hslota]; exact hne, hov', hcl'⟩
         exact ⟨_, _, _, _, _, hhit, by simp [Ev.isUseOf],
           tail_ca hcS (mem_map_of_mem hsb) (touchTmps_mem hpsa)⟩
@@ -397,7 +359,7 @@ theorem liveOut_use {pg : Prog} {v} (h : viewArgsLiveOut pg = true) (hv : Arg.vi
   | use w =>
     simp only [mentions, beq_iff_eq] at hm
     subst hm
-    exact ⟨_, mem_map_of_mem hst, by simp [stmtEv, Ev.isUseOf]⟩
+    exact ⟨_, mem_map_of_mem hst, by simp [stmtEv, Ev.isUseOf, actsFor]⟩
   | _ => simp [mentions] at hm
 
 abbrev sumMid (pg : Prog) (sum : List Acc) : List Ev :=
@@ -409,19 +371,14 @@ theorem sumMid_use_view {pg : Prog} {sum : List Acc} {u v} (hu : u ∈ sumMid pg
   rcases hu with ((h | h) | h) | h
   · obtain ⟨_, _, _, rfl⟩ := mem_createEvs.1 h; simp [createOf, Ev.isUseOf] at huse
   · obtain ⟨b, _, rfl⟩ := mem_map.1 h; exact isUseOf_user_accEv huse
-  · obtain ⟨_, rfl⟩ := mem_touchTmps h; simp [Ev.isUseOf] at huse
+  · obtain ⟨_, rfl⟩ := mem_touchTmps h; simp [Ev.isUseOf, slotTag] at huse
   · obtain ⟨w, hw, rfl⟩ := mem_touchViews h
     simp only [Ev.isUseOf, beq_iff_eq, Tag.user.injEq] at huse
     exact huse ▸ hw
 
-theorem viaOf_place_false {pg : Prog} {s} (h : isPlaceSlot pg s = true) : viaOf pg false s = none := by
-  unfold isPlaceSlot at h
-  unfold viaOf
-  split <;> simp_all
-
 theorem sumMid_hit_cases {pg : Prog} {sum : List Acc} {e t p m} (he : e ∈ sumMid pg sum)
     (hh : e.hits t p m = true) :
-    ∃ s ∈ sum, (isPlaceSlot pg s.slot = true ∧ e = createOf pg s) ∨ e = accEv pg true s := by
+    ∃ s ∈ sum, (validSlot pg s.slot = true ∧ e = createOf pg s) ∨ e = accEv pg true s := by
   simp only [sumMid, mem_append] at he
   rcases he with ((h | h) | h) | h
   · obtain ⟨s, hs, hp, rfl⟩ := mem_createEvs.1 h; exact ⟨s, hs, Or.inl ⟨hp, rfl⟩⟩
@@ -430,7 +387,7 @@ theorem sumMid_hit_cases {pg : Prog} {sum : List Acc} {e t p m} (he : e ∈ sumM
   · obtain ⟨_, _, rfl⟩ := mem_touchViews h; simp [Ev.hits] at hh
 
 theorem sumMid_create {pg : Prog} {sum : List Acc} {t p m} (h : Ev.create t p m ∈ sumMid pg sum) :
-    ∃ s ∈ sum, isPlaceSlot pg s.slot = true ∧ Ev.create t p m = createOf pg s := by
+    ∃ s ∈ sum, validSlot pg s.slot = true ∧ Ev.create t p m = createOf pg s := by
   simp only [sumMid, mem_append] at h
   rcases h with ((h | h) | h) | h
   · exact mem_createEvs.1 h
@@ -456,10 +413,10 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
     obtain ⟨u', hu'm, hu'⟩ := hy
     obtain ⟨s, hs, hcase⟩ := sumMid_hit_cases heM he
     have hhit : (accEv pg false s).hits (.user v₀) p m = true := by
-      rcases hcase with ⟨hp, rfl⟩ | rfl
+      rcases hcase with ⟨_, rfl⟩ | rfl
       · exact hits_coarse (createOf_key pg s) (accEv_key pg false s)
-          (fun _ => by rw [viaOf_place_false hp]; simp) (prefix_refl _) (Mode.le_refl _) he
-      · exact hits_coarse (accEv_key pg true s) (accEv_key pg false s) viaOf_user_ne
+          (by rw [viaOf_user]; exact id) (prefix_refl _) (Mode.le_refl _) he
+      · exact hits_coarse (accEv_key pg true s) (accEv_key pg false s) (by simp)
           (prefix_refl _) (Mode.le_refl _) he
     exact ⟨_, u', hhit, hu', pair_sublist_of_mem (mem_map_of_mem (hx s hs)) hu'm⟩
   · intro t p m u hcP hu huse
@@ -481,11 +438,10 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
       rcases hcase' with ⟨_, rfl⟩ | rfl
       · simp only [createOf_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        exact ⟨fun h => hne (by rw [h]), hov, hcl⟩
+        exact ⟨fun h => by simp [actsFor, slotTag, h] at hne, hov, hcl⟩
       · simp only [accEv_key, Option.some.injEq, Prod.mk.injEq] at hk
         obtain ⟨rfl, rfl, rfl⟩ := hk
-        refine ⟨fun h => hne ?_, hov, hcl⟩
-        rw [← h]; exact (viaOf_true_tmp hps).2 rfl
+        exact ⟨fun h => by simp [viaOf, slotTag, actsFor, h] at hne, hov, hcl⟩
     obtain ⟨hne, hov, hcl⟩ := hconf
     have := (all_eq_true.1 ((all_eq_true.1 hdisj) s (hx s hs))) s' (hx s' hs')
     simp [target_eq, hov, hcl, hne] at this
@@ -496,31 +452,51 @@ theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
 
 /-! ## The verdicts -/
 
-theorem callOk_runtimeOk (pg : Prog) : callOk pg = true → runtimeOk pg = true := by
-  unfold callOk runtimeOk
-  intro h
+theorem modesOk_summarize (pg : Prog) :
+    modesOk pg (summarize pg.body) = modesOk pg pg.body := by
+  apply Bool.eq_iff_iff.2
+  simp only [modesOk, all_eq_true]
+  constructor
+  · intro h a ha
+    obtain ⟨s, hs, hslot, _, hm⟩ := summarize_covers pg.body a ha
+    have h' := h s hs
+    rw [hslot] at h'
+    cases hp : parent pg a.slot <;> simp only [hp] at h' ⊢
+    exact Mode.le_trans hm h'
+  · intro h s hs
+    exact h s (summarize_exact pg.body s hs)
+
+theorem callOk_runtimeOk (pg : Prog) (_hw : wellFormed pg = true) :
+    callOk pg = true → runtimeOk pg = true := by
+  simp only [callOk, runtimeOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
+  rintro ⟨hm, hv⟩
+  refine ⟨hm, ?_⟩
   cases hr : violates (runtimeTrace pg)
   · rfl
   · have := violates_iff.2 (call_sound pg _ (summarize_covers pg.body) (violates_iff.1 hr))
-    simp [this] at h
+    simp_all
 
-theorem callOk_inlineOk (pg : Prog) : callOk pg = true → inlineOk pg = true := by
-  unfold callOk inlineOk
-  intro h
+theorem callOk_inlineOk (pg : Prog) (_hw : wellFormed pg = true) :
+    callOk pg = true → inlineOk pg = true := by
+  simp only [callOk, inlineOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
+  rintro ⟨hm, hv⟩
+  refine ⟨hm, ?_⟩
   cases hr : violates (inlineTrace pg)
   · rfl
   · have := violates_iff.2 (call_no_looser pg _ (summarize_covers pg.body) (violates_iff.1 hr))
-    simp [this] at h
+    simp_all
 
-/-- Extraction keeps the verdict when view arguments outlive the call and slots do not conflict. -/
-theorem verdict_eq (pg : Prog) (hlive : viewArgsLiveOut pg = true) (hdisj : slotsDisjoint pg = true) :
+theorem verdict_eq (pg : Prog) (hw : wellFormed pg = true)
+    (hlive : viewArgsLiveOut pg = true) (hdisj : slotsDisjoint pg = true) :
     callOk pg = inlineOk pg := by
-  cases hc : callOk pg
-  · unfold callOk at hc
-    unfold inlineOk
-    have hv : violates (summaryTrace pg (summarize pg.body)) = true := by simpa using hc
-    have := violates_iff.2 (inline_no_looser pg _ (summarize_exact pg.body) hlive hdisj (violates_iff.1 hv))
-    simp [this]
-  · exact (callOk_inlineOk pg hc).symm
+  apply Bool.eq_iff_iff.2
+  refine ⟨callOk_inlineOk pg hw, ?_⟩
+  simp only [callOk, inlineOk, modesOk_summarize, Bool.and_eq_true, Bool.not_eq_true']
+  rintro ⟨hm, hv⟩
+  refine ⟨hm, ?_⟩
+  cases hs : violates (summaryTrace pg (summarize pg.body))
+  · rfl
+  · have := violates_iff.2 (inline_no_looser pg _ (summarize_exact pg.body) hlive hdisj (violates_iff.1 hs))
+    simp_all
 
 end Mutual

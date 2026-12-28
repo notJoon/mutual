@@ -13,17 +13,22 @@ def upTo (xs : List α) : Nat → List (List α)
   | 0 => [[]]
   | n + 1 => [] :: (xs.flatMap fun x => (upTo xs n).map (x :: ·))
 
-def borrows : List Stmt :=
-  [0, 1].flatMap fun v => places.flatMap fun p => modes.map fun m => .borrow v p m
-
-def argChoices : List Arg := places.map .place ++ [.view 0, .view 1]
+/-- Choose each view ID at most once and return the IDs in scope at the call. -/
+def prefixes : List Nat → List (List Stmt × List Nat)
+  | [] => [([], [])]
+  | v :: vs =>
+    let rest := prefixes vs
+    rest ++ rest.flatMap fun (pre, seen) =>
+      places.flatMap fun p => modes.flatMap fun m =>
+        (List.range (pre.length + 1)).map fun i =>
+          (pre.insertIdx i (.borrow v p m), v :: seen)
 
 def accs (n : Nat) : List Acc :=
   (List.range n).flatMap fun s => rels.flatMap fun r => modes.map fun m => ⟨s, r, m⟩
 
-def calls : List (List Acc × List Arg) :=
+def calls (seen : List Nat) : List (List Acc × List Arg) :=
   [1, 2].flatMap fun n =>
-    (upTo argChoices n).filter (·.length == n) |>.flatMap fun args =>
+    (upTo (places.map Arg.place ++ seen.map Arg.view) n).filter (·.length == n) |>.flatMap fun args =>
       (upTo (accs n) 2).map fun body => (body, args)
 
 structure Check where
@@ -46,10 +51,13 @@ def main : IO Unit := do
   let mut found : Array (Option Prog) := props.toArray.map fun _ => none
   let mut count : Array Nat := props.toArray.map fun _ => 0
   let mut total := 0
-  for pre in upTo borrows 2 do
-    for post in upTo [Stmt.use 0, .use 1] 2 do
-      for (body, args) in calls do
+  for (pre, seen) in prefixes [0, 1] do
+    let scopedCalls := calls seen
+    for post in upTo (seen.map Stmt.use) 2 do
+      for (body, args) in scopedCalls do
         let pg : Prog := { pre, body, args, post }
+        unless wellFormed pg do
+          throw (IO.userError s!"ill-formed search input: {repr pg}")
         total := total + 1
         for i in [0:props.length] do
           if !(props[i]!.holds pg) then
