@@ -9,4 +9,4 @@ status: 결정
 - 필드 판정에서 타입 매개변수는 모든 속성을 가진 것으로 가정한다(`u32`로 치환). `enum Opt<a> { Some(a), None }`은 선언 없이 괜찮고, `Opt<Tok>`의 선형성은 인자에서 유도된다.
 - 관련: [[사용 등급과 타입 속성]], [[선형 값 규칙]], [[struct와 enum 선언]].
 
-출처: `docs/grammar.md` 규칙 23. `implementation` 브랜치 작업 중 (2026-12-28 미커밋)
+출처: 커밋 `c9c3ae7`, `docs/grammar.md` 규칙 23. `implementation` 브랜치에 구현
