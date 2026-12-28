@@ -140,7 +140,7 @@ Q5(pinned 타입은 이동 경로가 될 수 없음), Q6(`*b`는 이동 가능�
 
 - **D0**: 사용자 소멸자 없음. drop은 구조적 glue뿐.
 - **D1**: Rust식 `Drop::drop(&mut T)` + 그런 타입의 부분 이동과 해체 금지.
-- **D2**: 값으로 받는 기본 소비자(`instance Discard for T { fn discard(self) }`). 정의 모듈 안의 해체는 이를 실행하지 않고 소비한다. C:186–204의 `Abandon`과 같은 형태.
+- **D2**: 값으로 받는 기본 소비자(`impl Discard for T { fn discard(self) }`). 정의 모듈 안의 해체는 이를 실행하지 않고 소비한다. C:186–204의 `Abandon`과 같은 형태.
 
 ### D0의 규칙
 

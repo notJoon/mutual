@@ -2,7 +2,7 @@
 -- expect: 42
 struct P { x: u32 }
 trait Make { fn make(&self, dst: &out u32) }
-instance Make for P {
+impl Make for P {
     fn make(&self, dst: &out u32) {
         *dst := self.x * 2
     }

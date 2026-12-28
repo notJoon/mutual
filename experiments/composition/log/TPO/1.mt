@@ -2,7 +2,7 @@
 -- expect: 42
 struct P { a: u32, b: u32 }
 trait Split { fn split(&self, out: &out u32) }
-instance Split for u32 {
+impl Split for u32 {
     fn split(&self, out: &out u32) {
         *out := *self * 2
     }

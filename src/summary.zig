@@ -81,7 +81,7 @@ pub fn emit(cu: *const CompileUnit, gpa: std.mem.Allocator, out: *Writer) !void 
                 const im = item.impl_decl;
                 const source = cu.source_map.get(f.span.file).?.source;
                 const start = cu.ast.?.types.items[im.trait_ref.?.index()].span.start;
-                try out.writeAll("instance ");
+                try out.writeAll("impl ");
                 var words = std.mem.tokenizeAny(u8, source[start..im.target_end], " \r\n\t");
                 while (words.next()) |word| {
                     try out.writeAll(word);

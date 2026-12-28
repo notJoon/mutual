@@ -2,7 +2,7 @@
 -- expect: 42
 struct C { n: u32 }
 trait Tick { fn tick(&mut self) -> bool }
-instance Tick for C {
+impl Tick for C {
     fn tick(&mut self) -> bool {
         self.n < 7
     }

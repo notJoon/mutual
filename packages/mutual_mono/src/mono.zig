@@ -279,7 +279,7 @@ fn instanceFor(ta: *types.TypeArena, gpa: std.mem.Allocator, mod: *const nir.Nir
             }
             break .{ c, binds };
         } else {
-            try diags.addError(gpa, .trait_not_implemented, span, "no instance provides this trait method for the type it is called on", .{});
+            try diags.addError(gpa, .trait_not_implemented, span, "no trait implementation provides this method for the receiver type", .{});
             return null;
         };
         const inst_args = try arena.alloc(types.MonoTypeId, pick[1].len + (args.len - d.trait_params));

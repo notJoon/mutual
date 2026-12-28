@@ -721,7 +721,7 @@ class G:
         key = self.ts(t)
         if key in self.insts:
             return
-        self.insts[key] = f"instance Hh for {key} {{ fn hh(&self) -> u64 = {self.h(t)}(self) }}"
+        self.insts[key] = f"impl Hh for {key} {{ fn hh(&self) -> u64 = {self.h(t)}(self) }}"
 
     def slice_helper(self, et):
         name = self.fresh("sl_")

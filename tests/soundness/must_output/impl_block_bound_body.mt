@@ -1,5 +1,5 @@
 trait Val { fn val() -> u32 }
-instance Val for u32 { fn val() -> u32 = 42 }
+impl Val for u32 { fn val() -> u32 = 42 }
 struct W<t> { v: t }
 impl<t: Val> W<t> {
     fn answer() -> u32 = val::<t>()

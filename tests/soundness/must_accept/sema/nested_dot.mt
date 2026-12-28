@@ -3,7 +3,7 @@ impl P {
     fn add(&self, n: u64) -> u64 = self.v + n
 }
 trait Keep { fn keep(&self, n: Self) -> Self }
-instance<t: Copy> Keep for t { fn keep(&self, n: Self) -> Self = n }
+impl<t: Copy> Keep for t { fn keep(&self, n: Self) -> Self = n }
 
 fn main() -> u64 {
     b = box(P(1))

@@ -1,8 +1,8 @@
 struct A { x: u32 }
 struct B { x: u32 }
 trait G { fn store(&self, dst: &mut &u32, o: &u32) }
-instance G for A { fn store(&self, dst: &mut &u32, o: &u32) {} }
-instance G for B { fn store(&self, dst: &mut &u32, o: &u32) { *dst := o } }
+impl G for A { fn store(&self, dst: &mut &u32, o: &u32) {} }
+impl G for B { fn store(&self, dst: &mut &u32, o: &u32) { *dst := o } }
 fn g<t: G>(s: &t, dst: &mut &u32, o: &u32) { s.store(&mut dst, o) }
 fn main() -> u32 {
     b = B(x: 1)

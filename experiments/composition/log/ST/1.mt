@@ -4,7 +4,7 @@ struct Acc { total: u32, step: u32 }
 trait Advance {
     fn advance(&mut self)
 }
-instance Advance for Acc {
+impl Advance for Acc {
     fn advance(&mut self) {
         self.total := self.total + self.step
     }

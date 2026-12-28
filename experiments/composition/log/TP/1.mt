@@ -5,7 +5,7 @@ struct Both { a: Counter, b: Counter }
 trait Tick {
     fn tick(&mut self)
 }
-instance Tick for Counter {
+impl Tick for Counter {
     fn tick(&mut self) {
         self.n := self.n + 1
     }

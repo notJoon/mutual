@@ -6,7 +6,7 @@ EG	PASS	1	generic enum consumed and re-tagged by generic fns
 EM	PASS	3	enum overwritten through &mut while matched; `match s` on &mut State is type_mismatch, needs `match *s` (other attempt 2 fail was my bad edit)
 EL	PASS	1	linear enum threaded through match arms and consumed once
 ER	PASS	1	enum is the become state argument
-GT	PASS	1	generic instance `instance<t> Count<Wrap<t>>` called at two instantiations
+GT	PASS	1	generic instance `impl<t> Count for Wrap<t>` called at two instantiations
 GP	PASS	1	generic swap<t: Copy> receives two disjoint field borrows
 GB	PASS	2	generic fns write and read through Box; unbox rejected by oracle with misleading unsupported_feature "call is not implemented", so used t: Copy and *b
 GU	PASS	1	generic fn destructures and returns swapped heterogeneous tuple

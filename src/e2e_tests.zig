@@ -66,7 +66,7 @@ test "E2E: dangling() and stale() rejected, two-phase v.push(v.len()) accepted" 
     // Two-phase borrow: `v.push(v.len())` MUST pass!
     const two_phase_src =
         \\trait Push { fn push(&mut self, n: usize) }
-        \\instance Push for [usize] { fn push(&mut self, n: usize) { self[0] := n } }
+        \\impl Push for [usize] { fn push(&mut self, n: usize) { self[0] := n } }
         \\fn push_len(v: &mut [usize]) {
         \\    v.push(v.len())
         \\}
@@ -150,6 +150,16 @@ test "E2E: Tree insert static cell reuse, NIR interp, and LLVM IR output" {
     // 3. Verify NIR dynamic-aliasing interpreter executes `main()` == 42
     const main_val = try cu.runMainInterp(gpa, 10000);
     try std.testing.expectEqual(@as(u64, 42), main_val.int);
+}
+
+test "impl visibility depends on the presence of a trait" {
+    try expectDiagnostic(
+        \\trait Read { fn read(&self) -> u32 }
+        \\struct S { x: u32 }
+        \\pub impl Read for S { fn read(&self) -> u32 = self.x }
+        \\fn instance(type: &S) -> u32 = type.read()
+    , null);
+    try expectDiagnostic("struct S {}\npub impl S {}", .syntax_error);
 }
 
 fn expectDiagnostic(source: []const u8, expected: ?base.DiagCode) !void {
@@ -1139,8 +1149,8 @@ test "invariants: mutual recursion SCC summary, polymorphic recursion, coherence
     try expectDiagnostic(
         \\trait Show { fn show(&self) -> u32 }
         \\struct Foo { x: u32 }
-        \\instance Show for Foo { fn show(&self) -> u32 { self.x } }
-        \\instance Show for Foo { fn show(&self) -> u32 { 0 } }
+        \\impl Show for Foo { fn show(&self) -> u32 { self.x } }
+        \\impl Show for Foo { fn show(&self) -> u32 { 0 } }
     , .overlapping_impl);
 
     // Match exhaustiveness on enum and bool
@@ -1273,7 +1283,7 @@ test "Regression: static uppercase check, generic ref deref overwrite, and metho
         try cu.compileAll(gpa, "bad_method_arity.mt",
             \\struct Boxed { x: u32 }
             \\trait Ops { fn add(&self, n: u32) -> u32 }
-            \\instance Ops for Boxed { fn add(&self, n: u32) -> u32 = self.x + n }
+            \\impl Ops for Boxed { fn add(&self, n: u32) -> u32 = self.x + n }
             \\fn bad(b: &Boxed) -> u32 = b.add(1, 2)
         );
         try std.testing.expect(cu.diags.hasCode(.type_mismatch));
@@ -1445,7 +1455,7 @@ test "emit-summary distinguishes bodies, defaults and declarations" {
         \\struct W<t> { v: t }
         \\fn nested(w: &W<S>) -> &u32 = &w.v.a
         \\trait Show { fn show(&self) -> u32 }
-        \\instance Show for S { fn show(&self) -> u32 = self.a }
+        \\impl Show for S { fn show(&self) -> u32 = self.a }
         \\fn set(x: &out u32) { *x := 1 }
         \\extern fn store(dst: &mut &u32, src: &u32)
     );
@@ -1465,7 +1475,7 @@ test "emit-summary distinguishes bodies, defaults and declarations" {
         \\  contract ret=[w.v.a] flow=[] init=[]
         \\trait Show.show
         \\  contract ret=[] flow=[] init=[]
-        \\instance Show for S.show
+        \\impl Show for S.show
         \\  body ret=[] flow=[] init=[]
         \\  contract ret=[] flow=[] init=[]
         \\set

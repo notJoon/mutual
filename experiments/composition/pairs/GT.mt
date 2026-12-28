@@ -2,7 +2,7 @@
 -- expect: 42
 struct Wrap<t> { v: t, n: u32 }
 trait Count { fn count(&self) -> u32 }
-instance<t> Count for Wrap<t> {
+impl<t> Count for Wrap<t> {
     fn count(&self) -> u32 { self.n }
 }
 fn main() -> u32 {

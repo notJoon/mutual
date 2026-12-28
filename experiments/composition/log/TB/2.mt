@@ -5,7 +5,7 @@ trait Step {
     fn step(&mut self)
     fn read(&self) -> u32
 }
-instance Step for C {
+impl Step for C {
     fn step(&mut self) {
         self.n := self.n + 1
     }

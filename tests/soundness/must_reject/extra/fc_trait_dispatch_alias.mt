@@ -1,6 +1,6 @@
 struct B { x: u32 }
 trait G { fn get(&self, o: &u32) -> &u32 }
-instance G for B { fn get(&self, o: &u32) -> &u32 = o }
+impl G for B { fn get(&self, o: &u32) -> &u32 = o }
 fn pick<t: G>(s: &t, o: &u32) -> &u32 { s.get(o) }
 fn main() -> u32 {
     b = B(x: 1)

@@ -148,7 +148,7 @@ fn checkCallBounds(c: *Checker) !void {
             if (n == 0 or args.len < n) continue;
             const found = try c.satisfies(args[0], .{ .name = trait.name, .args = args[1..n] }, &.{});
             if (!found)
-                try c.err(if (expr.kind == .method_call) .unresolved_name else .trait_not_implemented, expr.span, "no instance matches these trait arguments", .{});
+                try c.err(if (expr.kind == .method_call) .unresolved_name else .trait_not_implemented, expr.span, "no trait implementation matches these arguments", .{});
         }
     }
 }
@@ -661,11 +661,11 @@ const Checker = struct {
             const tres = self.resolved.type_res[tr.index()];
             const ref = self.ast.types.items[tr.index()].kind;
             if (ref != .named or ref.named.path.len == 0 or (tres != .builtin and !(tres == .def and self.resolved.getDef(tres.def).kind == .trait_def))) {
-                if (tres != .unresolved) try self.err(.unresolved_name, im.span, "`instance` must name a trait", .{});
+                if (tres != .unresolved) try self.err(.unresolved_name, im.span, "expected a trait before `for`", .{});
                 continue;
             }
             if (tres == .builtin) {
-                try self.err(.type_mismatch, im.span, "builtins cannot have user instances", .{});
+                try self.err(.type_mismatch, im.span, "built-in traits cannot be implemented", .{});
                 continue;
             }
             const tname = ref.named.path[ref.named.path.len - 1];
@@ -680,7 +680,7 @@ const Checker = struct {
             defer self.gpa.free(binds);
             @memset(binds, null);
             for (args) |arg| _ = self.out.type_arena.matchTarget(arg, arg, binds);
-            for (binds) |binding| if (binding == null) try self.err(.type_mismatch, im.span, "unconstrained instance parameter", .{});
+            for (binds) |binding| if (binding == null) try self.err(.type_mismatch, im.span, "unconstrained type parameter in trait implementation", .{});
         };
         for (self.out.trait_impls.items) |impl| if (self.traits.get(impl.trait)) |td| {
             const im = self.ast.items.items[self.resolved.getDef(impl.impl_def).ast_item.index()].kind.impl_decl;
@@ -743,7 +743,7 @@ const Checker = struct {
                 if (fi.is_instance_method and fi.name == tm.name and self.resolved.getDef(fi.def_id).parent_def == impl_def) break fi;
             } else {
                 if (tm.receiver == .value or tm.receiver == .mutable) try self.checkValueType(trait_args[0], im.span);
-                if (tm.body == null) try self.err(.trait_not_implemented, im.span, "instance is missing method `{s}`", .{self.interner.resolve(tm.name)});
+                if (tm.body == null) try self.err(.trait_not_implemented, im.span, "trait implementation is missing method `{s}`", .{self.interner.resolve(tm.name)});
                 continue;
             };
             const msg = "method `{s}` does not match the trait's signature";
@@ -905,7 +905,7 @@ const Checker = struct {
             else => {},
         }
         // `Ord` is the comparison operators' bound and those are only defined on scalars,
-        // so a user `instance Ord for T` does not count until operators dispatch to instances.
+        // so a user `impl Ord for T` does not count until operators dispatch to instances.
         if (trait == self.builtins.Ord) return m == .int_ty or m == .bool_ty or m == .char_ty;
         if (trait == self.builtins.Eq) return m == .int_ty or m == .bool_ty or m == .char_ty or m == .unit or m == .raw_ptr;
         if (self.assumed(ty)) |assumption| {
@@ -2957,8 +2957,8 @@ test "Sema enforces Escape, unsafe, match exhaustiveness, coherence, named-arg r
         \\fn bad_ptr(p: *u32) -> u32 { *p }
         \\trait Foo {}
         \\enum Bar { BarValue }
-        \\instance Foo for Bar {}
-        \\instance Foo for Bar {}
+        \\impl Foo for Bar {}
+        \\impl Foo for Bar {}
         \\fn helper(x: u32) -> u32 = x
         \\fn bad_named() -> u32 = helper(x: 1)
         \\pub struct Secret { pub ok: u32, hidden: u32 }

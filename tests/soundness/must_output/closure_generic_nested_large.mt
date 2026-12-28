@@ -1,5 +1,5 @@
 trait Sum { fn sum(&self) -> u64 }
-instance Sum for [u64; 4] {
+impl Sum for [u64; 4] {
     fn sum(&self) -> u64 = self[0] + self[1] + self[2] + self[3]
 }
 

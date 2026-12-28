@@ -71,7 +71,7 @@ def tuple_destructure(n):  # n-element tuple destructured (U)
     return f"fn main() -> u32 {{\n    t: ({', '.join(['u32']*n)}) = ({t})\n    ({p}) = t\n    a{n-1}\n}}\n"
 
 def trait_instances(n):  # n types each with an instance of one trait, all called (T)
-    ts = "\n".join(f"struct T{i} {{ v: u32 }}\ninstance Get for T{i} {{ fn get(&self) -> u32 {{ self.v }} }}" for i in range(n))
+    ts = "\n".join(f"struct T{i} {{ v: u32 }}\nimpl Get for T{i} {{ fn get(&self) -> u32 {{ self.v }} }}" for i in range(n))
     calls = " + ".join(f"T{i}(v: 1).get()" for i in range(n))
     return f"trait Get {{ fn get(&self) -> u32 }}\n{ts}\nfn main() -> u32 = {calls}\n"
 

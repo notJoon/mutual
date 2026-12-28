@@ -2,7 +2,7 @@
 -- expect: 42
 linear struct Tok { v: u32 }
 trait Close { fn close(self) -> u32 }
-instance Close for Tok {
+impl Close for Tok {
     fn close(self) -> u32 {
         Tok(v: v) = self
         v

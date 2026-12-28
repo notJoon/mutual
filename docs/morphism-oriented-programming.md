@@ -194,7 +194,7 @@ check(B, Γ) = check(C, Γ)
 
 ### A. 필드 뷰를 한 번, 두 번 추출하기
 
-`Document`의 `header.title`은 `String`이고 `body`는 별도 필드다. `normalize`는 수신자만 수정하며 `print`는 뷰를 보관하지 않는다.
+`Document`의 `header.title`은 `String`이고 `body`는 별도 필드다. `impl Body`는 `Body`에 직접 메서드를 정의한다. 트레이트를 구현할 때는 `impl Normalize for Body`처럼 쓴다. `normalize`는 수신자만 수정하며 `print`는 뷰를 보관하지 않는다.
 
 ```text
 impl Body {

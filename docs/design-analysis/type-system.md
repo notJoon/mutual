@@ -145,7 +145,7 @@ S:351은 모든 타입 변수에 기본 `Discard + Escape`를 준다. 명세 자
 - S:213-221: `for_each<a, f: mut &a -> ()>`에 `&mut n`을 캡처한 람다를 넘긴다 (거부됨).
 - S:175와 S:250: `identity::<&mut u32>` (거부됨. E:341은 이미 `?Escape`로 쓴다).
 - S:599는 `r`에 대해 기본값에 의존하는데, `f`는 뷰를 캡처해야 한다.
-- S:386과 S:405-410: `instance Iterator for IterMut<a>`가 트레이트 주체 `Self`를 뷰 타입으로 인스턴스화한다. 지금 인스턴스 well-formedness는 검사되지 않는다.
+- S:386과 S:405-410: `impl Iterator for IterMut<a>`가 트레이트 주체 `Self`를 뷰 타입으로 인스턴스화한다. 지금 인스턴스 well-formedness는 검사되지 않는다.
 
 ### 후보 (코어는 같고 정교화만 다르다)
 
@@ -212,12 +212,12 @@ S:351은 모든 타입 변수에 기본 `Discard + Escape`를 준다. 명세 자
 - **T2.** 트레이트 메서드와 최상위 함수·상수는 값 이름공간을 공유한다. 같은 파일의 구조체나 열거형에 붙인 `impl` 항목은 타입 아래에서 찾는다. `T.f(..)`는 일반 호출이다. 점 호출은 수신자가 있는 구현 항목과 트레이트 메서드 중 전체 인자와 경계가 맞는 후보를 찾으며 뷰와 `Box`를 한 겹씩 벗긴다. 같은 단계에서 모호하면 오류다. 자동 빌림은 수신자 선언을 따른다.
 - **T3.** 함의 `Δ ⊩ π`:
   - (Given) `π ∈ Δ`.
-  - (Inst) `instance<ā:B̄> T<σ₁, …> for σ₀ where C̄`, 단방향 매치 `σ̄θ = τ̄`, 그리고 `Δ ⊩ (B̄ ∪ C̄)θ`.
+  - (Inst) `impl<ā:B̄> T<σ₁, …> for σ₀ where C̄`, 단방향 매치 `σ̄θ = τ̄`, 그리고 `Δ ⊩ (B̄ ∪ C̄)θ`.
   - 탐색 깊이는 64로 제한. 초과는 오류.
   - 트레이트 매개변수 bound는 요구 사항이지 함의되는 given이 아니다 (v0.1에 supertrait 함의 없음).
-- **T4.** 겹침: 변수를 갈라 이름 붙인 두 인스턴스 head가, 기본 bound를 포함한 모든 bound를 무시하고 단일화되면 오류. `instance<a> T for W<a>`와 `instance T for W<u32>`는 거부, `b19_coh`는 허용, `a22`는 거부. specialisation 없음.
-- **T5.** 고아 규칙, 패키지 단위: `instance T<…> for σ0`는 `T`가 이 패키지에서 선언됐거나 `head(σ0)`가 이 패키지에서 선언된 명목 타입일 때만 합법. 타입 변수, 프리미티브, 튜플, 배열, 뷰, `Box`, `Vec`, `Option`, `Result`, `fn`, `dyn`은 `core`에 속한다.
-- **T6.** `Copy`, `Discard`, `Escape`, `Send`, `Share`와 callable 클래스는 닫혀 있다. 사용자 `instance`는 오류. `Ord`/`Eq`는 일반 `core` 트레이트다.
+- **T4.** 겹침: 변수를 갈라 이름 붙인 두 인스턴스 head가, 기본 bound를 포함한 모든 bound를 무시하고 단일화되면 오류. `impl<a> T for W<a>`와 `impl T for W<u32>`는 거부, `b19_coh`는 허용, `a22`는 거부. specialisation 없음.
+- **T5.** 고아 규칙, 패키지 단위: `impl T<…> for σ0`는 `T`가 이 패키지에서 선언됐거나 `head(σ0)`가 이 패키지에서 선언된 명목 타입일 때만 합법. 타입 변수, 프리미티브, 튜플, 배열, 뷰, `Box`, `Vec`, `Option`, `Result`, `fn`, `dyn`은 `core`에 속한다.
+- **T6.** `Copy`, `Discard`, `Escape`, `Send`, `Share`와 callable 클래스는 닫혀 있다. 사용자 `impl`는 오류. `Ord`/`Eq`는 일반 `core` 트레이트다.
 - **T7.** 인스턴스 well-formedness:
   1. arity가 맞고 `FTV(σ̄) ⊇ ā`.
   2. `Δ_inst ⊩ B_T[σ̄/t̄]`.
@@ -244,7 +244,7 @@ T4와 T5가 함께 전역 유일성을 준다.
 
 ### 권장
 
-T1-T9. v0.2로 미룸: supertrait 함의, `unsafe instance Send`, 연관 타입이 있는 `dyn`, 완화된 고아 규칙.
+T1-T9. v0.2로 미룸: supertrait 함의, `unsafe impl Send`, 연관 타입이 있는 `dyn`, 완화된 고아 규칙.
 
 ---
 
@@ -316,7 +316,7 @@ Pinned: 이동 위치의 pinned 타입 식은 오류. pinned 타입은 pinned �
 
 ### 권장
 
-**P2.** "선언해야 한다"와 "유도된다"가 둘 다 맞다: 고유 속성은 선언, 인자를 통해서는 유도. 클로저는 v0.1에서 `Copy`가 아니다. 미룸: `Copy` 클로저, `derive`, `unsafe instance Send`, pinned용 `?Move` bound.
+**P2.** "선언해야 한다"와 "유도된다"가 둘 다 맞다: 고유 속성은 선언, 인자를 통해서는 유도. 클로저는 v0.1에서 `Copy`가 아니다. 미룸: `Copy` 클로저, `derive`, `unsafe impl Send`, pinned용 `?Move` bound.
 
 ---
 

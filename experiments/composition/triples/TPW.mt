@@ -3,7 +3,7 @@
 struct C { n: u32 }
 struct S { c: C, step: u32 }
 trait Bump { fn bump(&mut self, by: &u32) }
-instance Bump for C {
+impl Bump for C {
     fn bump(&mut self, by: &u32) { self.n := self.n + *by }
 }
 fn main() -> u32 {

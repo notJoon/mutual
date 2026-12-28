@@ -37,8 +37,6 @@ const Parser = struct {
     source: []const u8,
     tokens: []const Token,
     pos: usize = 0,
-    // Only for the "use parentheses" syntax diagnostic on a malformed Self literal.
-    constructor_hint: []const u8 = "Self",
     pending_gt: bool = false,
     pending_gt_span: Span = Span.dummy,
     interner: *base.Interner,
@@ -302,7 +300,7 @@ const Parser = struct {
             const d = try self.parseFnDecl(is_pub, attrs, start, .function, null);
             return try self.ast.addItem(self.gpa, .{ .span = d.span, .kind = .{ .fn_decl = d } });
         }
-        if (self.isAt(.kw_copy) or self.isAt(.kw_struct) or self.isAt(.kw_enum) or self.wordAt(0, "type") or self.isAt(.kw_view) or self.isAt(.kw_linear) or self.isAt(.kw_pinned) or self.isAt(.kw_extern))
+        if (self.isAt(.kw_copy) or self.isAt(.kw_struct) or self.isAt(.kw_enum) or self.isAt(.kw_view) or self.isAt(.kw_linear) or self.isAt(.kw_pinned) or self.isAt(.kw_extern))
             return try self.parseTypeDecl(is_pub, attrs, start);
         if (self.eat(.kw_trait)) {
             const name = (try self.parseName(true)) orelse .empty;
@@ -313,16 +311,15 @@ const Parser = struct {
             const sp = Span.merge(start, self.peek().span);
             return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .trait_decl = .{ .is_pub = is_pub, .name = name, .generic_params = generics, .methods = body, .span = sp } } });
         }
-        const inherent = self.eat(.kw_impl);
-        if (inherent or self.eat(.kw_instance)) {
-            if (inherent and is_pub) try self.err(start, "put pub on individual impl items", .{});
+        if (self.eat(.kw_impl)) {
             const generics = try self.parseGenericParams();
-            const first = if (inherent) null else try self.parseTypeExpr();
-            if (!inherent) _ = try self.expect(.kw_for);
-            const spelling = self.text(self.peek());
-            const target = try self.parseTypeExpr();
+            const first = try self.parseTypeExpr();
+            const trait_ref = if (self.eat(.kw_for)) first else null;
+            const inherent = trait_ref == null;
+            if (inherent and is_pub) try self.err(start, "put pub on individual impl items", .{});
+            const target = if (inherent) first else try self.parseTypeExpr();
             const target_end = self.tokens[self.pos - 1].span.end;
-            if (first) |tr| {
+            if (trait_ref) |tr| {
                 const ref = &self.ast.types.items[tr.index()].kind;
                 if (ref.* == .named) {
                     ref.named.args = try self.prependFirst(ast_mod.TypeExprId, target, ref.named.args);
@@ -330,12 +327,9 @@ const Parser = struct {
             }
             var bounds: []const ast_mod.TypeBound = &.{};
             const constrained = try self.parseWhere(generics, if (inherent) &bounds else null);
-            const previous = self.constructor_hint;
-            defer self.constructor_hint = previous;
-            self.constructor_hint = spelling;
             const body = try self.parseTraitOrImplBody(false, if (inherent) .{ .params = constrained, .bounds = bounds } else null);
             const sp = Span.merge(start, self.peek().span);
-            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = first, .target_type = target, .target_end = target_end, .methods = body, .span = sp } } });
+            return try self.ast.addItem(self.gpa, .{ .span = sp, .kind = .{ .impl_decl = .{ .generic_params = constrained, .trait_ref = trait_ref, .target_type = target, .target_end = target_end, .methods = body, .span = sp } } });
         }
         if (self.eat(.kw_alias)) {
             const name = (try self.parseName(true)) orelse .empty;
@@ -577,7 +571,7 @@ const Parser = struct {
             var bounds: []const ast_mod.TypeBound = &.{};
             if (!self.eat(.l_paren)) {
                 bounds = try self.ast.dupe(ast_mod.TypeBound, &.{try self.parseTypeBound()});
-            } else if (self.scanFor(.plus, true) != null) {
+            } else if (self.scanFor(.plus) != null) {
                 bounds = try self.parseList(ast_mod.TypeBound, .r_paren, .plus, parseBoundOpt);
             } else {
                 if (!dyn and (self.isAt(.kw_mut) or self.isAt(.kw_once))) try self.err(self.peek().span, "code pointer `fn (...)` cannot be `mut` or `once`", .{});
@@ -623,7 +617,7 @@ const Parser = struct {
         }
     }
 
-    fn scanFor(self: *const Parser, target: TokenKind, track_angles: bool) ?usize {
+    fn scanFor(self: *const Parser, target: TokenKind) ?usize {
         var d: usize = 0;
         var ad: usize = 0;
         var i: usize = 0;
@@ -633,13 +627,13 @@ const Parser = struct {
             .r_paren, .r_bracket, .r_brace => if (d == 0) return null else {
                 d -= 1;
             },
-            .lt => if (track_angles) {
+            .lt => {
                 ad += 1;
             },
-            .gt => if (track_angles and ad > 0) {
+            .gt => if (ad > 0) {
                 ad -= 1;
             },
-            .shr => if (track_angles) {
+            .shr => {
                 ad = if (ad >= 2) ad - 2 else 0;
             },
             else => |k| if (k == target and d == 0 and ad == 0) return i,
@@ -1041,19 +1035,7 @@ const Parser = struct {
                     self.advance();
                     try plist.append(self.gpa, (try self.parseIdent()).?);
                 }
-                const path = try self.ast.dupe(SymbolId, plist.items);
-                const last = self.interner.resolve(path[path.len - 1]);
-                if (std.ascii.isUpper(last[0]) and self.isAt(.l_brace) and self.peekAt(1).kind == .ident and self.peekAt(2).kind == .colon) {
-                    // A control-flow block can start with a typed binding.
-                    var body = self.*;
-                    body.advance();
-                    if (body.scanFor(.eq, false) == null) {
-                        const hint = if (std.mem.eql(u8, last, "Self")) self.constructor_hint else last;
-                        try self.err(self.peek().span, "use parentheses for construction: `{s}({s}: e)`", .{ hint, self.text(self.peekAt(1)) });
-                        if (self.afterGroup(0, .l_brace, .r_brace)) |end| self.pos += end;
-                    }
-                }
-                return self.mkExpr(t.span, .{ .path = path });
+                return self.mkExpr(t.span, .{ .path = try self.ast.dupe(SymbolId, plist.items) });
             },
             else => {
                 try self.err(t.span, "expected expression, found `{s}`", .{@tagName(t.kind)});

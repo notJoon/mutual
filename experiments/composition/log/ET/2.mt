@@ -4,7 +4,7 @@ enum Shape { Square(u32), Rect(u32, u32) }
 trait Area {
     fn area(&self) -> u32
 }
-instance Area for Shape {
+impl Area for Shape {
     fn area(&self) -> u32 {
         match *self {
             Square(s) -> s * s

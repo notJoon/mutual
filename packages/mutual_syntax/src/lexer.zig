@@ -44,7 +44,7 @@ pub const Lexer = struct {
 
     fn startsKwStmt(k: TokenKind) bool {
         return switch (k) {
-            .kw_fn, .kw_pub, .kw_extern, .kw_struct, .kw_enum, .kw_copy, .kw_view, .kw_linear, .kw_pinned, .kw_impl, .kw_trait, .kw_instance, .kw_alias, .kw_static, .kw_use, .kw_return, .kw_break, .kw_continue, .kw_become, .kw_if, .kw_match, .kw_while, .kw_loop, .kw_for, .kw_mut, .kw_unsafe, .at => true,
+            .kw_fn, .kw_pub, .kw_extern, .kw_struct, .kw_enum, .kw_copy, .kw_view, .kw_linear, .kw_pinned, .kw_impl, .kw_trait, .kw_alias, .kw_static, .kw_use, .kw_return, .kw_break, .kw_continue, .kw_become, .kw_if, .kw_match, .kw_while, .kw_loop, .kw_for, .kw_mut, .kw_unsafe, .at => true,
             else => false,
         };
     }

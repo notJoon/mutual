@@ -13,7 +13,7 @@
 
 - **Lifetime-free borrow checking:** RPO CFG NIR, place-based origin propagation, backward liveness, per-component tuple return origins, `from *p` reborrow soundness, and `from disjoint *p` for `unsafe` split primitives (`split_at_mut`, `IterMut::next`).
 - **Unified module boundary (no `.mti` lockfiles):** Private functions infer precise 3-component summaries (`ret`, `flow`, `init`) with field-path precision; public boundaries (`pub fn`, `trait` methods, `dyn`, `fn` pointers, `extern fn`) expose only their declared `from` contract (all view slots by default). In `impl T`, a `pub fn` can name fields owned by `T` in `from`, including private ones. Other steps and public functions outside an impl require public fields on public types.
-- **Clean ergonomics:** `fn` keyword for declarations, `<T>` / `::<T>` for generics, `=` for bindings (local shadowing allowed) vs `:=` for stores, explicit `&mut` on ordinary calls, automatic exclusive borrow on `mut` / `&mut` method receivers (`v.push(7)`) and mutable closure calls (`f(x)`).
+- **Clean ergonomics:** `fn` keyword for declarations, `impl T` for inherent methods, `impl Trait for T` for trait implementations, `<T>` / `::<T>` for generics, `=` for bindings (local shadowing allowed) vs `:=` for stores, explicit `&mut` on ordinary calls, automatic exclusive borrow on `mut` / `&mut` method receivers (`v.push(7)`) and mutable closure calls (`f(x)`).
 - **Predictable systems core:** Standard-width integers (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), explicit allocators (`Box<T, A>`, `Vec<T, A>`), `Mmio<T>`, `pinned` / `extern struct`, panic = abort, and immutable `static` (`Share`) with `IrqLock<T>` / `Mutex<T>` / `Atomic<T>` for shared mutable state.
 
 ## Building & Running

@@ -195,7 +195,7 @@ trait Abandon where Self: ?Discard {
 
 linear struct Ticket { id: u64 }
 
-instance Abandon for Ticket {
+impl Abandon for Ticket {
   fn abandon(self) { refund(self) }
 }
 ```
