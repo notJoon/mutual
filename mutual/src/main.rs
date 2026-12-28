@@ -108,6 +108,7 @@ fn main() -> ExitCode {
             let mut out = stdout.lock();
             (eval(&checked, &mut out), out.flush())
         } else {
+            // FIXME: 파이프에서는 print 출력이 늦고 쓰기 오류가 해당 print 위치로 보고되지 않는다. IO 설계에서 다시 다룬다.
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             (eval(&checked, &mut out), out.flush())
         };

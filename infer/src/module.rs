@@ -45,7 +45,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     let mut cx = Infer::default();
     let a = cx.fresh();
     let builtin = All(vec![a], arrow(vec![Rigid(a)], Unit).into());
-    cx.env.push(("print".into(), builtin, false));
+    cx.globals.insert("print".into(), builtin);
 
     let mut checked = Checked::default();
     let mut errors = Vec::new();
@@ -73,7 +73,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
             checked
                 .signatures
                 .insert(f.name.clone(), render(&ty, 0, &mut HashMap::new()));
-            cx.env.push((f.name.clone(), ty, false));
+            cx.globals.insert(f.name.clone(), ty);
             Ok((params, result))
         })();
 
@@ -127,6 +127,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
         cx.literals.clear();
         cx.env.truncate(start);
         cx.integers.clear();
+        cx.first_id += cx.solutions.len();
         cx.constraints.clear();
         cx.solutions.clear();
     }

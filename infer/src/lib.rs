@@ -5,37 +5,8 @@ mod module;
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic};
-use std::{
-    collections::HashMap,
-    hash::{BuildHasherDefault, Hasher},
-};
+use std::collections::HashMap;
 use text_size::TextRange;
-
-/// Hashes type variable identifiers; inference has no use for SipHash's flood resistance.
-#[derive(Default)]
-struct IdHasher(u64);
-
-impl Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(u64::from(byte));
-        }
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-}
-
-type IdMap<V> = HashMap<usize, V, BuildHasherDefault<IdHasher>>;
 
 use Ty::*;
 
@@ -108,7 +79,7 @@ impl Infer {
             Bool => T::Bool,
             Unit => T::Unit,
             Rigid(i) | Skolem { binder: i, .. } => T::Var(*i),
-            Meta(id) => return self.resolved(self.solutions.get(id)?),
+            Meta(id) => return self.resolved(self.solutions[*id - self.first_id].as_ref()?),
             Tuple(ts) => T::Tuple(ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?),
             Arr(ts, r) => T::Arr(
                 ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?,
@@ -162,11 +133,13 @@ enum Constraint {
 
 #[derive(Default)]
 struct Infer {
-    next: usize,
-    solutions: IdMap<Ty>,
+    // Tables cover the current body, while binder IDs remain unique across the module.
+    first_id: usize,
+    solutions: Vec<Option<Ty>>,
+    globals: HashMap<String, Ty>,
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
-    constraints: IdMap<Constraint>,
+    constraints: Vec<Option<Constraint>>,
     integers: Vec<(usize, TextRange)>,
     types: Vec<Option<Ty>>,
     recorded: Vec<ExprId>,
@@ -189,8 +162,9 @@ impl Infer {
     }
 
     fn fresh(&mut self) -> usize {
-        let id = self.next;
-        self.next += 1;
+        let id = self.first_id + self.solutions.len();
+        self.solutions.push(None);
+        self.constraints.push(None);
         id
     }
 
@@ -201,7 +175,9 @@ impl Infer {
     fn zonk(&self, t: &Ty) -> Ty {
         t.map(&mut |v| {
             if let Meta(id) = v {
-                self.solutions.get(id).map(|s| self.zonk(s))
+                self.solutions[*id - self.first_id]
+                    .as_ref()
+                    .map(|s| self.zonk(s))
             } else {
                 None
             }
@@ -210,7 +186,7 @@ impl Infer {
 
     fn open(&mut self, mut t: Ty, mut skolems: Option<&mut Vec<usize>>) -> Ty {
         while let All(ids, b) = t {
-            let replacements: IdMap<_> = ids
+            let replacements: HashMap<_, _> = ids
                 .into_iter()
                 .map(|i| {
                     let n = self.fresh();
@@ -257,10 +233,10 @@ impl Infer {
                 if t.any(&mut |x| *x == Meta(i)) {
                     return Err(ErrorKind::OccursCheck);
                 }
-                if let Some(constraint) = self.constraints.remove(&i) {
+                if let Some(constraint) = self.constraints[i - self.first_id].take() {
                     self.constrain(&t, constraint)?;
                 }
-                self.solutions.insert(i, t);
+                self.solutions[i - self.first_id] = Some(t);
                 Ok(())
             }
             (Arr(a, b), Arr(c, d)) => {
@@ -304,6 +280,7 @@ impl Infer {
         if sk.is_empty() {
             return Ok(());
         }
+        // Global signatures are closed and cannot contain escaping skolems.
         if self
             .env
             .iter()
@@ -388,14 +365,15 @@ impl Infer {
         let t = match &e.kind {
             // xxx: a variable in value position always reads, so a non-`Copy` value can be
             // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
-            ExprKind::Var(n) => {
-                let index = self
-                    .env
-                    .iter()
-                    .rposition(|(k, _, _)| k == n)
-                    .ok_or(ErrorKind::UnboundVariable)?;
-                self.env[index].1.clone()
-            }
+            ExprKind::Var(n) => self
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _, _)| k == n)
+                .map(|(_, ty, _)| ty)
+                .or_else(|| self.globals.get(n))
+                .cloned()
+                .ok_or(ErrorKind::UnboundVariable)?,
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
             ExprKind::Integer { value: None, .. } => return Err(ErrorKind::IntegerOutOfRange),
@@ -659,7 +637,7 @@ impl Infer {
 
     fn integer(&mut self, span: TextRange) -> Ty {
         let id = self.fresh();
-        self.constraints.insert(id, Constraint::Integer);
+        self.constraints[id - self.first_id] = Some(Constraint::Integer);
         self.integers.push((id, span));
         Meta(id)
     }
@@ -667,7 +645,7 @@ impl Infer {
     fn constrain(&mut self, ty: &Ty, constraint: Constraint) -> Result<(), ErrorKind> {
         match ty {
             Meta(id) => {
-                let entry = self.constraints.entry(*id).or_insert(constraint);
+                let entry = self.constraints[*id - self.first_id].get_or_insert(constraint);
                 if constraint == Constraint::Integer {
                     *entry = constraint;
                 }
@@ -790,9 +768,13 @@ impl Infer {
                                 .iter()
                                 .rposition(|(k, _, _)| k == n)
                                 .ok_or_else(|| {
-                                    self.error =
-                                        Some(module::diagnostic(ErrorKind::UnboundVariable, *span));
-                                    ErrorKind::UnboundVariable
+                                    let kind = if self.globals.contains_key(n) {
+                                        ErrorKind::NotMutable
+                                    } else {
+                                        ErrorKind::UnboundVariable
+                                    };
+                                    self.error = Some(module::diagnostic(kind, *span));
+                                    kind
                                 })?;
                         let captured = self.captured_bindings.contains(&index);
                         if captured || !self.env[index].2 {

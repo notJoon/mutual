@@ -7,12 +7,19 @@ use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
     hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, LogicOp, Place, Stmt, Type, UnOp},
     integer::Integer,
+    InferredType, IntTy,
 };
-use std::{cmp::Ordering, collections::HashMap, fmt, io::Write, rc::Rc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    fmt,
+    io::Write,
+    rc::Rc,
+};
 use syntax::TextRange;
 
-// Bound guest recursion independently of the host thread's stack size.
-const MAX_CALL_DEPTH: usize = 10_000;
+/// Maximum number of simultaneously active guest frames, including main.
+pub const MAX_CALL_DEPTH: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Classifies an error raised during evaluation.
@@ -115,6 +122,7 @@ enum Value {
     Integer(Integer),
     Bool(bool),
     Unit,
+    // xxx: 현재 Uninit, Check, Clear로 실행 중 초기화를 검사한다. 정적 초기화 분석은 CFG 단계에서 다룬다.
     /// A declared local that has not been assigned yet.
     Uninit,
     Function(u32),
@@ -136,7 +144,7 @@ impl fmt::Display for Value {
 
 fn order(a: &Value, b: &Value) -> Option<Ordering> {
     Some(match (a, b) {
-        (Value::Integer(a), Value::Integer(b)) => arithmetic::compare(*a, *b),
+        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Unit, Value::Unit) => Ordering::Equal,
         _ => return None,
@@ -225,6 +233,7 @@ struct Code {
     ops: Vec<Op>,
     spans: Vec<Spans>,
     registers: u32,
+    closure_regs: Vec<Reg>,
 }
 
 struct Lambda {
@@ -233,6 +242,7 @@ struct Lambda {
 }
 
 struct Loop {
+    first_reg: Reg,
     start: u32,
     result: Option<Reg>,
     breaks: Vec<usize>,
@@ -259,6 +269,7 @@ struct Body<'a> {
     scope: Vec<Local<'a>>,
     next: Reg,
     registers: Reg,
+    closure_regs: BTreeSet<Reg>,
     loops: Vec<Loop>,
 }
 
@@ -270,6 +281,7 @@ impl<'a> Body<'a> {
             scope,
             next,
             registers: next,
+            closure_regs: BTreeSet::new(),
             loops: Vec::new(),
         }
     }
@@ -302,6 +314,13 @@ impl<'a> Body<'a> {
 
     fn resolve(&self, name: &str) -> Option<Local<'a>> {
         self.scope.iter().rev().find(|l| l.name == name).copied()
+    }
+
+    fn release_from(&mut self, first: Reg, span: TextRange) {
+        for &r in self.closure_regs.range(first..self.next) {
+            self.ops.push(Op::Unit(r));
+            self.spans.push([span; 3]);
+        }
     }
 
     fn finish(mut self) -> Code {
@@ -338,6 +357,7 @@ impl<'a> Body<'a> {
             ops: self.ops,
             spans: self.spans,
             registers: self.registers,
+            closure_regs: self.closure_regs.into_iter().collect(),
         }
     }
 }
@@ -354,7 +374,8 @@ fn final_target(ops: &[Op], start: u32, resolved: &mut [Option<u32>]) -> u32 {
         }
         match ops[at as usize] {
             // A cycle of jumps loops forever wherever it is entered.
-            Op::Jump(next) if next != at && passed.len() < ops.len() => {
+            Op::Jump(next) => {
+                resolved[at as usize] = Some(at);
                 passed.push(at);
                 at = next;
             }
@@ -367,6 +388,7 @@ fn final_target(ops: &[Op], start: u32, resolved: &mut [Option<u32>]) -> u32 {
     end
 }
 
+// xxx: 현재 바이트코드 생성 중 문자열 이름을 해석하고 strip으로 Ann을 지운다. 두 작업을 앞 단계로 옮기는 일은 CFG 단계에서 다룬다.
 fn strip(mut e: &Expr) -> &Expr {
     while let E::Ann(inner, _) = &e.kind {
         e = inner;
@@ -375,6 +397,7 @@ fn strip(mut e: &Expr) -> &Expr {
 }
 
 /// Reports whether evaluating the expression can never assign a local of this frame.
+// xxx: store_free, pure, writes_last는 트리 모양으로 복사 생략을 판정하므로 뷰나 &mut가 생기면 틀린다. 별칭 분석은 CFG 단계에서 다룬다.
 fn store_free(e: &Expr) -> bool {
     match &e.kind {
         E::Integer { .. }
@@ -407,6 +430,7 @@ enum Callee {
     Print,
 }
 
+// xxx: HIR에서 바로 만든 바이트코드는 두 번째 제어 흐름 IR이다. CFG에서 바이트코드로 내리는 작업은 CFG 단계에서 다룬다.
 struct Compiler<'a> {
     program: &'a Program,
     globals: HashMap<&'a str, u32>,
@@ -423,8 +447,32 @@ impl<'a> Compiler<'a> {
             unset: false,
         });
         let mut body = Body::new(scope.collect(), f.params.len() as Reg);
+        for (i, (_, ty)) in f.params.iter().enumerate() {
+            let scalar = match ty {
+                Type::Unit | Type::Tuple(_) => true,
+                Type::Name(n, _) => {
+                    !f.type_params.contains(n) && (n == "bool" || IntTy::from_suffix(n).is_some())
+                }
+                _ => false,
+            };
+            if !scalar {
+                body.closure_regs.insert(i as Reg);
+            }
+        }
         self.tail(&mut body, &f.body);
         self.codes[index] = Some(body.finish());
+    }
+
+    fn may_hold_closure(ty: Option<&InferredType>) -> bool {
+        !matches!(
+            ty,
+            Some(
+                InferredType::Integer(_)
+                    | InferredType::Bool
+                    | InferredType::Unit
+                    | InferredType::Tuple(_)
+            )
+        )
     }
 
     fn literal(&self, e: &Expr) -> Option<Integer> {
@@ -508,6 +556,7 @@ impl<'a> Compiler<'a> {
     fn lambda(
         &mut self,
         b: &Body<'a>,
+        ty: Option<&InferredType>,
         params: &'a [(String, Option<Type>)],
         captures: &'a [String],
         body: &'a Expr,
@@ -531,6 +580,24 @@ impl<'a> Compiler<'a> {
                 unset: false,
             }));
         let mut inner = Body::new(scope.collect(), arity + captures.len() as Reg);
+        let mut ty = ty;
+        while let Some(InferredType::All(_, body)) = ty {
+            ty = Some(body);
+        }
+        for i in 0..arity {
+            let param = match ty {
+                Some(InferredType::Arr(args, _)) => args.get(i as usize),
+                _ => None,
+            };
+            if Self::may_hold_closure(param) {
+                inner.closure_regs.insert(i);
+            }
+        }
+        for (i, local) in outer.iter().enumerate() {
+            if b.closure_regs.contains(&local.reg) {
+                inner.closure_regs.insert(arity + i as Reg);
+            }
+        }
         self.tail(&mut inner, body);
         let code = self.codes.len() as u32;
         self.codes.push(Some(inner.finish()));
@@ -541,6 +608,7 @@ impl<'a> Compiler<'a> {
         self.lambdas.len() as u32 - 1
     }
 
+    // xxx: tail, to, effect가 결과를 쓰는 위치에 따라 HIR 순회를 중복한다. 목적지를 명시해 합치는 일은 CFG 단계에서 다룬다.
     /// Evaluates the expression and returns its value from the frame.
     fn tail(&mut self, b: &mut Body<'a>, e: &'a Expr) {
         let mark = b.next;
@@ -572,6 +640,10 @@ impl<'a> Compiler<'a> {
     fn to(&mut self, b: &mut Body<'a>, e: &'a Expr, dst: Reg) {
         let mark = b.next;
         let span = e.span;
+        let holds_closure = Self::may_hold_closure(self.program.type_at(e.id));
+        if holds_closure {
+            b.closure_regs.insert(dst);
+        }
         match &e.kind {
             E::Integer { .. } => {
                 let op = self
@@ -602,12 +674,15 @@ impl<'a> Compiler<'a> {
                 captures,
                 body,
             } => {
-                let index = self.lambda(b, params, captures, body);
+                let index = self.lambda(b, self.program.type_at(e.id), params, captures, body);
                 b.emit(Op::Closure(dst, index), [span; 3]);
             }
             E::App(f, args) => {
                 // Reuse the destination for the callee when the arguments can follow it.
                 let callee = if dst + 1 == b.next { dst } else { b.temp() };
+                if holds_closure {
+                    b.closure_regs.insert(callee);
+                }
                 let kind = self.callee(b, f);
                 if let Callee::Value = kind {
                     self.to(b, f, callee);
@@ -687,6 +762,7 @@ impl<'a> Compiler<'a> {
                 b.emit(op, [span, strip(x).span, strip(y).span]);
             }
         }
+        b.release_from(mark, span);
         b.next = mark;
     }
 
@@ -739,6 +815,7 @@ impl<'a> Compiler<'a> {
                 self.to(b, e, t);
             }
         }
+        b.release_from(mark, span);
         b.next = mark;
     }
 
@@ -746,6 +823,7 @@ impl<'a> Compiler<'a> {
         let start = b.here();
         b.loops.push(Loop {
             start,
+            first_reg: b.next,
             result,
             breaks: Vec::new(),
         });
@@ -763,6 +841,7 @@ impl<'a> Compiler<'a> {
             return;
         };
         let (start, result) = (target.start, target.result);
+        b.release_from(target.first_reg, e.span);
         if matches!(e.kind, E::Continue) {
             b.emit(Op::Jump(start), span);
             return;
@@ -802,6 +881,7 @@ impl<'a> Compiler<'a> {
                 b.emit(Op::JumpIf(r, when, 0), [span, strip(c).span, strip(c).span])
             }
         };
+        // A successful branch has only scalar operands left in its temporary registers.
         b.next = mark;
         at
     }
@@ -827,6 +907,9 @@ impl<'a> Compiler<'a> {
                     Some(local) => {
                         let t = b.temp();
                         self.to(b, e, t);
+                        if Self::may_hold_closure(self.program.type_at(e.id)) {
+                            b.closure_regs.insert(local.reg);
+                        }
                         b.emit(Op::Move(local.reg, t), [*span; 3]);
                     }
                     None => {
@@ -835,6 +918,7 @@ impl<'a> Compiler<'a> {
                         b.emit(Op::Fail(RuntimeKind::InvalidValue), [*span; 3]);
                     }
                 }
+                b.release_from(mark, *span);
                 b.next = mark;
             }
         }
@@ -928,6 +1012,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             value
         }};
     }
+    // xxx: 연산마다 실행 중 정수 타입을 판별한다. 타입이 정해진 연산으로 내리는 일은 CFG 단계에서 다룬다.
     macro_rules! int {
         ($r:expr, $which:expr) => {
             match get!($r) {
@@ -1023,7 +1108,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             }
             Op::CmpImm(op, d, a, b) => {
                 let a = int!(a, 1);
-                set!(d, Value::Bool(op.compare(arithmetic::compare(a, b))));
+                set!(d, Value::Bool(op.compare(a.cmp(&b))));
             }
             Op::JumpCmp(op, a, b, when, target) => {
                 let Some(order) = order(read!(a, 1), read!(b, 2)) else {
@@ -1035,7 +1120,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             }
             Op::JumpCmpImm(op, a, b, when, target) => {
                 let a = int!(a, 1);
-                if op.compare(arithmetic::compare(a, b)) == when {
+                if op.compare(a.cmp(&b)) == when {
                     pc = target as usize;
                 }
             }
@@ -1052,6 +1137,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 regs[r] = Value::Unit;
             }
             Op::CallFunction(r, f) => {
+                set!(r, Value::Unit);
                 enter!(f, base + r as usize);
                 regs = &mut stack[base..];
             }
@@ -1079,6 +1165,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     let value = closure.capture(i).clone();
                     stack[at + i] = value;
                 }
+                stack[slot] = Value::Unit;
                 regs = &mut stack[base..];
             }
             Op::Ret(r) => {
@@ -1094,10 +1181,8 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 };
                 // Drop closures left in the callee's registers without shrinking `stack`, so the
                 // next call reuses the capacity without resizing.
-                for slot in unsafe { regs.get_unchecked_mut(..code.registers as usize) } {
-                    if matches!(slot, Value::Closure(_)) {
-                        *slot = Value::Unit;
-                    }
+                for &r in &code.closure_regs {
+                    regs[r as usize] = Value::Unit;
                 }
                 stack[base - 1] = value;
                 current = caller.code;
@@ -1188,9 +1273,35 @@ mod tests {
     }
 
     #[test]
+    fn leaving_blocks_releases_closures() {
+        for exit in ["", "break", "continue"] {
+            let block = "mut chain = () -> n; mut i = 0i32;
+                while i < 32i32 { prev = chain; chain := () -> prev(); i := i + 1i32 }";
+            let before_call = match exit {
+                "" => format!("{{ {block} }}"),
+                "break" => format!("loop {{ {block}; break }}"),
+                _ => format!("mut first = true; loop {{ if !first {{ break }}; first := false; {block}; continue }}"),
+            };
+            let src = format!(
+                "fn down(n: i32) {{ {before_call}; if n > 0i32 {{ down(n - 1i32) }} }}
+                fn main() {{ down(8i32) }}"
+            );
+            let program = crate::check(&src).unwrap();
+            probe::take();
+            eval(&program, &mut Vec::new()).unwrap();
+            let (peak, _) = probe::take();
+            assert_eq!(peak, 33, "block exit {exit:?}");
+        }
+    }
+
+    #[test]
     fn jump_threading_is_linear() {
         // Each `break` jumps to the next loop's `break`, forming one long shared chain.
-        let src = format!("fn main() {{\n{}}}", "loop { break }\n".repeat(2000));
+        let src = format!(
+            "fn main() {{\n{}{} }}",
+            "loop { break }\n".repeat(2000),
+            "loop { loop { break }; continue }\n".repeat(256)
+        );
         let (codes, _) = compiled(&src);
         let ops: usize = codes.iter().map(|c| c.ops.len()).sum();
         let (_, jumps) = probe::take();

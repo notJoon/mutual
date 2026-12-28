@@ -62,3 +62,67 @@ fn vm_matches_reference_evaluator() {
         );
     }
 }
+
+fn assert_execution(src: &str, expected_output: &str, error: Option<(mutual::RuntimeKind, &str)>) {
+    let program = check(src).unwrap();
+    for run in [eval, reference::eval] {
+        let mut output = Vec::new();
+        let result = run(&program, &mut output);
+        assert_eq!(output, expected_output.as_bytes(), "{src}");
+        let expected = error.map(|(kind, text)| {
+            let start = src.find(text).unwrap() as u32;
+            (
+                mutual::DiagnosticKind::Runtime(kind),
+                Some(syntax::TextRange::new(
+                    start.into(),
+                    (start + text.len() as u32).into(),
+                )),
+            )
+        });
+        assert_eq!(result.err().map(|e| (e.kind, e.span)), expected, "{src}");
+    }
+}
+
+#[test]
+fn integer_boundaries() {
+    use mutual::RuntimeKind::{InvalidShift, Overflow};
+    for (expr, expected) in [
+        ("0u8 -| 1u8", Ok("0\n")),
+        ("1i8 << 7", Ok("-128\n")),
+        ("-128i8 / -1i8", Err(Overflow)),
+        ("65535u16 +% 1", Ok("0\n")),
+        ("32767i16 +| 1", Ok("32767\n")),
+        ("1u32 << 32", Err(InvalidShift)),
+        ("-2147483648i32 >> 31", Ok("-1\n")),
+        ("18446744073709551615u64 +% 1", Ok("0\n")),
+        (
+            "18446744073709551615u64 *% 18446744073709551615u64",
+            Ok("1\n"),
+        ),
+        ("9223372036854775807i64 + 1", Err(Overflow)),
+        ("0usize - 1", Err(Overflow)),
+        ("1isize << -1", Err(InvalidShift)),
+    ] {
+        let src = format!("fn main() {{ print({expr}) }}");
+        match expected {
+            Ok(output) => assert_execution(&src, output, None),
+            Err(kind) => assert_execution(&src, "", Some((kind, expr))),
+        }
+    }
+}
+
+#[test]
+fn call_depth_boundary_includes_main() {
+    use mutual::eval::MAX_CALL_DEPTH;
+    for (n, error) in [
+        (MAX_CALL_DEPTH - 2, None),
+        (
+            MAX_CALL_DEPTH - 1,
+            Some((mutual::RuntimeKind::StackOverflow, "rec(n - 1)")),
+        ),
+    ] {
+        let src =
+            format!("fn rec(n: i32) {{ if n > 0 {{ rec(n - 1) }} }}\nfn main() {{ rec({n}i32) }}");
+        assert_execution(&src, "", error);
+    }
+}

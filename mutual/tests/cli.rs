@@ -155,7 +155,9 @@ fn first_terminal_line(src: &str) -> Option<String> {
         assert!(fd >= 0, "posix_openpt failed");
         assert_eq!(grantpt(fd), 0);
         assert_eq!(unlockpt(fd), 0);
-        let path = CStr::from_ptr(ptsname(fd)).to_str().unwrap().to_owned();
+        let path = ptsname(fd);
+        assert!(!path.is_null(), "ptsname failed");
+        let path = CStr::from_ptr(path).to_str().unwrap().to_owned();
         (File::from_raw_fd(fd), path)
     };
     let terminal = OpenOptions::new()

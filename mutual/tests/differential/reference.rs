@@ -5,69 +5,72 @@
 //! fast: its only job is to define what the VM must print and report.
 use infer::{
     hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, Function, LogicOp, Place, Stmt, Type, UnOp},
-    integer::Integer,
+    InferredType, IntTy,
 };
-use mutual::{Diagnostic, DiagnosticKind, EntryKind, Program, RuntimeKind};
+use mutual::{eval::MAX_CALL_DEPTH, Diagnostic, DiagnosticKind, EntryKind, Program, RuntimeKind};
 use std::{fmt, io::Write, rc::Rc};
 
+use syntax::TextRange;
+
+#[derive(Clone, Copy)]
+struct Integer {
+    ty: IntTy,
+    value: i128,
+}
+
 mod arithmetic {
-    use infer::{hir::ArithOp, integer::Integer};
+    use super::{ArithOp, Integer};
     use mutual::RuntimeKind::{self, DivisionByZero, InvalidShift, Overflow};
 
-    pub(crate) fn negate(n: Integer) -> Result<Integer, RuntimeKind> {
-        binary(ArithOp::Sub, Integer::new(n.ty(), 0).expect("zero fits"), n)
+    pub(super) fn negate(n: Integer) -> Result<Integer, RuntimeKind> {
+        binary(ArithOp::Sub, Integer { value: 0, ..n }, n)
     }
 
-    pub(crate) fn binary(
+    pub(super) fn binary(
         op: ArithOp,
         left: Integer,
         right: Integer,
     ) -> Result<Integer, RuntimeKind> {
         use ArithOp::*;
-        let ty = left.ty();
-        debug_assert_eq!(ty, right.ty());
-        let (min, max) = ty.bounds().into_inner();
-        macro_rules! calculate {
-            ($native:ty) => {{
-                let (a, b) = (left.bits() as $native, right.bits() as $native);
-                let (min, max) = (min as $native, max as $native);
-                let checked =
-                    |v: Option<$native>| v.filter(|n| (min..=max).contains(n)).ok_or(Overflow);
-                match op {
-                    Add => checked(a.checked_add(b))?,
-                    Sub => checked(a.checked_sub(b))?,
-                    Mul => checked(a.checked_mul(b))?,
-                    WrappingAdd => a.wrapping_add(b),
-                    WrappingSub => a.wrapping_sub(b),
-                    WrappingMul => a.wrapping_mul(b),
-                    SaturatingAdd => a.saturating_add(b).clamp(min, max),
-                    SaturatingSub => a.saturating_sub(b).clamp(min, max),
-                    Div | Rem if b == 0 => return Err(DivisionByZero),
-                    Div | Rem if ty.signed() && a == min && b as i64 == -1 => return Err(Overflow),
-                    Div => a / b,
-                    Rem => a % b,
-                    Shl | Shr if b as u64 >= u64::from(ty.bits()) => return Err(InvalidShift),
-                    Shl => a << b,
-                    Shr => a >> b,
-                    BitAnd => a & b,
-                    BitOr => a | b,
-                    BitXor => a ^ b,
-                }
-            }};
-        }
-        let bits = if ty.signed() {
-            calculate!(i64) as u64
-        } else {
-            calculate!(u64)
+        let Integer { ty, value: a } = left;
+        let b = right.value;
+        let modulus = 1i128 << ty.bits();
+        let min = if ty.signed() { -modulus / 2 } else { 0 };
+        let max = min + modulus - 1;
+        let wrap = |v: i128| {
+            let bits = v.rem_euclid(modulus);
+            if bits > max {
+                bits - modulus
+            } else {
+                bits
+            }
         };
-        // Wrap in 128 bits instead of sharing the VM's shift-based `Integer::from_bits`.
-        Ok(Integer::new(ty, ty.wrap(i128::from(bits))).expect("wrapped into range"))
+        let value = match op {
+            Add => a + b,
+            Sub => a - b,
+            Mul => a.checked_mul(b).ok_or(Overflow)?,
+            WrappingAdd => wrap(a + b),
+            WrappingSub => wrap(a - b),
+            WrappingMul => wrap(a.wrapping_mul(b)),
+            SaturatingAdd => (a + b).clamp(min, max),
+            SaturatingSub => (a - b).clamp(min, max),
+            Div | Rem if b == 0 => return Err(DivisionByZero),
+            Div | Rem if ty.signed() && a == min && b == -1 => return Err(Overflow),
+            Div => a / b,
+            Rem => a % b,
+            Shl | Shr if !(0..i128::from(ty.bits())).contains(&b) => return Err(InvalidShift),
+            Shl => wrap(a << b),
+            Shr => a >> b,
+            BitAnd => a & b,
+            BitOr => a | b,
+            BitXor => a ^ b,
+        };
+        if !(min..=max).contains(&value) {
+            return Err(Overflow);
+        }
+        Ok(Integer { ty, value })
     }
 }
-use syntax::TextRange;
-
-// Bound guest recursion independently of the host thread's stack size.
-const MAX_CALL_DEPTH: usize = 10_000;
 
 fn runtime(kind: RuntimeKind, span: TextRange) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Runtime(kind), span, kind.to_string())
@@ -102,12 +105,11 @@ enum Value<'a> {
     Closure(Rc<Closure<'a>>),
     Print,
 }
-const _: () = assert!(std::mem::size_of::<Value>() <= 16);
 
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Integer(n) => n.value().fmt(f),
+            Self::Integer(n) => n.value.fmt(f),
             Self::Bool(b) => b.fmt(f),
             Self::Unit => f.write_str("()"),
             _ => f.write_str("<fn>"),
@@ -211,11 +213,17 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
         let error = |kind| runtime(kind, span);
         match task {
             Task::Expr(e) => match &e.kind {
-                E::Integer { .. } => frame.values.push(Value::Integer(
-                    program
-                        .literal(e.id)
-                        .ok_or_else(|| error(RuntimeKind::InvalidValue))?,
-                )),
+                E::Integer { value, .. } => {
+                    let (Some(value), Some(InferredType::Integer(ty))) =
+                        (value, program.type_at(e.id))
+                    else {
+                        return Err(error(RuntimeKind::InvalidValue));
+                    };
+                    frame.values.push(Value::Integer(Integer {
+                        value: *value,
+                        ty: *ty,
+                    }));
+                }
                 E::Bool(b) => frame.values.push(Value::Bool(*b)),
                 E::Unit => frame.values.push(Value::Unit),
                 E::Var(n) => {
@@ -397,7 +405,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             Task::Cmp(op) => {
                 let right = frame.pop();
                 let order = match (frame.pop(), right) {
-                    (Value::Integer(a), Value::Integer(b)) => a.value().cmp(&b.value()),
+                    (Value::Integer(a), Value::Integer(b)) => a.value.cmp(&b.value),
                     (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
                     (Value::Unit, Value::Unit) => std::cmp::Ordering::Equal,
                     _ => return Err(error(RuntimeKind::InvalidValue)),

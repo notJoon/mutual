@@ -2,7 +2,7 @@
 macro_rules! integer_types {
     ($($variant:ident => $primitive:ident),+ $(,)?) => {
         /// Identifies a Mutual integer type.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         pub enum IntTy {
             $(#[doc = concat!("Represents a `", stringify!($primitive), "` integer.")] $variant,)+
         }
@@ -33,9 +33,16 @@ macro_rules! integer_types {
                 match self { $(Self::$variant => $primitive::MIN != 0,)+ }
             }
 
+            /// Returns the inclusive bounds as sign- or zero-extended machine words.
+            #[inline]
+            pub fn bounds_bits(self) -> (u64, u64) {
+                match self { $(Self::$variant => ($primitive::MIN as u64, $primitive::MAX as u64),)+ }
+            }
+
             /// Returns the inclusive bounds of this type.
             pub fn bounds(self) -> std::ops::RangeInclusive<i128> {
-                match self { $(Self::$variant => $primitive::MIN as i128..=$primitive::MAX as i128,)+ }
+                let (min, max) = self.bounds_bits();
+                i128::from(min as i64)..=i128::from(max)
             }
 
             /// Truncates a value to this type with two's-complement wrapping.
@@ -99,5 +106,23 @@ impl Integer {
         } else {
             i128::from(self.bits)
         }
+    }
+}
+
+impl Ord for Integer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ty.cmp(&other.ty).then_with(|| {
+            if self.ty.signed() {
+                (self.bits as i64).cmp(&(other.bits as i64))
+            } else {
+                self.bits.cmp(&other.bits)
+            }
+        })
+    }
+}
+
+impl PartialOrd for Integer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }

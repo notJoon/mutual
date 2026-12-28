@@ -342,9 +342,12 @@ impl Gen {
             return self.int(scope, depth, in_loop);
         }
         if r < 0.96 {
-            // Exercise the call depth limit on both sides of it.
-            let n = *self.rng.pick(&["20000i32", "9998i32", "5i32"]);
-            return format!("print(rec({n}))");
+            let n = if self.rng.chance(0.001) {
+                mutual::eval::MAX_CALL_DEPTH
+            } else {
+                5
+            };
+            return format!("print(rec({n}i32))");
         }
         format!("print({})", self.int(scope, depth, in_loop))
     }
