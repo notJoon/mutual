@@ -5,6 +5,7 @@ pub(crate) enum Event {
     // The event index marks the first child, before a Pratt parent was known.
     Wrap(SyntaxKind, usize),
     Token,
+    Shift(SyntaxKind),
     Error(Error),
 }
 
@@ -19,6 +20,11 @@ pub(crate) fn build(events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Er
                 builder.start_node_at(checkpoints[at], MutualLang::kind_to_raw(kind));
                 builder.finish_node();
             }
+            Event::Shift(kind) => {
+                tokens.next().unwrap();
+                tokens.next().unwrap();
+                builder.token(MutualLang::kind_to_raw(kind), kind.spelling().unwrap());
+            }
             Event::Token => {
                 let token = tokens.next().unwrap();
                 builder.token(MutualLang::kind_to_raw(token.kind), token.text);
@@ -27,7 +33,7 @@ pub(crate) fn build(events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Er
         }
     }
     debug_assert_eq!(tokens.next().unwrap().kind, SyntaxKind::EOF);
-    errors.sort_by_key(|e| e.span.start);
+    errors.sort_by_key(|e| e.span.start());
     errors.dedup_by(|a, b| a.span == b.span && a.related == b.related && a.kind == b.kind);
     Parse {
         green: builder.finish(),

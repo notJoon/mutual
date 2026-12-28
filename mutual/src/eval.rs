@@ -372,9 +372,6 @@ pub fn eval(program: &Checked, out: &mut dyn Write) -> Result<(), RuntimeError> 
                 frame.values.push(v);
             }
             Task::Call(n) => {
-                if depth >= MAX_CALL_DEPTH {
-                    return Err(error(RuntimeKind::StackOverflow));
-                }
                 let args = frame.values.split_off(frame.values.len() - n);
                 let callee = frame.pop();
                 let next = match callee {
@@ -403,6 +400,9 @@ pub fn eval(program: &Checked, out: &mut dyn Write) -> Result<(), RuntimeError> 
                     }
                     _ => return Err(error(RuntimeKind::InvalidValue)),
                 };
+                if depth >= MAX_CALL_DEPTH {
+                    return Err(error(RuntimeKind::StackOverflow));
+                }
                 frames.push(next);
             }
         }

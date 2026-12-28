@@ -10,19 +10,19 @@ fn form(tag: &str, children: impl Iterator<Item = String>) -> String {
     out
 }
 
-fn token_text(node: &SyntaxNode) -> String {
+fn tokens(node: &SyntaxNode) -> impl Iterator<Item = crate::SyntaxToken> {
     node.children_with_tokens()
         .filter_map(|e| e.into_token())
-        .filter(|t| !t.kind().trivia())
-        .map(|t| t.text().to_owned())
-        .collect()
+        .filter(|t| !t.kind().is_trivia())
 }
 
+/// Renders a syntax node as a test S-expression.
+#[doc(hidden)]
 pub fn sexp(node: &SyntaxNode) -> String {
     let mut children = node.children().map(|n| sexp(&n));
     let tag = match node.kind() {
         FILE => return children.collect::<Vec<_>>().join("\n"),
-        ATOM => return token_text(node),
+        ATOM => return tokens(node).map(|t| t.text().to_owned()).collect(),
         UNIT => return "()".into(),
         GROUP => return children.next().unwrap(),
         APPLY => return form(&children.next().unwrap(), children),
@@ -36,11 +36,13 @@ pub fn sexp(node: &SyntaxNode) -> String {
                 .join(" ");
         }
         BINARY | MODE | PREFIX => {
-            let op = token_text(node);
-            if let Some(inner) = op.strip_prefix("&&").filter(|_| node.kind() == PREFIX) {
-                return format!("(& {})", form(&format!("&{inner}"), children));
+            let mut tokens = tokens(node);
+            let token = tokens.next().unwrap();
+            let modifier: String = tokens.map(|t| t.text().to_owned()).collect();
+            if node.kind() == PREFIX && token.kind() == AMP_AMP {
+                return format!("(& {})", form(&format!("&{modifier}"), children));
             }
-            return form(&op, children);
+            return form(&format!("{token}{modifier}"), children);
         }
         PUB_ITEM => "pub",
         IMPORT => "import",

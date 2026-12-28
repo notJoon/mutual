@@ -69,3 +69,46 @@ rejects! {
     suffix_range: "fn f() { print(256u8) }" => IntegerOutOfRange, "256u8",
     too_small: "fn f() -> i8 { -129i8 }" => IntegerOutOfRange, "-129i8",
 }
+
+rejects! {
+    unknown_suffix: "fn f() { print(1foo) }" => Parse, "1foo",
+}
+
+#[test]
+fn duplicate_function_points_to_second_name() {
+    let src = "fn main() -> u8 { 1 }\nfn main() -> u8 { 2 }";
+    let errors = check(src).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].span.start, src.rfind("main").unwrap());
+    assert_eq!(&src[errors[0].span.start..errors[0].span.end], "main");
+    assert_eq!(errors[0].message, "duplicate function definition");
+}
+
+#[test]
+fn type_at_records_checked_expressions_and_quantified_lambda() {
+    use infer::InferredType::{All, Bool};
+    let src =
+        "fn main() -> bool { id = (x -> x : forall a. a -> a); if true { false } else { true } }";
+    let checked = check(src).unwrap();
+    let ty = |expr: &str| {
+        let start = src.find(expr).unwrap();
+        checked.type_at(mutual::Span {
+            start,
+            end: start + expr.len(),
+        })
+    };
+    assert_eq!(ty("if true { false } else { true }"), Some(&Bool));
+    assert_eq!(ty("{ false }"), Some(&Bool));
+    assert!(matches!(ty("x -> x"), Some(All(..))));
+    assert!(matches!(ty("(x -> x : forall a. a -> a)"), Some(All(..))));
+}
+
+#[test]
+fn parse_diagnostic_preserves_previous_operator() {
+    let src = "fn f() { a < b < c }";
+    let errors = check(src).unwrap_err();
+    let (span, label) = errors[0].related.unwrap();
+    assert_eq!(span, mutual::Span { start: 11, end: 12 });
+    assert_eq!(label, "previous operator here");
+    assert_eq!(errors[0].span.start, 15);
+}

@@ -65,6 +65,7 @@ name = "syntax"
 version = "0.1.0"
 dependencies = [
  "rowan",
+ "text-size",
 ]
 
 [[package]]

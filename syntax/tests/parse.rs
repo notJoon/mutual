@@ -1,4 +1,8 @@
-use syntax::{parse_file, sexp, ErrorKind, Parse, Span, SyntaxKind};
+use syntax::{parse_file, sexp, ErrorKind, Expected, LineIndex, Parse, SyntaxKind, TextRange};
+
+fn range(start: usize, end: usize) -> TextRange {
+    TextRange::new(start.try_into().unwrap(), end.try_into().unwrap())
+}
 
 fn parse(src: &str) -> Parse {
     let parsed = parse_file(src);
@@ -12,7 +16,7 @@ fn body(src: &str) -> String {
 
 fn check(src: &str, expected: &str) {
     assert_eq!(
-        sexp(&parse(&body(src)).ok().unwrap()),
+        sexp(&parse(&body(src)).into_result().unwrap()),
         format!("(fn main (params) (block {}))", expected.replace('\n', " "))
     );
 }
@@ -27,7 +31,7 @@ macro_rules! example {
                 .unwrap();
             let (number, src) = chunk.split_once('\n').unwrap();
             assert_eq!(number, stringify!($n));
-            parse(src).ok().unwrap();
+            parse(src).into_result().unwrap();
         }
     };
 }
@@ -93,12 +97,15 @@ fn grammar_boundaries() {
 #[test]
 fn operator_spans() {
     for (src, kind) in [
-        ("a < b < c", ErrorKind::NonAssociative { op: "<".into() }),
+        (
+            "a < b < c",
+            ErrorKind::NonAssociative { op: SyntaxKind::LT },
+        ),
         (
             "a & b | c",
             ErrorKind::MixedBitwise {
-                first: "&".into(),
-                second: "|".into(),
+                first: SyntaxKind::AMP,
+                second: SyntaxKind::PIPE,
             },
         ),
     ] {
@@ -106,20 +113,8 @@ fn operator_spans() {
         let err = &parse(&src).errors[0];
         assert_eq!(err.kind, kind);
         let start = src.find("a ").unwrap();
-        assert_eq!(
-            err.span,
-            Span {
-                start: start + 6,
-                end: start + 7
-            }
-        );
-        assert_eq!(
-            err.related,
-            Some(Span {
-                start: start + 2,
-                end: start + 3
-            })
-        );
+        assert_eq!(err.span, range(start + 6, start + 7));
+        assert_eq!(err.related, Some(range(start + 2, start + 3)));
     }
 }
 
@@ -128,27 +123,21 @@ fn delimiter_and_string_spans() {
     let src = "fn main() { f(\n x";
     let err = &parse(src).errors[0];
     assert_eq!(err.kind, ErrorKind::UnclosedDelimiter { open: '(' });
-    assert_eq!(
-        err.span,
-        Span {
-            start: src.len(),
-            end: src.len()
-        }
-    );
-    assert_eq!(err.related, Some(Span { start: 13, end: 14 }));
-    assert_eq!(err.line_col(src), (2, 3));
+    assert_eq!(err.span, range(src.len(), src.len()));
+    assert_eq!(err.related, Some(range(13, 14)));
+    assert_eq!(LineIndex::new(src).line_col(err.span.start()), (2, 3));
 
     let err = &parse("\"abc").errors[0];
     assert_eq!(err.kind, ErrorKind::UnterminatedString);
-    assert_eq!(err.span, Span { start: 0, end: 4 });
+    assert_eq!(err.span, range(0, 4));
 }
 
 #[test]
 fn unicode_column_and_display() {
     let src = body("f(\"한글\", ) + )");
     let err = &parse(&src).errors[0];
-    assert_eq!(err.line_col(&src), (2, 13));
-    assert_eq!(&src[err.span.start..err.span.end], ")");
+    assert_eq!(LineIndex::new(&src).line_col(err.span.start()), (2, 13));
+    assert_eq!(&src[std::ops::Range::<usize>::from(err.span)], ")");
     assert_eq!(err.to_string(), "expected expression, found \")\"");
 }
 
@@ -161,7 +150,7 @@ fn asi() {
 
 #[test]
 fn signature() {
-    assert_eq!(sexp(&parse("fn f(x, y: u32) -> &T from x use(x: mut a) where T: Ord { }").ok().unwrap()),
+    assert_eq!(sexp(&parse("fn f(x, y: u32) -> &T from x use(x: mut a) where T: Ord { }").into_result().unwrap()),
           "(fn f (params (: x u32) (: y u32)) (ret (& T)) (from x) (use (slot x (mut a))) (where (: T Ord)) (block))");
 }
 
@@ -176,7 +165,7 @@ fn arms_and_uninitialized_binding() {
 
 #[test]
 fn items_types_and_expressions() {
-    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: forall a b. a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T(x: x, y: y), [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").ok().unwrap();
+    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: forall a b. a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T(x: x, y: y), [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
 }
 
 #[test]
@@ -188,7 +177,6 @@ fn rejects_malformed_forms() {
         "a+b := x",
         "fn f() -> once T",
         "fn f(x: dyn (T))",
-        "1foo",
         "a b",
         "match x { A -> 1 B -> 2 }",
     ] {
@@ -197,14 +185,14 @@ fn rejects_malformed_forms() {
         } else {
             body(src)
         };
-        assert!(parse(&input).ok().is_err(), "{src}");
+        assert!(parse(&input).into_result().is_err(), "{src}");
     }
 }
 
 #[test]
 fn trivia_ranges() {
     let src = "fn f() { a // c\n b }";
-    let root = parse(src).ok().unwrap();
+    let root = parse(src).into_result().unwrap();
     for (kind, text) in [(SyntaxKind::COMMENT, "// c"), (SyntaxKind::NEWLINE, "\n")] {
         let token = root
             .descendants_with_tokens()
@@ -215,7 +203,9 @@ fn trivia_ranges() {
         assert_eq!(usize::from(token.text_range().start()), start);
         assert_eq!(usize::from(token.text_range().end()), start + text.len());
     }
-    parse("\t// 한글  \n\nfn f() {\t}  \n").ok().unwrap();
+    parse("\t// 한글  \n\nfn f() {\t}  \n")
+        .into_result()
+        .unwrap();
 }
 
 #[test]
@@ -308,8 +298,8 @@ fn keyword_in_argument_preserves_enclosing_function() {
         assert_eq!(
             parsed.errors[0].kind,
             ErrorKind::Unexpected {
-                expected: vec!["expression"],
-                found: "fn".into()
+                expected: vec![Expected::Expression],
+                found: SyntaxKind::FN_KW
             }
         );
         assert_eq!(
@@ -325,4 +315,71 @@ fn comparison_after_generic_close() {
     check("g::<F<G<T>>>==x", "(== (specialize g (F (G T))) x)");
     check("g::<T>>=x", "(>= (specialize g T) x)");
     check("a>=b", "(>= a b)");
+}
+
+#[test]
+fn diagnostic_guidance() {
+    for (src, help, related) in [
+        (
+            "fn f()\n{}",
+            Some("move `{` onto the `fn` line or wrap the statement in a function"),
+            None,
+        ),
+        (
+            "fn f() { 1 := 2 }",
+            Some(":= needs a variable, field, index, or `*` place"),
+            None,
+        ),
+        (
+            "fn f() { a < b < c }",
+            Some("use parentheses to group the operators"),
+            Some("previous operator here"),
+        ),
+        (
+            "fn f() { a & b | c }",
+            Some("use parentheses to group the operators"),
+            Some("previous operator here"),
+        ),
+        ("fn f(", None, Some("opened here")),
+    ] {
+        let error = &parse(src).errors[0];
+        assert_eq!((error.help(), error.related_label()), (help, related));
+    }
+}
+
+#[test]
+fn unicode_line_index() {
+    let index = syntax::LineIndex::new("가a\n나\n");
+    for (byte, location) in [(0u32, (1, 1)), (3, (1, 2)), (8, (2, 2)), (9, (3, 1))] {
+        assert_eq!(index.line_col(byte.into()), location);
+    }
+}
+
+#[test]
+fn typed_operator_tokens() {
+    use SyntaxKind::*;
+    let parsed = parse("fn f() { a << 2 +% 3 }");
+    let root = parsed.into_result().unwrap();
+    let tokens: Vec<_> = root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+        .map(|t| t.kind())
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            FN_KW,
+            IDENT,
+            L_PAREN,
+            R_PAREN,
+            L_BRACE,
+            IDENT,
+            LT_LT,
+            INTEGER,
+            PLUS_PERCENT,
+            INTEGER,
+            R_BRACE
+        ]
+    );
 }

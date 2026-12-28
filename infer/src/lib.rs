@@ -22,6 +22,7 @@ pub enum Error {
     Unsupported,
     NotMutable,
     BreakOutsideLoop,
+    DuplicateFunction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,9 +575,13 @@ impl Infer {
     }
 
     fn check(&mut self, e: &Expr, t: &Ty) -> Result<(), Error> {
-        self.check_inner(e, t).inspect_err(|_| {
-            self.error_span.get_or_insert(e.span);
-        })
+        self.check_inner(e, t)
+            .inspect(|()| {
+                self.types.entry(e.span).or_insert_with(|| t.clone());
+            })
+            .inspect_err(|_| {
+                self.error_span.get_or_insert(e.span);
+            })
     }
 
     fn infer(&mut self, e: &Expr) -> Result<Ty, Error> {
@@ -650,6 +655,7 @@ impl Infer {
                         let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
                             let ty = self.resolve(annotation)?;
                             self.check(value, &ty)?;
+                            self.types.insert(e.span, ty.clone());
                             ty
                         } else {
                             self.infer(e)?
@@ -690,9 +696,7 @@ impl Infer {
                     Ok(t.clone())
                 }
                 (Some(e), None) => self.infer(e),
-                (None, _) if stmts.iter().any(|s| matches!(s, Stmt::Expr(e) if exits(e))) => {
-                    Ok(self.meta())
-                }
+                (None, _) if stmts.iter().any(stmt_exits) => Ok(self.meta()),
                 (None, Some(t)) => {
                     self.sub(&Unit, t)?;
                     Ok(Unit)
@@ -705,14 +709,27 @@ impl Infer {
     }
 }
 
+fn stmt_exits(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Bind(_, _, e) | Stmt::Store(_, e) | Stmt::Expr(e) => exits(e),
+        Stmt::Declare(..) => false,
+    }
+}
+
 fn exits(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue => true,
         ExprKind::Block(stmts, tail) => {
-            stmts.iter().any(|s| matches!(s, Stmt::Expr(e) if exits(e)))
-                || tail.as_deref().is_some_and(exits)
+            stmts.iter().any(stmt_exits) || tail.as_deref().is_some_and(exits)
         }
-        ExprKind::If(_, yes, Some(no)) => exits(yes) && exits(no),
+        ExprKind::If(cond, yes, no) => {
+            exits(cond) || (exits(yes) && no.as_deref().is_some_and(exits))
+        }
+        ExprKind::While(cond, _) | ExprKind::Unary(_, cond) | ExprKind::Ann(cond, _) => exits(cond),
+        ExprKind::App(f, args) => exits(f) || args.iter().any(exits),
+        ExprKind::Binary(op, left, right) => {
+            exits(left) || (!matches!(op.as_str(), "&&" | "||") && exits(right))
+        }
         _ => false,
     }
 }

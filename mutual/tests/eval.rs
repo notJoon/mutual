@@ -45,3 +45,28 @@ fn stack_limit() {
         StackOverflow
     );
 }
+
+#[test]
+fn returning_from_an_initializer_or_store_exits_the_function() {
+    for src in [
+        "fn main() -> u8 { x = { return 1 }; }",
+        "fn main() -> u8 { x = 3u8 + { return 1 }; }",
+        "fn main() -> u8 { print({ return 1 }); }",
+        "fn main() -> u8 { mut x: u8; { x := { return 1 }; }; }",
+    ] {
+        let mut out = Vec::new();
+        eval(&check(src).unwrap(), &mut out).unwrap();
+        assert_eq!(out, b"1\n");
+    }
+    assert!(check("fn main() -> u8 { x = false && { return 1 }; }").is_err());
+    assert!(check("fn main(b: bool) -> u8 { x = { if b { return 1 }; }; }").is_err());
+}
+
+#[test]
+fn builtin_print_runs_in_the_last_guest_frame() {
+    let src = "fn f(n: u32) { if n == 0 { print(1u8) } else { f(n - 1) } }
+               fn main() { f(9998) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"1\n");
+}

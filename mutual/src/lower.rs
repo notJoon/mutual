@@ -1,178 +1,154 @@
 use crate::{Diagnostic, DiagnosticKind};
 use infer::hir::*;
-use syntax::{SyntaxKind::*, SyntaxNode as Node, SyntaxToken};
+use syntax::{ast, SyntaxKind::*, SyntaxNode as Node, TextRange};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
-fn span(n: &Node) -> Span {
-    let r = n.text_range();
+pub(crate) fn span(range: TextRange) -> Span {
     Span {
-        start: u32::from(r.start()) as usize,
-        end: u32::from(r.end()) as usize,
+        start: range.start().into(),
+        end: range.end().into(),
     }
 }
 
 fn unsupported(n: &Node) -> Diagnostic {
     Diagnostic {
+        related: None,
+        help: None,
         kind: DiagnosticKind::Unsupported,
-        span: span(n),
+        span: span(n.text_range()),
         message: format!("unsupported {:?}: {}", n.kind(), n.text()),
     }
 }
 
-fn tokens(n: &Node) -> impl Iterator<Item = SyntaxToken> {
-    n.children_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| !t.kind().trivia())
+fn name(n: Node) -> Result<String> {
+    ast::Atom::cast(n.clone())
+        .and_then(|a| a.name())
+        .map(|t| t.to_string())
+        .ok_or_else(|| unsupported(&n))
 }
 
-fn name(n: &Node) -> Result<String> {
-    let mut ts = tokens(n);
-    match ts.next() {
-        Some(t) if n.kind() == ATOM && t.kind() == IDENT && ts.next().is_none() => {
-            Ok(t.text().into())
-        }
-        _ => Err(unsupported(n)),
-    }
-}
-
-fn first(n: &Node) -> Result<Node> {
-    n.first_child().ok_or_else(|| unsupported(n))
-}
-
-fn ty(n: &Node, vars: &[String]) -> Result<Type> {
-    let mut children = n.children();
-    Ok(match n.kind() {
-        ATOM => {
-            let s = name(n)?;
+fn ty(n: ast::Type, vars: &[String]) -> Result<Type> {
+    let missing = || unsupported(n.syntax());
+    Ok(match &n {
+        ast::Type::Name(a) => {
+            let s = a.name().ok_or_else(missing)?.to_string();
             if !integer_type(&s) && s != "bool" && !vars.contains(&s) {
                 return Err(Diagnostic {
+                    related: None,
+                    help: None,
                     kind: DiagnosticKind::UnboundVariable,
-                    span: span(n),
+                    span: span(n.syntax().text_range()),
                     message: format!("unknown type {s}"),
                 });
             }
             Type::Name(s)
         }
-        UNIT => Type::Name("()".into()),
-        TUPLE => Type::Tuple(children.map(|n| ty(&n, vars)).collect::<Result<_>>()?),
-        GROUP => ty(&first(n)?, vars)?,
-        ARROW => {
-            let domain = first(n)?;
-            let a = match domain.kind() {
-                UNIT => vec![],
-                TUPLE => domain
-                    .children()
-                    .map(|n| ty(&n, vars))
-                    .collect::<Result<_>>()?,
-                _ => vec![ty(&domain, vars)?],
-            };
-            let b = ty(&children.nth(1).ok_or_else(|| unsupported(n))?, vars)?;
-            Type::Arrow(a, b.into())
+        ast::Type::Unit(_) => Type::Name("()".into()),
+        ast::Type::Tuple(t) => {
+            Type::Tuple(t.elements().map(|n| ty(n, vars)).collect::<Result<_>>()?)
         }
-        FORALL => {
-            let mut nodes: Vec<_> = children.collect();
-            let body = nodes.pop().ok_or_else(|| unsupported(n))?;
-            let names = nodes.iter().map(name).collect::<Result<Vec<_>>>()?;
+        ast::Type::Group(g) => ty(g.ty().ok_or_else(missing)?, vars)?,
+        ast::Type::Arrow(arrow) => {
+            let domain = arrow.domain().ok_or_else(missing)?;
+            let args = match domain {
+                ast::Type::Unit(_) => vec![],
+                ast::Type::Tuple(t) => t.elements().map(|n| ty(n, vars)).collect::<Result<_>>()?,
+                _ => vec![ty(domain, vars)?],
+            };
+            Type::Arrow(
+                args,
+                ty(arrow.codomain().ok_or_else(missing)?, vars)?.into(),
+            )
+        }
+        ast::Type::Forall(f) => {
+            let names = f.names().map(name).collect::<Result<Vec<_>>>()?;
             let mut scope = vars.to_vec();
             scope.extend_from_slice(&names);
-            Type::Forall(names, ty(&body, &scope)?.into())
+            Type::Forall(names, ty(f.body().ok_or_else(missing)?, &scope)?.into())
         }
-        _ => return Err(unsupported(n)),
+        _ => return Err(missing()),
     })
 }
 
+/// Lowers a parsed file to the inference module and reports unsupported forms.
 pub fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
-    if root.kind() != FILE {
-        return Err(vec![unsupported(root)]);
-    }
+    let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
     let mut functions = Vec::new();
     let mut errors = Vec::new();
-    for item in root.children() {
-        match function(&item) {
-            Ok(f) => functions.push(f),
-            Err(e) => errors.push(e),
+    for item in file.items() {
+        match item {
+            ast::Item::Fn(f) => match function(f) {
+                Ok(f) => functions.push(f),
+                Err(e) => errors.push(e),
+            },
+            ast::Item::Other(n) => errors.push(unsupported(&n)),
+            _ => errors.push(unsupported(root)),
         }
     }
     if errors.is_empty() {
-        Ok(Module { functions })
-    } else {
-        Err(errors)
+        return Ok(Module { functions });
     }
+    Err(errors)
 }
 
-fn function(n: &Node) -> Result<Function> {
-    if n.kind() == PUB_ITEM {
-        return function(&first(n)?);
-    }
-    if n.kind() != FN_DEF {
-        return Err(unsupported(n));
-    }
-    let mut children = n.children();
-    let fname = children.next().ok_or_else(|| unsupported(n))?;
-    let mut type_params = Vec::new();
+fn function(f: ast::FnDef) -> Result<Function> {
+    let missing = || unsupported(f.syntax());
+    let fname = f.name().ok_or_else(missing)?;
+    let type_params = f.generics().map(name).collect::<Result<Vec<_>>>()?;
     let mut params = Vec::new();
-    let mut result = Type::Name("()".into());
-    let mut body = None;
-    for part in children {
-        match part.kind() {
-            GENERICS => type_params = part.children().map(|n| name(&n)).collect::<Result<_>>()?,
-            PARAMS => {
-                for group in part.children() {
-                    if group.kind() != PARAM_GROUP {
-                        return Err(unsupported(&group));
-                    }
-                    let mut ns: Vec<_> = group.children().collect();
-                    let t = ty(&ns.pop().ok_or_else(|| unsupported(&group))?, &type_params)?;
-                    for param in ns {
-                        params.push((name(&param)?, t.clone()));
-                    }
-                }
-            }
-            RET => result = ty(&first(&part)?, &type_params)?,
-            BLOCK => body = Some(expr(&part, &type_params)?),
-            _ => return Err(unsupported(&part)),
+    for group in f.params() {
+        let group = group.map_err(|n| unsupported(&n))?;
+        let t = ty(group.ty().ok_or_else(missing)?, &type_params)?;
+        for param in group.names() {
+            params.push((name(param)?, t.clone()));
         }
     }
+    let result = f
+        .ret_type()
+        .map(|n| ty(n, &type_params))
+        .transpose()?
+        .unwrap_or_else(|| Type::Name("()".into()));
+    if let Some(clause) = f.clauses().next() {
+        return Err(unsupported(&clause));
+    }
+    let body = f.body().ok_or_else(missing)?;
     Ok(Function {
-        name_span: span(&fname),
-        name: name(&fname)?,
+        name_span: span(fname.text_range()),
+        name: fname.to_string(),
+        body: expr(ast::Expr::Block(body), &type_params)?,
         type_params,
         params,
         result,
-        body: body.ok_or_else(|| unsupported(n))?,
     })
 }
 
-fn block(n: &Node, vars: &[String]) -> Result<ExprKind> {
+fn block(b: &ast::Block, vars: &[String]) -> Result<ExprKind> {
     let mut stmts = Vec::new();
     let mut tail = None;
-    let terminated = n
-        .last_token()
-        .and_then(|close| close.prev_token())
-        .and_then(|prev| {
-            std::iter::successors(Some(prev), |t| t.prev_token()).find(|t| !t.kind().trivia())
-        })
-        .is_some_and(|t| t.text() == ";");
-    let mut children = n.children().peekable();
-    while let Some(s) = children.next() {
-        let mut ns = s.children();
-        let mut next = || ns.next().ok_or_else(|| unsupported(&s));
-        let stmt = match s.kind() {
-            BIND | MUT_BIND => {
-                Stmt::Bind(name(&next()?)?, s.kind() == MUT_BIND, expr(&next()?, vars)?)
-            }
-            MUT_DECL => Stmt::Declare(name(&next()?)?, ty(&next()?, vars)?),
-            STORE => {
-                let place = expr(&next()?, vars)?;
+    let missing = || unsupported(b.syntax());
+    let mut statements = b.statements().peekable();
+    while let Some(statement) = statements.next() {
+        let stmt = match statement {
+            ast::Statement::Bind(s) => Stmt::Bind(
+                name(s.pattern().ok_or_else(missing)?)?,
+                s.is_mutable(),
+                expr(s.value().ok_or_else(missing)?, vars)?,
+            ),
+            ast::Statement::Declare(s) => Stmt::Declare(
+                name(s.name().ok_or_else(missing)?)?,
+                ty(s.ty().ok_or_else(missing)?, vars)?,
+            ),
+            ast::Statement::Store(s) => {
+                let place = expr(s.place().ok_or_else(missing)?, vars)?;
                 if !matches!(place.kind, ExprKind::Var(_)) {
-                    return Err(unsupported(&s));
+                    return Err(unsupported(s.syntax()));
                 }
-                Stmt::Store(place, expr(&next()?, vars)?)
+                Stmt::Store(place, expr(s.value().ok_or_else(missing)?, vars)?)
             }
-            _ => {
-                let value = expr(&s, vars)?;
-                if children.peek().is_none() && !terminated {
+            ast::Statement::Expr(n) => {
+                let value = expr(n, vars)?;
+                if statements.peek().is_none() && !b.has_trailing_semicolon() {
                     tail = Some(value.into());
                     break;
                 }
@@ -184,102 +160,97 @@ fn block(n: &Node, vars: &[String]) -> Result<ExprKind> {
     Ok(ExprKind::Block(stmts, tail))
 }
 
-fn expr(n: &Node, vars: &[String]) -> Result<Expr> {
+fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
+    use ast::Expr as A;
     use ExprKind as E;
-    let mut children = n.children();
-    let mut next = || children.next().ok_or_else(|| unsupported(n));
-    let make = |kind| Expr {
-        span: span(n),
-        kind,
-    };
-    let mut operand = || expr(&next()?, vars).map(Box::new);
-    let kind = match n.kind() {
-        ATOM => {
-            let token = tokens(n).next().ok_or_else(|| unsupported(n))?;
+    let syntax = n.syntax();
+    let missing = || unsupported(syntax);
+    let operand = |node: Option<A>| expr(node.ok_or_else(missing)?, vars).map(Box::new);
+    let optional = |node: Option<A>| node.map(|n| expr(n, vars).map(Box::new)).transpose();
+    let kind = match &n {
+        A::Atom(atom) => {
+            let token = atom.token().ok_or_else(missing)?;
             let s = token.text();
-            match (token.kind(), s) {
-                (INTEGER, _) => {
+            match token.kind() {
+                INTEGER => {
                     let (digits, suffix) =
                         s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
                     if !suffix.is_empty() && !integer_type(suffix) {
-                        return Err(unsupported(n));
+                        return Err(Diagnostic {
+                            related: None,
+                            help: None,
+                            kind: DiagnosticKind::Parse,
+                            span: span(token.text_range()),
+                            message: format!("invalid integer suffix `{suffix}`"),
+                        });
                     }
                     E::Integer(digits.into(), (!suffix.is_empty()).then(|| suffix.into()))
                 }
-                (_, "true" | "false") => E::Bool(s == "true"),
-                _ => E::Var(name(n)?),
+                TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
+                _ => E::Var(atom.name().ok_or_else(missing)?.to_string()),
             }
         }
-        UNIT => E::Unit,
-        GROUP => return expr(&next()?, vars),
-        ANNOTATION => E::Ann(operand()?, ty(&next()?, vars)?),
-        BLOCK => block(n, vars)?,
-        IF => E::If(
-            operand()?,
-            operand()?,
-            children
-                .next()
-                .map(|n| expr(&n, vars).map(Box::new))
-                .transpose()?,
+        A::Unit(_) => E::Unit,
+        A::Group(g) => return expr(g.expr().ok_or_else(missing)?, vars),
+        A::Annotation(a) => E::Ann(operand(a.value())?, ty(a.ty().ok_or_else(missing)?, vars)?),
+        A::Block(b) => block(b, vars)?,
+        A::If(i) => E::If(
+            operand(i.condition())?,
+            operand(i.then_branch())?,
+            optional(i.else_branch())?,
         ),
-        WHILE => E::While(operand()?, operand()?),
-        LOOP => E::Loop(operand()?),
-        BREAK => E::Break,
-        CONTINUE => E::Continue,
-        RETURN => E::Return(
-            children
-                .next()
-                .map(|n| expr(&n, vars).map(Box::new))
-                .transpose()?,
-        ),
-        BINARY | PREFIX => {
-            let op: String = tokens(n).map(|t| t.text().to_owned()).collect();
-            if n.kind() == PREFIX {
-                if op != "!" && op != "-" {
-                    return Err(unsupported(n));
+        A::While(w) => E::While(operand(w.condition())?, operand(w.body())?),
+        A::Loop(l) => E::Loop(operand(l.body())?),
+        A::Break(_) => E::Break,
+        A::Continue(_) => E::Continue,
+        A::Return(r) => E::Return(optional(r.value())?),
+        A::Binary(b) => {
+            let op = b
+                .op()
+                .filter(|&op| op != DOT_DOT)
+                .and_then(|op| op.spelling())
+                .ok_or_else(missing)?;
+            E::Binary(op.into(), operand(b.lhs())?, operand(b.rhs())?)
+        }
+        A::Prefix(p) => {
+            let op = p
+                .op()
+                .filter(|op| matches!(op, BANG | MINUS))
+                .ok_or_else(missing)?;
+            let node = p.operand().ok_or_else(missing)?;
+            let negative_literal = op == MINUS && matches!(node, A::Atom(_));
+            let value = expr(node, vars)?;
+            match value.kind {
+                E::Integer(digits, suffix) if negative_literal => {
+                    E::Integer(format!("-{digits}"), suffix)
                 }
-                let value = operand()?;
-                if op == "-" && first(n)?.kind() == ATOM {
-                    if let E::Integer(digits, suffix) = value.kind {
-                        return Ok(make(E::Integer(format!("-{digits}"), suffix)));
-                    }
-                }
-                E::Unary(op, value)
-            } else {
-                if op == ".." {
-                    return Err(unsupported(n));
-                }
-                E::Binary(op, operand()?, operand()?)
+                _ => E::Unary(op.spelling().unwrap().into(), value.into()),
             }
         }
-        CALL => {
-            let callee = next()?;
-            if callee.kind() == FIELD {
-                return Err(unsupported(n));
+        A::Call(c) => {
+            let callee = c.callee().ok_or_else(missing)?;
+            if callee.syntax().kind() == FIELD {
+                return Err(missing());
             }
             E::App(
-                expr(&callee, vars)?.into(),
-                children.map(|n| expr(&n, vars)).collect::<Result<_>>()?,
+                expr(callee, vars)?.into(),
+                c.args().map(|n| expr(n, vars)).collect::<Result<_>>()?,
             )
         }
-        LAMBDA => {
-            let params = next()?;
-            let body = expr(&next()?, vars)?;
+        A::Lambda(l) => {
             let mut args = Vec::new();
-            for p in params.children() {
-                let (param, ann) = if p.kind() == CONSTRAINT {
-                    (
-                        name(&first(&p)?)?,
-                        Some(ty(&p.last_child().ok_or_else(|| unsupported(&p))?, vars)?),
-                    )
-                } else {
-                    (name(&p)?, None)
-                };
-                args.push((param, ann));
+            for p in l.params() {
+                args.push((
+                    name(p.name().ok_or_else(missing)?)?,
+                    p.ty().map(|n| ty(n, vars)).transpose()?,
+                ));
             }
-            E::Lam(args, body.into())
+            E::Lam(args, operand(l.body())?)
         }
-        _ => return Err(unsupported(n)),
+        _ => return Err(missing()),
     };
-    Ok(make(kind))
+    Ok(Expr {
+        span: span(syntax.text_range()),
+        kind,
+    })
 }

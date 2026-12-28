@@ -15,13 +15,11 @@ macro_rules! with_integer {
             U16(v) => $body!(U16, v),
             U32(v) => $body!(U32, v),
             U64(v) => $body!(U64, v),
-            U128(v) => $body!(U128, v),
             Usize(v) => $body!(Usize, v),
             I8(v) => $body!(I8, v),
             I16(v) => $body!(I16, v),
             I32(v) => $body!(I32, v),
             I64(v) => $body!(I64, v),
-            I128(v) => $body!(I128, v),
             Isize(v) => $body!(Isize, v),
         }
     };

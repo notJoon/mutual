@@ -26,6 +26,10 @@ pub struct Diagnostic {
     pub kind: Error,
     pub span: Span,
     pub message: String,
+    /// Secondary source range and its explanatory label.
+    pub related: Option<(Span, &'static str)>,
+    /// Suggested correction, when available.
+    pub help: Option<&'static str>,
 }
 
 pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
@@ -38,6 +42,10 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut bodies = Vec::new();
     for f in &module.functions {
+        if checked.signatures.contains_key(&f.name) {
+            errors.push(diagnostic(Error::DuplicateFunction, f.name_span));
+            continue;
+        }
         let ids = cx.bind_types(&f.type_params);
         let signature = (|| {
             let params: Vec<_> = f
@@ -109,7 +117,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     }
 
     if errors.is_empty() {
-        return Ok(checked)
+        return Ok(checked);
     }
 
     Err(errors)
@@ -117,7 +125,10 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
 
 fn diagnostic(kind: Error, span: Span) -> Diagnostic {
     Diagnostic {
+        related: None,
+        help: None,
         message: match kind {
+            Error::DuplicateFunction => "duplicate function definition",
             Error::ArityMismatch => "wrong number of arguments",
             Error::IntegerOutOfRange => "integer literal out of range",
             Error::Mismatch => "incompatible types",

@@ -1,15 +1,46 @@
 macro_rules! kinds {
-    ($($kind:ident),+ $(,)?) => {
+    (
+        nodes { $($kind:ident => $doc:literal),+ $(,)? }
+        keywords { $($kw:ident => $word:literal),+ $(,)? }
+        punctuation { $($punct:ident => $symbol:literal),+ $(,)? }
+    ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[allow(non_camel_case_types)]
         #[repr(u16)]
-        pub enum SyntaxKind { $($kind),+ }
+        /// Identifies a token or a concrete syntax node.
+        #[non_exhaustive]
+        pub enum SyntaxKind {
+            $(#[doc = $doc] $kind,)+
+            $(#[doc = concat!("Matches the `", $word, "` keyword.")] $kw,)+
+            $(#[doc = concat!("Matches the `", $symbol, "` punctuation token.")] $punct,)+
+        }
+
+        impl SyntaxKind {
+            pub(crate) fn keyword(word: &str) -> Self {
+                match word { $($word => Self::$kw,)+ _ => Self::IDENT }
+            }
+
+            // Angle brackets stay separate until the parser recognizes a shift.
+            pub(crate) fn punctuation(source: &str) -> Option<(Self, usize)> {
+                const TABLE: &[(&str, SyntaxKind)] = &[$(($symbol, SyntaxKind::$punct)),+];
+                TABLE.iter().find(|(text, _)| source.starts_with(text)).map(|(text, kind)| (*kind, text.len()))
+            }
+
+            /// Returns the spelling of a keyword or punctuation token.
+            pub fn spelling(self) -> Option<&'static str> {
+                match self {
+                    $(Self::$kw => Some($word),)+
+                    $(Self::$punct => Some($symbol),)+
+                    _ => None,
+                }
+            }
+        }
 
         impl rowan::Language for MutualLang {
             type Kind = SyntaxKind;
 
             fn kind_from_raw(raw: rowan::SyntaxKind) -> SyntaxKind {
-                const KINDS: &[SyntaxKind] = &[$(SyntaxKind::$kind),+];
+                const KINDS: &[SyntaxKind] = &[$(SyntaxKind::$kind,)+ $(SyntaxKind::$kw,)+ $(SyntaxKind::$punct,)+];
                 KINDS[usize::from(raw.0)]
             }
 
@@ -21,24 +52,165 @@ macro_rules! kinds {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Associates Mutual syntax kinds with Rowan trees.
 pub enum MutualLang {}
 
 kinds! {
-    WHITESPACE, NEWLINE, COMMENT, IDENT, KEYWORD, INTEGER, STRING, PUNCT, ERROR, EOF,
-    FILE, PUB_ITEM, IMPORT, FN_DEF, IMPL, TRAIT, STRUCT, ENUM, FOR_TYPE, GENERICS,
-    PARAMS, PARAM_GROUP, RET, FROM, SLOT, USE, WHERE, CONSTRAINT,
-    ATOM, APPLY, GROUP, UNIT, TUPLE, ARRAY_TYPE, FN_TYPE, DYN_TYPE, ARROW, MODE, FORALL,
-    BLOCK, BIND, MUT_BIND, MUT_DECL, STORE, RETURN, BREAK, CONTINUE,
-    BINARY, PREFIX, FIELD, TRY, INDEX, CALL, SPECIALIZE, LAMBDA,
-    ANNOTATION, ARRAY, REPEAT, IF, MATCH, ARM, GUARD, FOR, WHILE, LOOP, UNSAFE,
+    nodes {
+        WHITESPACE => "Represents whitespace.",
+        NEWLINE => "Represents a line break.",
+        COMMENT => "Represents comment.",
+        IDENT => "Represents an identifier.",
+        INTEGER => "Represents an integer literal.",
+        STRING => "Represents a string literal.",
+        ERROR => "Represents a token or node recovered after an error.",
+        EOF => "Represents the end of the input.",
+        FILE => "Represents file.",
+        PUB_ITEM => "Represents a public item.",
+        IMPORT => "Represents import.",
+        FN_DEF => "Represents a function declaration.",
+        IMPL => "Represents an implementation.",
+        TRAIT => "Represents a trait declaration.",
+        STRUCT => "Represents a structure declaration.",
+        ENUM => "Represents an enumeration declaration.",
+        FOR_TYPE => "Represents the target of an implementation.",
+        GENERICS => "Represents a generic parameter list.",
+        PARAMS => "Represents a parameter list.",
+        PARAM_GROUP => "Represents parameters that share a type.",
+        RET => "Represents a return type annotation.",
+        FROM => "Represents a source clause.",
+        SLOT => "Represents an access slot.",
+        USE => "Represents an access clause.",
+        WHERE => "Represents a constraint clause.",
+        CONSTRAINT => "Represents constraint.",
+        ATOM => "Represents an atomic name or literal.",
+        APPLY => "Represents a type application or constructor pattern.",
+        GROUP => "Represents a parenthesized form.",
+        UNIT => "Represents the unit value or type.",
+        TUPLE => "Represents a tuple.",
+        ARRAY_TYPE => "Represents array type.",
+        FN_TYPE => "Represents a function type.",
+        DYN_TYPE => "Represents a dynamic function type.",
+        ARROW => "Represents a function arrow.",
+        MODE => "Represents a mode qualifier.",
+        FORALL => "Represents a universally quantified type.",
+        BLOCK => "Represents block.",
+        BIND => "Represents a pattern binding.",
+        MUT_BIND => "Represents an initialized mutable binding.",
+        MUT_DECL => "Represents a mutable variable declaration.",
+        STORE => "Represents an assignment.",
+        RETURN => "Represents a return statement.",
+        BREAK => "Represents a break statement.",
+        CONTINUE => "Represents a continue statement.",
+        BINARY => "Represents a binary expression.",
+        PREFIX => "Represents a prefix expression.",
+        FIELD => "Represents a field access.",
+        TRY => "Represents a postfix try expression.",
+        INDEX => "Represents index.",
+        CALL => "Represents call.",
+        SPECIALIZE => "Represents explicit type arguments.",
+        LAMBDA => "Represents lambda.",
+        ANNOTATION => "Represents a type annotation.",
+        ARRAY => "Represents array.",
+        REPEAT => "Represents an array repetition.",
+        IF => "Represents if.",
+        MATCH => "Represents match.",
+        ARM => "Represents a match arm.",
+        GUARD => "Represents a match guard.",
+        FOR => "Represents for.",
+        WHILE => "Represents while.",
+        LOOP => "Represents loop.",
+        UNSAFE => "Represents unsafe.",
+    }
+    keywords {
+        IMPORT_KW => "import",
+        PUB_KW => "pub",
+        FN_KW => "fn",
+        STRUCT_KW => "struct",
+        ENUM_KW => "enum",
+        IMPL_KW => "impl",
+        FOR_KW => "for",
+        TRAIT_KW => "trait",
+        COPY_KW => "copy",
+        LINEAR_KW => "linear",
+        VIEW_KW => "view",
+        SELF_KW => "self",
+        MUT_KW => "mut",
+        OUT_KW => "out",
+        FROM_KW => "from",
+        USE_KW => "use",
+        WHERE_KW => "where",
+        FORALL_KW => "forall",
+        ONCE_KW => "once",
+        DYN_KW => "dyn",
+        RETURN_KW => "return",
+        BREAK_KW => "break",
+        CONTINUE_KW => "continue",
+        TRUE_KW => "true",
+        FALSE_KW => "false",
+        IF_KW => "if",
+        ELSE_KW => "else",
+        MATCH_KW => "match",
+        IN_KW => "in",
+        WHILE_KW => "while",
+        LOOP_KW => "loop",
+        UNSAFE_KW => "unsafe",
+        UNDERSCORE => "_",
+    }
+    punctuation {
+        COLON_COLON => "::",
+        COLON_EQ => ":=",
+        THIN_ARROW => "->",
+        DOT_DOT => "..",
+        PLUS_PERCENT => "+%",
+        MINUS_PERCENT => "-%",
+        STAR_PERCENT => "*%",
+        PLUS_PIPE => "+|",
+        MINUS_PIPE => "-|",
+        LT_EQ => "<=",
+        GT_EQ => ">=",
+        EQ_EQ => "==",
+        BANG_EQ => "!=",
+        AMP_AMP => "&&",
+        PIPE_PIPE => "||",
+        L_PAREN => "(",
+        R_PAREN => ")",
+        L_BRACK => "[",
+        R_BRACK => "]",
+        L_BRACE => "{",
+        R_BRACE => "}",
+        DOT => ".",
+        COMMA => ",",
+        COLON => ":",
+        SEMI => ";",
+        QUESTION => "?",
+        EQ => "=",
+        PLUS => "+",
+        MINUS => "-",
+        STAR => "*",
+        SLASH => "/",
+        PERCENT => "%",
+        LT => "<",
+        GT => ">",
+        BANG => "!",
+        AMP => "&",
+        PIPE => "|",
+        CARET => "^",
+        LT_LT => "<<",
+        GT_GT => ">>",
+    }
 }
 
 impl SyntaxKind {
-    pub fn trivia(self) -> bool {
+    /// Returns whether the parser skips this token between grammar elements.
+    pub fn is_trivia(self) -> bool {
         matches!(self, Self::WHITESPACE | Self::NEWLINE | Self::COMMENT)
     }
 }
 
+/// A lossless Mutual syntax node.
 pub type SyntaxNode = rowan::SyntaxNode<MutualLang>;
+/// A leaf token in a Mutual syntax tree.
 pub type SyntaxToken = rowan::SyntaxToken<MutualLang>;
+/// A node or token in a Mutual syntax tree.
 pub type SyntaxElement = rowan::SyntaxElement<MutualLang>;

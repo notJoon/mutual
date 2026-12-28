@@ -11,6 +11,7 @@ fn cli(args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+
 #[test]
 fn usage_and_check() {
     for args in [&[][..], &["wat", "x"], &["run"], &["check", "a", "b"]] {
@@ -21,6 +22,7 @@ fn usage_and_check() {
     let o = cli(&["check", "examples/hello.mt"]);
     assert!(o.status.success() && o.stdout.is_empty() && o.stderr.is_empty());
 }
+
 #[test]
 fn golden() {
     for name in [
@@ -61,4 +63,31 @@ fn golden() {
         assert!(empty.is_empty());
         assert_eq!(actual, fs::read(fixture).unwrap(), "{name}");
     }
+}
+
+#[test]
+fn parse_help() {
+    let file = std::env::temp_dir().join(format!("mutual-help-{}.mt", std::process::id()));
+    fs::write(&file, "fn f()\n{}").unwrap();
+    let o = cli(&["check", file.to_str().unwrap()]);
+    fs::remove_file(file).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8(o.stderr).unwrap().lines().any(
+        |line| line == "help: move `{` onto the `fn` line or wrap the statement in a function"
+    ));
+}
+
+#[test]
+fn parse_error_shows_related_location() {
+    let file = std::env::temp_dir().join(format!("mutual-related-{}.mt", std::process::id()));
+    fs::write(&file, "fn f() { a < b < c }").unwrap();
+    let o = cli(&["check", file.to_str().unwrap()]);
+    fs::remove_file(file).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert!(stderr.contains(":1:16: error[Parse]"), "{stderr}");
+    assert!(
+        stderr.contains(":1:12: note: previous operator here"),
+        "{stderr}"
+    );
 }

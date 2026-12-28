@@ -1,18 +1,13 @@
-use crate::{Error, ErrorKind, Span, SyntaxKind};
+use crate::{Error, ErrorKind, SyntaxKind, TextRange};
 use SyntaxKind::*;
 
 pub(crate) struct Token<'a> {
     pub text: &'a str,
-    pub span: Span,
+    pub span: TextRange,
     pub kind: SyntaxKind,
 }
-const KEYWORDS: &[&str] = &[
-    "import", "pub", "fn", "struct", "enum", "impl", "for", "trait", "copy", "linear", "view",
-    "self", "mut", "out", "from", "use", "where", "forall", "once", "dyn", "return", "break",
-    "continue", "true", "false", "if", "else", "match", "in", "while", "loop", "unsafe", "_",
-];
 
-pub fn natural(s: &str) -> bool {
+pub(crate) fn natural(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
 }
 
@@ -22,10 +17,8 @@ pub(crate) fn lex(src: &str) -> (Vec<Token<'_>>, Vec<Error>) {
     let mut errors = Vec::new();
     loop {
         let rest = &src[i..];
-        let span = |len| Span {
-            start: i,
-            end: i + len,
-        };
+        let span =
+            |len: usize| TextRange::new(i.try_into().unwrap(), (i + len).try_into().unwrap());
 
         let mut invalid = |reason, len| {
             errors.push(Error {
@@ -55,27 +48,19 @@ pub(crate) fn lex(src: &str) -> (Vec<Token<'_>>, Vec<Error>) {
             )
         } else if rest.starts_with("//") {
             (COMMENT, rest.find('\n').unwrap_or(rest.len()))
-        } else if c.is_ascii_alphanumeric() || c == '_' {
+        } else if c.is_ascii_digit() {
+            (
+                INTEGER,
+                rest.bytes()
+                    .take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+                    .count(),
+            )
+        } else if c.is_ascii_alphabetic() || c == '_' {
             let n = rest
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count();
-            if c.is_ascii_digit() {
-                let suffix = rest[..n].trim_start_matches(|c: char| c.is_ascii_digit());
-                if !suffix.is_empty()
-                    && !suffix
-                        .strip_prefix(['i', 'u'])
-                        .is_some_and(|w| matches!(w, "8" | "16" | "32" | "64" | "128" | "size"))
-                {
-                    invalid(ErrorKind::InvalidToken, n)
-                } else {
-                    (INTEGER, n)
-                }
-            } else if KEYWORDS.contains(&&rest[..n]) {
-                (KEYWORD, n)
-            } else {
-                (IDENT, n)
-            }
+            (SyntaxKind::keyword(&rest[..n]), n)
         } else if c == '"' {
             let mut escaped = false;
             let end = rest[1..].char_indices().find(|(_, ch)| {
@@ -98,17 +83,9 @@ pub(crate) fn lex(src: &str) -> (Vec<Token<'_>>, Vec<Error>) {
             }
         } else if rest.starts_with(">==") {
             // A generic close can be immediately followed by equality.
-            (PUNCT, 1)
-        } else if let Some(op) = [
-            "::", ":=", "->", "..", "+%", "-%", "*%", "+|", "-|", "<=", ">=", "==", "!=", "&&",
-            "||",
-        ]
-        .into_iter()
-        .find(|op| rest.starts_with(op))
-        {
-            (PUNCT, op.len())
-        } else if "()[]{}.,:;?=+-*/%<>!&|^".contains(c) {
-            (PUNCT, 1)
+            (GT, 1)
+        } else if let Some(token) = SyntaxKind::punctuation(rest) {
+            token
         } else {
             invalid(ErrorKind::InvalidToken, c.len_utf8())
         };

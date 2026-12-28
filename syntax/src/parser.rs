@@ -1,6 +1,6 @@
 use crate::event::{build, Event};
 use crate::lexer::{natural, Token};
-use crate::{Error, ErrorKind, Parse, Span, SyntaxKind};
+use crate::{Error, ErrorKind, Expected, Parse, SyntaxKind, TextRange};
 use SyntaxKind::*;
 
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -11,7 +11,7 @@ struct Cursor {
     raw: usize,
     prev: usize,
     open: Option<usize>,
-    newline: Option<Span>,
+    newline: Option<TextRange>,
     asi: bool,
 }
 
@@ -23,10 +23,19 @@ struct Parser<'a> {
     events: Vec<Event>,
 }
 
-fn item_start(s: &str) -> bool {
+fn item_start(s: SyntaxKind) -> bool {
     matches!(
         s,
-        "fn" | "struct" | "enum" | "impl" | "trait" | "import" | "pub" | "copy" | "linear" | "view"
+        FN_KW
+            | STRUCT_KW
+            | ENUM_KW
+            | IMPL_KW
+            | TRAIT_KW
+            | IMPORT_KW
+            | PUB_KW
+            | COPY_KW
+            | LINEAR_KW
+            | VIEW_KW
     )
 }
 
@@ -38,16 +47,16 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>, errors: Vec<Error>) -> Parse {
         events: Vec::new(),
     };
     p.skip_trivia();
-    while p.peek() != "" {
+    while p.kind() != EOF {
         let start = p.mark();
         let pos = p.pos;
-        let result = if item_start(p.peek()) {
+        let result = if item_start(p.kind()) {
             p.item().and_then(|()| p.end())
         } else {
             Err(p.error(ErrorKind::TopLevelStatement))
         };
         if let Err(e) = result {
-            p.recover(start, pos, e, ";");
+            p.recover(start, pos, e, SEMI);
         }
     }
     p.trivia();
@@ -78,7 +87,7 @@ impl<'a> Parser<'a> {
 
     fn skip_trivia(&mut self) {
         self.pos.newline = None;
-        while self.tokens[self.pos.i].kind.trivia() {
+        while self.tokens[self.pos.i].kind.is_trivia() {
             let t = &self.tokens[self.pos.i];
             if t.kind == NEWLINE {
                 self.pos.newline.get_or_insert(t.span);
@@ -88,17 +97,9 @@ impl<'a> Parser<'a> {
         if self
             .pos
             .open
-            .is_some_and(|i| matches!(self.tokens[i].text, "(" | "["))
+            .is_some_and(|i| matches!(self.tokens[i].kind, L_PAREN | L_BRACK))
         {
             self.pos.newline = None;
-        }
-    }
-
-    fn peek(&self) -> &'a str {
-        match self.kind() {
-            NEWLINE => "\n",
-            ERROR => "<invalid>",
-            _ => self.tokens[self.pos.i].text,
         }
     }
 
@@ -110,31 +111,27 @@ impl<'a> Parser<'a> {
     }
 
     fn literal(&self) -> bool {
-        matches!(self.kind(), INTEGER | STRING) || matches!(self.peek(), "true" | "false")
+        matches!(self.kind(), INTEGER | STRING | TRUE_KW | FALSE_KW)
     }
 
     fn item_boundary(&self) -> bool {
-        if self.peek() == "fn" {
-            return self.next_token().kind == IDENT;
+        if self.kind() == FN_KW {
+            return self.next() == IDENT;
         }
-        item_start(self.peek())
+        item_start(self.kind())
             && (self.pos.open.is_none()
                 || self.tokens[..self.pos.i]
                     .iter()
                     .rev()
-                    .take_while(|t| t.kind.trivia())
+                    .take_while(|t| t.kind.is_trivia())
                     .any(|t| t.kind == NEWLINE))
     }
 
-    fn next_token(&self) -> &Token<'a> {
+    fn next(&self) -> SyntaxKind {
         self.tokens[self.pos.i + 1..]
             .iter()
-            .find(|t| !t.kind.trivia())
-            .unwrap_or(self.tokens.last().unwrap())
-    }
-
-    fn next(&self) -> &'a str {
-        self.next_token().text
+            .find(|t| !t.kind.is_trivia())
+            .map_or(EOF, |token| token.kind)
     }
 
     fn error(&self, kind: ErrorKind) -> Error {
@@ -159,11 +156,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expected<T>(&self, expected: &'static str) -> Result<T> {
-        let found = self.peek();
-        if found.is_empty()
+    fn expected<T>(&self, expected: impl Into<Expected>) -> Result<T> {
+        let expected = expected.into();
+        let found = self.kind();
+        if found == EOF
             || self.item_boundary()
-            || (matches!(found, ")" | "]" | "}") && matches!(expected, ")" | "]" | "}"))
+            || (matches!(found, R_PAREN | R_BRACK | R_BRACE)
+                && matches!(expected, Expected::Token(R_PAREN | R_BRACK | R_BRACE)))
         {
             if let Some(i) = self.pos.open {
                 return Err(self.unclosed(i));
@@ -172,30 +171,37 @@ impl<'a> Parser<'a> {
         Err(self.unexpected(expected))
     }
 
-    fn unexpected(&self, expected: &'static str) -> Error {
+    fn unexpected(&self, expected: impl Into<Expected>) -> Error {
         self.error(ErrorKind::Unexpected {
-            expected: vec![expected],
-            found: self.peek().into(),
+            expected: vec![expected.into()],
+            found: self.kind(),
         })
     }
 
-    fn bump(&mut self) -> &'a str {
-        let s = self.peek();
+    fn bump(&mut self) -> SyntaxKind {
+        let s = self.kind();
         if self.pos.asi {
             self.pos.asi = false;
             return s;
         }
-        if s.is_empty() {
+        if s == EOF {
             return s;
         }
         self.trivia();
-        self.events.push(Event::Token);
+        self.consume(s, Event::Token);
+        s
+    }
+
+    fn consume(&mut self, s: SyntaxKind, event: Event) {
+        self.events.push(event);
         match s {
-            "(" | "[" | "{" => {
+            L_PAREN | L_BRACK | L_BRACE => {
                 self.parents[self.pos.i] = self.pos.open;
                 self.pos.open = Some(self.pos.i);
             }
-            ")" | "]" | "}" => self.pos.open = self.pos.open.and_then(|i| self.parents[i]),
+            R_PAREN | R_BRACK | R_BRACE => {
+                self.pos.open = self.pos.open.and_then(|i| self.parents[i])
+            }
             _ => {}
         }
         self.pos.prev = self.pos.i;
@@ -203,48 +209,48 @@ impl<'a> Parser<'a> {
         self.pos.raw = self.pos.i;
         self.skip_trivia();
         self.pos.asi = self.pos.newline.is_some()
-            && (matches!(
-                self.tokens[self.pos.prev].kind,
-                IDENT | INTEGER | STRING | ERROR
-            ) || matches!(
+            && matches!(
                 s,
-                "true"
-                    | "false"
-                    | ")"
-                    | "]"
-                    | "}"
-                    | "?"
-                    | "self"
-                    | "return"
-                    | "break"
-                    | "continue"
-                    | "_"
-                    | ".."
-            ));
-        s
+                IDENT
+                    | INTEGER
+                    | STRING
+                    | ERROR
+                    | TRUE_KW
+                    | FALSE_KW
+                    | R_PAREN
+                    | R_BRACK
+                    | R_BRACE
+                    | QUESTION
+                    | SELF_KW
+                    | RETURN_KW
+                    | BREAK_KW
+                    | CONTINUE_KW
+                    | UNDERSCORE
+                    | DOT_DOT
+            );
     }
 
-    fn recover(&mut self, start: usize, pos: Cursor, error: Error, separator: &str) {
+    fn recover(&mut self, start: usize, pos: Cursor, error: Error, separator: SyntaxKind) {
         if self.tokens[self.pos.i].kind != ERROR || error.span != self.tokens[self.pos.i].span {
             self.events.push(Event::Error(error));
         }
-        while !self.peek().is_empty() {
-            let token = self.peek();
-            if matches!(token, ";" | "}") {
+        while self.kind() != EOF {
+            let token = self.kind();
+            if matches!(token, SEMI | R_BRACE) {
                 let inner_block = std::iter::successors(self.pos.open, |&i| self.parents[i])
                     .take_while(|&i| i >= pos.i)
-                    .find(|&i| self.tokens[i].text == "{");
+                    .find(|&i| self.tokens[i].kind == L_BRACE);
                 if inner_block.is_none() {
                     // Keep the caller's closing brace, but consume stray file-level braces.
-                    if token == ";" || (self.pos.i == pos.i && pos.open.is_none()) {
+                    if token == SEMI || (self.pos.i == pos.i && pos.open.is_none()) {
                         self.bump();
                     }
                     break;
                 }
-                if token == "}" {
+                if token == R_BRACE {
                     self.pos.open = inner_block;
                 }
-            } else if self.pos.open == pos.open && (token == separator || token == "\n") {
+            } else if self.pos.open == pos.open && (token == separator || token == NEWLINE) {
                 self.bump();
                 break;
             }
@@ -253,7 +259,7 @@ impl<'a> Parser<'a> {
             }
             self.bump();
         }
-        if self.peek().is_empty() {
+        if self.kind() == EOF {
             while let Some(i) = self.pos.open.filter(|&i| i >= pos.i) {
                 self.events.push(Event::Error(self.unclosed(i)));
                 self.pos.open = self.parents[i];
@@ -263,18 +269,18 @@ impl<'a> Parser<'a> {
         self.finish(start, ERROR);
     }
 
-    fn implicit_close(&self, end: &str) -> bool {
-        self.peek().is_empty()
+    fn implicit_close(&self, end: SyntaxKind) -> bool {
+        self.kind() == EOF
             && self.pos.open.is_some_and(|i| {
                 matches!(
-                    (self.tokens[i].text, end),
-                    ("(", ")") | ("[", "]") | ("{", "}")
+                    (self.tokens[i].kind, end),
+                    (L_PAREN, R_PAREN) | (L_BRACK, R_BRACK) | (L_BRACE, R_BRACE)
                 )
             })
     }
 
-    fn eat(&mut self, s: &str) -> bool {
-        if self.peek() == s {
+    fn eat(&mut self, s: SyntaxKind) -> bool {
+        if self.kind() == s {
             self.bump();
             return true;
         }
@@ -289,7 +295,7 @@ impl<'a> Parser<'a> {
         false
     }
 
-    fn need(&mut self, s: &'static str) -> Result {
+    fn need(&mut self, s: SyntaxKind) -> Result {
         if self.eat(s) {
             return Ok(());
         }
@@ -297,15 +303,15 @@ impl<'a> Parser<'a> {
     }
 
     fn end(&mut self) -> Result {
-        if self.eat("\n") || self.eat(";") || matches!(self.peek(), "}" | "") {
+        if self.eat(NEWLINE) || self.eat(SEMI) || matches!(self.kind(), R_BRACE | EOF) {
             return Ok(());
         }
-        self.expected("statement end")
+        self.expected(Expected::StatementEnd)
     }
 
     fn ident(&mut self) -> Result {
         if self.kind() != IDENT {
-            return self.expected("name");
+            return self.expected(IDENT);
         }
         self.bump();
         Ok(())
@@ -328,7 +334,7 @@ impl<'a> Parser<'a> {
         let start = self.mark();
         self.ident()?;
         let mut single = true;
-        while self.peek() == "::" && self.next() != "<" {
+        while self.kind() == COLON_COLON && self.next() != LT {
             self.bump();
             self.ident()?;
             single = false;
@@ -338,36 +344,36 @@ impl<'a> Parser<'a> {
     }
 
     fn field(&mut self) -> Result {
-        if !natural(self.peek()) {
+        if self.kind() != INTEGER || !natural(self.tokens[self.pos.i].text) {
             return self.name_atom();
         }
         self.atom();
         Ok(())
     }
 
-    fn list(&mut self, end: &'static str, mut element: impl FnMut(&mut Self) -> Result) -> Result {
-        while self.peek() != end && !self.implicit_close(end) {
+    fn list(&mut self, end: SyntaxKind, mut element: impl FnMut(&mut Self) -> Result) -> Result {
+        while self.kind() != end && !self.implicit_close(end) {
             element(self)?;
-            if !self.eat(",") {
+            if !self.eat(COMMA) {
                 break;
             }
         }
-        if end == "}" {
-            self.eat("\n");
+        if end == R_BRACE {
+            self.eat(NEWLINE);
         }
         self.need(end)?;
-        if end == ">" {
+        if end == GT {
             self.pos.asi = self.pos.newline.is_some();
         }
         Ok(())
     }
 
     fn angles(&mut self, element: impl FnMut(&mut Self) -> Result) -> Result {
-        self.need("<")?;
-        if self.peek() == ">" {
-            return self.expected("angle argument");
+        self.need(LT)?;
+        if self.kind() == GT {
+            return self.expected(Expected::AngleArgument);
         }
-        self.list(">", element)
+        self.list(GT, element)
     }
 
     // Grouping preserves the inner expression's place or function-type property.
@@ -377,31 +383,31 @@ impl<'a> Parser<'a> {
         element: impl Fn(&mut Self) -> Result<bool>,
     ) -> Result<bool> {
         let start = self.mark();
-        self.need("(")?;
-        if self.eat(")") {
+        self.need(L_PAREN)?;
+        if self.eat(R_PAREN) {
             self.finish(start, UNIT);
             return Ok(false);
         }
         let first = element(self)?;
-        if annotation && self.eat(":") {
+        if annotation && self.eat(COLON) {
             self.ty()?;
-            self.need(")")?;
+            self.need(R_PAREN)?;
             self.finish(start, ANNOTATION);
             return Ok(false);
         }
-        if self.eat(",") {
-            self.list(")", |p| element(p).map(drop))?;
+        if self.eat(COMMA) {
+            self.list(R_PAREN, |p| element(p).map(drop))?;
             self.finish(start, TUPLE);
             return Ok(false);
         }
-        self.need(")")?;
+        self.need(R_PAREN)?;
         self.finish(start, GROUP);
         Ok(first)
     }
 
     fn item(&mut self) -> Result {
         let start = self.mark();
-        let public = self.eat("pub");
+        let public = self.eat(PUB_KW);
         self.item_body()?;
         if public {
             self.finish(start, PUB_ITEM);
@@ -411,53 +417,53 @@ impl<'a> Parser<'a> {
 
     fn item_body(&mut self) -> Result {
         let start = self.mark();
-        let kind = match self.peek() {
-            "import" => {
+        let kind = match self.kind() {
+            IMPORT_KW => {
                 self.bump();
                 self.path()?;
                 IMPORT
             }
-            "fn" => return self.function(),
-            "impl" => {
+            FN_KW => return self.function(),
+            IMPL_KW => {
                 self.bump();
                 self.ty()?;
                 let target = self.mark();
-                if self.eat("for") {
+                if self.eat(FOR_KW) {
                     self.ty()?;
                     self.finish(target, FOR_TYPE);
                 }
                 self.methods()?;
                 IMPL
             }
-            "trait" => {
+            TRAIT_KW => {
                 self.bump();
                 self.header()?;
                 self.methods()?;
                 TRAIT
             }
             _ => {
-                if matches!(self.peek(), "copy" | "linear") {
+                if matches!(self.kind(), COPY_KW | LINEAR_KW) {
                     self.atom();
                 }
-                if self.peek() == "view" {
+                if self.kind() == VIEW_KW {
                     self.atom();
                 }
-                let kind = match self.peek() {
-                    "struct" => STRUCT,
-                    "enum" => ENUM,
-                    _ => return self.expected("item"),
+                let kind = match self.kind() {
+                    STRUCT_KW => STRUCT,
+                    ENUM_KW => ENUM,
+                    _ => return self.expected(Expected::Item),
                 };
                 self.bump();
                 self.header()?;
-                self.need("{")?;
-                self.list("}", |p| {
+                self.need(L_BRACE)?;
+                self.list(R_BRACE, |p| {
                     if kind == STRUCT {
                         return p.constraint();
                     }
                     let variant = p.mark();
                     p.name_atom()?;
-                    if p.eat("(") {
-                        p.list(")", |p| p.ty().map(drop))?;
+                    if p.eat(L_PAREN) {
+                        p.list(R_PAREN, |p| p.ty().map(drop))?;
                         p.finish(variant, APPLY);
                     }
                     Ok(())
@@ -470,16 +476,16 @@ impl<'a> Parser<'a> {
     }
 
     fn methods(&mut self) -> Result {
-        self.need("{")?;
-        while !self.eat("}") {
-            if self.peek().is_empty()
-                || (item_start(self.peek()) && !matches!(self.peek(), "fn" | "pub"))
+        self.need(L_BRACE)?;
+        while !self.eat(R_BRACE) {
+            if self.kind() == EOF
+                || (item_start(self.kind()) && !matches!(self.kind(), FN_KW | PUB_KW))
             {
-                return self.expected("}");
+                return self.expected(R_BRACE);
             }
             let start = self.mark();
             let pos = self.pos;
-            let public = self.eat("pub");
+            let public = self.eat(PUB_KW);
             let result = self.function().and_then(|()| {
                 if public {
                     self.finish(start, PUB_ITEM);
@@ -487,7 +493,7 @@ impl<'a> Parser<'a> {
                 self.end()
             });
             if let Err(e) = result {
-                self.recover(start, pos, e, ";");
+                self.recover(start, pos, e, SEMI);
             }
         }
         Ok(())
@@ -495,7 +501,7 @@ impl<'a> Parser<'a> {
 
     fn header(&mut self) -> Result {
         self.name_atom()?;
-        if self.peek() == "<" {
+        if self.kind() == LT {
             let start = self.mark();
             self.angles(Self::maybe_typed_name)?;
             self.finish(start, GENERICS);
@@ -506,7 +512,7 @@ impl<'a> Parser<'a> {
     fn maybe_typed_name(&mut self) -> Result {
         let start = self.mark();
         self.name_atom()?;
-        if self.eat(":") {
+        if self.eat(COLON) {
             self.ty()?;
             self.finish(start, CONSTRAINT);
         }
@@ -516,7 +522,7 @@ impl<'a> Parser<'a> {
     fn constraint(&mut self) -> Result {
         let start = self.mark();
         self.name_atom()?;
-        self.need(":")?;
+        self.need(COLON)?;
         self.ty()?;
         self.finish(start, CONSTRAINT);
         Ok(())
@@ -524,88 +530,88 @@ impl<'a> Parser<'a> {
 
     fn function(&mut self) -> Result {
         let start = self.mark();
-        self.need("fn")?;
+        self.need(FN_KW)?;
         self.header()?;
         let params = self.mark();
-        self.need("(")?;
-        self.list(")", |p| {
+        self.need(L_PAREN)?;
+        self.list(R_PAREN, |p| {
             let group = p.mark();
-            if p.eat("&") {
-                p.eat("mut");
-                if p.peek() != "self" {
-                    return p.expected("self");
+            if p.eat(AMP) {
+                p.eat(MUT_KW);
+                if p.kind() != SELF_KW {
+                    return p.expected(SELF_KW);
                 }
                 p.atom();
                 p.finish(group, PREFIX);
-            } else if p.peek() == "self" {
+            } else if p.kind() == SELF_KW {
                 p.atom();
             } else {
                 p.name_atom()?;
-                while p.eat(",") {
+                while p.eat(COMMA) {
                     p.name_atom()?;
                 }
-                p.need(":")?;
+                p.need(COLON)?;
                 p.ty()?;
                 p.finish(group, PARAM_GROUP);
             }
             Ok(())
         })?;
         self.finish(params, PARAMS);
-        if self.peek() == "->" {
+        if self.kind() == THIN_ARROW {
             let ret = self.mark();
             self.bump();
             self.ty()?;
             self.finish(ret, RET);
         }
-        if self.peek() == "from" {
+        if self.kind() == FROM_KW {
             let from = self.mark();
             self.bump();
             self.source()?;
-            while self.eat(",") {
+            while self.eat(COMMA) {
                 self.source()?;
             }
             self.finish(from, FROM);
         }
-        if self.peek() == "use" {
+        if self.kind() == USE_KW {
             let uses = self.mark();
             self.bump();
-            self.need("(")?;
+            self.need(L_PAREN)?;
             loop {
                 let slot = self.mark();
                 self.slot_name()?;
-                self.need(":")?;
+                self.need(COLON)?;
                 loop {
                     let access = self.mark();
-                    let mutable = self.eat("mut");
+                    let mutable = self.eat(MUT_KW);
                     self.source()?;
                     if mutable {
                         self.finish(access, MODE);
                     }
-                    if self.peek() == ")" || self.implicit_close(")") {
+                    if self.kind() == R_PAREN || self.implicit_close(R_PAREN) {
                         break;
                     }
-                    self.need(",")?;
-                    if self.next() == ":" {
+                    self.need(COMMA)?;
+                    if self.next() == COLON {
                         break;
                     }
                 }
                 self.finish(slot, SLOT);
-                if self.eat(")") {
+                if self.eat(R_PAREN) {
                     break;
                 }
             }
             self.finish(uses, USE);
         }
-        if self.peek() == "where" {
+        if self.kind() == WHERE_KW {
             let clause = self.mark();
             self.bump();
             self.constraint()?;
-            while self.eat(",") {
+            while self.eat(COMMA) {
                 self.constraint()?;
             }
             self.finish(clause, WHERE);
         }
-        if self.peek() == "{" {
+        if self.kind() == L_BRACE {
             self.block()?;
         }
         self.finish(start, FN_DEF);
@@ -613,7 +619,7 @@ impl<'a> Parser<'a> {
     }
 
     fn slot_name(&mut self) -> Result {
-        if self.peek() == "self" {
+        if self.kind() == SELF_KW {
             self.atom();
             return Ok(());
         }
@@ -623,7 +629,7 @@ impl<'a> Parser<'a> {
     fn source(&mut self) -> Result {
         let start = self.mark();
         self.slot_name()?;
-        while self.eat(".") {
+        while self.eat(DOT) {
             self.field()?;
             self.finish(start, FIELD);
         }
@@ -632,22 +638,22 @@ impl<'a> Parser<'a> {
 
     fn ty(&mut self) -> Result<bool> {
         let start = self.mark();
-        if self.eat("forall") {
+        if self.eat(FORALL_KW) {
             self.name_atom()?;
-            while !self.eat(".") {
+            while !self.eat(DOT) {
                 self.name_atom()?;
             }
             self.ty()?;
             self.finish(start, FORALL);
             return Ok(false);
         }
-        let mode = matches!(self.peek(), "mut" | "once");
+        let mode = matches!(self.kind(), MUT_KW | ONCE_KW);
         if mode {
             self.bump();
         }
         let arrow = self.mark();
         let function = self.base_ty()?;
-        if self.eat("->") {
+        if self.eat(THIN_ARROW) {
             self.ty()?;
             self.finish(arrow, ARROW);
             if mode {
@@ -656,55 +662,58 @@ impl<'a> Parser<'a> {
             return Ok(true);
         }
         if mode {
-            return self.expected("function arrow");
+            return self.expected(THIN_ARROW);
         }
         Ok(function)
     }
 
     fn borrow(&mut self) {
-        if !self.eat("mut") {
-            self.eat("out");
+        if !self.eat(MUT_KW) {
+            self.eat(OUT_KW);
         }
     }
 
     fn base_ty(&mut self) -> Result<bool> {
         let start = self.mark();
-        let kind = match self.peek() {
-            "&" => {
+        let kind = match self.kind() {
+            AMP => {
                 self.bump();
                 self.borrow();
                 self.base_ty()?;
                 PREFIX
             }
-            "(" => return self.tuple(false, Self::ty),
-            "[" => {
+            L_PAREN => return self.tuple(false, Self::ty),
+            L_BRACK => {
                 self.bump();
                 self.ty()?;
-                if self.eat(";") {
-                    if !natural(self.peek()) {
-                        return self.expected("array length");
+                if self.eat(SEMI) {
+                    if self.kind() != INTEGER || !natural(self.tokens[self.pos.i].text) {
+                        return self.expected(Expected::ArrayLength);
                     }
                     self.atom();
                 }
-                self.need("]")?;
+                self.need(R_BRACK)?;
                 ARRAY_TYPE
             }
-            "dyn" | "fn" => {
-                let kind = if self.bump() == "fn" {
+            DYN_KW | FN_KW => {
+                let kind = if self.bump() == FN_KW {
                     FN_TYPE
                 } else {
                     DYN_TYPE
                 };
-                self.need("(")?;
+                self.need(L_PAREN)?;
                 if !self.ty()? {
-                    return self.expected("function type");
+                    return self.expected(Expected::FunctionType);
                 }
-                self.need(")")?;
+                self.need(R_PAREN)?;
                 kind
             }
             _ => {
+                if self.kind() != IDENT {
+                    return self.expected(Expected::Type);
+                }
                 self.path()?;
-                if self.peek() != "<" {
+                if self.kind() != LT {
                     return Ok(false);
                 }
                 self.angles(|p| p.ty().map(drop))?;
@@ -717,15 +726,15 @@ impl<'a> Parser<'a> {
 
     fn block(&mut self) -> Result {
         let block = self.mark();
-        self.need("{")?;
-        while !self.eat("}") {
-            if self.peek().is_empty() || self.item_boundary() {
-                return self.expected("}");
+        self.need(L_BRACE)?;
+        while !self.eat(R_BRACE) {
+            if self.kind() == EOF || self.item_boundary() {
+                return self.expected(R_BRACE);
             }
             let start = self.mark();
             let pos = self.pos;
             if let Err(e) = self.stmt().and_then(|()| self.end()) {
-                self.recover(start, pos, e, ";");
+                self.recover(start, pos, e, SEMI);
             }
         }
         self.finish(block, BLOCK);
@@ -734,44 +743,44 @@ impl<'a> Parser<'a> {
 
     fn stmt(&mut self) -> Result {
         let start = self.mark();
-        let kind = match self.peek() {
-            "return" => {
+        let kind = match self.kind() {
+            RETURN_KW => {
                 self.bump();
-                if !matches!(self.peek(), "" | "}" | "\n" | ";") {
+                if !matches!(self.kind(), EOF | R_BRACE | NEWLINE | SEMI) {
                     self.expr()?;
                 }
                 RETURN
             }
-            "break" => {
+            BREAK_KW => {
                 self.bump();
                 BREAK
             }
-            "continue" => {
+            CONTINUE_KW => {
                 self.bump();
                 CONTINUE
             }
-            "mut" => {
+            MUT_KW => {
                 self.bump();
                 self.name_atom()?;
-                if self.eat(":") {
+                if self.eat(COLON) {
                     self.ty()?;
                     MUT_DECL
                 } else {
-                    self.need("=")?;
+                    self.need(EQ)?;
                     self.expr()?;
                     MUT_BIND
                 }
             }
             _ => {
                 let pos = self.pos;
-                let binding_candidate = match self.peek() {
-                    "(" => true,
-                    "-" => self.next_token().kind == INTEGER,
-                    _ if self.kind() == IDENT => matches!(self.next(), "=" | "::" | "("),
-                    token => (token == "_" || self.literal()) && self.next() == "=",
+                let binding_candidate = match self.kind() {
+                    L_PAREN => true,
+                    MINUS => self.next() == INTEGER,
+                    _ if self.kind() == IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN),
+                    token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
                 };
                 if binding_candidate {
-                    if self.pattern().is_ok() && self.eat("=") {
+                    if self.pattern().is_ok() && self.eat(EQ) {
                         self.expr()?;
                         self.finish(start, BIND);
                         return Ok(());
@@ -779,15 +788,14 @@ impl<'a> Parser<'a> {
                     self.rewind(start, pos);
                 }
                 let place = self.expr()?;
-                if self.peek() != ":=" {
+                if self.kind() != COLON_EQ {
                     return Ok(());
                 }
                 if !place {
                     return Err(Error {
-                        span: Span {
-                            start: self.tokens[pos.i].span.start,
-                            end: self.tokens[self.pos.prev].span.end,
-                        },
+                        span: self.tokens[pos.i]
+                            .span
+                            .cover(self.tokens[self.pos.prev].span),
                         ..self.error(ErrorKind::InvalidPlace)
                     });
                 }
@@ -802,20 +810,23 @@ impl<'a> Parser<'a> {
 
     fn pattern(&mut self) -> Result {
         let start = self.mark();
-        if self.peek() == "(" {
+        if self.kind() == L_PAREN {
             self.tuple(false, |p| p.pattern().map(|()| false))?;
-        } else if self.eat("-") {
+        } else if self.eat(MINUS) {
             if self.kind() != INTEGER {
-                return self.expected("integer");
+                return self.expected(INTEGER);
             }
             self.bump();
             self.finish(start, ATOM);
-        } else if self.literal() || self.peek() == "_" {
+        } else if self.literal() || self.kind() == UNDERSCORE {
             self.atom();
         } else {
+            if self.kind() != IDENT {
+                return self.expected(Expected::Pattern);
+            }
             self.path()?;
-            if self.eat("(") {
-                self.list(")", Self::pattern)?;
+            if self.eat(L_PAREN) {
+                self.list(R_PAREN, Self::pattern)?;
                 self.finish(start, APPLY);
             }
         }
@@ -829,23 +840,22 @@ impl<'a> Parser<'a> {
     fn expression(&mut self, before_body: bool) -> Result<bool> {
         let start = self.mark();
         let pos = self.pos;
-        let parameters = match self.peek() {
-            "(" => {
-                let next = self.next_token();
-                if next.kind != IDENT && next.text != ")" {
+        let parameters = match self.kind() {
+            L_PAREN => {
+                if !matches!(self.next(), IDENT | R_PAREN) {
                     return self.binary(1, before_body);
                 }
                 self.bump();
-                self.list(")", Self::maybe_typed_name).is_ok()
+                self.list(R_PAREN, Self::maybe_typed_name).is_ok()
             }
-            _ if self.kind() == IDENT && self.next() == "->" => {
+            _ if self.kind() == IDENT && self.next() == THIN_ARROW => {
                 self.atom();
                 true
             }
             _ => return self.binary(1, before_body),
         };
 
-        if parameters && self.peek() == "->" {
+        if parameters && self.kind() == THIN_ARROW {
             self.finish(start, PARAMS);
             self.bump();
             self.expression(before_body)?;
@@ -857,19 +867,19 @@ impl<'a> Parser<'a> {
         self.binary(1, before_body)
     }
 
-    fn operator(&self) -> Option<(&'a str, u8)> {
-        let mut op = self.peek();
-        if matches!(op, "<" | ">") && self.tokens[self.pos.i + 1].text == op {
-            op = if op == "<" { "<<" } else { ">>" };
+    fn operator(&self) -> Option<(SyntaxKind, u8)> {
+        let mut op = self.kind();
+        if matches!(op, LT | GT) && self.tokens[self.pos.i + 1].kind == op {
+            op = if op == LT { LT_LT } else { GT_GT };
         }
         let prec = match op {
-            ".." => 1,
-            "||" => 2,
-            "&&" => 3,
-            "==" | "!=" | "<" | ">" | "<=" | ">=" => 4,
-            "&" | "|" | "^" | "<<" | ">>" => 5,
-            "+" | "-" | "+%" | "-%" | "+|" | "-|" => 6,
-            "*" | "/" | "%" | "*%" => 7,
+            DOT_DOT => 1,
+            PIPE_PIPE => 2,
+            AMP_AMP => 3,
+            EQ_EQ | BANG_EQ | LT | GT | LT_EQ | GT_EQ => 4,
+            AMP | PIPE | CARET | LT_LT | GT_GT => 5,
+            PLUS | MINUS | PLUS_PERCENT | MINUS_PERCENT | PLUS_PIPE | MINUS_PIPE => 6,
+            STAR | SLASH | PERCENT | STAR_PERCENT => 7,
             _ => return None,
         };
         Some((op, prec))
@@ -884,18 +894,21 @@ impl<'a> Parser<'a> {
                 break;
             }
             let mut span = self.tokens[self.pos.i].span;
-            self.bump();
-            if matches!(op, "<<" | ">>") {
-                span.end = self.tokens[self.pos.i].span.end;
+            if matches!(op, LT_LT | GT_GT) {
+                self.trivia();
+                self.pos.i += 1;
+                span = span.cover(self.tokens[self.pos.i].span);
+                self.consume(op, Event::Shift(op));
+            } else {
                 self.bump();
             }
             if let Some((prev, p, earlier)) = previous {
                 if prec == p {
                     let kind = match p {
-                        1 | 4 => Some(ErrorKind::NonAssociative { op: op.into() }),
+                        1 | 4 => Some(ErrorKind::NonAssociative { op }),
                         5 if prev != op => Some(ErrorKind::MixedBitwise {
-                            first: String::from(prev),
-                            second: op.into(),
+                            first: prev,
+                            second: op,
                         }),
                         _ => None,
                     };
@@ -908,9 +921,11 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            let open_range = op == ".."
-                && (matches!(self.peek(), "" | "\n" | ";" | "," | ")" | "]" | "}")
-                    || (before_body && self.peek() == "{"));
+            let open_range = op == DOT_DOT
+                && (matches!(
+                    self.kind(),
+                    EOF | NEWLINE | SEMI | COMMA | R_PAREN | R_BRACK | R_BRACE
+                ) || (before_body && self.kind() == L_BRACE));
             if !open_range {
                 self.binary(prec + 1, before_body)?;
             }
@@ -923,49 +938,49 @@ impl<'a> Parser<'a> {
 
     fn prefix(&mut self) -> Result<bool> {
         let start = self.mark();
-        if matches!(self.peek(), "&&" | "&" | "*" | "-" | "!") {
+        if matches!(self.kind(), AMP_AMP | AMP | STAR | MINUS | BANG) {
             let op = self.bump();
-            if matches!(op, "&" | "&&") {
+            if matches!(op, AMP | AMP_AMP) {
                 self.borrow();
             }
             let place = self.prefix()?;
             self.finish(start, PREFIX);
-            return Ok(place && op == "*");
+            return Ok(place && op == STAR);
         }
         let mut place = self.primary()?;
         loop {
-            let kind = match self.peek() {
-                "." => {
+            let kind = match self.kind() {
+                DOT => {
                     self.bump();
                     self.field()?;
                     FIELD
                 }
-                "?" => {
+                QUESTION => {
                     self.bump();
                     TRY
                 }
-                "[" => {
+                L_BRACK => {
                     self.bump();
                     self.expr()?;
-                    self.need("]")?;
+                    self.need(R_BRACK)?;
                     INDEX
                 }
-                "(" => {
+                L_PAREN => {
                     self.bump();
-                    self.list(")", |p| {
-                        if p.kind() != IDENT || p.next() != ":" {
+                    self.list(R_PAREN, |p| {
+                        if p.kind() != IDENT || p.next() != COLON {
                             return p.expr().map(drop);
                         }
                         let arg = p.mark();
                         p.name_atom()?;
-                        p.need(":")?;
+                        p.need(COLON)?;
                         p.expr()?;
                         p.finish(arg, CONSTRAINT);
                         Ok(())
                     })?;
                     CALL
                 }
-                "::" => {
+                COLON_COLON => {
                     self.bump();
                     self.angles(|p| p.ty().map(drop))?;
                     SPECIALIZE
@@ -979,44 +994,44 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self) -> Result<SyntaxKind> {
-        self.need("[")?;
-        if self.eat("]") {
+        self.need(L_BRACK)?;
+        if self.eat(R_BRACK) {
             return Ok(ARRAY);
         }
         self.expr()?;
-        if self.eat(";") {
+        if self.eat(SEMI) {
             self.expr()?;
-            self.need("]")?;
+            self.need(R_BRACK)?;
             return Ok(REPEAT);
         }
-        if self.eat(",") {
-            self.list("]", |p| p.expr().map(drop))?;
+        if self.eat(COMMA) {
+            self.list(R_BRACK, |p| p.expr().map(drop))?;
             return Ok(ARRAY);
         }
-        self.need("]")?;
+        self.need(R_BRACK)?;
         Ok(ARRAY)
     }
 
     fn primary(&mut self) -> Result<bool> {
         let start = self.mark();
-        let kind = match self.peek() {
-            s if self.literal() || s == "self" => {
+        let kind = match self.kind() {
+            s if self.literal() || s == SELF_KW => {
                 self.atom();
-                return Ok(s == "self");
+                return Ok(s == SELF_KW);
             }
             _ if self.kind() == IDENT => return self.path(),
-            "(" => return self.tuple(true, Self::expr),
-            "[" => self.array()?,
-            "{" => {
+            L_PAREN => return self.tuple(true, Self::expr),
+            L_BRACK => self.array()?,
+            L_BRACE => {
                 self.block()?;
                 return Ok(false);
             }
-            "if" => {
+            IF_KW => {
                 self.bump();
                 self.expression(true)?;
                 self.block()?;
-                if self.eat("else") {
-                    if self.peek() == "if" {
+                if self.eat(ELSE_KW) {
+                    if self.kind() == IF_KW {
                         self.primary()?;
                     } else {
                         self.block()?;
@@ -1024,30 +1039,30 @@ impl<'a> Parser<'a> {
                 }
                 IF
             }
-            "match" => {
+            MATCH_KW => {
                 self.match_expr()?;
                 MATCH
             }
-            "for" => {
+            FOR_KW => {
                 self.bump();
                 self.name_atom()?;
-                self.need("in")?;
+                self.need(IN_KW)?;
                 self.expression(true)?;
                 self.block()?;
                 FOR
             }
-            "while" => {
+            WHILE_KW => {
                 self.bump();
                 self.expression(true)?;
                 self.block()?;
                 WHILE
             }
-            "loop" | "unsafe" => {
-                let kind = if self.bump() == "loop" { LOOP } else { UNSAFE };
+            LOOP_KW | UNSAFE_KW => {
+                let kind = if self.bump() == LOOP_KW { LOOP } else { UNSAFE };
                 self.block()?;
                 kind
             }
-            _ => return self.expected("expression"),
+            _ => return self.expected(Expected::Expression),
         };
         self.finish(start, kind);
         Ok(false)
@@ -1056,23 +1071,29 @@ impl<'a> Parser<'a> {
     fn match_expr(&mut self) -> Result {
         self.bump();
         self.expression(true)?;
-        self.need("{")?;
-        while !self.eat("}") {
+        self.need(L_BRACE)?;
+        while !self.eat(R_BRACE) {
             if self.item_boundary() {
-                return self.expected("}");
+                return self.expected(R_BRACE);
             }
             let start = self.mark();
             let pos = self.pos;
             if let Err(e) = self.arm() {
-                self.recover(start, pos, e, ",");
+                self.recover(start, pos, e, COMMA);
                 continue;
             }
-            if !self.eat(",") && !self.eat("\n") && self.peek() != "}" && !self.implicit_close("}")
+            if !self.eat(COMMA)
+                && !self.eat(NEWLINE)
+                && self.kind() != R_BRACE
+                && !self.implicit_close(R_BRACE)
             {
                 let start = self.mark();
                 self.events
-                    .push(Event::Error(self.unexpected("comma or line end")));
-                if self.eat(";") {
+                    .push(Event::Error(self.error(ErrorKind::Unexpected {
+                        expected: vec![Expected::Token(COMMA), Expected::Token(NEWLINE)],
+                        found: self.kind(),
+                    })));
+                if self.eat(SEMI) {
                     self.finish(start, ERROR);
                 }
             }
@@ -1083,13 +1104,13 @@ impl<'a> Parser<'a> {
     fn arm(&mut self) -> Result {
         let arm = self.mark();
         self.pattern()?;
-        if self.peek() == "if" {
+        if self.kind() == IF_KW {
             let guard = self.mark();
             self.bump();
             self.binary(1, false)?;
             self.finish(guard, GUARD);
         }
-        self.need("->")?;
+        self.need(THIN_ARROW)?;
         self.expr()?;
         self.finish(arm, ARM);
         Ok(())
