@@ -22,11 +22,13 @@ macro_rules! integer_types {
             }
 
             /// Returns the bit width on the current target.
+            #[inline]
             pub fn bits(self) -> u32 {
                 match self { $(Self::$variant => $primitive::BITS,)+ }
             }
 
             /// Reports whether negative values are representable.
+            #[inline]
             pub fn signed(self) -> bool {
                 match self { $(Self::$variant => $primitive::MIN != 0,)+ }
             }
@@ -65,24 +67,32 @@ impl Integer {
     }
 
     /// Interprets the low bits at the declared width.
+    #[inline]
     pub fn from_bits(ty: IntTy, bits: u64) -> Self {
-        Self {
-            ty,
-            bits: ty.wrap(i128::from(bits)) as u64,
-        }
+        // Shifting the value through the top of the word sign- or zero-extends it.
+        let unused = 64 - ty.bits();
+        let bits = if ty.signed() {
+            (((bits << unused) as i64) >> unused) as u64
+        } else {
+            (bits << unused) >> unused
+        };
+        Self { ty, bits }
     }
 
     /// Returns the machine integer type.
+    #[inline]
     pub fn ty(self) -> IntTy {
         self.ty
     }
 
     /// Returns the zero- or sign-extended bits of the value.
+    #[inline]
     pub fn bits(self) -> u64 {
         self.bits
     }
 
     /// Returns the mathematical value.
+    #[inline]
     pub fn value(self) -> i128 {
         if self.ty.signed() {
             i128::from(self.bits as i64)

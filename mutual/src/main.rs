@@ -1,7 +1,8 @@
 use clap::{Parser, ValueEnum};
-use mutual::{check, eval, Diagnostic, DiagnosticKind};
+use mutual::{check, eval, Diagnostic, DiagnosticKind, RuntimeKind};
 use std::{
-    fs, io,
+    fs,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -100,7 +101,22 @@ fn main() -> ExitCode {
         }
     };
     if cli.mode == Mode::Run {
-        if let Err(e) = eval(&checked, &mut io::stdout().lock()) {
+        let stdout = io::stdout();
+        // Someone watching a terminal must see each line when it is printed; pipes and files
+        // take bulk writes. Either way, flush before reporting anything.
+        let (result, flushed) = if stdout.is_terminal() {
+            let mut out = stdout.lock();
+            (eval(&checked, &mut out), out.flush())
+        } else {
+            let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+            (eval(&checked, &mut out), out.flush())
+        };
+        if let Err(e) = result {
+            return ExitCode::from(render(path, &src, &index, &e));
+        }
+        if flushed.is_err() {
+            let kind = RuntimeKind::Output;
+            let e = Diagnostic::new(DiagnosticKind::Runtime(kind), None, kind.to_string());
             return ExitCode::from(render(path, &src, &index, &e));
         }
     }

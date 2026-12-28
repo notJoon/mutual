@@ -1,10 +1,14 @@
-//! A tree walker with explicit continuations for calls, loops and block scopes.
+//! Compiles checked functions to register bytecode, then runs it with an explicit call stack.
+//!
+//! Every local lives in a fixed register of its frame, so reads need no name lookup. Frames
+//! share one value stack: a callee's registers start right after its callee slot, where the
+//! caller placed the arguments, and the result replaces the callee slot.
 use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
-    hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, Function, LogicOp, Place, Stmt, Type, UnOp},
+    hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, LogicOp, Place, Stmt, Type, UnOp},
     integer::Integer,
 };
-use std::{fmt, io::Write, rc::Rc};
+use std::{cmp::Ordering, collections::HashMap, fmt, io::Write, rc::Rc};
 use syntax::TextRange;
 
 // Bound guest recursion independently of the host thread's stack size.
@@ -43,42 +47,83 @@ impl fmt::Display for RuntimeKind {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn runtime(kind: RuntimeKind, span: TextRange) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Runtime(kind), span, kind.to_string())
 }
 
-type Env<'a> = Vec<(&'a str, Option<Value<'a>>)>;
-struct Closure<'a> {
-    params: &'a [(String, Option<Type>)],
-    body: &'a Expr,
-    captures: Env<'a>,
+// Most lambdas capture few locals, so they share the closure's allocation.
+const INLINE_CAPTURES: usize = 3;
+
+struct Closure {
+    code: u32,
+    len: usize,
+    inline: [Value; INLINE_CAPTURES],
+    spill: Box<[Value]>,
 }
-impl Drop for Closure<'_> {
-    fn drop(&mut self) {
-        // A chain of captured functions can outlive all its call frames.
-        let mut pending = std::mem::take(&mut self.captures);
-        while let Some((_, value)) = pending.pop() {
-            if let Some(Value::Closure(child)) = value {
-                if let Ok(mut child) = Rc::try_unwrap(child) {
-                    pending.append(&mut child.captures);
+
+impl Closure {
+    fn new(code: u32, mut captures: impl ExactSizeIterator<Item = Value>) -> Self {
+        #[cfg(test)]
+        probe::closure_created();
+        let len = captures.len();
+        let inline = std::array::from_fn(|_| captures.next().unwrap_or(Value::Unit));
+        Self {
+            code,
+            len,
+            inline,
+            spill: captures.collect(),
+        }
+    }
+
+    fn capture(&self, i: usize) -> &Value {
+        match i.checked_sub(INLINE_CAPTURES) {
+            None => &self.inline[i],
+            Some(i) => &self.spill[i],
+        }
+    }
+
+    fn take_closures(&mut self, pending: &mut Vec<Rc<Closure>>) {
+        for value in self.inline.iter_mut().chain(self.spill.iter_mut()) {
+            if let Value::Closure(_) = value {
+                if let Value::Closure(child) = std::mem::replace(value, Value::Unit) {
+                    pending.push(child);
                 }
             }
         }
     }
 }
 
+impl Drop for Closure {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        probe::closure_dropped();
+        // A chain of captured functions can outlive all its call frames.
+        let mut pending = Vec::new();
+        self.take_closures(&mut pending);
+        while let Some(child) = pending.pop() {
+            if let Ok(mut child) = Rc::try_unwrap(child) {
+                child.take_closures(&mut pending);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
-enum Value<'a> {
+enum Value {
     Integer(Integer),
     Bool(bool),
     Unit,
-    Function(&'a Function),
-    Closure(Rc<Closure<'a>>),
+    /// A declared local that has not been assigned yet.
+    Uninit,
+    Function(u32),
+    Closure(Rc<Closure>),
     Print,
 }
 const _: () = assert!(std::mem::size_of::<Value>() <= 16);
 
-impl fmt::Display for Value<'_> {
+impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Integer(n) => n.value().fmt(f),
@@ -89,75 +134,750 @@ impl fmt::Display for Value<'_> {
     }
 }
 
-enum Task<'a> {
-    Expr(&'a Expr),
-    Stmt(&'a Stmt),
-    Drop,
-    Unit,
-    Scope(usize),
-    Bind(&'a str),
-    Store(&'a str),
-    Unary(UnOp),
-    Arith(ArithOp),
-    Cmp(CmpOp),
-    ShortCircuit(LogicOp, &'a Expr),
-    Branch(&'a Expr, Option<&'a Expr>),
-    Call(usize),
-    Return,
-    Loop(&'a Expr),
-    LoopEnd(&'a Expr, usize, usize),
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
+    Some(match (a, b) {
+        (Value::Integer(a), Value::Integer(b)) => arithmetic::compare(*a, *b),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Unit, Value::Unit) => Ordering::Equal,
+        _ => return None,
+    })
 }
 
-struct Frame<'a> {
-    env: Env<'a>,
-    todo: Vec<(Task<'a>, TextRange)>,
-    values: Vec<Value<'a>>,
+/// A frame-relative register.
+type Reg = u32;
+
+/// One instruction: destination first, then sources, then any jump target.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Int(Reg, Integer),
+    Bool(Reg, bool),
+    Unit(Reg),
+    Function(Reg, u32),
+    Print(Reg),
+    Closure(Reg, u32),
+    /// Raises an error that only occurs when the code runs.
+    Fail(RuntimeKind),
+    Move(Reg, Reg),
+    /// Reads a local only to report whether it is initialized.
+    Check(Reg),
+    Clear(Reg),
+    Jump(u32),
+    /// Jumps when the Boolean register equals the flag.
+    JumpIf(Reg, bool, u32),
+    Unary(UnOp, Reg, Reg),
+    Arith(ArithOp, Reg, Reg, Reg),
+    ArithImm(ArithOp, Reg, Reg, Integer),
+    Cmp(CmpOp, Reg, Reg, Reg),
+    CmpImm(CmpOp, Reg, Reg, Integer),
+    /// Jumps when the comparison result equals the flag.
+    JumpCmp(CmpOp, Reg, Reg, bool, u32),
+    JumpCmpImm(CmpOp, Reg, Integer, bool, u32),
+    /// Calls the value in the register with the arguments in the registers after it.
+    Call(Reg, u32),
+    /// Calls a top-level function, leaving its result where the callee would be.
+    CallFunction(Reg, u32),
+    /// Prints the register after the result register.
+    CallPrint(Reg),
+    Ret(Reg),
 }
-impl<'a> Frame<'a> {
-    fn new(body: &'a Expr, env: Env<'a>) -> Self {
-        Self {
-            env,
-            todo: vec![(Task::Expr(body), body.span)],
-            values: Vec::new(),
+
+impl Op {
+    fn target(&mut self) -> Option<&mut u32> {
+        match self {
+            Op::Jump(t) | Op::JumpIf(.., t) | Op::JumpCmp(.., t) | Op::JumpCmpImm(.., t) => Some(t),
+            _ => None,
         }
     }
 
-    fn lookup(&mut self, name: &str) -> Option<&mut Option<Value<'a>>> {
-        self.env
-            .iter_mut()
-            .rev()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v)
+    /// Lists the registers of the running frame that the instruction accesses.
+    fn registers(self) -> impl Iterator<Item = Reg> {
+        let registers = match self {
+            Op::Int(d, _)
+            | Op::Bool(d, _)
+            | Op::Unit(d)
+            | Op::Function(d, _)
+            | Op::Print(d)
+            | Op::Closure(d, _)
+            | Op::Check(d)
+            | Op::Clear(d)
+            | Op::JumpIf(d, ..)
+            | Op::JumpCmpImm(_, d, ..)
+            | Op::Call(d, _)
+            | Op::CallFunction(d, _)
+            | Op::CallPrint(d)
+            | Op::Ret(d) => [Some(d), None, None],
+            Op::Move(d, s)
+            | Op::Unary(_, d, s)
+            | Op::ArithImm(_, d, s, _)
+            | Op::CmpImm(_, d, s, _)
+            | Op::JumpCmp(_, d, s, ..) => [Some(d), Some(s), None],
+            Op::Arith(_, d, a, b) | Op::Cmp(_, d, a, b) => [Some(d), Some(a), Some(b)],
+            Op::Fail(_) | Op::Jump(_) => [None; 3],
+        };
+        registers.into_iter().flatten()
+    }
+}
+
+/// Locates an instruction, then its first and second operand expressions.
+type Spans = [TextRange; 3];
+
+struct Code {
+    ops: Vec<Op>,
+    spans: Vec<Spans>,
+    registers: u32,
+}
+
+struct Lambda {
+    code: u32,
+    captures: Vec<Reg>,
+}
+
+struct Loop {
+    start: u32,
+    result: Option<Reg>,
+    breaks: Vec<usize>,
+}
+
+/// The right operand of a binary instruction.
+enum Rhs {
+    Reg(Reg),
+    Imm(Integer),
+}
+
+/// A named register, flagged when it may hold an uninitialized local.
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    name: &'a str,
+    reg: Reg,
+    unset: bool,
+}
+
+/// Compiles one function or lambda body.
+struct Body<'a> {
+    ops: Vec<Op>,
+    spans: Vec<Spans>,
+    scope: Vec<Local<'a>>,
+    next: Reg,
+    registers: Reg,
+    loops: Vec<Loop>,
+}
+
+impl<'a> Body<'a> {
+    fn new(scope: Vec<Local<'a>>, next: Reg) -> Self {
+        Self {
+            ops: Vec::new(),
+            spans: Vec::new(),
+            scope,
+            next,
+            registers: next,
+            loops: Vec::new(),
+        }
     }
 
-    fn push(&mut self, t: Task<'a>, s: TextRange) {
-        self.todo.push((t, s));
+    fn emit(&mut self, op: Op, spans: Spans) -> usize {
+        self.ops.push(op);
+        self.spans.push(spans);
+        self.ops.len() - 1
     }
 
-    fn expr(&mut self, e: &'a Expr) {
-        self.push(Task::Expr(e), e.span);
+    fn here(&self) -> u32 {
+        self.ops.len() as u32
     }
 
-    fn pop(&mut self) -> Value<'a> {
-        self.values.pop().expect("scheduled operand")
+    fn patch(&mut self, at: usize) {
+        let target = self.here();
+        *self.ops[at].target().expect("patched a jump") = target;
     }
+
+    fn temp(&mut self) -> Reg {
+        let r = self.next;
+        self.next += 1;
+        self.registers = self.registers.max(self.next);
+        r
+    }
+
+    fn bind(&mut self, name: &'a str, reg: Reg, unset: bool) {
+        self.scope.push(Local { name, reg, unset });
+    }
+
+    fn resolve(&self, name: &str) -> Option<Local<'a>> {
+        self.scope.iter().rev().find(|l| l.name == name).copied()
+    }
+
+    fn finish(mut self) -> Code {
+        // Thread jumps through unconditional jumps. Chains are shared (consecutive `break`s
+        // jump to each other), so each resolved chain is remembered to keep this linear.
+        let mut resolved = vec![None; self.ops.len()];
+        for i in 0..self.ops.len() {
+            let mut op = self.ops[i];
+            if let Some(target) = op.target() {
+                *target = final_target(&self.ops, *target, &mut resolved);
+            }
+            self.ops[i] = op;
+        }
+        // The interpreter relies on these facts to skip bounds checks.
+        let len = self.ops.len();
+        assert!(
+            matches!(
+                self.ops.last(),
+                Some(Op::Ret(_) | Op::Jump(_) | Op::Fail(_))
+            ),
+            "code falls off its end"
+        );
+        for mut op in self.ops.iter().copied() {
+            assert!(
+                op.registers().all(|r| r < self.registers),
+                "register out of frame"
+            );
+            assert!(
+                op.target().is_none_or(|t| (*t as usize) < len),
+                "jump out of code"
+            );
+        }
+        Code {
+            ops: self.ops,
+            spans: self.spans,
+            registers: self.registers,
+        }
+    }
+}
+
+/// Follows unconditional jumps from `start`, recording the destination of every jump passed.
+fn final_target(ops: &[Op], start: u32, resolved: &mut [Option<u32>]) -> u32 {
+    let mut passed = Vec::new();
+    let mut at = start;
+    let end = loop {
+        #[cfg(test)]
+        probe::jump_followed();
+        if let Some(end) = resolved[at as usize] {
+            break end;
+        }
+        match ops[at as usize] {
+            // A cycle of jumps loops forever wherever it is entered.
+            Op::Jump(next) if next != at && passed.len() < ops.len() => {
+                passed.push(at);
+                at = next;
+            }
+            _ => break at,
+        }
+    };
+    for at in passed {
+        resolved[at as usize] = Some(end);
+    }
+    end
+}
+
+fn strip(mut e: &Expr) -> &Expr {
+    while let E::Ann(inner, _) = &e.kind {
+        e = inner;
+    }
+    e
+}
+
+/// Reports whether evaluating the expression can never assign a local of this frame.
+fn store_free(e: &Expr) -> bool {
+    match &e.kind {
+        E::Integer { .. }
+        | E::Bool(_)
+        | E::Unit
+        | E::Var(_)
+        | E::Break
+        | E::Continue
+        | E::Return(None) => true,
+        // A lambda body assigns only its own frame.
+        E::Lam { .. } => true,
+        E::App(f, args) => store_free(f) && args.iter().all(store_free),
+        E::Block(stmts, tail) => {
+            stmts.iter().all(|s| match s {
+                Stmt::Bind(_, _, e) | Stmt::Expr(e) => store_free(e),
+                Stmt::Declare(..) => true,
+                Stmt::Store(..) => false,
+            }) && tail.as_deref().is_none_or(store_free)
+        }
+        E::If(c, y, n) => store_free(c) && store_free(y) && n.as_deref().is_none_or(store_free),
+        E::Binary(_, x, y) => store_free(x) && store_free(y),
+        E::Loop(x) | E::Return(Some(x)) | E::Ann(x, _) | E::Unary(_, x) => store_free(x),
+    }
+}
+
+/// How a call reaches its callee.
+enum Callee {
+    Value,
+    Function(u32),
+    Print,
+}
+
+struct Compiler<'a> {
+    program: &'a Program,
+    globals: HashMap<&'a str, u32>,
+    codes: Vec<Option<Code>>,
+    lambdas: Vec<Lambda>,
+}
+
+impl<'a> Compiler<'a> {
+    fn function(&mut self, index: usize) {
+        let f = &self.program.module.functions[index];
+        let scope = f.params.iter().enumerate().map(|(i, (n, _))| Local {
+            name: n.as_str(),
+            reg: i as Reg,
+            unset: false,
+        });
+        let mut body = Body::new(scope.collect(), f.params.len() as Reg);
+        self.tail(&mut body, &f.body);
+        self.codes[index] = Some(body.finish());
+    }
+
+    fn literal(&self, e: &Expr) -> Option<Integer> {
+        let e = strip(e);
+        match e.kind {
+            E::Integer { .. } => self.program.types.literal(e.id),
+            _ => None,
+        }
+    }
+
+    fn local(&self, b: &Body<'a>, e: &Expr) -> Option<Local<'a>> {
+        match &strip(e).kind {
+            E::Var(n) => b.resolve(n),
+            _ => None,
+        }
+    }
+
+    fn callee(&self, b: &Body<'a>, e: &Expr) -> Callee {
+        match &strip(e).kind {
+            E::Var(n) if b.resolve(n).is_none() => match self.globals.get(n.as_str()) {
+                Some(&f) => Callee::Function(f),
+                None if n == "print" => Callee::Print,
+                None => Callee::Value,
+            },
+            _ => Callee::Value,
+        }
+    }
+
+    /// Reports whether evaluation can neither fail, diverge nor write a local.
+    fn pure(&self, b: &Body<'a>, e: &Expr) -> bool {
+        match &strip(e).kind {
+            E::Var(n) => {
+                b.resolve(n).is_some() || self.globals.contains_key(n.as_str()) || n == "print"
+            }
+            E::Bool(_) | E::Unit => true,
+            E::Integer { .. } => self.literal(e).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Reports whether `to` writes the destination only after reading every operand.
+    fn writes_last(e: &Expr) -> bool {
+        matches!(
+            strip(e).kind,
+            E::Integer { .. }
+                | E::Bool(_)
+                | E::Unit
+                | E::Var(_)
+                | E::Unary(..)
+                | E::Binary(BinOp::Arith(_) | BinOp::Cmp(_), ..)
+        )
+    }
+
+    /// Returns a register holding the value, reading a local in place.
+    fn any(&mut self, b: &mut Body<'a>, e: &'a Expr) -> Reg {
+        if let Some(local) = self.local(b, e) {
+            return local.reg;
+        }
+        let t = b.temp();
+        self.to(b, e, t);
+        t
+    }
+
+    fn operands(&mut self, b: &mut Body<'a>, x: &'a Expr, y: &'a Expr) -> (Reg, Rhs) {
+        // A local read in place must not observe the right operand's effects or errors.
+        let a = match self.local(b, x) {
+            Some(l) if self.pure(b, y) || (!l.unset && store_free(y)) => l.reg,
+            _ => {
+                let t = b.temp();
+                self.to(b, x, t);
+                t
+            }
+        };
+        let rhs = match self.literal(y) {
+            Some(n) => Rhs::Imm(n),
+            None => Rhs::Reg(self.any(b, y)),
+        };
+        (a, rhs)
+    }
+
+    fn lambda(
+        &mut self,
+        b: &Body<'a>,
+        params: &'a [(String, Option<Type>)],
+        captures: &'a [String],
+        body: &'a Expr,
+    ) -> u32 {
+        let outer: Vec<_> = captures
+            .iter()
+            .map(|n| b.resolve(n).expect("checked free local"))
+            .collect();
+        let arity = params.len() as Reg;
+        // Parameters occupy the first registers and shadow captures of the same name.
+        let scope = outer
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Local {
+                reg: arity + i as Reg,
+                ..*l
+            })
+            .chain(params.iter().enumerate().map(|(i, (n, _))| Local {
+                name: n.as_str(),
+                reg: i as Reg,
+                unset: false,
+            }));
+        let mut inner = Body::new(scope.collect(), arity + captures.len() as Reg);
+        self.tail(&mut inner, body);
+        let code = self.codes.len() as u32;
+        self.codes.push(Some(inner.finish()));
+        self.lambdas.push(Lambda {
+            code,
+            captures: outer.iter().map(|l| l.reg).collect(),
+        });
+        self.lambdas.len() as u32 - 1
+    }
+
+    /// Evaluates the expression and returns its value from the frame.
+    fn tail(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+        let mark = b.next;
+        match &e.kind {
+            E::Ann(x, _) => self.tail(b, x),
+            E::Block(stmts, Some(t)) => {
+                let scope = b.scope.len();
+                for s in stmts {
+                    self.stmt(b, s);
+                }
+                self.tail(b, t);
+                b.scope.truncate(scope);
+            }
+            E::If(c, y, Some(n)) => {
+                let skip = self.branch(b, c, false, e.span);
+                self.tail(b, y);
+                b.patch(skip);
+                self.tail(b, n);
+            }
+            _ => {
+                let r = self.any(b, e);
+                b.emit(Op::Ret(r), [e.span; 3]);
+            }
+        }
+        b.next = mark;
+    }
+
+    /// Evaluates into `dst`, which the expression itself cannot read.
+    fn to(&mut self, b: &mut Body<'a>, e: &'a Expr, dst: Reg) {
+        let mark = b.next;
+        let span = e.span;
+        match &e.kind {
+            E::Integer { .. } => {
+                let op = self
+                    .literal(e)
+                    .map_or(Op::Fail(RuntimeKind::InvalidValue), |n| Op::Int(dst, n));
+                b.emit(op, [span; 3]);
+            }
+            E::Bool(v) => {
+                b.emit(Op::Bool(dst, *v), [span; 3]);
+            }
+            E::Unit => {
+                b.emit(Op::Unit(dst), [span; 3]);
+            }
+            E::Var(n) => {
+                let op = if let Some(local) = b.resolve(n) {
+                    Op::Move(dst, local.reg)
+                } else if let Some(&f) = self.globals.get(n.as_str()) {
+                    Op::Function(dst, f)
+                } else if n == "print" {
+                    Op::Print(dst)
+                } else {
+                    Op::Fail(RuntimeKind::InvalidValue)
+                };
+                b.emit(op, [span; 3]);
+            }
+            E::Lam {
+                params,
+                captures,
+                body,
+            } => {
+                let index = self.lambda(b, params, captures, body);
+                b.emit(Op::Closure(dst, index), [span; 3]);
+            }
+            E::App(f, args) => {
+                // Reuse the destination for the callee when the arguments can follow it.
+                let callee = if dst + 1 == b.next { dst } else { b.temp() };
+                let kind = self.callee(b, f);
+                if let Callee::Value = kind {
+                    self.to(b, f, callee);
+                }
+                for a in args {
+                    let t = b.temp();
+                    self.to(b, a, t);
+                }
+                let op = match kind {
+                    Callee::Value => Op::Call(callee, args.len() as u32),
+                    Callee::Function(f) => Op::CallFunction(callee, f),
+                    Callee::Print => Op::CallPrint(callee),
+                };
+                b.emit(op, [span; 3]);
+                if callee != dst {
+                    b.emit(Op::Move(dst, callee), [span; 3]);
+                }
+            }
+            E::Ann(e, _) => self.to(b, e, dst),
+            E::Block(stmts, tail) => {
+                let scope = b.scope.len();
+                for s in stmts {
+                    self.stmt(b, s);
+                }
+                match tail {
+                    Some(t) => self.to(b, t, dst),
+                    None => {
+                        b.emit(Op::Unit(dst), [span; 3]);
+                    }
+                }
+                b.scope.truncate(scope);
+            }
+            E::If(c, y, n) => {
+                let skip = self.branch(b, c, false, span);
+                self.to(b, y, dst);
+                let end = b.emit(Op::Jump(0), [span; 3]);
+                b.patch(skip);
+                match n {
+                    Some(n) => self.to(b, n, dst),
+                    None => {
+                        b.emit(Op::Unit(dst), [span; 3]);
+                    }
+                }
+                b.patch(end);
+            }
+            E::Loop(body) => self.repeat(b, body, Some(dst)),
+            E::Break | E::Continue => self.control(b, e),
+            E::Return(v) => self.ret(b, v.as_deref(), span),
+            E::Unary(op, x) => {
+                let src = self.any(b, x);
+                b.emit(
+                    Op::Unary(*op, dst, src),
+                    [span, strip(x).span, strip(x).span],
+                );
+            }
+            E::Binary(BinOp::Logic(op), x, y) => {
+                self.to(b, x, dst);
+                let at = b.emit(
+                    Op::JumpIf(dst, *op == LogicOp::Or, 0),
+                    [span, strip(x).span, strip(x).span],
+                );
+                self.to(b, y, dst);
+                b.patch(at);
+            }
+            E::Binary(BinOp::Arith(op), x, y) => {
+                let op = match self.operands(b, x, y) {
+                    (a, Rhs::Imm(n)) => Op::ArithImm(*op, dst, a, n),
+                    (a, Rhs::Reg(r)) => Op::Arith(*op, dst, a, r),
+                };
+                b.emit(op, [span, strip(x).span, strip(y).span]);
+            }
+            E::Binary(BinOp::Cmp(op), x, y) => {
+                let op = match self.operands(b, x, y) {
+                    (a, Rhs::Imm(n)) => Op::CmpImm(*op, dst, a, n),
+                    (a, Rhs::Reg(r)) => Op::Cmp(*op, dst, a, r),
+                };
+                b.emit(op, [span, strip(x).span, strip(y).span]);
+            }
+        }
+        b.next = mark;
+    }
+
+    /// Evaluates only for effects and errors.
+    fn effect(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+        let mark = b.next;
+        let span = e.span;
+        match &e.kind {
+            E::Var(n) => match b.resolve(n) {
+                Some(local) if local.unset => {
+                    b.emit(Op::Check(local.reg), [span; 3]);
+                }
+                Some(_) => {}
+                None if self.pure(b, e) => {}
+                None => {
+                    b.emit(Op::Fail(RuntimeKind::InvalidValue), [span; 3]);
+                }
+            },
+            E::Integer { .. } | E::Bool(_) | E::Unit if self.pure(b, e) => {}
+            // Creating a closure copies its captures without reading them.
+            E::Lam { .. } => {}
+            E::Ann(x, _) => self.effect(b, x),
+            E::Block(stmts, tail) => {
+                let scope = b.scope.len();
+                for s in stmts {
+                    self.stmt(b, s);
+                }
+                if let Some(t) = tail {
+                    self.effect(b, t);
+                }
+                b.scope.truncate(scope);
+            }
+            E::If(c, y, n) => {
+                let skip = self.branch(b, c, false, span);
+                self.effect(b, y);
+                if let Some(n) = n {
+                    let end = b.emit(Op::Jump(0), [span; 3]);
+                    b.patch(skip);
+                    self.effect(b, n);
+                    b.patch(end);
+                } else {
+                    b.patch(skip);
+                }
+            }
+            E::Loop(body) => self.repeat(b, body, None),
+            E::Break | E::Continue => self.control(b, e),
+            E::Return(v) => self.ret(b, v.as_deref(), span),
+            _ => {
+                let t = b.temp();
+                self.to(b, e, t);
+            }
+        }
+        b.next = mark;
+    }
+
+    fn repeat(&mut self, b: &mut Body<'a>, body: &'a Expr, result: Option<Reg>) {
+        let start = b.here();
+        b.loops.push(Loop {
+            start,
+            result,
+            breaks: Vec::new(),
+        });
+        self.effect(b, body);
+        b.emit(Op::Jump(start), [body.span; 3]);
+        for at in b.loops.pop().expect("open loop").breaks {
+            b.patch(at);
+        }
+    }
+
+    fn control(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+        let span = [e.span; 3];
+        let Some(target) = b.loops.last() else {
+            b.emit(Op::Fail(RuntimeKind::InvalidValue), span);
+            return;
+        };
+        let (start, result) = (target.start, target.result);
+        if matches!(e.kind, E::Continue) {
+            b.emit(Op::Jump(start), span);
+            return;
+        }
+        if let Some(r) = result {
+            b.emit(Op::Unit(r), span);
+        }
+        let at = b.emit(Op::Jump(0), span);
+        b.loops.last_mut().expect("open loop").breaks.push(at);
+    }
+
+    fn ret(&mut self, b: &mut Body<'a>, value: Option<&'a Expr>, span: TextRange) {
+        let (r, inner) = match value {
+            Some(v) => (self.any(b, v), strip(v).span),
+            None => {
+                let t = b.temp();
+                b.emit(Op::Unit(t), [span; 3]);
+                (t, span)
+            }
+        };
+        b.emit(Op::Ret(r), [span, inner, inner]);
+    }
+
+    /// Evaluates a condition and emits a jump taken when it equals `when`.
+    fn branch(&mut self, b: &mut Body<'a>, c: &'a Expr, when: bool, span: TextRange) -> usize {
+        let mark = b.next;
+        let at = match &strip(c).kind {
+            E::Binary(BinOp::Cmp(op), x, y) => {
+                let op = match self.operands(b, x, y) {
+                    (a, Rhs::Imm(n)) => Op::JumpCmpImm(*op, a, n, when, 0),
+                    (a, Rhs::Reg(r)) => Op::JumpCmp(*op, a, r, when, 0),
+                };
+                b.emit(op, [strip(c).span, strip(x).span, strip(y).span])
+            }
+            _ => {
+                let r = self.any(b, c);
+                b.emit(Op::JumpIf(r, when, 0), [span, strip(c).span, strip(c).span])
+            }
+        };
+        b.next = mark;
+        at
+    }
+
+    fn stmt(&mut self, b: &mut Body<'a>, s: &'a Stmt) {
+        match s {
+            Stmt::Expr(e) => self.effect(b, e),
+            Stmt::Bind(n, _, e) => {
+                // The new local is out of scope in its own initializer.
+                let r = b.temp();
+                self.to(b, e, r);
+                b.bind(n, r, false);
+            }
+            Stmt::Declare(n, _) => {
+                let r = b.temp();
+                b.emit(Op::Clear(r), [TextRange::default(); 3]);
+                b.bind(n, r, true);
+            }
+            Stmt::Store(Place::Var { name, span }, e) => {
+                let mark = b.next;
+                match b.resolve(name) {
+                    Some(local) if Self::writes_last(e) => self.to(b, e, local.reg),
+                    Some(local) => {
+                        let t = b.temp();
+                        self.to(b, e, t);
+                        b.emit(Op::Move(local.reg, t), [*span; 3]);
+                    }
+                    None => {
+                        let t = b.temp();
+                        self.to(b, e, t);
+                        b.emit(Op::Fail(RuntimeKind::InvalidValue), [*span; 3]);
+                    }
+                }
+                b.next = mark;
+            }
+        }
+    }
+}
+
+fn compile<'a>(program: &'a Program, globals: HashMap<&'a str, u32>) -> (Vec<Code>, Vec<Lambda>) {
+    let functions = &program.module.functions;
+    let mut compiler = Compiler {
+        program,
+        globals,
+        codes: functions.iter().map(|_| None).collect(),
+        lambdas: Vec::new(),
+    };
+    for i in 0..functions.len() {
+        compiler.function(i);
+    }
+    let codes = compiler.codes.into_iter().flatten().collect();
+    (codes, compiler.lambdas)
+}
+
+struct Frame {
+    code: u32,
+    pc: usize,
+    base: usize,
 }
 
 /// Runs main and writes its output to the supplied writer.
 pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
-    let functions: std::collections::HashMap<_, _> = program
-        .module
-        .functions
+    let functions = &program.module.functions;
+    let globals: HashMap<_, _> = functions
         .iter()
-        .map(|f| (f.name.as_str(), f))
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i as u32))
         .collect();
-    let main = functions.get("main").ok_or_else(|| {
-        Diagnostic::new(
+    let Some(&entry) = globals.get("main") else {
+        return Err(Diagnostic::new(
             DiagnosticKind::Entry(EntryKind::MissingMain),
             None,
             "missing main function",
-        )
-    })?;
+        ));
+    };
+    let main = &functions[entry as usize];
     if !main.params.is_empty() {
         return Err(Diagnostic::new(
             DiagnosticKind::Entry(EntryKind::InvalidMain),
@@ -165,254 +885,318 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             "main must have no parameters",
         ));
     }
-    let mut frames = vec![Frame::new(&main.body, Vec::new())];
-    loop {
-        let depth = frames.len();
-        let frame = frames.last_mut().expect("active main");
-        let Some((task, span)) = frame.todo.pop() else {
-            let value = frame.pop();
-            frames.pop();
-            if let Some(caller) = frames.last_mut() {
-                caller.values.push(value);
-                continue;
-            }
-            if !matches!(&main.result, Type::Unit) {
-                writeln!(out, "{value}")
-                    .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
-            }
-            return Ok(());
+
+    let (codes, lambdas) = compile(program, globals);
+
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut current = entry;
+    let mut code = &codes[current as usize];
+    let mut ops = code.ops.as_slice();
+    let mut pc = 0;
+    // The register below a frame's base is its callee slot; main gets a placeholder.
+    let mut base = 1;
+    let mut stack = vec![Value::Unit; base + code.registers as usize];
+    // The running frame's registers, re-sliced whenever the frame or the stack changes.
+    let mut regs = &mut stack[base..];
+
+    macro_rules! fail {
+        ($kind:expr, $which:expr) => {
+            return Err(runtime($kind, code.spans[pc - 1][$which]))
         };
-        let error = |kind| runtime(kind, span);
-        match task {
-            Task::Expr(e) => match &e.kind {
-                E::Integer { .. } => frame.values.push(Value::Integer(
-                    program
-                        .types
-                        .literal(e.id)
-                        .ok_or_else(|| error(RuntimeKind::InvalidValue))?,
-                )),
-                E::Bool(b) => frame.values.push(Value::Bool(*b)),
-                E::Unit => frame.values.push(Value::Unit),
-                E::Var(n) => {
-                    let value = if let Some(v) = frame.lookup(n) {
-                        v.clone().ok_or_else(|| error(RuntimeKind::Uninitialized))?
-                    } else if let Some(f) = functions.get(n.as_str()) {
-                        Value::Function(f)
-                    } else if n == "print" {
-                        Value::Print
-                    } else {
-                        return Err(error(RuntimeKind::InvalidValue));
-                    };
-                    frame.values.push(value);
-                }
-                E::Lam {
-                    params,
-                    captures,
-                    body,
-                } => {
-                    let captures = captures
-                        .iter()
-                        .map(|n| {
-                            (
-                                n.as_str(),
-                                frame.lookup(n).expect("checked free local").clone(),
-                            )
-                        })
-                        .collect();
-                    frame.values.push(Value::Closure(Rc::new(Closure {
-                        params,
-                        body,
-                        captures,
-                    })));
-                }
-                E::App(f, args) => {
-                    frame.push(Task::Call(args.len()), span);
-                    for a in args.iter().rev() {
-                        frame.expr(a);
+    }
+    // SAFETY (for `get`, `set` and the instruction fetch): the checks at the end of
+    // `Body::finish` prove every register operand is below `code.registers`, every jump lands
+    // inside `code.ops` and the last instruction cannot fall through. `regs` always holds at
+    // least `code.registers` values (see `enter!`).
+    macro_rules! get {
+        ($r:expr) => {
+            unsafe { regs.get_unchecked($r as usize) }
+        };
+    }
+    macro_rules! set {
+        ($r:expr, $value:expr) => {{
+            let value = $value;
+            *unsafe { regs.get_unchecked_mut($r as usize) } = value;
+        }};
+    }
+    macro_rules! read {
+        ($r:expr, $which:expr) => {{
+            let value = get!($r);
+            if let Value::Uninit = value {
+                fail!(RuntimeKind::Uninitialized, $which);
+            }
+            value
+        }};
+    }
+    macro_rules! int {
+        ($r:expr, $which:expr) => {
+            match get!($r) {
+                Value::Integer(n) => *n,
+                Value::Uninit => fail!(RuntimeKind::Uninitialized, $which),
+                _ => fail!(RuntimeKind::InvalidValue, 0),
+            }
+        };
+    }
+    macro_rules! arith {
+        ($op:expr, $a:expr, $b:expr) => {
+            match arithmetic::binary($op, $a, $b) {
+                Ok(n) => Value::Integer(n),
+                Err(kind) => fail!(kind, 0),
+            }
+        };
+    }
+    // Enters `target` with its callee slot at the given absolute index.
+    macro_rules! enter {
+        ($target:expr, $slot:expr) => {{
+            let (target, slot) = ($target, $slot);
+            if frames.len() + 1 >= MAX_CALL_DEPTH {
+                fail!(RuntimeKind::StackOverflow, 0);
+            }
+            frames.push(Frame {
+                code: current,
+                pc,
+                base,
+            });
+            current = target;
+            code = &codes[current as usize];
+            ops = code.ops.as_slice();
+            pc = 0;
+            base = slot + 1;
+            let end = base + code.registers as usize;
+            if stack.len() < end {
+                stack.resize(end, Value::Unit);
+            }
+        }};
+    }
+
+    loop {
+        let op = *unsafe { ops.get_unchecked(pc) };
+        pc += 1;
+        match op {
+            Op::Int(d, n) => set!(d, Value::Integer(n)),
+            Op::Bool(d, v) => set!(d, Value::Bool(v)),
+            Op::Unit(d) => set!(d, Value::Unit),
+            Op::Function(d, f) => set!(d, Value::Function(f)),
+            Op::Print(d) => set!(d, Value::Print),
+            Op::Fail(kind) => fail!(kind, 0),
+            Op::Move(d, s) => {
+                let value = read!(s, 1).clone();
+                set!(d, value);
+            }
+            Op::Check(r) => {
+                read!(r, 1);
+            }
+            Op::Clear(r) => set!(r, Value::Uninit),
+            Op::Jump(target) => pc = target as usize,
+            Op::JumpIf(r, when, target) => match read!(r, 1) {
+                Value::Bool(v) => {
+                    if *v == when {
+                        pc = target as usize;
                     }
-                    frame.expr(f);
                 }
-                E::Ann(e, _) => frame.expr(e),
-                E::Block(stmts, tail) => {
-                    frame.push(Task::Scope(frame.env.len()), span);
-                    if let Some(t) = tail {
-                        frame.expr(t);
-                    } else {
-                        frame.push(Task::Unit, span);
-                    }
-                    for s in stmts.iter().rev() {
-                        frame.push(Task::Stmt(s), span);
-                    }
-                }
-                E::If(c, y, n) => {
-                    frame.push(Task::Branch(y, n.as_deref()), span);
-                    frame.expr(c);
-                }
-                E::Loop(b) => frame.push(Task::Loop(b), span),
-                E::Break | E::Continue => {
-                    while let Some((task, s)) = frame.todo.pop() {
-                        if let Task::LoopEnd(b, env, values) = task {
-                            frame.env.truncate(env);
-                            frame.values.truncate(values);
-                            if matches!(e.kind, E::Continue) {
-                                frame.push(Task::Loop(b), s);
-                            } else {
-                                frame.values.push(Value::Unit);
-                            }
-                            break;
-                        }
-                    }
-                }
-                E::Return(v) => {
-                    frame.push(Task::Return, span);
-                    if let Some(v) = v {
-                        frame.expr(v);
-                    } else {
-                        frame.push(Task::Unit, span);
-                    }
-                }
-                E::Unary(op, x) => {
-                    frame.push(Task::Unary(*op), span);
-                    frame.expr(x);
-                }
-                E::Binary(op, a, b) => {
-                    match op {
-                        BinOp::Logic(op) => frame.push(Task::ShortCircuit(*op, b), span),
-                        BinOp::Cmp(op) => {
-                            frame.push(Task::Cmp(*op), span);
-                            frame.expr(b);
-                        }
-                        BinOp::Arith(op) => {
-                            frame.push(Task::Arith(*op), span);
-                            frame.expr(b);
-                        }
-                    }
-                    frame.expr(a);
-                }
+                _ => fail!(RuntimeKind::InvalidValue, 0),
             },
-            Task::Stmt(s) => match s {
-                Stmt::Expr(e) => {
-                    frame.push(Task::Drop, span);
-                    frame.expr(e);
-                }
-                Stmt::Bind(n, _, e) => {
-                    frame.push(Task::Bind(n), span);
-                    frame.expr(e);
-                }
-                Stmt::Declare(n, _) => frame.env.push((n, None)),
-                Stmt::Store(Place::Var { name, span }, e) => {
-                    frame.push(Task::Store(name), *span);
-                    frame.expr(e);
-                }
-            },
-            Task::Bind(n) => {
-                let v = frame.pop();
-                frame.env.push((n, Some(v)));
-            }
-            Task::Store(n) => {
-                let v = frame.pop();
-                *frame
-                    .lookup(n)
-                    .ok_or_else(|| error(RuntimeKind::InvalidValue))? = Some(v);
-            }
-            Task::Scope(len) => frame.env.truncate(len),
-            Task::Drop => {
-                frame.pop();
-            }
-            Task::Unit => frame.values.push(Value::Unit),
-            Task::Return => frame.todo.clear(),
-            Task::Branch(y, n) => match frame.pop() {
-                Value::Bool(true) => frame.expr(y),
-                Value::Bool(false) => {
-                    if let Some(e) = n {
-                        frame.expr(e);
-                    } else {
-                        frame.values.push(Value::Unit);
-                    }
-                }
-                _ => return Err(error(RuntimeKind::InvalidValue)),
-            },
-            Task::Loop(b) => {
-                frame.push(Task::LoopEnd(b, frame.env.len(), frame.values.len()), span);
-                frame.expr(b);
-            }
-            Task::LoopEnd(b, _, _) => {
-                frame.pop();
-                frame.push(Task::Loop(b), span);
-            }
-            Task::Unary(op) => {
-                let v = match (op, frame.pop()) {
-                    (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
-                    (UnOp::Neg, Value::Integer(n)) => {
-                        Value::Integer(arithmetic::negate(n).map_err(error)?)
-                    }
-                    _ => return Err(error(RuntimeKind::InvalidValue)),
+            Op::Unary(op, d, s) => {
+                let value = match (op, read!(s, 1)) {
+                    (UnOp::Not, Value::Bool(v)) => Value::Bool(!v),
+                    (UnOp::Neg, Value::Integer(n)) => match arithmetic::negate(*n) {
+                        Ok(n) => Value::Integer(n),
+                        Err(kind) => fail!(kind, 0),
+                    },
+                    _ => fail!(RuntimeKind::InvalidValue, 0),
                 };
-                frame.values.push(v);
+                set!(d, value);
             }
-            Task::ShortCircuit(op, b) => {
-                let Value::Bool(a) = frame.pop() else {
-                    return Err(error(RuntimeKind::InvalidValue));
+            Op::Arith(op, d, a, b) => {
+                let (a, b) = (int!(a, 1), int!(b, 2));
+                set!(d, arith!(op, a, b));
+            }
+            Op::ArithImm(op, d, a, b) => {
+                let a = int!(a, 1);
+                set!(d, arith!(op, a, b));
+            }
+            Op::Cmp(op, d, a, b) => {
+                let Some(order) = order(read!(a, 1), read!(b, 2)) else {
+                    fail!(RuntimeKind::InvalidValue, 0);
                 };
-                if a == (op == LogicOp::Or) {
-                    frame.values.push(Value::Bool(a));
-                } else {
-                    frame.expr(b);
+                set!(d, Value::Bool(op.compare(order)));
+            }
+            Op::CmpImm(op, d, a, b) => {
+                let a = int!(a, 1);
+                set!(d, Value::Bool(op.compare(arithmetic::compare(a, b))));
+            }
+            Op::JumpCmp(op, a, b, when, target) => {
+                let Some(order) = order(read!(a, 1), read!(b, 2)) else {
+                    fail!(RuntimeKind::InvalidValue, 0);
+                };
+                if op.compare(order) == when {
+                    pc = target as usize;
                 }
             }
-            Task::Arith(op) => {
-                let right = frame.pop();
-                let (Value::Integer(a), Value::Integer(b)) = (frame.pop(), right) else {
-                    return Err(error(RuntimeKind::InvalidValue));
-                };
-                frame
-                    .values
-                    .push(Value::Integer(arithmetic::binary(op, a, b).map_err(error)?));
+            Op::JumpCmpImm(op, a, b, when, target) => {
+                let a = int!(a, 1);
+                if op.compare(arithmetic::compare(a, b)) == when {
+                    pc = target as usize;
+                }
             }
-            Task::Cmp(op) => {
-                let right = frame.pop();
-                let order = match (frame.pop(), right) {
-                    (Value::Integer(a), Value::Integer(b)) => a.value().cmp(&b.value()),
-                    (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
-                    (Value::Unit, Value::Unit) => std::cmp::Ordering::Equal,
-                    _ => return Err(error(RuntimeKind::InvalidValue)),
-                };
-                frame.values.push(Value::Bool(op.compare(order)));
+            Op::Closure(d, index) => {
+                let lambda = &lambdas[index as usize];
+                let captures = lambda.captures.iter().map(|&r| regs[r as usize].clone());
+                let closure = Closure::new(lambda.code, captures);
+                set!(d, Value::Closure(Rc::new(closure)));
             }
-            Task::Call(n) => {
-                let args = frame.values.split_off(frame.values.len() - n);
-                let callee = frame.pop();
-                let next = match callee {
+            Op::CallPrint(r) => {
+                let r = r as usize;
+                writeln!(out, "{}", regs[r + 1])
+                    .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
+                regs[r] = Value::Unit;
+            }
+            Op::CallFunction(r, f) => {
+                enter!(f, base + r as usize);
+                regs = &mut stack[base..];
+            }
+            Op::Call(r, argc) => {
+                let (target, captured) = match &regs[r as usize] {
                     Value::Print => {
-                        writeln!(out, "{}", args[0]).map_err(|_| error(RuntimeKind::Output))?;
-                        frame.values.push(Value::Unit);
+                        let r = r as usize;
+                        writeln!(out, "{}", regs[r + 1])
+                            .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
+                        regs[r] = Value::Unit;
                         continue;
                     }
-                    Value::Function(f) => Frame::new(
-                        &f.body,
-                        f.params
-                            .iter()
-                            .zip(args)
-                            .map(|((n, _), v)| (n.as_str(), Some(v)))
-                            .collect(),
-                    ),
-                    Value::Closure(c) => {
-                        let mut env = c.captures.clone();
-                        env.extend(
-                            c.params
-                                .iter()
-                                .zip(args)
-                                .map(|((n, _), v)| (n.as_str(), Some(v))),
-                        );
-                        Frame::new(c.body, env)
-                    }
-                    _ => return Err(error(RuntimeKind::InvalidValue)),
+                    Value::Function(f) => (*f, 0),
+                    Value::Closure(c) => (c.code, c.len),
+                    _ => fail!(RuntimeKind::InvalidValue, 0),
                 };
-                if depth >= MAX_CALL_DEPTH {
-                    return Err(error(RuntimeKind::StackOverflow));
+                let slot = base + r as usize;
+                enter!(target, slot);
+                // A closure stays in the callee slot, so copy its captures from there.
+                let at = base + argc as usize;
+                for i in 0..captured {
+                    let Value::Closure(closure) = &stack[slot] else {
+                        unreachable!("callee slot changed")
+                    };
+                    let value = closure.capture(i).clone();
+                    stack[at + i] = value;
                 }
-                frames.push(next);
+                regs = &mut stack[base..];
+            }
+            Op::Ret(r) => {
+                read!(r, 1);
+                let value =
+                    std::mem::replace(unsafe { regs.get_unchecked_mut(r as usize) }, Value::Unit);
+                let Some(caller) = frames.pop() else {
+                    if !matches!(&main.result, Type::Unit) {
+                        writeln!(out, "{value}")
+                            .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
+                    }
+                    return Ok(());
+                };
+                // Drop closures left in the callee's registers without shrinking `stack`, so the
+                // next call reuses the capacity without resizing.
+                for slot in unsafe { regs.get_unchecked_mut(..code.registers as usize) } {
+                    if matches!(slot, Value::Closure(_)) {
+                        *slot = Value::Unit;
+                    }
+                }
+                stack[base - 1] = value;
+                current = caller.code;
+                code = &codes[current as usize];
+                ops = code.ops.as_slice();
+                pc = caller.pc;
+                base = caller.base;
+                regs = &mut stack[base..];
             }
         }
+    }
+}
+
+/// Counters that let tests observe resource use the guest language cannot express.
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+        static JUMPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn closure_created() {
+        let live = LIVE.get() + 1;
+        LIVE.set(live);
+        PEAK.set(PEAK.get().max(live));
+    }
+
+    pub(super) fn closure_dropped() {
+        LIVE.set(LIVE.get() - 1);
+    }
+
+    pub(super) fn jump_followed() {
+        JUMPS.set(JUMPS.get() + 1);
+    }
+
+    /// Returns the peak number of live closures and the jumps followed, then resets both.
+    pub(super) fn take() -> (usize, usize) {
+        (PEAK.replace(LIVE.get()), JUMPS.replace(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compiled(src: &str) -> (Vec<Code>, Vec<Lambda>) {
+        let program = crate::check(src).unwrap_or_else(|e| panic!("{e:?}"));
+        let functions = &program.module.functions;
+        let globals = functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.as_str(), i as u32))
+            .collect();
+        probe::take();
+        compile(&program, globals)
+    }
+
+    #[test]
+    fn returning_releases_the_callee_registers() {
+        // While the recursion unwinds, every level builds a 200-link closure chain in its own
+        // registers and drops it on return, so about one chain should be alive at a time.
+        let src = "fn down(n: i32) -> i32 {
+                if n == 0i32 { 0i32 } else {
+                    // Locals before the call place each callee frame above its caller's.
+                    a = n; b = n; c = n; d = n; e = n; f = n; g = n; h = n
+                    r = down(n - 1i32)
+                    mut f = () -> n
+                    mut i = 0i32
+                    while i < 200i32 {
+                        g = f
+                        f := () -> g() +% 1i32
+                        i := i + 1i32
+                    }
+                    r +% f()
+                }
+            }
+            fn main() -> i32 { down(40) }";
+        let program = crate::check(src).unwrap();
+        probe::take();
+        let mut out = Vec::new();
+        eval(&program, &mut out).unwrap();
+        assert_eq!(out, b"8820\n");
+        let (peak, _) = probe::take();
+        assert!(peak < 2 * 201, "{peak} closures were alive at once");
+    }
+
+    #[test]
+    fn jump_threading_is_linear() {
+        // Each `break` jumps to the next loop's `break`, forming one long shared chain.
+        let src = format!("fn main() {{\n{}}}", "loop { break }\n".repeat(2000));
+        let (codes, _) = compiled(&src);
+        let ops: usize = codes.iter().map(|c| c.ops.len()).sum();
+        let (_, jumps) = probe::take();
+        assert!(
+            jumps <= 4 * ops,
+            "followed {jumps} jumps for {ops} instructions"
+        );
     }
 }

@@ -5,8 +5,37 @@ mod module;
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+};
 use text_size::TextRange;
+
+/// Hashes type variable identifiers; inference has no use for SipHash's flood resistance.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type IdMap<V> = HashMap<usize, V, BuildHasherDefault<IdHasher>>;
 
 use Ty::*;
 
@@ -134,10 +163,10 @@ enum Constraint {
 #[derive(Default)]
 struct Infer {
     next: usize,
-    solutions: HashMap<usize, Ty>,
+    solutions: IdMap<Ty>,
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
-    constraints: HashMap<usize, Constraint>,
+    constraints: IdMap<Constraint>,
     integers: Vec<(usize, TextRange)>,
     types: Vec<Option<Ty>>,
     recorded: Vec<ExprId>,
@@ -181,7 +210,7 @@ impl Infer {
 
     fn open(&mut self, mut t: Ty, mut skolems: Option<&mut Vec<usize>>) -> Ty {
         while let All(ids, b) = t {
-            let replacements: HashMap<_, _> = ids
+            let replacements: IdMap<_> = ids
                 .into_iter()
                 .map(|i| {
                     let n = self.fresh();

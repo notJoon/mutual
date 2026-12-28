@@ -93,3 +93,39 @@ fn grouped_binding_introduces_a_local() {
     eval(&program, &mut out).unwrap();
     assert_eq!(out, b"true\n");
 }
+
+#[test]
+fn register_reads_keep_evaluation_order() {
+    for (src, expected) in [
+        (
+            "fn main() -> i32 { mut x = 1i32; x + { x := 5; 1 } }",
+            "2\n",
+        ),
+        (
+            "fn f(n: i32) -> i32 { n * 2 }\nfn main() -> i32 { mut x = 3i32; x := f(x) + x; x }",
+            "9\n",
+        ),
+        (
+            "fn t() -> bool { true }\nfn main() -> bool { mut ok = false; ok := t() && ok; ok }",
+            "false\n",
+        ),
+        (
+            "fn main() -> i32 { mut x = 1i32; f = (y -> y + x); x := 10; f(1) }",
+            "2\n",
+        ),
+    ] {
+        let mut out = Vec::new();
+        eval(&check(src).unwrap(), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
+    }
+}
+
+#[test]
+fn uninitialized_read_through_annotation_reports_the_local() {
+    let src = "fn main() -> i32 { mut u: i32; 1 + (u : i32) }";
+    let err = eval(&check(src).unwrap(), &mut Vec::new()).unwrap_err();
+    assert_eq!(
+        (err.kind, &src[err.span.unwrap()]),
+        (mutual::DiagnosticKind::Runtime(Uninitialized), "u")
+    );
+}

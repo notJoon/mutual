@@ -24,7 +24,12 @@ macro_rules! kinds {
 
             pub(crate) fn punctuation(source: &str) -> Option<(Self, usize)> {
                 const TABLE: &[(&str, SyntaxKind)] = &[$(($symbol, SyntaxKind::$punct)),+];
-                TABLE.iter().find(|(text, _)| source.starts_with(text)).map(|(text, kind)| (*kind, text.len()))
+                // Comparing the first byte first skips almost every full prefix comparison.
+                let first = *source.as_bytes().first()?;
+                TABLE
+                    .iter()
+                    .find(|(text, _)| text.as_bytes()[0] == first && source.starts_with(text))
+                    .map(|(text, kind)| (*kind, text.len()))
             }
 
             /// Returns the spelling of a keyword or punctuation token.

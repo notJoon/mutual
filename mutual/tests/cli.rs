@@ -123,3 +123,69 @@ fn underline_preserves_tabs() {
         "{stderr}"
     );
 }
+
+/// Runs the CLI with its stdout on a pseudo-terminal and returns the first line it shows.
+#[cfg(unix)]
+fn first_terminal_line(src: &str) -> Option<String> {
+    use std::{
+        ffi::{c_char, CStr},
+        fs::{File, OpenOptions},
+        io::{BufRead, BufReader},
+        os::fd::FromRawFd,
+        process::Stdio,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+    extern "C" {
+        fn posix_openpt(flags: i32) -> i32;
+        fn grantpt(fd: i32) -> i32;
+        fn unlockpt(fd: i32) -> i32;
+        fn ptsname(fd: i32) -> *mut c_char;
+    }
+    const O_RDWR: i32 = 2;
+
+    let file = std::env::temp_dir().join(format!("mutual-tty-{}.mt", std::process::id()));
+    fs::write(&file, src).unwrap();
+    // SAFETY: standard POSIX pseudo-terminal setup. `posix_openpt` returns a fresh descriptor
+    // that `File` takes ownership of, and `ptsname` points at a NUL-terminated path that is
+    // copied before any other call.
+    let (controller, path) = unsafe {
+        let fd = posix_openpt(O_RDWR);
+        assert!(fd >= 0, "posix_openpt failed");
+        assert_eq!(grantpt(fd), 0);
+        assert_eq!(unlockpt(fd), 0);
+        let path = CStr::from_ptr(ptsname(fd)).to_str().unwrap().to_owned();
+        (File::from_raw_fd(fd), path)
+    };
+    let terminal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mutual"))
+        .args(["run", file.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(terminal)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(controller).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(10)).ok();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::remove_file(file).unwrap();
+    line
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_output_appears_while_the_program_runs() {
+    let line = first_terminal_line("fn main() { print(true); loop {} }");
+    assert_eq!(line.as_deref().map(str::trim_end), Some("true"));
+}
