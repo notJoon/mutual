@@ -1,0 +1,3 @@
+examples/errors/ambiguous.mt:1:17: error[AmbiguousInteger]: integer type is ambiguous
+fn main() { x = 1 }
+                ^

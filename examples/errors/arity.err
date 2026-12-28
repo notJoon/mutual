@@ -1,0 +1,3 @@
+examples/errors/arity.mt:2:20: error[ArityMismatch]: wrong number of arguments
+fn main() -> i32 { add(1) }
+                   ^^^^^^

@@ -30,11 +30,11 @@ kinds! {
     ATOM, APPLY, GROUP, UNIT, TUPLE, ARRAY_TYPE, FN_TYPE, DYN_TYPE, ARROW, MODE, FORALL,
     BLOCK, BIND, MUT_BIND, MUT_DECL, STORE, RETURN, BREAK, CONTINUE,
     BINARY, PREFIX, FIELD, TRY, INDEX, CALL, SPECIALIZE, LAMBDA,
-    ARRAY, REPEAT, IF, MATCH, ARM, GUARD, FOR, WHILE, LOOP, UNSAFE,
+    ANNOTATION, ARRAY, REPEAT, IF, MATCH, ARM, GUARD, FOR, WHILE, LOOP, UNSAFE,
 }
 
 impl SyntaxKind {
-    pub(crate) fn trivia(self) -> bool {
+    pub fn trivia(self) -> bool {
         matches!(self, Self::WHITESPACE | Self::NEWLINE | Self::COMMENT)
     }
 }

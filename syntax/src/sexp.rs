@@ -57,7 +57,7 @@ pub fn sexp(node: &SyntaxNode) -> String {
         SLOT => "slot",
         USE => "use",
         WHERE => "where",
-        CONSTRAINT => ":",
+        CONSTRAINT | ANNOTATION => ":",
         TUPLE => "tuple",
         ARRAY_TYPE => "array-type",
         DYN_TYPE => "dyn",

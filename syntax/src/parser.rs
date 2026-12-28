@@ -371,7 +371,11 @@ impl<'a> Parser<'a> {
     }
 
     // Grouping preserves the inner expression's place or function-type property.
-    fn tuple(&mut self, element: impl Fn(&mut Self) -> Result<bool>) -> Result<bool> {
+    fn tuple(
+        &mut self,
+        annotation: bool,
+        element: impl Fn(&mut Self) -> Result<bool>,
+    ) -> Result<bool> {
         let start = self.mark();
         self.need("(")?;
         if self.eat(")") {
@@ -379,6 +383,12 @@ impl<'a> Parser<'a> {
             return Ok(false);
         }
         let first = element(self)?;
+        if annotation && self.eat(":") {
+            self.ty()?;
+            self.need(")")?;
+            self.finish(start, ANNOTATION);
+            return Ok(false);
+        }
         if self.eat(",") {
             self.list(")", |p| element(p).map(drop))?;
             self.finish(start, TUPLE);
@@ -666,7 +676,7 @@ impl<'a> Parser<'a> {
                 self.base_ty()?;
                 PREFIX
             }
-            "(" => return self.tuple(Self::ty),
+            "(" => return self.tuple(false, Self::ty),
             "[" => {
                 self.bump();
                 self.ty()?;
@@ -793,7 +803,7 @@ impl<'a> Parser<'a> {
     fn pattern(&mut self) -> Result {
         let start = self.mark();
         if self.peek() == "(" {
-            self.tuple(|p| p.pattern().map(|()| false))?;
+            self.tuple(false, |p| p.pattern().map(|()| false))?;
         } else if self.eat("-") {
             if self.kind() != INTEGER {
                 return self.expected("integer");
@@ -995,7 +1005,7 @@ impl<'a> Parser<'a> {
                 return Ok(s == "self");
             }
             _ if self.kind() == IDENT => return self.path(),
-            "(" => return self.tuple(Self::expr),
+            "(" => return self.tuple(true, Self::expr),
             "[" => self.array()?,
             "{" => {
                 self.block()?;

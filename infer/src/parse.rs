@@ -3,7 +3,7 @@ use super::*;
 // Expression and type parsing share the caller's stack.
 const MAX_NESTING: usize = 64;
 
-pub(super) fn parse(src: &str) -> Result<(Expr, usize), Error> {
+pub(super) fn parse(src: &str) -> Result<Expr, Error> {
     let mut rest = src;
     let mut tokens = Vec::new();
     while let Some(c) = rest.chars().next() {
@@ -24,26 +24,29 @@ pub(super) fn parse(src: &str) -> Result<(Expr, usize), Error> {
         } else {
             return Err(Error::Parse);
         };
-        tokens.push(&rest[..len]);
+        tokens.push((&rest[..len], src.len() - rest.len()));
         rest = &rest[len..];
     }
     let mut p = Parser {
         tokens: &tokens,
         vars: Vec::new(),
-        next: 0,
+        end: src.len(),
+        prev_end: 0,
     };
     let (expr, _) = p.expr(0)?;
     if !p.tokens.is_empty() {
         return Err(Error::Parse);
     }
-    Ok((expr, p.next))
+    Ok(expr)
 }
 
 struct Parser<'a> {
-    tokens: &'a [&'a str],
-    vars: Vec<(&'a str, usize)>,
-    next: usize,
+    tokens: &'a [(&'a str, usize)],
+    vars: Vec<&'a str>,
+    end: usize,
+    prev_end: usize,
 }
+
 fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && !matches!(
@@ -51,21 +54,37 @@ fn identifier(s: &str) -> bool {
             "in" | "let" | "forall" | "true" | "false" | "Int" | "Bool"
         )
 }
+
 impl<'a> Parser<'a> {
+    fn offset(&self) -> usize {
+        self.tokens.first().map_or(self.end, |t| t.1)
+    }
+    fn node(&self, start: usize, kind: ExprKind) -> Expr {
+        Expr {
+            span: Span {
+                start,
+                end: self.prev_end,
+            },
+            kind,
+        }
+    }
     fn peek(&self) -> &'a str {
-        self.tokens.first().copied().unwrap_or("")
+        self.tokens.first().map_or("", |t| t.0)
     }
     fn eat(&mut self, s: &str) -> bool {
         if self.peek() == s {
+            self.prev_end = self.offset() + s.len();
             self.tokens = &self.tokens[1..];
             true
         } else {
             false
         }
     }
+
     fn need(&mut self, s: &str) -> Result<(), Error> {
         self.eat(s).then_some(()).ok_or(Error::Parse)
     }
+
     fn name(&mut self) -> Result<&'a str, Error> {
         let s = self.peek();
         if identifier(s) {
@@ -75,11 +94,13 @@ impl<'a> Parser<'a> {
             Err(Error::Parse)
         }
     }
+
     // Return the deepest level so each left-associated application also consumes a level.
     fn expr(&mut self, depth: usize) -> Result<(Expr, usize), Error> {
         if depth >= MAX_NESTING {
             return Err(Error::NestingLimit);
         }
+        let start = self.offset();
         if self.eat("let") {
             let name = self.name()?.into();
             self.need("=")?;
@@ -87,10 +108,11 @@ impl<'a> Parser<'a> {
             self.need("in")?;
             let (body, body_depth) = self.expr(depth + 1)?;
             return Ok((
-                Expr::Let(name, rhs.into(), body.into()),
+                self.node(start, ExprKind::Let(name, rhs.into(), body.into())),
                 rhs_depth.max(body_depth),
             ));
         }
+
         if self.eat("\\") {
             let annotated = self.eat("(");
             let name = self.name()?.into();
@@ -104,8 +126,12 @@ impl<'a> Parser<'a> {
             };
             self.need(".")?;
             let (body, body_depth) = self.expr(depth + 1)?;
-            return Ok((Expr::Lam(name, ty, body.into()), body_depth));
+            return Ok((
+                self.node(start, ExprKind::Lam(vec![(name, ty)], body.into())),
+                body_depth,
+            ));
         }
+
         let (mut expr, mut deepest) = self.atom(depth)?;
         while matches!(self.peek(), "(" | "true" | "false")
             || identifier(self.peek())
@@ -117,30 +143,45 @@ impl<'a> Parser<'a> {
             }
             let (arg, arg_depth) = self.atom(depth + 1)?;
             deepest = deepest.max(arg_depth);
-            expr = Expr::App(expr.into(), arg.into());
+            expr = self.node(start, ExprKind::App(expr.into(), vec![arg]));
         }
         Ok((expr, deepest))
     }
+
     fn atom(&mut self, depth: usize) -> Result<(Expr, usize), Error> {
+        let start = self.offset();
         if self.eat("(") {
             let (mut e, deepest) = self.expr(depth + 1)?;
             if self.eat(":") {
-                e = Expr::Ann(e.into(), self.ty(depth + 1)?)
+                let ty = self.ty(depth + 1)?;
+                e = self.node(start, ExprKind::Ann(e.into(), ty));
             }
             self.need(")")?;
+            e.span = Span {
+                start,
+                end: self.prev_end,
+            };
             return Ok((e, deepest));
         }
-        if self.eat("true") || self.eat("false") {
-            return Ok((Expr::Lit(Ty::Bool), depth));
-        }
+
         let s = self.peek();
+        if self.eat("true") || self.eat("false") {
+            return Ok((self.node(start, ExprKind::Bool(s == "true")), depth));
+        }
+
         if s.starts_with(|c: char| c.is_ascii_digit()) {
             self.need(s)?;
-            return Ok((Expr::Lit(Ty::Int), depth));
+            return Ok((
+                self.node(start, ExprKind::Integer(s.into(), Some("Int".into()))),
+                depth,
+            ));
         }
-        Ok((Expr::Var(self.name()?.into()), depth))
+
+        let name = self.name()?.into();
+        Ok((self.node(start, ExprKind::Var(name)), depth))
     }
-    fn ty(&mut self, depth: usize) -> Result<Ty, Error> {
+
+    fn ty(&mut self, depth: usize) -> Result<Type, Error> {
         if depth >= MAX_NESTING {
             return Err(Error::NestingLimit);
         }
@@ -148,37 +189,34 @@ impl<'a> Parser<'a> {
             let start = self.vars.len();
             loop {
                 let name = self.name()?;
-                self.vars.push((name, self.next));
-                self.next += 1;
+                self.vars.push(name);
                 if self.eat(".") {
                     break;
                 }
             }
             let body = self.ty(depth + 1)?;
-            let ids = self.vars.drain(start..).map(|(_, i)| i).collect();
-            return Ok(Ty::All(ids, body.into()));
+            let ids = self.vars.drain(start..).map(String::from).collect();
+            return Ok(Type::Forall(ids, body.into()));
         }
+
         let arg = if self.eat("(") {
             let t = self.ty(depth + 1)?;
             self.need(")")?;
             t
         } else if self.eat("Int") {
-            Ty::Int
+            Type::Name("Int".into())
         } else if self.eat("Bool") {
-            Ty::Bool
+            Type::Name("bool".into())
         } else {
             let name = self.name()?;
-            Ty::Rigid(
-                self.vars
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| *n == name)
-                    .ok_or(Error::UnboundVariable)?
-                    .1,
-            )
+            if !self.vars.contains(&name) {
+                return Err(Error::UnboundVariable);
+            }
+            Type::Name(name.into())
         };
+
         Ok(if self.eat("->") {
-            arrow(arg, self.ty(depth + 1)?)
+            Type::Arrow(vec![arg], self.ty(depth + 1)?.into())
         } else {
             arg
         })

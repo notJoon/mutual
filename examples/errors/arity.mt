@@ -1,0 +1,2 @@
+fn add(x, y: i32) -> i32 { x + y }
+fn main() -> i32 { add(1) }
