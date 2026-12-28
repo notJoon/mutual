@@ -144,10 +144,9 @@ struct Infer {
     literals: Vec<(ExprId, TextRange, i128)>,
     error: Option<Diagnostic>,
     result: Option<Ty>,
-    loops: usize,
-    globals: usize,
-    lambdas: Vec<(ExprId, usize)>,
-    captures: HashMap<ExprId, Vec<String>>,
+    loops: Vec<bool>,
+    diverges: bool,
+    captured_bindings: Vec<usize>,
     returned: bool,
 }
 
@@ -236,20 +235,25 @@ impl Infer {
                 Ok(())
             }
             (Arr(a, b), Arr(c, d)) => {
-                self.unify_list(&a, &c)?;
+                self.relate_list(&a, &c, Self::unify)?;
                 self.unify(&b, &d)
             }
-            (Tuple(a), Tuple(b)) => self.unify_list(&a, &b),
+            (Tuple(a), Tuple(b)) => self.relate_list(&a, &b, Self::unify),
             _ => Err(ErrorKind::Mismatch),
         }
     }
 
-    fn unify_list(&mut self, a: &[Ty], b: &[Ty]) -> Result<(), ErrorKind> {
+    fn relate_list(
+        &mut self,
+        a: &[Ty],
+        b: &[Ty],
+        relate: fn(&mut Self, &Ty, &Ty) -> Result<(), ErrorKind>,
+    ) -> Result<(), ErrorKind> {
         if a.len() != b.len() {
             return Err(ErrorKind::Mismatch);
         }
         for (a, b) in a.iter().zip(b) {
-            self.unify(a, b)?;
+            relate(self, a, b)?;
         }
         Ok(())
     }
@@ -291,27 +295,20 @@ impl Infer {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(b), &mut sk);
         let source = self.open(self.zonk(a), None);
-        let mut is_forall = |t: &Ty| matches!(t, All(..));
-        if let (Tuple(xs), Tuple(ys)) = (&source, &target) {
-            if xs.len() != ys.len() {
-                return Err(ErrorKind::Mismatch);
-            }
-            for (x, y) in xs.iter().zip(ys) {
+        match (&source, &target) {
+            (Tuple(xs), Tuple(ys)) => self.relate_list(xs, ys, Self::sub)?,
+            (Arr(xs, x), Arr(ys, y)) => {
+                self.relate_list(ys, xs, Self::sub)?;
                 self.sub(x, y)?;
             }
-        } else if source.any(&mut is_forall) || target.any(&mut is_forall) {
-            let count = match (&source, &target) {
-                (Arr(args, _), _) | (_, Arr(args, _)) => args.len(),
-                _ => return Err(ErrorKind::Mismatch),
-            };
-            let (a1, r1) = self.parts(source, count)?;
-            let (a2, r2) = self.parts(target, count)?;
-            for (a, b) in a2.iter().zip(&a1) {
-                self.sub(a, b)?;
+            (meta @ Meta(_), arr @ Arr(args, _)) | (arr @ Arr(args, _), meta @ Meta(_)) => {
+                if arr.any(&mut |t| t == meta) {
+                    return Err(ErrorKind::OccursCheck);
+                }
+                self.parts(meta.clone(), args.len())?;
+                self.sub(&source, &target)?;
             }
-            self.sub(&r1, &r2)?;
-        } else {
-            self.unify(&source, &target)?;
+            _ => self.unify(&source, &target)?,
         }
         self.escape(&sk, &[a, b])
     }
@@ -320,7 +317,11 @@ impl Infer {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(t), &mut sk);
         match &e.kind {
-            ExprKind::Lam(params, body) => {
+            ExprKind::Lam {
+                params,
+                captures,
+                body,
+            } => {
                 let (args, res) = self.parts(target, params.len())?;
                 let mut bindings = Vec::new();
                 for ((name, ann), arg) in params.iter().zip(args) {
@@ -333,15 +334,18 @@ impl Infer {
                     };
                     bindings.push((name.clone(), ty, false));
                 }
-                self.lambda(e.id, bindings, body, Some(res))?;
+                self.lambda(captures, bindings, body, Some(res))?;
             }
             ExprKind::Block(stmts, tail) => {
                 self.block(stmts, tail.as_deref(), Some(&target))?;
             }
             ExprKind::If(c, a, Some(b)) => {
                 self.check(c, &Bool)?;
+                let before = self.diverges;
                 self.check(a, &target)?;
+                let left = std::mem::replace(&mut self.diverges, before);
                 self.check(b, &target)?;
+                self.diverges &= left;
             }
             _ => {
                 let src = self.infer(e)?;
@@ -361,17 +365,6 @@ impl Infer {
                     .iter()
                     .rposition(|(k, _, _)| k == n)
                     .ok_or(ErrorKind::UnboundVariable)?;
-                if index >= self.globals {
-                    for &(id, start) in self.lambdas.iter().rev() {
-                        if index >= start {
-                            break;
-                        }
-                        let names = self.captures.entry(id).or_default();
-                        if !names.contains(n) {
-                            names.push(n.clone());
-                        }
-                    }
-                }
                 self.env[index].1.clone()
             }
             ExprKind::Bool(_) => Bool,
@@ -398,7 +391,11 @@ impl Infer {
                 }
                 res
             }
-            ExprKind::Lam(params, body) => {
+            ExprKind::Lam {
+                params,
+                captures,
+                body,
+            } => {
                 let mut args = Vec::new();
                 let mut bindings = Vec::new();
                 for (name, annotation) in params {
@@ -410,36 +407,40 @@ impl Infer {
                     args.push(arg.clone());
                     bindings.push((name.clone(), arg, false));
                 }
-                arrow(args, self.lambda(e.id, bindings, body, None)?)
+                arrow(args, self.lambda(captures, bindings, body, None)?)
             }
             ExprKind::Block(stmts, tail) => self.block(stmts, tail.as_deref(), None)?,
             ExprKind::If(cond, yes, no) => {
                 self.check(cond, &Bool)?;
+                let before = self.diverges;
                 if let Some(no) = no {
                     let ty = self.infer(yes)?;
+                    let left = std::mem::replace(&mut self.diverges, before);
                     self.check(no, &ty)?;
+                    self.diverges &= left;
                     ty
                 } else {
                     self.check(yes, &Unit)?;
+                    self.diverges = before;
                     Unit
                 }
             }
-            ExprKind::While(cond, body) => {
-                self.loop_body(Some(cond), body)?;
-                Unit
-            }
             ExprKind::Loop(body) => {
-                self.loop_body(None, body)?;
-                if flow(body).breaks {
+                self.loops.push(false);
+                let result = self.check(body, &Unit);
+                let breaks = self.loops.pop().unwrap();
+                result?;
+                self.diverges = !breaks;
+                if breaks {
                     Unit
                 } else {
                     self.meta()
                 }
             }
             ExprKind::Break | ExprKind::Continue => {
-                if self.loops == 0 {
-                    return Err(ErrorKind::BreakOutsideLoop);
-                }
+                let breaks = self.loops.last_mut().ok_or(ErrorKind::BreakOutsideLoop)?;
+                *breaks |= !self.diverges && matches!(e.kind, ExprKind::Break);
+                self.diverges = true;
                 self.meta()
             }
             ExprKind::Return(value) => {
@@ -450,6 +451,7 @@ impl Infer {
                 } else {
                     self.sub(&Unit, &result)?;
                 }
+                self.diverges = true;
                 self.meta()
             }
             ExprKind::Unary(op, x) => {
@@ -472,7 +474,11 @@ impl Infer {
                     BinOp::Arith(_) => self.integer(e.span),
                 };
                 self.check(a, &ty)?;
+                let before_rhs = self.diverges;
                 self.check(b, &ty)?;
+                if matches!(op, BinOp::Logic(_)) {
+                    self.diverges = before_rhs;
+                }
                 if matches!(op, BinOp::Cmp(_)) {
                     Bool
                 } else {
@@ -674,7 +680,7 @@ impl Infer {
 
     fn lambda(
         &mut self,
-        id: ExprId,
+        captures: &[String],
         bindings: Vec<(String, Ty, bool)>,
         body: &Expr,
         expected: Option<Ty>,
@@ -684,7 +690,15 @@ impl Infer {
         let loops = std::mem::take(&mut self.loops);
         let returned = std::mem::take(&mut self.returned);
         let start = self.env.len();
-        self.lambdas.push((id, start));
+        let diverges = std::mem::take(&mut self.diverges);
+        let captured_bindings = std::mem::replace(
+            &mut self.captured_bindings,
+            captures
+                .iter()
+                .filter_map(|n| self.env.iter().rposition(|(k, _, _)| k == n))
+                .collect(),
+        );
+
         self.env.extend(bindings);
         let result = (|| {
             let cx = &mut *self;
@@ -704,22 +718,11 @@ impl Infer {
             }
         })();
         self.env.truncate(start);
-        self.lambdas.pop();
+        self.captured_bindings = captured_bindings;
+        self.diverges = diverges;
         self.returned = returned;
         self.result = outer;
         self.loops = loops;
-        result
-    }
-
-    fn loop_body(&mut self, cond: Option<&Expr>, body: &Expr) -> Result<(), ErrorKind> {
-        self.loops += 1;
-        let result = (|| {
-            if let Some(cond) = cond {
-                self.check(cond, &Bool)?;
-            }
-            self.check(body, &Unit)
-        })();
-        self.loops -= 1;
         result
     }
 
@@ -762,8 +765,7 @@ impl Infer {
                                         Some(module::diagnostic(ErrorKind::UnboundVariable, *span));
                                     ErrorKind::UnboundVariable
                                 })?;
-                        let captured = index >= self.globals
-                            && self.lambdas.last().is_some_and(|(_, start)| index < *start);
+                        let captured = self.captured_bindings.contains(&index);
                         if captured || !self.env[index].2 {
                             let mut diagnostic = module::diagnostic(ErrorKind::NotMutable, *span);
                             if captured {
@@ -787,7 +789,7 @@ impl Infer {
                     Ok(t.clone())
                 }
                 (Some(e), None) => self.infer(e),
-                (None, _) if stmts.iter().any(|s| !stmt_flow(s).next) => Ok(self.meta()),
+                (None, _) if self.diverges => Ok(self.meta()),
                 (None, Some(t)) => {
                     self.sub(&Unit, t)?;
                     Ok(Unit)
@@ -797,94 +799,5 @@ impl Infer {
         })();
         self.env.truncate(start);
         result
-    }
-}
-
-// Possible exits relevant to the immediately enclosing loop.
-#[derive(Clone, Copy)]
-struct Flow {
-    next: bool,
-    breaks: bool,
-}
-
-impl Flow {
-    const NEXT: Self = Self {
-        next: true,
-        breaks: false,
-    };
-    const STOP: Self = Self {
-        next: false,
-        breaks: false,
-    };
-
-    fn then(self, following: Self) -> Self {
-        Self {
-            next: self.next && following.next,
-            breaks: self.breaks || (self.next && following.breaks),
-        }
-    }
-
-    fn either(self, other: Self) -> Self {
-        Self {
-            next: self.next || other.next,
-            breaks: self.breaks || other.breaks,
-        }
-    }
-}
-
-fn stmt_flow(stmt: &Stmt) -> Flow {
-    match stmt {
-        Stmt::Bind(_, _, e) | Stmt::Store(_, e) | Stmt::Expr(e) => flow(e),
-        Stmt::Declare(..) => Flow::NEXT,
-    }
-}
-
-fn flow(e: &Expr) -> Flow {
-    use ExprKind as E;
-    match &e.kind {
-        E::Break => Flow {
-            next: false,
-            breaks: true,
-        },
-        E::Continue => Flow::STOP,
-        E::Return(value) => value.as_deref().map_or(Flow::NEXT, flow).then(Flow::STOP),
-        E::Block(stmts, tail) => stmts
-            .iter()
-            .map(stmt_flow)
-            .chain(tail.as_deref().map(flow))
-            .fold(Flow::NEXT, Flow::then),
-        E::If(cond, yes, no) => {
-            let alternative = || no.as_deref().map_or(Flow::NEXT, flow);
-            let branches = match cond.kind {
-                E::Bool(true) => flow(yes),
-                E::Bool(false) => alternative(),
-                _ => flow(yes).either(alternative()),
-            };
-            flow(cond).then(branches)
-        }
-        E::While(cond, body) => {
-            let test = flow(cond);
-            Flow {
-                next: test.breaks
-                    || (test.next && (!matches!(cond.kind, E::Bool(true)) || flow(body).breaks)),
-                breaks: false,
-            }
-        }
-        E::Loop(body) => Flow {
-            next: flow(body).breaks,
-            breaks: false,
-        },
-        E::Unary(_, x) | E::Ann(x, _) => flow(x),
-        E::App(f, args) => args.iter().map(flow).fold(flow(f), Flow::then),
-        E::Binary(BinOp::Logic(op), left, right) => {
-            let rhs = match left.kind {
-                E::Bool(b) if b == (*op == hir::LogicOp::Or) => Flow::NEXT,
-                E::Bool(_) => flow(right),
-                _ => Flow::NEXT.either(flow(right)),
-            };
-            flow(left).then(rhs)
-        }
-        E::Binary(_, left, right) => flow(left).then(flow(right)),
-        E::Lam(..) | E::Unit | E::Bool(_) | E::Integer { .. } | E::Var(_) => Flow::NEXT,
     }
 }

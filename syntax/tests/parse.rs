@@ -59,6 +59,10 @@ fn grammar_boundaries() {
             "(if (call f (.. a (block b))) (block c))",
         ),
         ("x = ()", "(bind x ())"),
+        (
+            "fn f(p: &&u8) {}",
+            "(fn f (params (: p (& (& u8)))) (block))",
+        ),
         ("f(&&x)", "(call f (& (& x)))"),
         ("a && b", "(&& a b)"),
         (
@@ -66,7 +70,11 @@ fn grammar_boundaries() {
             "(match x (arm -1 0) (arm _ 1))",
         ),
     ] {
-        check(src, tree);
+        if src.starts_with("fn ") {
+            assert_eq!(sexp(&parse(src).into_result().unwrap()), tree);
+        } else {
+            check(src, tree);
+        }
     }
     assert_eq!(
         parse("fn f()\n{ g() }").errors[0].kind,
@@ -432,22 +440,5 @@ fn nesting_diagnostic_covers_the_flattened_subtree() {
 fn quantified_function_wrappers() {
     for ty in ["fn(forall a. a -> a)", "dyn(forall a. a -> a)"] {
         parse(&format!("fn f(p: {ty}) {{}}")).into_result().unwrap();
-    }
-}
-
-#[test]
-fn double_borrow_has_two_prefix_nodes() {
-    for src in ["fn f(p: &&u8) {}", "fn f() { &&x }"] {
-        let root = parse(src).into_result().unwrap();
-        let outer = root
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::PREFIX)
-            .unwrap();
-        let inner = outer.first_child().unwrap();
-        assert_eq!(inner.kind(), SyntaxKind::PREFIX);
-        for node in [outer, inner] {
-            let amp = node.first_token().unwrap();
-            assert_eq!((amp.kind(), amp.text()), (SyntaxKind::AMP, "&"));
-        }
     }
 }

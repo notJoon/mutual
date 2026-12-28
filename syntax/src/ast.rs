@@ -75,11 +75,6 @@ impl SourceFile {
 }
 
 impl FnDef {
-    /// Returns whether the declaration has a public visibility modifier.
-    pub fn is_public(&self) -> bool {
-        self.0.parent().is_some_and(|p| p.kind() == PUB_ITEM)
-    }
-
     /// Returns the underlying declaration node.
     pub fn syntax(&self) -> &SyntaxNode {
         &self.0
@@ -426,11 +421,6 @@ impl Declaration {
 }
 
 impl Store {
-    /// Returns the underlying assignment node.
-    pub fn syntax(&self) -> &SyntaxNode {
-        &self.0
-    }
-
     /// Returns the place node.
     pub fn place(&self) -> Option<Expr> {
         Expr::cast(self.0.first_child()?)

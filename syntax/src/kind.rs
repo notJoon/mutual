@@ -3,6 +3,7 @@ macro_rules! kinds {
         nodes { $($kind:ident => $doc:literal),+ $(,)? }
         keywords { $($kw:ident => $word:literal),+ $(,)? }
         punctuation { $($punct:ident => $symbol:literal),+ $(,)? }
+        glued { $($glue:ident => $pair:literal),+ $(,)? }
     ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[allow(non_camel_case_types)]
@@ -13,6 +14,7 @@ macro_rules! kinds {
             $(#[doc = $doc] $kind,)+
             $(#[doc = concat!("Matches the `", $word, "` keyword.")] $kw,)+
             $(#[doc = concat!("Matches the `", $symbol, "` punctuation token.")] $punct,)+
+            $(#[doc = concat!("Matches the `", $pair, "` operator.")] $glue,)+
         }
 
         impl SyntaxKind {
@@ -20,7 +22,6 @@ macro_rules! kinds {
                 match word { $($word => Self::$kw,)+ _ => Self::IDENT }
             }
 
-            // Angle brackets stay separate until the parser recognizes a shift.
             pub(crate) fn punctuation(source: &str) -> Option<(Self, usize)> {
                 const TABLE: &[(&str, SyntaxKind)] = &[$(($symbol, SyntaxKind::$punct)),+];
                 TABLE.iter().find(|(text, _)| source.starts_with(text)).map(|(text, kind)| (*kind, text.len()))
@@ -31,6 +32,7 @@ macro_rules! kinds {
                 match self {
                     $(Self::$kw => Some($word),)+
                     $(Self::$punct => Some($symbol),)+
+                    $(Self::$glue => Some($pair),)+
                     _ => None,
                 }
             }
@@ -40,7 +42,7 @@ macro_rules! kinds {
             type Kind = SyntaxKind;
 
             fn kind_from_raw(raw: rowan::SyntaxKind) -> SyntaxKind {
-                const KINDS: &[SyntaxKind] = &[$(SyntaxKind::$kind,)+ $(SyntaxKind::$kw,)+ $(SyntaxKind::$punct,)+];
+                const KINDS: &[SyntaxKind] = &[$(SyntaxKind::$kind,)+ $(SyntaxKind::$kw,)+ $(SyntaxKind::$punct,)+ $(SyntaxKind::$glue,)+];
                 KINDS[usize::from(raw.0)]
             }
 
@@ -171,7 +173,6 @@ kinds! {
         GT_EQ => ">=",
         EQ_EQ => "==",
         BANG_EQ => "!=",
-        AMP_AMP => "&&",
         PIPE_PIPE => "||",
         L_PAREN => "(",
         R_PAREN => ")",
@@ -196,6 +197,9 @@ kinds! {
         AMP => "&",
         PIPE => "|",
         CARET => "^",
+    }
+    glued {
+        AMP_AMP => "&&",
         LT_LT => "<<",
         GT_GT => ">>",
     }

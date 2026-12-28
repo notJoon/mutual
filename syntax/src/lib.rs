@@ -43,12 +43,16 @@ impl<'a> LineIndex<'a> {
 
     /// Returns the line and column at a character boundary in the indexed source.
     pub fn line_col(&self, offset: TextSize) -> (usize, usize) {
-        let offset = usize::from(offset);
-        let line = self.starts.partition_point(|&start| start <= offset);
-        (
-            line,
-            self.source[self.starts[line - 1]..offset].chars().count() + 1,
-        )
+        let line = self
+            .starts
+            .partition_point(|&start| start <= usize::from(offset));
+        (line, self.line_prefix(offset).chars().count() + 1)
+    }
+
+    /// Returns the text from the start of the line up to the offset.
+    pub fn line_prefix(&self, offset: TextSize) -> &'a str {
+        let before = &self.source[..usize::from(offset)];
+        before.rsplit('\n').next().unwrap()
     }
 }
 

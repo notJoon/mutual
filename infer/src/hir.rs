@@ -129,8 +129,6 @@ pub struct Module {
 #[derive(Debug)]
 /// A function declaration with its signature and body.
 pub struct Function {
-    /// Declared visibility, used by public-boundary summaries.
-    pub public: bool,
     /// The source range of the function name.
     pub name_span: TextRange,
     /// The declared function name.
@@ -175,15 +173,20 @@ pub enum ExprKind {
     /// A function applied to arguments.
     App(Box<Expr>, Vec<Expr>),
     /// A lambda with optionally annotated parameters.
-    Lam(Vec<(String, Option<Type>)>, Box<Expr>),
+    Lam {
+        /// Parameter names and optional annotations.
+        params: Vec<(String, Option<Type>)>,
+        /// Free local names, in order of first use.
+        captures: Vec<String>,
+        /// The expression evaluated on a call.
+        body: Box<Expr>,
+    },
     /// An expression with an explicit type.
     Ann(Box<Expr>, Type),
     /// Statements followed by an optional tail expression.
     Block(Vec<Stmt>, Option<Box<Expr>>),
     /// A conditional with an optional alternative.
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
-    /// A condition-controlled loop.
-    While(Box<Expr>, Box<Expr>),
     /// An unconditional loop.
     Loop(Box<Expr>),
     /// Exits the enclosing loop.
@@ -221,4 +224,72 @@ pub enum Place {
         /// Location of the variable name.
         span: TextRange,
     },
+}
+
+/// Finds enclosing locals used by the lambda, including through nested lambdas.
+pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Expr) -> Vec<String> {
+    fn visit<'a>(e: &'a Expr, bound: &mut Vec<&'a str>, names: &mut Vec<String>, outer: &[String]) {
+        use ExprKind as E;
+        let record = |n: &String, bound: &[&str], names: &mut Vec<String>| {
+            if !bound.contains(&n.as_str()) && outer.contains(n) && !names.contains(n) {
+                names.push(n.clone());
+            }
+        };
+        match &e.kind {
+            E::Var(n) => record(n, bound, names),
+            E::Lam { captures, .. } => {
+                for n in captures {
+                    record(n, bound, names);
+                }
+            }
+            E::Block(stmts, tail) => {
+                let start = bound.len();
+                for stmt in stmts {
+                    match stmt {
+                        Stmt::Bind(n, _, value) => {
+                            visit(value, bound, names, outer);
+                            bound.push(n);
+                        }
+                        Stmt::Declare(n, _) => bound.push(n),
+                        Stmt::Store(Place::Var { name, .. }, value) => {
+                            record(name, bound, names);
+                            visit(value, bound, names, outer);
+                        }
+                        Stmt::Expr(value) => visit(value, bound, names, outer),
+                    }
+                }
+                if let Some(tail) = tail {
+                    visit(tail, bound, names, outer);
+                }
+                bound.truncate(start);
+            }
+            E::If(c, a, b) => {
+                visit(c, bound, names, outer);
+                visit(a, bound, names, outer);
+                if let Some(b) = b {
+                    visit(b, bound, names, outer);
+                }
+            }
+            E::App(f, args) => {
+                visit(f, bound, names, outer);
+                for arg in args {
+                    visit(arg, bound, names, outer);
+                }
+            }
+            E::Binary(_, a, b) => {
+                visit(a, bound, names, outer);
+                visit(b, bound, names, outer);
+            }
+            E::Loop(x) | E::Return(Some(x)) | E::Ann(x, _) | E::Unary(_, x) => {
+                visit(x, bound, names, outer)
+            }
+            E::Unit | E::Integer { .. } | E::Bool(_) | E::Return(None) | E::Break | E::Continue => {
+            }
+        }
+    }
+
+    let mut bound = params.iter().map(|(n, _)| n.as_str()).collect();
+    let mut names = Vec::new();
+    visit(body, &mut bound, &mut names, outer);
+    names
 }

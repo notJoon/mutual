@@ -689,29 +689,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn borrow_operand(&mut self, operand: fn(&mut Self) -> Result<bool>) -> Result {
-        let inner = if self.kind() == AMP_AMP {
-            self.events.push(Event::FirstAmp);
-            let inner = self.events.len();
-            self.consume(AMP_AMP, Event::SecondAmp);
-            Some(inner)
-        } else {
-            self.bump();
-            None
-        };
-        self.borrow();
-        self.nested(operand)?;
-        if let Some(inner) = inner {
-            self.finish(inner, PREFIX);
-        }
-        Ok(())
-    }
-
     fn base_ty(&mut self) -> Result<bool> {
         let start = self.mark();
         let kind = match self.kind() {
-            AMP | AMP_AMP => {
-                self.borrow_operand(Self::base_ty)?;
+            AMP => {
+                self.bump();
+                self.borrow();
+                self.nested(Self::base_ty)?;
                 PREFIX
             }
             L_PAREN => return self.tuple(false, Self::ty),
@@ -909,8 +893,12 @@ impl<'a> Parser<'a> {
 
     fn operator(&self) -> Option<(SyntaxKind, u8)> {
         let mut op = self.kind();
-        if matches!(op, LT | GT) && self.tokens[self.pos.i + 1].kind == op {
-            op = if op == LT { LT_LT } else { GT_GT };
+        if matches!(op, LT | GT | AMP) && self.tokens[self.pos.i + 1].kind == op {
+            op = match op {
+                LT => LT_LT,
+                GT => GT_GT,
+                _ => AMP_AMP,
+            };
         }
         let prec = match op {
             DOT_DOT => 1,
@@ -934,11 +922,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             let mut span = self.tokens[self.pos.i].span;
-            if matches!(op, LT_LT | GT_GT) {
+            if matches!(op, LT_LT | GT_GT | AMP_AMP) {
                 self.trivia();
                 self.pos.i += 1;
                 span = span.cover(self.tokens[self.pos.i].span);
-                self.consume(op, Event::Shift(op));
+                self.consume(op, Event::Glue(op));
             } else {
                 self.bump();
             }
@@ -978,8 +966,9 @@ impl<'a> Parser<'a> {
 
     fn prefix(&mut self) -> Result<bool> {
         let start = self.mark();
-        if matches!(self.kind(), AMP | AMP_AMP) {
-            self.borrow_operand(Self::prefix)?;
+        if self.eat(AMP) {
+            self.borrow();
+            self.nested(Self::prefix)?;
             self.finish(start, PREFIX);
             return Ok(false);
         }

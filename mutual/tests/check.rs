@@ -6,15 +6,11 @@ use mutual::{
 };
 
 macro_rules! accepts {
-    ($($name:ident: $src:literal),* $(,)?) => {$(
-        #[test]
-        fn $name() { check($src).unwrap(); }
-    )*};
-    ($($case:ident: $src:literal => [$($name:literal: $ty:literal),+]),* $(,)?) => {$(
+    ($($case:ident: $src:literal $(=> [$($name:literal: $ty:literal),+])?),* $(,)?) => {$(
         #[test]
         fn $case() {
-            let checked = check($src).unwrap();
-            $(assert_eq!(checked.signature($name), Some($ty));)+
+            let _program = check($src).unwrap();
+            $($(assert_eq!(_program.signature($name), Some($ty));)+)?
         }
     )*};
 }
@@ -33,27 +29,57 @@ accepts! {
     early_return: "fn f(b: bool) -> u16 { if b { return 1 }; return 2 }" => ["f": "bool -> u16"],
     local_annotation: "fn main() { id = (x -> x : forall a. a -> a); print(id(true)); print(id(1u8)) }" => ["main": "() -> ()"],
     shadow: "fn f() -> bool { mut x: u8; x := 2; x = true; x }" => ["f": "() -> bool"],
+    nary: "fn apply(f: (i32, i32) -> i32) -> i32 { (f : (i32, i32) -> i32)(1, 2) }
+           fn main() -> i32 { apply((x, y) -> x + y) }" => ["main": "() -> i32"],
+    max: "fn f() -> u8 { 255u8 }" => ["f": "() -> u8"],
+    min: "fn f() -> i8 { -128i8 }" => ["f": "() -> i8"],
+    tuple_arg: "fn f(g: ((i32, i32)) -> bool, p: (i32, i32)) -> bool { g(p) }" => ["f": "(((i32, i32)) -> bool, (i32, i32)) -> bool"],
+    builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
+    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }",
+    int_id: "fn f() -> i32 { (x -> x : i32 -> i32)(1) }",
+    pass_id: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+              fn test() -> i32 { g(x -> x) }",
+    specialize: "fn id<a>(x: a) -> a { x }
+                 fn g(f: i32 -> i32) -> i32 { f(1) }
+                 fn test() -> i32 { g(id) }",
+    deep: "fn test(f: forall a. i32 -> a -> a) -> bool {
+        g = (f : i32 -> forall b. b -> b); g(0)(false)
+    }",
+    deep_reverse: "fn test(f: i32 -> forall a. a -> a) -> bool {
+        g = (f : forall b. i32 -> b -> b); g(0)(false)
+    }",
+    meta_split: "fn f() { split = x -> (x : (forall a. a -> a) -> i32);
+                          use_it = (split : ((bool -> bool) -> i32) -> (forall b. b -> b) -> i32) }",
+    forall_association: "fn f() { g = (x -> y -> y : forall a b. a -> b -> b); print(g(1u8)(true)) }",
+    parentheses: "fn f() { g = (x -> x(1) : (i32 -> bool) -> bool) }",
+    annotated_argument_contravariance: "fn f() { g = ((x: i32 -> i32) -> x(1) : (forall a. a -> a) -> i32) }",
+    restore_shadowed_binding: "fn f() -> bool { x = true; y = (x -> x)(1i32); x }",
+    rank_three: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+        h(g -> { t = g(true); g(1i32) })
+    }",
+    instantiate_between_arguments: "fn f(g: i32 -> forall a. a -> a) -> bool { g(0)(true) }",
+    diverging_loop: "fn main() -> i32 { loop { return 1 } }",
+    unreachable_break: "fn f() -> bool { loop { loop { break }; continue; break } }",
+    tuple_subsumption: "fn pass(p: (forall a. a -> a, bool)) -> (forall b. b -> b, bool) { p }",
 }
 
 macro_rules! rejects {
-    ($($name:ident: $src:literal => $kind:expr),* $(,)?) => {$(
-        #[test]
-        fn $name() {
-            let errors = check($src).unwrap_err();
-            assert_eq!(errors.len(), 1, "{errors:?}");
-            assert_eq!(errors[0].kind, $kind);
-        }
-    )*};
-    ($($case:ident: $src:literal => $kind:expr, $mark:literal),* $(,)?) => {$(
+    ($($case:ident: $src:literal => $kind:expr $(, $mark:literal)?),* $(,)?) => {$(
         #[test]
         fn $case() {
-            let src = $src;
-            let errors = check(src).unwrap_err();
-            let start = src.rfind($mark).unwrap();
-            assert!(errors.iter().any(|e| e.kind == $kind && usize::from(e.span.unwrap().start()) == start
-                && &src[e.span.unwrap()] == $mark && !e.message.is_empty()), "{errors:?}");
+            let errors = check($src).unwrap_err();
+            rejects!(@assert errors, $src, $kind $(, $mark)?);
         }
     )*};
+    (@assert $errors:ident, $src:literal, $kind:expr) => {
+        assert_eq!($errors.len(), 1, "{:?}", $errors);
+        assert_eq!($errors[0].kind, $kind);
+    };
+    (@assert $errors:ident, $src:literal, $kind:expr, $mark:literal) => {{
+        let start = $src.rfind($mark).unwrap();
+        assert!($errors.iter().any(|e| e.kind == $kind && usize::from(e.span.unwrap().start()) == start
+            && &$src[e.span.unwrap()] == $mark && !e.message.is_empty()), "{:?}", $errors);
+    }};
 }
 
 rejects! {
@@ -70,28 +96,31 @@ rejects! {
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
     bound: "fn f<a: Ord>() {}" => Lower(LowerKind::Unsupported), "a: Ord",
-}
-
-accepts! {
-    nary: "fn apply(f: (i32, i32) -> i32) -> i32 { (f : (i32, i32) -> i32)(1, 2) }
-           fn main() -> i32 { apply((x, y) -> x + y) }" => ["main": "() -> i32"],
-    max: "fn f() -> u8 { 255u8 }" => ["f": "() -> u8"],
-    min: "fn f() -> i8 { -128i8 }" => ["f": "() -> i8"],
-    tuple_arg: "fn f(g: ((i32, i32)) -> bool, p: (i32, i32)) -> bool { g(p) }" => ["f": "(((i32, i32)) -> bool, (i32, i32)) -> bool"],
-}
-
-rejects! {
     arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => Type(ArityMismatch), "add(1)",
     too_big: "fn f() -> u8 { 300 }" => Type(IntegerOutOfRange), "300",
     suffix_range: "fn f() { print(256u8) }" => Type(IntegerOutOfRange), "256u8",
     too_small: "fn f() -> i8 { -129i8 }" => Type(IntegerOutOfRange), "-129i8",
-}
-
-rejects! {
     unknown_signature_type: "fn f(x: missing) {}" => Type(UnknownType), "missing",
     unknown_local_type: "fn f() { mut x: missing }" => Type(UnknownType), "missing",
     unrepresentable_literal: "fn f() { x = 9999999999999999999999999999999999999999 }" => Type(IntegerOutOfRange), "9999999999999999999999999999999999999999",
     unknown_suffix: "fn f() { print(1foo) }" => Lower(LowerKind::InvalidSuffix), "1foo",
+    double_reference: "fn f(p: &&u8) {}" => Lower(LowerKind::Unsupported), "&&u8",
+    mono: "fn f() { h = g -> { x = g(1i32); g(true) } }" => Type(Mismatch),
+    bad_annotation: "fn f() { id = (x -> 1i32 : forall a. a -> a) }" => Type(Mismatch),
+    pass_constant: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+                    fn test() -> i32 { g(x -> 1i32) }" => Type(Mismatch),
+    overgeneralize: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+                     fn test() -> i32 { id = (x -> x : i32 -> i32); g(id) }" => Type(Mismatch),
+    occurs: "fn f() { g = x -> x(x) }" => Type(OccursCheck),
+    polymorphic_meta_rejected: "fn test(f: (((forall a. a -> a) -> i32) -> i32) -> i32) -> i32 {
+        f((x -> x : forall b. b -> b))
+    }" => Type(SkolemEscape),
+    let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
+    rank_three_wrong_result: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+        h(g -> { t = g(1i32); g(true) })
+    }" => Type(Mismatch),
+    while_condition_break_falls_through: "fn f() -> bool { while { break } {}; }" => Type(Mismatch),
+    while_true_can_fall_through: "fn f() -> i32 { while true {}; }" => Type(Mismatch),
 }
 
 #[test]
@@ -134,7 +163,7 @@ fn type_at_records_checked_expressions_and_quantified_lambda() {
     let Some(All(binders, _)) = checked.type_at(lambda.id) else {
         panic!("expected a quantified lambda");
     };
-    let infer::hir::ExprKind::Lam(_, body) = &lambda.kind else {
+    let infer::hir::ExprKind::Lam { body, .. } = &lambda.kind else {
         panic!("expected a lambda");
     };
     assert_eq!(checked.type_at(body.id), Some(&Var(binders[0])));
@@ -162,63 +191,6 @@ fn parse_diagnostic_preserves_previous_operator() {
     assert_eq!(e.help, Some("use parentheses to group the operators"));
 }
 
-accepts! {
-    builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
-    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }",
-    int_id: "fn f() -> i32 { (x -> x : i32 -> i32)(1) }",
-    pass_id: "fn g(f: forall a. a -> a) -> i32 { f(1) }
-              fn test() -> i32 { g(x -> x) }",
-    specialize: "fn id<a>(x: a) -> a { x }
-                 fn g(f: i32 -> i32) -> i32 { f(1) }
-                 fn test() -> i32 { g(id) }",
-    deep: "fn test(f: forall a. i32 -> a -> a) -> bool {
-        g = (f : i32 -> forall b. b -> b); g(0)(false)
-    }",
-    deep_reverse: "fn test(f: i32 -> forall a. a -> a) -> bool {
-        g = (f : forall b. i32 -> b -> b); g(0)(false)
-    }",
-    meta_split: "fn f() { split = x -> (x : (forall a. a -> a) -> i32);
-                          use_it = (split : ((bool -> bool) -> i32) -> (forall b. b -> b) -> i32) }",
-    forall_association: "fn f() { g = (x -> y -> y : forall a b. a -> b -> b); print(g(1u8)(true)) }",
-    parentheses: "fn f() { g = (x -> x(1) : (i32 -> bool) -> bool) }",
-    annotated_argument_contravariance: "fn f() { g = ((x: i32 -> i32) -> x(1) : (forall a. a -> a) -> i32) }",
-    restore_shadowed_binding: "fn f() -> bool { x = true; y = (x -> x)(1i32); x }",
-    rank_three: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
-        h(g -> { t = g(true); g(1i32) })
-    }",
-    instantiate_between_arguments: "fn f(g: i32 -> forall a. a -> a) -> bool { g(0)(true) }",
-}
-
-rejects! {
-    mono: "fn f() { h = g -> { x = g(1i32); g(true) } }" => Type(Mismatch),
-    bad_annotation: "fn f() { id = (x -> 1i32 : forall a. a -> a) }" => Type(Mismatch),
-    pass_constant: "fn g(f: forall a. a -> a) -> i32 { f(1) }
-                    fn test() -> i32 { g(x -> 1i32) }" => Type(Mismatch),
-    overgeneralize: "fn g(f: forall a. a -> a) -> i32 { f(1) }
-                     fn test() -> i32 { id = (x -> x : i32 -> i32); g(id) }" => Type(Mismatch),
-    occurs: "fn f() { g = x -> x(x) }" => Type(OccursCheck),
-    polymorphic_meta_rejected: "fn test(f: (((forall a. a -> a) -> i32) -> i32) -> i32) -> i32 {
-        f((x -> x : forall b. b -> b))
-    }" => Type(SkolemEscape),
-    let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
-    rank_three_wrong_result: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
-        h(g -> { t = g(1i32); g(true) })
-    }" => Type(Mismatch),
-}
-
-accepts! {
-    diverging_loop: "fn main() -> i32 { loop { return 1 } }",
-    unreachable_break: "fn f() -> bool { loop { loop { break }; continue; break } }",
-}
-
-rejects! {
-    while_condition_break_falls_through: "fn f() -> bool { while { break } {}; }" => Type(Mismatch),
-}
-
-accepts! {
-    tuple_subsumption: "fn pass(p: (forall a. a -> a, bool)) -> (forall b. b -> b, bool) { p }",
-}
-
 #[test]
 fn assignment_to_capture_reports_value_semantics() {
     let errors = check("fn main() { mut n = 0u8; next = () -> { n := n + 1; n } }").unwrap_err();
@@ -229,6 +201,28 @@ fn assignment_to_capture_reports_value_semantics() {
     );
 }
 
-rejects! {
-    double_reference: "fn f(p: &&u8) {}" => Lower(LowerKind::Unsupported), "&&u8",
+#[test]
+fn lambda_captures_free_locals_through_nested_lambdas() {
+    use infer::hir::ExprKind::{Block, Lam};
+
+    let program = check(
+        "fn f(x: u8, y: bool) -> () -> () -> u8 {
+        () -> { y = x; () -> { print(y); x } }
+    }",
+    )
+    .unwrap();
+    let Block(_, Some(outer)) = &program.module().functions[0].body.kind else {
+        panic!()
+    };
+    let Lam { captures, body, .. } = &outer.kind else {
+        panic!()
+    };
+    assert_eq!(captures, &["x"]);
+    let Block(_, Some(inner)) = &body.kind else {
+        panic!()
+    };
+    let Lam { captures, .. } = &inner.kind else {
+        panic!()
+    };
+    assert_eq!(captures, &["y", "x"]);
 }

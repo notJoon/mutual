@@ -13,10 +13,14 @@ fn unsupported(n: &Node) -> Diagnostic {
     )
 }
 
-fn name(mut n: Node) -> Result<String> {
-    while n.kind() == GROUP {
-        n = n.first_child().ok_or_else(|| unsupported(&n))?;
+fn ungroup(mut n: Node) -> Result<Node> {
+    while let Some(ast::Expr::Group(g)) = ast::Expr::cast(n.clone()) {
+        n = g.expr().ok_or_else(|| unsupported(&n))?.syntax().clone();
     }
+    Ok(n)
+}
+
+fn name(n: Node) -> Result<String> {
     ast::Atom::cast(n.clone())
         .and_then(|a| a.name())
         .map(|t| t.to_string())
@@ -74,13 +78,18 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
 #[derive(Default)]
 struct Cx {
     next: usize,
+    locals: Vec<String>,
 }
 
 impl Cx {
-    fn next_id(&mut self) -> ExprId {
+    fn expr(&mut self, span: syntax::TextRange, kind: ExprKind) -> Expr {
         let id = self.next;
         self.next += 1;
-        ExprId(id)
+        Expr {
+            id: ExprId(id),
+            span,
+            kind,
+        }
     }
 }
 
@@ -101,8 +110,8 @@ fn function(f: ast::FnDef, cx: &mut Cx) -> Result<Function> {
         return Err(unsupported(&clause));
     }
     let body = f.body().ok_or_else(missing)?;
+    cx.locals = params.iter().map(|(n, _)| n.clone()).collect();
     Ok(Function {
-        public: f.is_public(),
         name_span: fname.text_range(),
         name: fname.to_string(),
         body: expr(ast::Expr::Block(body), cx)?,
@@ -113,6 +122,7 @@ fn function(f: ast::FnDef, cx: &mut Cx) -> Result<Function> {
 }
 
 fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
+    let start = cx.locals.len();
     let mut stmts = Vec::new();
     let mut tail = None;
     let missing = || unsupported(b.syntax());
@@ -120,7 +130,7 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     while let Some(statement) = statements.next() {
         let stmt = match statement {
             ast::Statement::Bind(s) => Stmt::Bind(
-                name(s.pattern().ok_or_else(missing)?)?,
+                name(ungroup(s.pattern().ok_or_else(missing)?)?)?,
                 s.is_mutable(),
                 expr(s.value().ok_or_else(missing)?, cx)?,
             ),
@@ -129,18 +139,9 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 ty(s.ty().ok_or_else(missing)?)?,
             ),
             ast::Statement::Store(s) => {
-                let mut target = s.place().ok_or_else(missing)?;
-                while let ast::Expr::Group(g) = target {
-                    target = g.expr().ok_or_else(missing)?;
-                }
-                let span = target.syntax().text_range();
-                let ast::Expr::Atom(atom) = &target else {
-                    return Err(unsupported(target.syntax()));
-                };
-                let name = atom
-                    .name()
-                    .ok_or_else(|| unsupported(s.syntax()))?
-                    .to_string();
+                let target = ungroup(s.place().ok_or_else(missing)?.syntax().clone())?;
+                let span = target.text_range();
+                let name = name(target)?;
                 Stmt::Store(
                     Place::Var { name, span },
                     expr(s.value().ok_or_else(missing)?, cx)?,
@@ -155,8 +156,12 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 Stmt::Expr(value)
             }
         };
+        if let Stmt::Bind(n, ..) | Stmt::Declare(n, _) = &stmt {
+            cx.locals.push(n.clone());
+        }
         stmts.push(stmt);
     }
+    cx.locals.truncate(start);
     Ok(ExprKind::Block(stmts, tail))
 }
 
@@ -208,7 +213,13 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             operand(i.then_branch(), cx)?,
             optional(i.else_branch(), cx)?,
         ),
-        A::While(w) => E::While(operand(w.condition(), cx)?, operand(w.body(), cx)?),
+        A::While(w) => {
+            let cond = operand(w.condition(), cx)?;
+            let body = operand(w.body(), cx)?;
+            let span = syntax.text_range();
+            let exit = cx.expr(span, E::Break);
+            E::Loop(cx.expr(span, E::If(cond, body, Some(exit.into()))).into())
+        }
         A::Loop(l) => E::Loop(operand(l.body(), cx)?),
         A::Break(_) => E::Break,
         A::Continue(_) => E::Continue,
@@ -276,13 +287,18 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                     p.ty().map(ty).transpose()?,
                 ));
             }
-            E::Lam(args, operand(l.body(), cx)?)
+            let start = cx.locals.len();
+            cx.locals.extend(args.iter().map(|(n, _)| n.clone()));
+            let body = operand(l.body(), cx)?;
+            cx.locals.truncate(start);
+            let captures = free_vars(&cx.locals, &args, &body);
+            E::Lam {
+                params: args,
+                captures,
+                body,
+            }
         }
         _ => return Err(missing()),
     };
-    Ok(Expr {
-        id: cx.next_id(),
-        span: syntax.text_range(),
-        kind,
-    })
+    Ok(cx.expr(syntax.text_range(), kind))
 }

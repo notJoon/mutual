@@ -33,9 +33,9 @@ fn location(
 ) {
     let (line, col) = index.line_col(span.start());
     let source_line = index.line_text(line).unwrap();
-    let indent: String = source_line
+    let indent: String = index
+        .line_prefix(span.start())
         .chars()
-        .take(col - 1)
         .map(|c| if c == '\t' { c } else { ' ' })
         .collect();
     let width = src[span].split('\n').next().unwrap().chars().count().max(1);
