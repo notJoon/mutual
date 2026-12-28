@@ -29,8 +29,7 @@ fn ty(n: ast::Type) -> Result<Type> {
             match token.text() {
                 "bool" => Type::Bool,
                 name => IntTy::from_suffix(name)
-                    .map(Type::Int)
-                    .unwrap_or_else(|| Type::Name(name.into(), token.text_range())),
+                    .map_or_else(|| Type::Name(name.into(), token.text_range()), Type::Int),
             }
         }
         ast::Type::Unit(_) => Type::Unit,

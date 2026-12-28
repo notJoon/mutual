@@ -196,7 +196,7 @@ fn trivia_ranges() {
     for (kind, text) in [(SyntaxKind::COMMENT, "// c"), (SyntaxKind::NEWLINE, "\n")] {
         let token = root
             .descendants_with_tokens()
-            .filter_map(|e| e.into_token())
+            .filter_map(rowan::NodeOrToken::into_token)
             .find(|t| t.kind() == kind)
             .unwrap();
         let start = src.find(text).unwrap();
@@ -362,7 +362,7 @@ fn typed_operator_tokens() {
     let root = parsed.into_result().unwrap();
     let tokens: Vec<_> = root
         .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
+        .filter_map(rowan::NodeOrToken::into_token)
         .filter(|t| !t.kind().is_trivia())
         .map(|t| t.kind())
         .collect();
