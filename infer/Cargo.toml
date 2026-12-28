@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 text-size = "1"
+
+[lints]
+workspace = true

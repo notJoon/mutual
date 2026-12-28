@@ -1,3 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["syntax", "infer", "mutual"]
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cloned_instead_of_copied = "deny"
+explicit_into_iter_loop = "deny"
+explicit_iter_loop = "deny"
+flat_map_option = "deny"
+manual_let_else = "deny"
+map_unwrap_or = "deny"
+redundant_closure_for_method_calls = "deny"

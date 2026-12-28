@@ -7,3 +7,6 @@ edition = "2021"
 syntax = { path = "../syntax" }
 infer = { path = "../infer" }
 clap = { version = "4.6.10", features = ["derive"] }
+
+[lints]
+workspace = true
