@@ -6,5 +6,6 @@ status: 수정됨
 - 살아 있는 선형 값이나 Box를 `&out`으로 덮어써도 통과했다.
 - `o[0] := 1`만으로 배열 전체가 초기화된 것으로 계산됐다.
 - 초기화 전 재대여·재대입, `&out` 탈출.
+- 명세는 maybe-init 대상도 금지하지만 선형만 검사해서, 일부 경로에서만 초기화된 대상이 빈 슬롯으로 넘어가 옛 값이 새거나 drop 없이 덮였다 (커밋 `9130798`).
 
-출처: `docs/design-analysis/ownership-init.md` Q2, 커밋 `4782f83`, `95f0f79`
+출처: `docs/design-analysis/ownership-init.md` Q2, 커밋 `4782f83`, `95f0f79`, `9130798`
