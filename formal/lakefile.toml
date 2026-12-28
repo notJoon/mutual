@@ -1,0 +1,9 @@
+name = "mutual-formal"
+defaultTargets = ["Mutual", "search"]
+
+[[lean_lib]]
+name = "Mutual"
+
+[[lean_exe]]
+name = "search"
+root = "Search"
