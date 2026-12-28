@@ -53,13 +53,23 @@ integer_types! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Integer {
     ty: IntTy,
-    value: i128,
+    bits: u64,
 }
 
 impl Integer {
     /// Constructs a value if it is representable.
     pub fn new(ty: IntTy, value: i128) -> Option<Self> {
-        ty.bounds().contains(&value).then_some(Self { ty, value })
+        ty.bounds()
+            .contains(&value)
+            .then_some(Self::from_bits(ty, value as u64))
+    }
+
+    /// Interprets the low bits at the declared width.
+    pub fn from_bits(ty: IntTy, bits: u64) -> Self {
+        Self {
+            ty,
+            bits: ty.wrap(i128::from(bits)) as u64,
+        }
     }
 
     /// Returns the machine integer type.
@@ -67,8 +77,17 @@ impl Integer {
         self.ty
     }
 
+    /// Returns the zero- or sign-extended bits of the value.
+    pub fn bits(self) -> u64 {
+        self.bits
+    }
+
     /// Returns the mathematical value.
     pub fn value(self) -> i128 {
-        self.value
+        if self.ty.signed() {
+            i128::from(self.bits as i64)
+        } else {
+            i128::from(self.bits)
+        }
     }
 }

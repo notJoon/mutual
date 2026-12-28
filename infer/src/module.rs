@@ -3,20 +3,20 @@ use super::*;
 #[derive(Debug, Default)]
 /// The resolved expression types, literals, and function signatures of a module.
 pub struct Checked {
-    types: HashMap<ExprId, InferredType>,
-    literals: HashMap<ExprId, integer::Integer>,
+    types: Vec<Option<InferredType>>,
+    literals: Vec<Option<integer::Integer>>,
     signatures: HashMap<String, String>,
 }
 
 impl Checked {
     /// Returns the expression type when fully determined.
     pub fn type_at(&self, id: ExprId) -> Option<&InferredType> {
-        self.types.get(&id)
+        self.types.get(id.0)?.as_ref()
     }
 
     /// Returns the checked value of an integer literal.
     pub fn literal(&self, id: ExprId) -> Option<integer::Integer> {
-        self.literals.get(&id).copied()
+        self.literals.get(id.0).copied().flatten()
     }
 
     /// Returns the rendered signature of a named function.
@@ -80,7 +80,11 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
         let vars = std::mem::take(&mut cx.vars);
         match signature {
             Ok((params, result)) => bodies.push((f, vars, params, result)),
-            Err(kind) => errors.push(diagnostic(kind, f.body.span)),
+            Err(kind) => errors.push(
+                cx.error
+                    .take()
+                    .unwrap_or_else(|| diagnostic(kind, f.name_span)),
+            ),
         }
     }
 
@@ -90,10 +94,11 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
         cx.env.extend(params);
         cx.result = Some(result.clone());
         if let Err(kind) = cx.check(&f.body, &result) {
-            errors.push(diagnostic(
-                kind,
-                cx.error_span.take().unwrap_or(f.body.span),
-            ));
+            errors.push(
+                cx.error
+                    .take()
+                    .unwrap_or_else(|| diagnostic(kind, f.body.span)),
+            );
         } else if let Some((_, span)) = cx
             .integers
             .iter()
@@ -101,28 +106,23 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
         {
             errors.push(diagnostic(ErrorKind::AmbiguousInteger, *span));
         } else {
-            for (id, ty) in std::mem::take(&mut cx.types) {
-                if let Some(ty) = cx.zonk(&ty).resolved() {
-                    checked.types.insert(id, ty);
-                }
+            for id in std::mem::take(&mut cx.recorded) {
+                let ty = cx.types[id.0].take().unwrap();
+                *slot(&mut checked.types, id) = cx.resolved(&ty);
             }
-            for (id, span, text) in &cx.literals {
-                if let Some(InferredType::Integer(ty)) = checked.types.get(id) {
-                    match text
-                        .parse()
-                        .ok()
-                        .and_then(|v| integer::Integer::new(*ty, v))
-                    {
-                        Some(value) => {
-                            checked.literals.insert(*id, value);
-                        }
+            for (id, span, value) in &cx.literals {
+                if let Some(InferredType::Integer(ty)) = checked.type_at(*id) {
+                    match integer::Integer::new(*ty, *value) {
+                        Some(n) => *slot(&mut checked.literals, *id) = Some(n),
                         None => errors.push(diagnostic(ErrorKind::IntegerOutOfRange, *span)),
                     }
                 }
             }
         }
 
-        cx.types.clear();
+        for id in cx.recorded.drain(..) {
+            cx.types[id.0] = None;
+        }
         cx.literals.clear();
         cx.env.truncate(start);
         cx.integers.clear();
@@ -137,7 +137,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     Err(errors)
 }
 
-fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
+pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
     Diagnostic {
         related: None,
         help: None,
@@ -145,6 +145,7 @@ fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
             ErrorKind::DuplicateFunction => "duplicate function definition",
             ErrorKind::ArityMismatch => "wrong number of arguments",
             ErrorKind::IntegerOutOfRange => "integer literal out of range",
+            ErrorKind::UnknownType => "unknown type",
             ErrorKind::Mismatch => "incompatible types",
             ErrorKind::AmbiguousInteger => "integer type is ambiguous",
             ErrorKind::NotMutable => "assignment requires a mutable local",

@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use mutual::{check, eval, Diagnostic, DiagnosticKind, RuntimeKind};
+use mutual::{check, eval, Diagnostic, DiagnosticKind};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -48,20 +48,22 @@ fn render(file: &Path, src: &str, index: &LineIndex, e: &Diagnostic) -> u8 {
         DiagnosticKind::Syntax(_) => ("Parse".to_owned(), 1),
         DiagnosticKind::Lower(k) => (format!("{k:?}"), 1),
         DiagnosticKind::Type(k) => (format!("{k:?}"), 1),
-        DiagnosticKind::Runtime(k @ (RuntimeKind::InvalidMain | RuntimeKind::MissingMain)) => {
-            (format!("{k:?}"), 1)
-        }
+        DiagnosticKind::Entry(k) => (format!("{k:?}"), 1),
         DiagnosticKind::Runtime(k) => (format!("{k:?}"), 3),
     };
     let category = if code == 3 { "runtime error" } else { "error" };
-    location(
-        file,
-        src,
-        index,
-        e.span,
-        format!("{category}[{kind}]"),
-        &e.message,
-    );
+    if let Some(span) = e.span {
+        location(
+            file,
+            src,
+            index,
+            span,
+            format!("{category}[{kind}]"),
+            &e.message,
+        );
+    } else {
+        eprintln!("{}: {category}[{kind}]: {}", file.display(), e.message);
+    }
     if let Some((span, label)) = e.related {
         location(file, src, index, span, "note", label);
     }

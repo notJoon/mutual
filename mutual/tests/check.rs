@@ -6,6 +6,10 @@ use mutual::{
 };
 
 macro_rules! accepts {
+    ($($name:ident: $src:literal),* $(,)?) => {$(
+        #[test]
+        fn $name() { check($src).unwrap(); }
+    )*};
     ($($case:ident: $src:literal => [$($name:literal: $ty:literal),+]),* $(,)?) => {$(
         #[test]
         fn $case() {
@@ -32,14 +36,22 @@ accepts! {
 }
 
 macro_rules! rejects {
+    ($($name:ident: $src:literal => $kind:expr),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let errors = check($src).unwrap_err();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].kind, $kind);
+        }
+    )*};
     ($($case:ident: $src:literal => $kind:expr, $mark:literal),* $(,)?) => {$(
         #[test]
         fn $case() {
             let src = $src;
             let errors = check(src).unwrap_err();
             let start = src.rfind($mark).unwrap();
-            assert!(errors.iter().any(|e| e.kind == $kind && usize::from(e.span.start()) == start
-                && &src[e.span] == $mark && !e.message.is_empty()), "{errors:?}");
+            assert!(errors.iter().any(|e| e.kind == $kind && usize::from(e.span.unwrap().start()) == start
+                && &src[e.span.unwrap()] == $mark && !e.message.is_empty()), "{errors:?}");
         }
     )*};
 }
@@ -76,6 +88,9 @@ rejects! {
 }
 
 rejects! {
+    unknown_signature_type: "fn f(x: missing) {}" => Type(UnknownType), "missing",
+    unknown_local_type: "fn f() { mut x: missing }" => Type(UnknownType), "missing",
+    unrepresentable_literal: "fn f() { x = 9999999999999999999999999999999999999999 }" => Type(IntegerOutOfRange), "9999999999999999999999999999999999999999",
     unknown_suffix: "fn f() { print(1foo) }" => Lower(LowerKind::InvalidSuffix), "1foo",
 }
 
@@ -85,10 +100,10 @@ fn duplicate_function_points_to_second_name() {
     let errors = check(src).unwrap_err();
     assert_eq!(errors.len(), 1);
     assert_eq!(
-        usize::from(errors[0].span.start()),
+        usize::from(errors[0].span.unwrap().start()),
         src.rfind("main").unwrap()
     );
-    assert_eq!(&src[errors[0].span], "main");
+    assert_eq!(&src[errors[0].span.unwrap()], "main");
     assert_eq!(errors[0].message, "duplicate function definition");
 }
 
@@ -136,7 +151,7 @@ fn parse_diagnostic_preserves_previous_operator() {
             op: syntax::SyntaxKind::LT
         })
     );
-    assert_eq!(usize::from(e.span.start()), 15);
+    assert_eq!(usize::from(e.span.unwrap().start()), 15);
     assert_eq!(
         e.related,
         Some((
@@ -145,4 +160,48 @@ fn parse_diagnostic_preserves_previous_operator() {
         ))
     );
     assert_eq!(e.help, Some("use parentheses to group the operators"));
+}
+
+accepts! {
+    builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
+    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }",
+    int_id: "fn f() -> i32 { (x -> x : i32 -> i32)(1) }",
+    pass_id: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+              fn test() -> i32 { g(x -> x) }",
+    specialize: "fn id<a>(x: a) -> a { x }
+                 fn g(f: i32 -> i32) -> i32 { f(1) }
+                 fn test() -> i32 { g(id) }",
+    deep: "fn test(f: forall a. i32 -> a -> a) -> bool {
+        g = (f : i32 -> forall b. b -> b); g(0)(false)
+    }",
+    deep_reverse: "fn test(f: i32 -> forall a. a -> a) -> bool {
+        g = (f : forall b. i32 -> b -> b); g(0)(false)
+    }",
+    meta_split: "fn f() { split = x -> (x : (forall a. a -> a) -> i32);
+                          use_it = (split : ((bool -> bool) -> i32) -> (forall b. b -> b) -> i32) }",
+    forall_association: "fn f() { g = (x -> y -> y : forall a b. a -> b -> b); print(g(1u8)(true)) }",
+    parentheses: "fn f() { g = (x -> x(1) : (i32 -> bool) -> bool) }",
+    annotated_argument_contravariance: "fn f() { g = ((x: i32 -> i32) -> x(1) : (forall a. a -> a) -> i32) }",
+    restore_shadowed_binding: "fn f() -> bool { x = true; y = (x -> x)(1i32); x }",
+    rank_three: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+        h(g -> { t = g(true); g(1i32) })
+    }",
+    instantiate_between_arguments: "fn f(g: i32 -> forall a. a -> a) -> bool { g(0)(true) }",
+}
+
+rejects! {
+    mono: "fn f() { h = g -> { x = g(1i32); g(true) } }" => Type(Mismatch),
+    bad_annotation: "fn f() { id = (x -> 1i32 : forall a. a -> a) }" => Type(Mismatch),
+    pass_constant: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+                    fn test() -> i32 { g(x -> 1i32) }" => Type(Mismatch),
+    overgeneralize: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+                     fn test() -> i32 { id = (x -> x : i32 -> i32); g(id) }" => Type(Mismatch),
+    occurs: "fn f() { g = x -> x(x) }" => Type(OccursCheck),
+    polymorphic_meta_rejected: "fn test(f: (((forall a. a -> a) -> i32) -> i32) -> i32) -> i32 {
+        f((x -> x : forall b. b -> b))
+    }" => Type(SkolemEscape),
+    let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
+    rank_three_wrong_result: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+        h(g -> { t = g(1i32); g(true) })
+    }" => Type(Mismatch),
 }

@@ -1,10 +1,7 @@
 //! A tree walker with explicit continuations for calls, loops and block scopes.
-use crate::{
-    arithmetic::{self, ResultValue},
-    Diagnostic, DiagnosticKind, Program,
-};
+use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
-    hir::{BinOp, Expr, ExprKind as E, Function, Stmt, Type, UnOp},
+    hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, Function, LogicOp, Place, Stmt, Type, UnOp},
     integer::Integer,
 };
 use std::{fmt, io::Write, rc::Rc};
@@ -30,10 +27,6 @@ pub enum RuntimeKind {
     InvalidValue,
     /// The output writer returned an error.
     Output,
-    /// The module has no main function.
-    MissingMain,
-    /// The main function has parameters.
-    InvalidMain,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -46,8 +39,6 @@ impl fmt::Display for RuntimeKind {
             Self::Uninitialized => "read of an uninitialized local",
             Self::InvalidValue => "unexpected value",
             Self::Output => "failed to write output",
-            Self::MissingMain => "missing main function",
-            Self::InvalidMain => "main must have no parameters",
         })
     }
 }
@@ -85,6 +76,8 @@ enum Value<'a> {
     Closure(Rc<Closure<'a>>),
     Print,
 }
+const _: () = assert!(std::mem::size_of::<Value>() <= 16);
+
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -105,8 +98,9 @@ enum Task<'a> {
     Bind(&'a str),
     Store(&'a str),
     Unary(UnOp),
-    Binary(BinOp),
-    ShortCircuit(BinOp, &'a Expr),
+    Arith(ArithOp),
+    Cmp(CmpOp),
+    ShortCircuit(LogicOp, &'a Expr),
     Branch(&'a Expr, Option<&'a Expr>),
     Call(usize),
     Return,
@@ -150,11 +144,19 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
         .iter()
         .map(|f| (f.name.as_str(), f))
         .collect();
-    let main = functions
-        .get("main")
-        .ok_or(runtime(RuntimeKind::MissingMain, TextRange::default()))?;
+    let main = functions.get("main").ok_or_else(|| {
+        Diagnostic::new(
+            DiagnosticKind::Entry(EntryKind::MissingMain),
+            None,
+            "missing main function",
+        )
+    })?;
     if !main.params.is_empty() {
-        return Err(runtime(RuntimeKind::InvalidMain, main.name_span));
+        return Err(Diagnostic::new(
+            DiagnosticKind::Entry(EntryKind::InvalidMain),
+            main.name_span,
+            "main must have no parameters",
+        ));
     }
     let mut frames = vec![Frame::new(&main.body, Vec::new())];
     loop {
@@ -176,7 +178,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
         let error = |kind| runtime(kind, span);
         match task {
             Task::Expr(e) => match &e.kind {
-                E::Integer(..) => frame.values.push(Value::Integer(
+                E::Integer { .. } => frame.values.push(Value::Integer(
                     program
                         .types
                         .literal(e.id)
@@ -254,11 +256,16 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.expr(x);
                 }
                 E::Binary(op, a, b) => {
-                    if op.is_logical() {
-                        frame.push(Task::ShortCircuit(*op, b), span);
-                    } else {
-                        frame.push(Task::Binary(*op), span);
-                        frame.expr(b);
+                    match op {
+                        BinOp::Logic(op) => frame.push(Task::ShortCircuit(*op, b), span),
+                        BinOp::Cmp(op) => {
+                            frame.push(Task::Cmp(*op), span);
+                            frame.expr(b);
+                        }
+                        BinOp::Arith(op) => {
+                            frame.push(Task::Arith(*op), span);
+                            frame.expr(b);
+                        }
                     }
                     frame.expr(a);
                 }
@@ -273,11 +280,8 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.expr(e);
                 }
                 Stmt::Declare(n, _) => frame.env.push((n, None)),
-                Stmt::Store(p, e) => {
-                    let E::Var(n) = &p.kind else {
-                        return Err(error(RuntimeKind::InvalidValue));
-                    };
-                    frame.push(Task::Store(n), p.span);
+                Stmt::Store(Place::Var { name, span }, e) => {
+                    frame.push(Task::Store(name), *span);
                     frame.expr(e);
                 }
             },
@@ -353,29 +357,30 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 let Value::Bool(a) = frame.pop() else {
                     return Err(error(RuntimeKind::InvalidValue));
                 };
-                if a == (op == BinOp::Or) {
+                if a == (op == LogicOp::Or) {
                     frame.values.push(Value::Bool(a));
                 } else {
                     frame.expr(b);
                 }
             }
-            Task::Binary(op) => {
-                let b = frame.pop();
-                let a = frame.pop();
-                let v = match (a, b) {
-                    (Value::Integer(a), Value::Integer(b)) => {
-                        match arithmetic::binary(op, a, b).map_err(error)? {
-                            ResultValue::Number(n) => Value::Integer(n),
-                            ResultValue::Bool(b) => Value::Bool(b),
-                        }
-                    }
-                    (Value::Bool(a), Value::Bool(b)) => Value::Bool(op.compare(a.cmp(&b))),
-                    (Value::Unit, Value::Unit) => {
-                        Value::Bool(op.compare(std::cmp::Ordering::Equal))
-                    }
+            Task::Arith(op) => {
+                let right = frame.pop();
+                let (Value::Integer(a), Value::Integer(b)) = (frame.pop(), right) else {
+                    return Err(error(RuntimeKind::InvalidValue));
+                };
+                frame
+                    .values
+                    .push(Value::Integer(arithmetic::binary(op, a, b).map_err(error)?));
+            }
+            Task::Cmp(op) => {
+                let right = frame.pop();
+                let order = match (frame.pop(), right) {
+                    (Value::Integer(a), Value::Integer(b)) => a.value().cmp(&b.value()),
+                    (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
+                    (Value::Unit, Value::Unit) => std::cmp::Ordering::Equal,
                     _ => return Err(error(RuntimeKind::InvalidValue)),
                 };
-                frame.values.push(v);
+                frame.values.push(Value::Bool(op.compare(order)));
             }
             Task::Call(n) => {
                 let args = frame.values.split_off(frame.values.len() - n);

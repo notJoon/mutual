@@ -15,10 +15,17 @@ use syntax::TextRange;
 pub enum LowerKind {
     /// The syntax has no executable representation.
     Unsupported,
-    /// A type name is out of scope.
-    UnknownType,
     /// An integer literal has an unknown suffix.
     InvalidSuffix,
+}
+
+/// Classifies entry point validation errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// The module has no main function.
+    MissingMain,
+    /// The main function has parameters.
+    InvalidMain,
 }
 
 /// Identifies the stage and specific cause of a diagnostic.
@@ -30,6 +37,8 @@ pub enum DiagnosticKind {
     Type(infer::ErrorKind),
     /// Reports a lowering error.
     Lower(LowerKind),
+    /// Reports an invalid entry point.
+    Entry(EntryKind),
     /// Reports an execution error.
     Runtime(RuntimeKind),
 }
@@ -40,7 +49,7 @@ pub struct Diagnostic {
     /// Identifies the cause.
     pub kind: DiagnosticKind,
     /// Locates the primary error in bytes.
-    pub span: TextRange,
+    pub span: Option<TextRange>,
     /// Locates and describes a related source range.
     pub related: Option<(TextRange, &'static str)>,
     /// Suggests a correction when available.
@@ -51,10 +60,14 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     /// Creates a diagnostic without a related range or help.
-    pub fn new(kind: DiagnosticKind, span: TextRange, message: impl Into<String>) -> Self {
+    pub fn new(
+        kind: DiagnosticKind,
+        span: impl Into<Option<TextRange>>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             kind,
-            span,
+            span: span.into(),
             related: None,
             help: None,
             message: message.into(),
@@ -66,7 +79,7 @@ impl From<infer::Diagnostic> for Diagnostic {
     fn from(e: infer::Diagnostic) -> Self {
         Self {
             kind: DiagnosticKind::Type(e.kind),
-            span: e.span,
+            span: Some(e.span),
             related: e.related,
             help: e.help,
             message: e.message,
@@ -109,7 +122,7 @@ pub fn check(src: &str) -> Result<Program, Vec<Diagnostic>> {
         errors
             .into_iter()
             .map(|e| Diagnostic {
-                span: e.span,
+                span: Some(e.span),
                 message: e.to_string(),
                 related: e.related.zip(e.related_label()),
                 help: e.help(),

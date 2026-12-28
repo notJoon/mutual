@@ -91,3 +91,20 @@ fn parse_error_shows_related_location() {
         "{stderr}"
     );
 }
+
+#[test]
+fn missing_main_has_no_location() {
+    let file = std::env::temp_dir().join(format!("mutual-entry-{}.mt", std::process::id()));
+    fs::write(&file, "fn helper() {}").unwrap();
+    let o = cli(&["run", file.to_str().unwrap()]);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(o.stderr).unwrap(),
+        format!(
+            "{}: error[MissingMain]: missing main function\n",
+            file.display()
+        )
+    );
+}

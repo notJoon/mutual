@@ -21,6 +21,17 @@ pub enum UnOp {
 /// Identifies a binary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    /// Operates on integers.
+    Arith(ArithOp),
+    /// Compares two values.
+    Cmp(CmpOp),
+    /// Combines Boolean values.
+    Logic(LogicOp),
+}
+
+/// An integer arithmetic or bitwise operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithOp {
     /// Applies `+`.
     Add,
     /// Applies `-`.
@@ -51,6 +62,11 @@ pub enum BinOp {
     BitOr,
     /// Applies `^`.
     BitXor,
+}
+
+/// A comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
     /// Applies `==`.
     Eq,
     /// Applies `!=`.
@@ -63,27 +79,19 @@ pub enum BinOp {
     Gt,
     /// Applies `>=`.
     Ge,
+}
+
+/// A short-circuit Boolean operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicOp {
     /// Applies `&&`.
     And,
     /// Applies `||`.
     Or,
 }
 
-impl BinOp {
-    /// Reports whether the operator compares two values.
-    pub fn is_comparison(self) -> bool {
-        matches!(
-            self,
-            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
-        )
-    }
-
-    /// Reports whether the operator short-circuits on Booleans.
-    pub fn is_logical(self) -> bool {
-        matches!(self, Self::And | Self::Or)
-    }
-
-    /// Applies a comparison operator to an ordering; other operators yield false.
+impl CmpOp {
+    /// Applies the comparison to an ordering.
     pub fn compare(self, order: std::cmp::Ordering) -> bool {
         match self {
             Self::Eq => order.is_eq(),
@@ -92,7 +100,6 @@ impl BinOp {
             Self::Le => order.is_le(),
             Self::Gt => order.is_gt(),
             Self::Ge => order.is_ge(),
-            _ => false,
         }
     }
 }
@@ -106,8 +113,8 @@ pub enum Type {
     Bool,
     /// The empty tuple type.
     Unit,
-    /// A lexically bound type parameter.
-    Var(String),
+    /// A type name and its source location.
+    Name(String, TextRange),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
     /// A function domain and result.
@@ -154,8 +161,13 @@ pub struct Expr {
 #[derive(Debug)]
 /// The operation performed by an expression.
 pub enum ExprKind {
-    /// Decimal digits and an optional type suffix.
-    Integer(String, Option<IntTy>),
+    /// A decimal integer literal.
+    Integer {
+        /// Signed value, or None when it exceeds i128.
+        value: Option<i128>,
+        /// Explicit machine type, if present.
+        suffix: Option<IntTy>,
+    },
     /// A Boolean literal.
     Bool(bool),
     /// The unit value.
@@ -196,7 +208,19 @@ pub enum Stmt {
     /// Declares a mutable local with an explicit type.
     Declare(String, Type),
     /// Writes a value to a place.
-    Store(Expr, Expr),
+    Store(Place, Expr),
     /// Evaluates an expression for its effects.
     Expr(Expr),
+}
+
+/// A storage location.
+#[derive(Debug)]
+pub enum Place {
+    /// A local variable.
+    Var {
+        /// The variable name.
+        name: String,
+        /// Location of the variable name.
+        span: TextRange,
+    },
 }

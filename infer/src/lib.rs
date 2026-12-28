@@ -2,7 +2,7 @@
 pub mod hir;
 pub mod integer;
 mod module;
-use hir::{Expr, ExprId, ExprKind, Stmt, Type, UnOp};
+use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic};
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use text_size::TextRange;
 
 use Ty::*;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Classifies a type checking failure.
 pub enum ErrorKind {
     /// The required and supplied types are incompatible.
@@ -21,6 +21,8 @@ pub enum ErrorKind {
     SkolemEscape,
     /// A name is out of scope.
     UnboundVariable,
+    /// A type name is out of scope.
+    UnknownType,
     /// An integer type could not be determined.
     AmbiguousInteger,
     /// A function received the wrong number of arguments.
@@ -69,23 +71,30 @@ pub enum InferredType {
     All(Vec<usize>, Box<Self>),
 }
 
-impl Ty {
-    fn resolved(&self) -> Option<InferredType> {
+impl Infer {
+    fn resolved(&self, ty: &Ty) -> Option<InferredType> {
         use InferredType as T;
-        Some(match self {
+        Some(match ty {
             Integer(t) => T::Integer(*t),
             Bool => T::Bool,
             Unit => T::Unit,
             Rigid(i) | Skolem { binder: i, .. } => T::Var(*i),
-            Meta(_) => return None,
-            Tuple(ts) => T::Tuple(ts.iter().map(Self::resolved).collect::<Option<_>>()?),
+            Meta(id) => return self.resolved(self.solutions.get(id)?),
+            Tuple(ts) => T::Tuple(ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?),
             Arr(ts, r) => T::Arr(
-                ts.iter().map(Self::resolved).collect::<Option<_>>()?,
-                r.resolved()?.into(),
+                ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?,
+                self.resolved(r)?.into(),
             ),
-            All(ids, t) => T::All(ids.clone(), t.resolved()?.into()),
+            All(ids, t) => T::All(ids.clone(), self.resolved(t)?.into()),
         })
     }
+}
+
+fn slot<T>(table: &mut Vec<Option<T>>, id: ExprId) -> &mut Option<T> {
+    if id.0 >= table.len() {
+        table.resize_with(id.0 + 1, || None);
+    }
+    &mut table[id.0]
 }
 
 fn arrow(a: Vec<Ty>, b: Ty) -> Ty {
@@ -130,15 +139,24 @@ struct Infer {
     vars: Vec<(String, usize)>,
     constraints: HashMap<usize, Constraint>,
     integers: Vec<(usize, TextRange)>,
-    types: HashMap<ExprId, Ty>,
-    literals: Vec<(ExprId, TextRange, String)>,
-    error_span: Option<TextRange>,
+    types: Vec<Option<Ty>>,
+    recorded: Vec<ExprId>,
+    literals: Vec<(ExprId, TextRange, i128)>,
+    error: Option<Diagnostic>,
     result: Option<Ty>,
     loops: usize,
     returned: bool,
 }
 
 impl Infer {
+    fn type_slot(&mut self, id: ExprId) -> &mut Option<Ty> {
+        let slot = slot(&mut self.types, id);
+        if slot.is_none() {
+            self.recorded.push(id);
+        }
+        slot
+    }
+
     fn fresh(&mut self) -> usize {
         let id = self.next;
         self.next += 1;
@@ -335,8 +353,11 @@ impl Infer {
                 .clone(),
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
-            ExprKind::Integer(_, Some(name)) => Integer(*name),
-            ExprKind::Integer(_, None) => self.integer(e.span),
+            ExprKind::Integer { value: None, .. } => return Err(ErrorKind::IntegerOutOfRange),
+            ExprKind::Integer {
+                suffix: Some(name), ..
+            } => Integer(*name),
+            ExprKind::Integer { suffix: None, .. } => self.integer(e.span),
             ExprKind::Ann(e, t) => {
                 let t = self.resolve(t)?;
                 self.check(e, &t)?;
@@ -346,7 +367,7 @@ impl Infer {
                 let t = self.infer(f)?;
                 let (args, res) = self.parts(t, xs.len()).inspect_err(|error| {
                     if *error != ErrorKind::ArityMismatch {
-                        self.error_span = Some(f.span);
+                        self.error = Some(module::diagnostic(*error, f.span));
                     }
                 })?;
                 for (x, a) in xs.iter().zip(&args) {
@@ -415,19 +436,18 @@ impl Infer {
                 ty
             }
             ExprKind::Binary(op, a, b) => {
-                let comparison = op.is_comparison();
-                let ty = if comparison {
-                    let ty = self.meta();
-                    self.constrain(&ty, Constraint::Comparable)?;
-                    ty
-                } else if op.is_logical() {
-                    Bool
-                } else {
-                    self.integer(e.span)
+                let ty = match op {
+                    BinOp::Cmp(_) => {
+                        let ty = self.meta();
+                        self.constrain(&ty, Constraint::Comparable)?;
+                        ty
+                    }
+                    BinOp::Logic(_) => Bool,
+                    BinOp::Arith(_) => self.integer(e.span),
                 };
                 self.check(a, &ty)?;
                 self.check(b, &ty)?;
-                if comparison {
+                if matches!(op, BinOp::Cmp(_)) {
                     Bool
                 } else {
                     ty
@@ -517,19 +537,29 @@ fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
 }
 
 impl Infer {
+    fn bound_type(&self, name: &str) -> Option<Ty> {
+        self.vars
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, id)| Rigid(*id))
+    }
+
     fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
         Ok(match ty {
-            Type::Int(t) => Integer(*t),
-            Type::Bool => Bool,
+            Type::Int(t) => self.bound_type(t.name()).unwrap_or(Integer(*t)),
+            Type::Bool => self.bound_type("bool").unwrap_or(Bool),
             Type::Unit => Unit,
-            Type::Var(n) => Rigid(
-                self.vars
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == n)
-                    .ok_or(ErrorKind::UnboundVariable)?
-                    .1,
-            ),
+            Type::Name(n, span) => self.bound_type(n).ok_or_else(|| {
+                self.error = Some(Diagnostic {
+                    kind: ErrorKind::UnknownType,
+                    message: format!("unknown type {n}"),
+                    span: *span,
+                    related: None,
+                    help: None,
+                });
+                ErrorKind::UnknownType
+            })?,
             Type::Tuple(a) => Tuple(
                 a.iter()
                     .map(|t| self.resolve(t))
@@ -587,23 +617,28 @@ impl Infer {
     fn check(&mut self, e: &Expr, t: &Ty) -> Result<(), ErrorKind> {
         self.check_inner(e, t)
             .inspect(|()| {
-                self.types.entry(e.id).or_insert_with(|| t.clone());
+                self.type_slot(e.id).get_or_insert_with(|| t.clone());
             })
-            .inspect_err(|_| {
-                self.error_span.get_or_insert(e.span);
+            .inspect_err(|kind| {
+                self.error
+                    .get_or_insert_with(|| module::diagnostic(*kind, e.span));
             })
     }
 
     fn infer(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         self.infer_inner(e)
             .inspect(|ty| {
-                self.types.insert(e.id, ty.clone());
-                if let ExprKind::Integer(text, _) = &e.kind {
-                    self.literals.push((e.id, e.span, text.clone()));
+                *self.type_slot(e.id) = Some(ty.clone());
+                if let ExprKind::Integer {
+                    value: Some(value), ..
+                } = &e.kind
+                {
+                    self.literals.push((e.id, e.span, *value));
                 }
             })
-            .inspect_err(|_| {
-                self.error_span.get_or_insert(e.span);
+            .inspect_err(|kind| {
+                self.error
+                    .get_or_insert_with(|| module::diagnostic(*kind, e.span));
             })
     }
 
@@ -627,8 +662,8 @@ impl Infer {
             } else {
                 let inferred = cx.infer(body)?;
                 if cx.returned {
-                    cx.sub(&inferred, &res).inspect_err(|_| {
-                        cx.error_span = Some(body.span);
+                    cx.sub(&inferred, &res).inspect_err(|kind| {
+                        cx.error = Some(module::diagnostic(*kind, body.span));
                     })?;
                     Ok(res)
                 } else {
@@ -665,7 +700,7 @@ impl Infer {
                         let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
                             let ty = self.resolve(annotation)?;
                             self.check(value, &ty)?;
-                            self.types.insert(e.id, ty.clone());
+                            *self.type_slot(e.id) = Some(ty.clone());
                             ty
                         } else {
                             self.infer(e)?
@@ -676,23 +711,20 @@ impl Infer {
                         let ty = self.resolve(annotation)?;
                         self.env.push((n.clone(), ty, true));
                     }
-                    Stmt::Store(place, value) => {
-                        let ExprKind::Var(n) = &place.kind else {
-                            return Err(ErrorKind::Unsupported);
-                        };
+                    Stmt::Store(Place::Var { name: n, span }, value) => {
                         let entry = self.env.iter().rev().find(|(k, _, _)| k == n);
                         let ty = match entry {
                             Some((_, ty, true)) => ty.clone(),
                             _ => {
-                                self.error_span = Some(place.span);
-                                return Err(if entry.is_some() {
+                                let kind = if entry.is_some() {
                                     ErrorKind::NotMutable
                                 } else {
                                     ErrorKind::UnboundVariable
-                                });
+                                };
+                                self.error = Some(module::diagnostic(kind, *span));
+                                return Err(kind);
                             }
                         };
-                        self.types.insert(place.id, ty.clone());
                         self.check(value, &ty)?;
                     }
                     Stmt::Expr(e) => {
@@ -737,7 +769,9 @@ fn exits(e: &Expr) -> bool {
         }
         ExprKind::While(cond, _) | ExprKind::Unary(_, cond) | ExprKind::Ann(cond, _) => exits(cond),
         ExprKind::App(f, args) => exits(f) || args.iter().any(exits),
-        ExprKind::Binary(op, left, right) => exits(left) || (!op.is_logical() && exits(right)),
+        ExprKind::Binary(op, left, right) => {
+            exits(left) || (!matches!(op, BinOp::Logic(_)) && exits(right))
+        }
         _ => false,
     }
 }
