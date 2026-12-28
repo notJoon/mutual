@@ -1,5 +1,7 @@
 //! Parses Mutual source into lossless syntax trees and structured diagnostics.
 
+const NESTING_LIMIT: usize = 64;
+
 /// Provides typed views of Mutual syntax nodes.
 pub mod ast;
 mod event;
@@ -111,6 +113,8 @@ impl fmt::Display for Expected {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
+    /// Reports input that exceeds the syntax nesting limit.
+    NestingLimit,
     /// Reports an unexpected token.
     Unexpected {
         /// Lists valid alternatives.
@@ -208,6 +212,7 @@ impl fmt::Display for Error {
                 description(*first),
                 description(*second)
             ),
+            NestingLimit => f.write_str("nesting limit exceeded"),
             InvalidPlace => f.write_str("invalid assignment place"),
             TopLevelStatement => f.write_str("statement at file scope"),
             InvalidToken => f.write_str("invalid token"),
@@ -246,7 +251,7 @@ impl Parse {
     }
 }
 
-/// Parses an entire source file and recovers from syntax errors.
+/// Parses a lossless file, reporting a nesting error at the 64-level safety limit.
 pub fn parse_file(src: &str) -> Parse {
     let (tokens, errors) = lexer::lex(src);
     parser::parse(tokens, errors)

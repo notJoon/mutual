@@ -1,25 +1,60 @@
-use crate::{lexer::Token, Error, MutualLang, Parse, SyntaxKind};
+use crate::{lexer::Token, Error, MutualLang, Parse, SyntaxKind, TextRange};
 use rowan::{GreenNodeBuilder, Language};
 
 pub(crate) enum Event {
     // The event index marks the first child, before a Pratt parent was known.
     Wrap(SyntaxKind, usize),
+    FlatError(usize),
+    OmitWrap,
     Token,
     Shift(SyntaxKind),
     Error(Error),
 }
 
-pub(crate) fn build(events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Error>) -> Parse {
+pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Error>) -> Parse {
+    // Postfix and Pratt loops build nested nodes without nesting parser calls.
+    // Walk parents first and flatten just the subtree that crosses the limit.
+    let mut ancestors = Vec::new();
+    for i in (0..events.len()).rev() {
+        while ancestors.last().is_some_and(|&start| start > i) {
+            ancestors.pop();
+        }
+        let Event::Wrap(_, start) = events[i] else {
+            continue;
+        };
+        if ancestors.len() + 1 < crate::NESTING_LIMIT {
+            ancestors.push(start);
+            continue;
+        }
+        events[i] = Event::FlatError(start);
+        for event in &mut events[start..i] {
+            if matches!(event, Event::Wrap(..)) {
+                *event = Event::OmitWrap;
+            }
+        }
+    }
     let mut builder = GreenNodeBuilder::new();
     let mut checkpoints = Vec::with_capacity(events.len());
     let mut tokens = tokens.iter();
     for event in events {
-        checkpoints.push(builder.checkpoint());
+        let offset = tokens.as_slice()[0].span.start();
+        checkpoints.push((builder.checkpoint(), offset));
         match event {
             Event::Wrap(kind, at) => {
-                builder.start_node_at(checkpoints[at], MutualLang::kind_to_raw(kind));
+                builder.start_node_at(checkpoints[at].0, MutualLang::kind_to_raw(kind));
                 builder.finish_node();
             }
+            Event::FlatError(at) => {
+                let (checkpoint, start) = checkpoints[at];
+                errors.push(Error {
+                    kind: crate::ErrorKind::NestingLimit,
+                    span: TextRange::new(start, offset),
+                    related: None,
+                });
+                builder.start_node_at(checkpoint, MutualLang::kind_to_raw(SyntaxKind::ERROR));
+                builder.finish_node();
+            }
+            Event::OmitWrap => {}
             Event::Shift(kind) => {
                 tokens.next().unwrap();
                 tokens.next().unwrap();

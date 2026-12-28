@@ -1,40 +1,91 @@
+//! Type inference and checking for Mutual modules.
 pub mod hir;
 pub mod integer;
 mod module;
-mod parse;
-use hir::{Expr, ExprKind, Span, Stmt, Type};
+use hir::{Expr, ExprId, ExprKind, Stmt, Type, UnOp};
+pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic};
 use std::collections::HashMap;
-use InferredType as Ty;
+use text_size::TextRange;
+
 use Ty::*;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error {
+/// Classifies a type checking failure.
+pub enum ErrorKind {
+    /// The required and supplied types are incompatible.
     Mismatch,
+    /// Unification would construct an infinite type.
     OccursCheck,
+    /// A quantified variable escapes its scope.
     SkolemEscape,
+    /// A name is out of scope.
     UnboundVariable,
-    Parse,
-    NestingLimit,
+    /// An integer type could not be determined.
     AmbiguousInteger,
+    /// A function received the wrong number of arguments.
     ArityMismatch,
+    /// An integer literal exceeds its type bounds.
     IntegerOutOfRange,
+    /// The expression cannot be checked in this context.
     Unsupported,
+    /// An assignment targets an immutable local.
     NotMutable,
+    /// A loop control statement occurs outside a loop.
     BreakOutsideLoop,
+    /// Two functions have the same name.
     DuplicateFunction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InferredType {
-    Integer(String),
+enum Ty {
+    Integer(IntTy),
     Bool,
     Unit,
     Meta(usize),
     Rigid(usize),
+    Skolem { fresh: usize, binder: usize },
     Tuple(Vec<Ty>),
     Arr(Vec<Ty>, Box<Ty>),
     All(Vec<usize>, Box<Ty>),
+}
+
+/// A resolved expression type with lexical type variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InferredType {
+    /// A concrete machine integer.
+    Integer(IntTy),
+    /// The Boolean type.
+    Bool,
+    /// The unit type.
+    Unit,
+    /// A quantified type variable identified by its binder.
+    Var(usize),
+    /// An ordered tuple of types.
+    Tuple(Vec<Self>),
+    /// The parameter types and result of a function.
+    Arr(Vec<Self>, Box<Self>),
+    /// Type parameter identifiers and their quantified body.
+    All(Vec<usize>, Box<Self>),
+}
+
+impl Ty {
+    fn resolved(&self) -> Option<InferredType> {
+        use InferredType as T;
+        Some(match self {
+            Integer(t) => T::Integer(*t),
+            Bool => T::Bool,
+            Unit => T::Unit,
+            Rigid(i) | Skolem { binder: i, .. } => T::Var(*i),
+            Meta(_) => return None,
+            Tuple(ts) => T::Tuple(ts.iter().map(Self::resolved).collect::<Option<_>>()?),
+            Arr(ts, r) => T::Arr(
+                ts.iter().map(Self::resolved).collect::<Option<_>>()?,
+                r.resolved()?.into(),
+            ),
+            All(ids, t) => T::All(ids.clone(), t.resolved()?.into()),
+        })
+    }
 }
 
 fn arrow(a: Vec<Ty>, b: Ty) -> Ty {
@@ -78,10 +129,10 @@ struct Infer {
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
     constraints: HashMap<usize, Constraint>,
-    integers: Vec<(usize, Span)>,
-    types: HashMap<Span, Ty>,
-    literals: Vec<(Span, String)>,
-    error_span: Option<Span>,
+    integers: Vec<(usize, TextRange)>,
+    types: HashMap<ExprId, Ty>,
+    literals: Vec<(ExprId, TextRange, String)>,
+    error_span: Option<TextRange>,
     result: Option<Ty>,
     loops: usize,
     returned: bool,
@@ -108,26 +159,6 @@ impl Infer {
         })
     }
 
-    fn infer_sigma(&mut self, expr: &Expr) -> Result<Ty, Error> {
-        let inferred = self.infer(expr)?;
-        let env: Vec<_> = self.env.iter().map(|(_, t, _)| self.zonk(t)).collect();
-        let mut ids = Vec::new();
-        let body = self.zonk(&inferred).map(&mut |v| match v {
-            Meta(id) if !env.iter().any(|t| t.any(&mut |node| node == v)) => {
-                if !ids.contains(id) {
-                    ids.push(*id);
-                }
-                Some(Rigid(*id))
-            }
-            _ => None,
-        });
-
-        if ids.is_empty() {
-            return Ok(body);
-        }
-        Ok(All(ids, body.into()))
-    }
-
     fn open(&mut self, mut t: Ty, mut skolems: Option<&mut Vec<usize>>) -> Ty {
         while let All(ids, b) = t {
             let replacements: HashMap<_, _> = ids
@@ -136,7 +167,10 @@ impl Infer {
                     let n = self.fresh();
                     let v = if let Some(s) = &mut skolems {
                         s.push(n);
-                        Rigid(n)
+                        Skolem {
+                            fresh: n,
+                            binder: i,
+                        }
                     } else {
                         Meta(n)
                     };
@@ -163,7 +197,7 @@ impl Infer {
     }
 
     // Both arguments are free of forall after zonking.
-    fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), Error> {
+    fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let (a, b) = (self.zonk(a), self.zonk(b));
         if a == b {
             return Ok(());
@@ -172,7 +206,7 @@ impl Infer {
         match (a, b) {
             (Meta(i), t) | (t, Meta(i)) => {
                 if t.any(&mut |x| *x == Meta(i)) {
-                    return Err(Error::OccursCheck);
+                    return Err(ErrorKind::OccursCheck);
                 }
                 if let Some(constraint) = self.constraints.remove(&i) {
                     self.constrain(&t, constraint)?;
@@ -185,13 +219,13 @@ impl Infer {
                 self.unify(&b, &d)
             }
             (Tuple(a), Tuple(b)) => self.unify_list(&a, &b),
-            _ => Err(Error::Mismatch),
+            _ => Err(ErrorKind::Mismatch),
         }
     }
 
-    fn unify_list(&mut self, a: &[Ty], b: &[Ty]) -> Result<(), Error> {
+    fn unify_list(&mut self, a: &[Ty], b: &[Ty]) -> Result<(), ErrorKind> {
         if a.len() != b.len() {
-            return Err(Error::Mismatch);
+            return Err(ErrorKind::Mismatch);
         }
         for (a, b) in a.iter().zip(b) {
             self.unify(a, b)?;
@@ -199,10 +233,10 @@ impl Infer {
         Ok(())
     }
 
-    fn parts(&mut self, t: Ty, count: usize) -> Result<(Vec<Ty>, Ty), Error> {
+    fn parts(&mut self, t: Ty, count: usize) -> Result<(Vec<Ty>, Ty), ErrorKind> {
         if let Arr(a, b) = t {
             if a.len() != count {
-                return Err(Error::ArityMismatch);
+                return Err(ErrorKind::ArityMismatch);
             }
             return Ok((a, *b));
         }
@@ -212,7 +246,7 @@ impl Infer {
         Ok((args, result))
     }
 
-    fn escape(&self, sk: &[usize], roots: &[&Ty]) -> Result<(), Error> {
+    fn escape(&self, sk: &[usize], roots: &[&Ty]) -> Result<(), ErrorKind> {
         if sk.is_empty() {
             return Ok(());
         }
@@ -223,15 +257,16 @@ impl Infer {
             .chain(roots.iter().copied())
             .any(|t| {
                 self.zonk(t)
-                    .any(&mut |x| matches!(x,Rigid(i) if sk.contains(i)))
+                    .any(&mut |x| matches!(x, Skolem { fresh, .. } if sk.contains(fresh)))
             })
         {
-            return Err(Error::SkolemEscape);
+            return Err(ErrorKind::SkolemEscape);
         }
 
         Ok(())
     }
-    fn sub(&mut self, a: &Ty, b: &Ty) -> Result<(), Error> {
+
+    fn sub(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(b), &mut sk);
         let source = self.open(self.zonk(a), None);
@@ -239,7 +274,7 @@ impl Infer {
         if source.any(&mut is_forall) || target.any(&mut is_forall) {
             let count = match (&source, &target) {
                 (Arr(args, _), _) | (_, Arr(args, _)) => args.len(),
-                _ => return Err(Error::Mismatch),
+                _ => return Err(ErrorKind::Mismatch),
             };
             let (a1, r1) = self.parts(source, count)?;
             let (a2, r2) = self.parts(target, count)?;
@@ -253,7 +288,7 @@ impl Infer {
         self.escape(&sk, &[a, b])
     }
 
-    fn check_inner(&mut self, e: &Expr, t: &Ty) -> Result<(), Error> {
+    fn check_inner(&mut self, e: &Expr, t: &Ty) -> Result<(), ErrorKind> {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(t), &mut sk);
         match &e.kind {
@@ -280,10 +315,6 @@ impl Infer {
                 self.check(a, &target)?;
                 self.check(b, &target)?;
             }
-            ExprKind::Let(n, r, b) => {
-                let scheme = self.infer_sigma(r)?;
-                self.with_binding(n, scheme, |cx| cx.check(b, &target))?;
-            }
             _ => {
                 let src = self.infer(e)?;
                 self.sub(&src, &target)?
@@ -292,26 +323,19 @@ impl Infer {
         self.escape(&sk, &[t])
     }
 
-    fn with_binding<T>(&mut self, name: &str, ty: Ty, body: impl FnOnce(&mut Self) -> T) -> T {
-        self.env.push((name.into(), ty, false));
-        let result = body(self);
-        self.env.pop();
-        result
-    }
-
-    fn infer_inner(&mut self, e: &Expr) -> Result<Ty, Error> {
+    fn infer_inner(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         let t = match &e.kind {
             ExprKind::Var(n) => self
                 .env
                 .iter()
                 .rev()
                 .find(|(k, _, _)| k == n)
-                .ok_or(Error::UnboundVariable)?
+                .ok_or(ErrorKind::UnboundVariable)?
                 .1
                 .clone(),
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
-            ExprKind::Integer(_, Some(name)) => Integer(name.clone()),
+            ExprKind::Integer(_, Some(name)) => Integer(*name),
             ExprKind::Integer(_, None) => self.integer(e.span),
             ExprKind::Ann(e, t) => {
                 let t = self.resolve(t)?;
@@ -321,7 +345,7 @@ impl Infer {
             ExprKind::App(f, xs) => {
                 let t = self.infer(f)?;
                 let (args, res) = self.parts(t, xs.len()).inspect_err(|error| {
-                    if *error != Error::ArityMismatch {
+                    if *error != ErrorKind::ArityMismatch {
                         self.error_span = Some(f.span);
                     }
                 })?;
@@ -367,13 +391,13 @@ impl Infer {
             }
             ExprKind::Break | ExprKind::Continue => {
                 if self.loops == 0 {
-                    return Err(Error::BreakOutsideLoop);
+                    return Err(ErrorKind::BreakOutsideLoop);
                 }
                 self.meta()
             }
             ExprKind::Return(value) => {
                 self.returned = true;
-                let result = self.result.clone().ok_or(Error::Unsupported)?;
+                let result = self.result.clone().ok_or(ErrorKind::Unsupported)?;
                 if let Some(value) = value {
                     self.check(value, &result)?;
                 } else {
@@ -382,7 +406,7 @@ impl Infer {
                 self.meta()
             }
             ExprKind::Unary(op, x) => {
-                let ty = if op == "!" {
+                let ty = if *op == UnOp::Not {
                     Bool
                 } else {
                     self.integer(e.span)
@@ -391,12 +415,12 @@ impl Infer {
                 ty
             }
             ExprKind::Binary(op, a, b) => {
-                let comparison = matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=");
+                let comparison = op.is_comparison();
                 let ty = if comparison {
                     let ty = self.meta();
                     self.constrain(&ty, Constraint::Comparable)?;
                     ty
-                } else if matches!(op.as_str(), "&&" | "||") {
+                } else if op.is_logical() {
                     Bool
                 } else {
                     self.integer(e.span)
@@ -408,10 +432,6 @@ impl Infer {
                 } else {
                     ty
                 }
-            }
-            ExprKind::Let(n, r, b) => {
-                let scheme = self.infer_sigma(r)?;
-                return self.with_binding(n, scheme, |cx| cx.infer(b));
             }
         };
         Ok(self.open(self.zonk(&t), None))
@@ -433,11 +453,11 @@ fn tuple_text(args: &[Ty], names: &mut HashMap<usize, String>) -> String {
 
 fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
     let (s, p) = match t {
-        Integer(name) => (name.clone(), 3),
+        Integer(name) => (name.name().into(), 3),
         Unit => ("()".into(), 3),
-        Bool => ("Bool".into(), 3),
+        Bool => ("bool".into(), 3),
         Meta(_) => unreachable!(),
-        Rigid(i) => {
+        Rigid(i) | Skolem { binder: i, .. } => {
             let mut k = names.len();
             let mut name = String::new();
             loop {
@@ -496,30 +516,20 @@ fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
     s
 }
 
-/// Infers a closed expression. Expression and type syntax allow up to 64 nested
-/// levels, counting the outer expression and each left-associated application. Exceeding this returns `Error::NestingLimit`.
-pub fn infer_str(src: &str) -> Result<String, Error> {
-    let e = parse::parse(src)?;
-    let mut cx = Infer::default();
-    let scheme = cx.infer_sigma(&e)?;
-    Ok(render(&scheme, 0, &mut HashMap::new()))
-}
-
 impl Infer {
-    fn resolve(&mut self, ty: &Type) -> Result<Ty, Error> {
+    fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
         Ok(match ty {
-            Type::Name(n) => {
-                if let Some((_, id)) = self.vars.iter().rev().find(|(k, _)| k == n) {
-                    Rigid(*id)
-                } else {
-                    match n.as_str() {
-                        "()" => Unit,
-                        "bool" => Bool,
-                        n if hir::integer_type(n) || n == "Int" => Integer(n.into()),
-                        _ => return Err(Error::UnboundVariable),
-                    }
-                }
-            }
+            Type::Int(t) => Integer(*t),
+            Type::Bool => Bool,
+            Type::Unit => Unit,
+            Type::Var(n) => Rigid(
+                self.vars
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == n)
+                    .ok_or(ErrorKind::UnboundVariable)?
+                    .1,
+            ),
             Type::Tuple(a) => Tuple(
                 a.iter()
                     .map(|t| self.resolve(t))
@@ -552,14 +562,14 @@ impl Infer {
             .collect()
     }
 
-    fn integer(&mut self, span: Span) -> Ty {
+    fn integer(&mut self, span: TextRange) -> Ty {
         let id = self.fresh();
         self.constraints.insert(id, Constraint::Integer);
         self.integers.push((id, span));
         Meta(id)
     }
 
-    fn constrain(&mut self, ty: &Ty, constraint: Constraint) -> Result<(), Error> {
+    fn constrain(&mut self, ty: &Ty, constraint: Constraint) -> Result<(), ErrorKind> {
         match ty {
             Meta(id) => {
                 let entry = self.constraints.entry(*id).or_insert(constraint);
@@ -570,26 +580,26 @@ impl Infer {
             }
             Integer(_) => Ok(()),
             Bool | Unit if constraint == Constraint::Comparable => Ok(()),
-            _ => Err(Error::Mismatch),
+            _ => Err(ErrorKind::Mismatch),
         }
     }
 
-    fn check(&mut self, e: &Expr, t: &Ty) -> Result<(), Error> {
+    fn check(&mut self, e: &Expr, t: &Ty) -> Result<(), ErrorKind> {
         self.check_inner(e, t)
             .inspect(|()| {
-                self.types.entry(e.span).or_insert_with(|| t.clone());
+                self.types.entry(e.id).or_insert_with(|| t.clone());
             })
             .inspect_err(|_| {
                 self.error_span.get_or_insert(e.span);
             })
     }
 
-    fn infer(&mut self, e: &Expr) -> Result<Ty, Error> {
+    fn infer(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         self.infer_inner(e)
             .inspect(|ty| {
-                self.types.insert(e.span, ty.clone());
+                self.types.insert(e.id, ty.clone());
                 if let ExprKind::Integer(text, _) = &e.kind {
-                    self.literals.push((e.span, text.clone()));
+                    self.literals.push((e.id, e.span, text.clone()));
                 }
             })
             .inspect_err(|_| {
@@ -602,7 +612,7 @@ impl Infer {
         bindings: Vec<(String, Ty, bool)>,
         body: &Expr,
         expected: Option<Ty>,
-    ) -> Result<Ty, Error> {
+    ) -> Result<Ty, ErrorKind> {
         let res = expected.clone().unwrap_or_else(|| self.meta());
         let outer = self.result.replace(res.clone());
         let loops = std::mem::take(&mut self.loops);
@@ -633,7 +643,7 @@ impl Infer {
         result
     }
 
-    fn loop_body(&mut self, body: &Expr) -> Result<(), Error> {
+    fn loop_body(&mut self, body: &Expr) -> Result<(), ErrorKind> {
         self.loops += 1;
         let result = self.check(body, &Unit);
         self.loops -= 1;
@@ -645,7 +655,7 @@ impl Infer {
         stmts: &[Stmt],
         tail: Option<&Expr>,
         expected: Option<&Ty>,
-    ) -> Result<Ty, Error> {
+    ) -> Result<Ty, ErrorKind> {
         let start = self.env.len();
         let result = (|| {
             for stmt in stmts {
@@ -655,7 +665,7 @@ impl Infer {
                         let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
                             let ty = self.resolve(annotation)?;
                             self.check(value, &ty)?;
-                            self.types.insert(e.span, ty.clone());
+                            self.types.insert(e.id, ty.clone());
                             ty
                         } else {
                             self.infer(e)?
@@ -668,7 +678,7 @@ impl Infer {
                     }
                     Stmt::Store(place, value) => {
                         let ExprKind::Var(n) = &place.kind else {
-                            return Err(Error::Unsupported);
+                            return Err(ErrorKind::Unsupported);
                         };
                         let entry = self.env.iter().rev().find(|(k, _, _)| k == n);
                         let ty = match entry {
@@ -676,13 +686,13 @@ impl Infer {
                             _ => {
                                 self.error_span = Some(place.span);
                                 return Err(if entry.is_some() {
-                                    Error::NotMutable
+                                    ErrorKind::NotMutable
                                 } else {
-                                    Error::UnboundVariable
+                                    ErrorKind::UnboundVariable
                                 });
                             }
                         };
-                        self.types.insert(place.span, ty.clone());
+                        self.types.insert(place.id, ty.clone());
                         self.check(value, &ty)?;
                     }
                     Stmt::Expr(e) => {
@@ -727,9 +737,7 @@ fn exits(e: &Expr) -> bool {
         }
         ExprKind::While(cond, _) | ExprKind::Unary(_, cond) | ExprKind::Ann(cond, _) => exits(cond),
         ExprKind::App(f, args) => exits(f) || args.iter().any(exits),
-        ExprKind::Binary(op, left, right) => {
-            exits(left) || (!matches!(op.as_str(), "&&" | "||") && exits(right))
-        }
+        ExprKind::Binary(op, left, right) => exits(left) || (!op.is_logical() && exits(right)),
         _ => false,
     }
 }

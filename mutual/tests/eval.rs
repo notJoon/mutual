@@ -10,7 +10,10 @@ fn arithmetic_traps() {
     ] {
         let src = format!("fn main() {{ print({expr}) }}");
         let err = eval(&check(&src).unwrap(), &mut Vec::new()).unwrap_err();
-        assert_eq!((err.kind, &src[err.span.start..err.span.end]), (kind, expr));
+        assert_eq!(
+            (err.kind, &src[err.span]),
+            (mutual::DiagnosticKind::Runtime(kind), expr)
+        );
     }
 }
 
@@ -42,7 +45,7 @@ fn stack_limit() {
         eval(&check(src).unwrap(), &mut Vec::new())
             .unwrap_err()
             .kind,
-        StackOverflow
+        mutual::DiagnosticKind::Runtime(StackOverflow)
     );
 }
 

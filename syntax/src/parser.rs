@@ -16,6 +16,7 @@ struct Cursor {
 }
 
 struct Parser<'a> {
+    depth: usize,
     tokens: Vec<Token<'a>>,
     // Each opener links to its enclosing opener, including across speculative parses.
     parents: Vec<Option<usize>>,
@@ -41,6 +42,7 @@ fn item_start(s: SyntaxKind) -> bool {
 
 pub(crate) fn parse(tokens: Vec<Token<'_>>, errors: Vec<Error>) -> Parse {
     let mut p = Parser {
+        depth: 0,
         parents: vec![None; tokens.len()],
         tokens,
         pos: Cursor::default(),
@@ -65,6 +67,16 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>, errors: Vec<Error>) -> Parse {
 }
 
 impl<'a> Parser<'a> {
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= crate::NESTING_LIMIT {
+            return Err(self.error(ErrorKind::NestingLimit));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     fn trivia(&mut self) {
         self.events
             .extend((self.pos.raw..self.pos.i).map(|_| Event::Token));
@@ -637,6 +649,10 @@ impl<'a> Parser<'a> {
     }
 
     fn ty(&mut self) -> Result<bool> {
+        self.nested(Self::ty_inner)
+    }
+
+    fn ty_inner(&mut self) -> Result<bool> {
         let start = self.mark();
         if self.eat(FORALL_KW) {
             self.name_atom()?;
@@ -679,7 +695,7 @@ impl<'a> Parser<'a> {
             AMP => {
                 self.bump();
                 self.borrow();
-                self.base_ty()?;
+                self.nested(Self::base_ty)?;
                 PREFIX
             }
             L_PAREN => return self.tuple(false, Self::ty),
@@ -809,6 +825,10 @@ impl<'a> Parser<'a> {
     }
 
     fn pattern(&mut self) -> Result {
+        self.nested(Self::pattern_inner)
+    }
+
+    fn pattern_inner(&mut self) -> Result {
         let start = self.mark();
         if self.kind() == L_PAREN {
             self.tuple(false, |p| p.pattern().map(|()| false))?;
@@ -838,6 +858,10 @@ impl<'a> Parser<'a> {
     }
 
     fn expression(&mut self, before_body: bool) -> Result<bool> {
+        self.nested(|p| p.expression_inner(before_body))
+    }
+
+    fn expression_inner(&mut self, before_body: bool) -> Result<bool> {
         let start = self.mark();
         let pos = self.pos;
         let parameters = match self.kind() {
@@ -927,7 +951,7 @@ impl<'a> Parser<'a> {
                     EOF | NEWLINE | SEMI | COMMA | R_PAREN | R_BRACK | R_BRACE
                 ) || (before_body && self.kind() == L_BRACE));
             if !open_range {
-                self.binary(prec + 1, before_body)?;
+                self.nested(|p| p.binary(prec + 1, before_body))?;
             }
             self.finish(start, BINARY);
             place = false;
@@ -943,7 +967,7 @@ impl<'a> Parser<'a> {
             if matches!(op, AMP | AMP_AMP) {
                 self.borrow();
             }
-            let place = self.prefix()?;
+            let place = self.nested(Self::prefix)?;
             self.finish(start, PREFIX);
             return Ok(place && op == STAR);
         }
@@ -1032,7 +1056,7 @@ impl<'a> Parser<'a> {
                 self.block()?;
                 if self.eat(ELSE_KW) {
                     if self.kind() == IF_KW {
-                        self.primary()?;
+                        self.nested(Self::primary)?;
                     } else {
                         self.block()?;
                     }
@@ -1107,7 +1131,7 @@ impl<'a> Parser<'a> {
         if self.kind() == IF_KW {
             let guard = self.mark();
             self.bump();
-            self.binary(1, false)?;
+            self.nested(|p| p.binary(1, false))?;
             self.finish(guard, GUARD);
         }
         self.need(THIN_ARROW)?;

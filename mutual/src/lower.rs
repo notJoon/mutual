@@ -1,24 +1,17 @@
-use crate::{Diagnostic, DiagnosticKind};
+use crate::{Diagnostic, DiagnosticKind, LowerKind};
 use infer::hir::*;
-use syntax::{ast, SyntaxKind::*, SyntaxNode as Node, TextRange};
+use infer::IntTy;
+use std::cell::Cell;
+use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
-pub(crate) fn span(range: TextRange) -> Span {
-    Span {
-        start: range.start().into(),
-        end: range.end().into(),
-    }
-}
-
 fn unsupported(n: &Node) -> Diagnostic {
-    Diagnostic {
-        related: None,
-        help: None,
-        kind: DiagnosticKind::Unsupported,
-        span: span(n.text_range()),
-        message: format!("unsupported {:?}: {}", n.kind(), n.text()),
-    }
+    Diagnostic::new(
+        DiagnosticKind::Lower(LowerKind::Unsupported),
+        n.text_range(),
+        format!("unsupported {:?}: {}", n.kind(), n.text()),
+    )
 }
 
 fn name(n: Node) -> Result<String> {
@@ -33,18 +26,19 @@ fn ty(n: ast::Type, vars: &[String]) -> Result<Type> {
     Ok(match &n {
         ast::Type::Name(a) => {
             let s = a.name().ok_or_else(missing)?.to_string();
-            if !integer_type(&s) && s != "bool" && !vars.contains(&s) {
-                return Err(Diagnostic {
-                    related: None,
-                    help: None,
-                    kind: DiagnosticKind::UnboundVariable,
-                    span: span(n.syntax().text_range()),
-                    message: format!("unknown type {s}"),
-                });
+            match s.as_str() {
+                _ if vars.contains(&s) => Type::Var(s),
+                "bool" => Type::Bool,
+                name => Type::Int(IntTy::from_suffix(name).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::Lower(LowerKind::UnknownType),
+                        n.syntax().text_range(),
+                        format!("unknown type {s}"),
+                    )
+                })?),
             }
-            Type::Name(s)
         }
-        ast::Type::Unit(_) => Type::Name("()".into()),
+        ast::Type::Unit(_) => Type::Unit,
         ast::Type::Tuple(t) => {
             Type::Tuple(t.elements().map(|n| ty(n, vars)).collect::<Result<_>>()?)
         }
@@ -72,18 +66,18 @@ fn ty(n: ast::Type, vars: &[String]) -> Result<Type> {
 }
 
 /// Lowers a parsed file to the inference module and reports unsupported forms.
-pub fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
+pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
     let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
     let mut functions = Vec::new();
     let mut errors = Vec::new();
+    let ids = Cell::new(0);
     for item in file.items() {
         match item {
-            ast::Item::Fn(f) => match function(f) {
+            ast::Item::Fn(f) => match function(f, &ids) {
                 Ok(f) => functions.push(f),
                 Err(e) => errors.push(e),
             },
             ast::Item::Other(n) => errors.push(unsupported(&n)),
-            _ => errors.push(unsupported(root)),
         }
     }
     if errors.is_empty() {
@@ -92,7 +86,7 @@ pub fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
     Err(errors)
 }
 
-fn function(f: ast::FnDef) -> Result<Function> {
+fn function(f: ast::FnDef, ids: &Cell<usize>) -> Result<Function> {
     let missing = || unsupported(f.syntax());
     let fname = f.name().ok_or_else(missing)?;
     let type_params = f.generics().map(name).collect::<Result<Vec<_>>>()?;
@@ -108,22 +102,22 @@ fn function(f: ast::FnDef) -> Result<Function> {
         .ret_type()
         .map(|n| ty(n, &type_params))
         .transpose()?
-        .unwrap_or_else(|| Type::Name("()".into()));
+        .unwrap_or(Type::Unit);
     if let Some(clause) = f.clauses().next() {
         return Err(unsupported(&clause));
     }
     let body = f.body().ok_or_else(missing)?;
     Ok(Function {
-        name_span: span(fname.text_range()),
+        name_span: fname.text_range(),
         name: fname.to_string(),
-        body: expr(ast::Expr::Block(body), &type_params)?,
+        body: expr(ast::Expr::Block(body), &type_params, ids)?,
         type_params,
         params,
         result,
     })
 }
 
-fn block(b: &ast::Block, vars: &[String]) -> Result<ExprKind> {
+fn block(b: &ast::Block, vars: &[String], ids: &Cell<usize>) -> Result<ExprKind> {
     let mut stmts = Vec::new();
     let mut tail = None;
     let missing = || unsupported(b.syntax());
@@ -133,21 +127,21 @@ fn block(b: &ast::Block, vars: &[String]) -> Result<ExprKind> {
             ast::Statement::Bind(s) => Stmt::Bind(
                 name(s.pattern().ok_or_else(missing)?)?,
                 s.is_mutable(),
-                expr(s.value().ok_or_else(missing)?, vars)?,
+                expr(s.value().ok_or_else(missing)?, vars, ids)?,
             ),
             ast::Statement::Declare(s) => Stmt::Declare(
                 name(s.name().ok_or_else(missing)?)?,
                 ty(s.ty().ok_or_else(missing)?, vars)?,
             ),
             ast::Statement::Store(s) => {
-                let place = expr(s.place().ok_or_else(missing)?, vars)?;
+                let place = expr(s.place().ok_or_else(missing)?, vars, ids)?;
                 if !matches!(place.kind, ExprKind::Var(_)) {
                     return Err(unsupported(s.syntax()));
                 }
-                Stmt::Store(place, expr(s.value().ok_or_else(missing)?, vars)?)
+                Stmt::Store(place, expr(s.value().ok_or_else(missing)?, vars, ids)?)
             }
             ast::Statement::Expr(n) => {
-                let value = expr(n, vars)?;
+                let value = expr(n, vars, ids)?;
                 if statements.peek().is_none() && !b.has_trailing_semicolon() {
                     tail = Some(value.into());
                     break;
@@ -160,13 +154,13 @@ fn block(b: &ast::Block, vars: &[String]) -> Result<ExprKind> {
     Ok(ExprKind::Block(stmts, tail))
 }
 
-fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
+fn expr(n: ast::Expr, vars: &[String], ids: &Cell<usize>) -> Result<Expr> {
     use ast::Expr as A;
     use ExprKind as E;
     let syntax = n.syntax();
     let missing = || unsupported(syntax);
-    let operand = |node: Option<A>| expr(node.ok_or_else(missing)?, vars).map(Box::new);
-    let optional = |node: Option<A>| node.map(|n| expr(n, vars).map(Box::new)).transpose();
+    let operand = |node: Option<A>| expr(node.ok_or_else(missing)?, vars, ids).map(Box::new);
+    let optional = |node: Option<A>| node.map(|n| expr(n, vars, ids).map(Box::new)).transpose();
     let kind = match &n {
         A::Atom(atom) => {
             let token = atom.token().ok_or_else(missing)?;
@@ -175,25 +169,24 @@ fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
                 INTEGER => {
                     let (digits, suffix) =
                         s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-                    if !suffix.is_empty() && !integer_type(suffix) {
-                        return Err(Diagnostic {
-                            related: None,
-                            help: None,
-                            kind: DiagnosticKind::Parse,
-                            span: span(token.text_range()),
-                            message: format!("invalid integer suffix `{suffix}`"),
-                        });
+                    let ty = IntTy::from_suffix(suffix);
+                    if !suffix.is_empty() && ty.is_none() {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::Lower(LowerKind::InvalidSuffix),
+                            token.text_range(),
+                            format!("invalid integer suffix `{suffix}`"),
+                        ));
                     }
-                    E::Integer(digits.into(), (!suffix.is_empty()).then(|| suffix.into()))
+                    E::Integer(digits.into(), ty)
                 }
                 TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
                 _ => E::Var(atom.name().ok_or_else(missing)?.to_string()),
             }
         }
         A::Unit(_) => E::Unit,
-        A::Group(g) => return expr(g.expr().ok_or_else(missing)?, vars),
+        A::Group(g) => return expr(g.expr().ok_or_else(missing)?, vars, ids),
         A::Annotation(a) => E::Ann(operand(a.value())?, ty(a.ty().ok_or_else(missing)?, vars)?),
-        A::Block(b) => block(b, vars)?,
+        A::Block(b) => block(b, vars, ids)?,
         A::If(i) => E::If(
             operand(i.condition())?,
             operand(i.then_branch())?,
@@ -205,26 +198,48 @@ fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
         A::Continue(_) => E::Continue,
         A::Return(r) => E::Return(optional(r.value())?),
         A::Binary(b) => {
-            let op = b
-                .op()
-                .filter(|&op| op != DOT_DOT)
-                .and_then(|op| op.spelling())
-                .ok_or_else(missing)?;
-            E::Binary(op.into(), operand(b.lhs())?, operand(b.rhs())?)
+            let op = match b.op().ok_or_else(missing)? {
+                PLUS_PERCENT => BinOp::WrappingAdd,
+                MINUS_PERCENT => BinOp::WrappingSub,
+                STAR_PERCENT => BinOp::WrappingMul,
+                PLUS_PIPE => BinOp::SaturatingAdd,
+                MINUS_PIPE => BinOp::SaturatingSub,
+                LT_EQ => BinOp::Le,
+                GT_EQ => BinOp::Ge,
+                EQ_EQ => BinOp::Eq,
+                BANG_EQ => BinOp::Ne,
+                AMP_AMP => BinOp::And,
+                PIPE_PIPE => BinOp::Or,
+                PLUS => BinOp::Add,
+                MINUS => BinOp::Sub,
+                STAR => BinOp::Mul,
+                SLASH => BinOp::Div,
+                PERCENT => BinOp::Rem,
+                LT => BinOp::Lt,
+                GT => BinOp::Gt,
+                AMP => BinOp::BitAnd,
+                PIPE => BinOp::BitOr,
+                CARET => BinOp::BitXor,
+                LT_LT => BinOp::Shl,
+                GT_GT => BinOp::Shr,
+                _ => return Err(missing()),
+            };
+            E::Binary(op, operand(b.lhs())?, operand(b.rhs())?)
         }
         A::Prefix(p) => {
-            let op = p
-                .op()
-                .filter(|op| matches!(op, BANG | MINUS))
-                .ok_or_else(missing)?;
+            let op = match p.op().ok_or_else(missing)? {
+                BANG => UnOp::Not,
+                MINUS => UnOp::Neg,
+                _ => return Err(missing()),
+            };
             let node = p.operand().ok_or_else(missing)?;
-            let negative_literal = op == MINUS && matches!(node, A::Atom(_));
-            let value = expr(node, vars)?;
+            let negative_literal = op == UnOp::Neg && matches!(node, A::Atom(_));
+            let value = expr(node, vars, ids)?;
             match value.kind {
                 E::Integer(digits, suffix) if negative_literal => {
                     E::Integer(format!("-{digits}"), suffix)
                 }
-                _ => E::Unary(op.spelling().unwrap().into(), value.into()),
+                _ => E::Unary(op, value.into()),
             }
         }
         A::Call(c) => {
@@ -233,8 +248,10 @@ fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
                 return Err(missing());
             }
             E::App(
-                expr(callee, vars)?.into(),
-                c.args().map(|n| expr(n, vars)).collect::<Result<_>>()?,
+                expr(callee, vars, ids)?.into(),
+                c.args()
+                    .map(|n| expr(n, vars, ids))
+                    .collect::<Result<_>>()?,
             )
         }
         A::Lambda(l) => {
@@ -249,8 +266,11 @@ fn expr(n: ast::Expr, vars: &[String]) -> Result<Expr> {
         }
         _ => return Err(missing()),
     };
+    let id = ExprId(ids.get());
+    ids.set(id.0 + 1);
     Ok(Expr {
-        span: span(syntax.text_range()),
+        id,
+        span: syntax.text_range(),
         kind,
     })
 }

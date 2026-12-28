@@ -45,7 +45,6 @@ fn tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
 
 /// Identifies an item in a source file.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub enum Item {
     /// A function declaration.
     Fn(FnDef),
@@ -187,7 +186,6 @@ macro_rules! syntax_enum {
      other { $( $other:ident ),+ }) => {
         #[doc = $doc]
         #[derive(Debug, Clone)]
-        #[non_exhaustive]
         pub enum $name {
             $(#[doc = concat!("Views the `", stringify!($kind), "` form.")]
               $view($wrapper),)+

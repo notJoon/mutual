@@ -1,4 +1,9 @@
-use mutual::{check, DiagnosticKind::*};
+use infer::ErrorKind::*;
+use mutual::{
+    check,
+    DiagnosticKind::{Lower, Syntax, Type},
+    LowerKind,
+};
 
 macro_rules! accepts {
     ($($case:ident: $src:literal => [$($name:literal: $ty:literal),+]),* $(,)?) => {$(
@@ -27,32 +32,32 @@ accepts! {
 }
 
 macro_rules! rejects {
-    ($($case:ident: $src:literal => $kind:ident, $mark:literal),* $(,)?) => {$(
+    ($($case:ident: $src:literal => $kind:expr, $mark:literal),* $(,)?) => {$(
         #[test]
         fn $case() {
             let src = $src;
             let errors = check(src).unwrap_err();
             let start = src.rfind($mark).unwrap();
-            assert!(errors.iter().any(|e| e.kind == $kind && e.span.start == start
-                && e.span.end == start + $mark.len() && !e.message.is_empty()), "{errors:?}");
+            assert!(errors.iter().any(|e| e.kind == $kind && usize::from(e.span.start()) == start
+                && &src[e.span] == $mark && !e.message.is_empty()), "{errors:?}");
         }
     )*};
 }
 
 rejects! {
-    ambiguous: "// 한글\nfn f() { x = 1 }" => AmbiguousInteger, "1",
-    integer_bool: "fn f() -> bool { 1 }" => Mismatch, "1",
-    widening: "fn f(x: i32) -> i64 { x }" => Mismatch, "x",
-    immutable: "fn f() { x = 1i32; x := 2i32 }" => NotMutable, "x",
-    outside: "fn f() { break }" => BreakOutsideLoop, "break",
-    condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Mismatch, "x",
-    unbound: "fn f() -> i32 { g() }" => UnboundVariable, "g",
-    structure: "struct S { }" => Unsupported, "struct S { }",
-    reference: "fn f(x: &i32) { }" => Unsupported, "&i32",
-    escape: "fn f() { g = x -> (y -> x : forall a. a -> a) }" => SkolemEscape, "y -> x",
-    syntax_error: "fn f() { @ }" => Parse, "@",
-    mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Mismatch, "1u8",
-    bound: "fn f<a: Ord>() {}" => Unsupported, "a: Ord",
+    ambiguous: "// 한글\nfn f() { x = 1 }" => Type(AmbiguousInteger), "1",
+    integer_bool: "fn f() -> bool { 1 }" => Type(Mismatch), "1",
+    widening: "fn f(x: i32) -> i64 { x }" => Type(Mismatch), "x",
+    immutable: "fn f() { x = 1i32; x := 2i32 }" => Type(NotMutable), "x",
+    outside: "fn f() { break }" => Type(BreakOutsideLoop), "break",
+    condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Type(Mismatch), "x",
+    unbound: "fn f() -> i32 { g() }" => Type(UnboundVariable), "g",
+    structure: "struct S { }" => Lower(LowerKind::Unsupported), "struct S { }",
+    reference: "fn f(x: &i32) { }" => Lower(LowerKind::Unsupported), "&i32",
+    escape: "fn f() { g = x -> (y -> x : forall a. a -> a) }" => Type(SkolemEscape), "y -> x",
+    syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
+    mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
+    bound: "fn f<a: Ord>() {}" => Lower(LowerKind::Unsupported), "a: Ord",
 }
 
 accepts! {
@@ -64,14 +69,14 @@ accepts! {
 }
 
 rejects! {
-    arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => ArityMismatch, "add(1)",
-    too_big: "fn f() -> u8 { 300 }" => IntegerOutOfRange, "300",
-    suffix_range: "fn f() { print(256u8) }" => IntegerOutOfRange, "256u8",
-    too_small: "fn f() -> i8 { -129i8 }" => IntegerOutOfRange, "-129i8",
+    arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => Type(ArityMismatch), "add(1)",
+    too_big: "fn f() -> u8 { 300 }" => Type(IntegerOutOfRange), "300",
+    suffix_range: "fn f() { print(256u8) }" => Type(IntegerOutOfRange), "256u8",
+    too_small: "fn f() -> i8 { -129i8 }" => Type(IntegerOutOfRange), "-129i8",
 }
 
 rejects! {
-    unknown_suffix: "fn f() { print(1foo) }" => Parse, "1foo",
+    unknown_suffix: "fn f() { print(1foo) }" => Lower(LowerKind::InvalidSuffix), "1foo",
 }
 
 #[test]
@@ -79,36 +84,65 @@ fn duplicate_function_points_to_second_name() {
     let src = "fn main() -> u8 { 1 }\nfn main() -> u8 { 2 }";
     let errors = check(src).unwrap_err();
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].span.start, src.rfind("main").unwrap());
-    assert_eq!(&src[errors[0].span.start..errors[0].span.end], "main");
+    assert_eq!(
+        usize::from(errors[0].span.start()),
+        src.rfind("main").unwrap()
+    );
+    assert_eq!(&src[errors[0].span], "main");
     assert_eq!(errors[0].message, "duplicate function definition");
 }
 
 #[test]
 fn type_at_records_checked_expressions_and_quantified_lambda() {
-    use infer::InferredType::{All, Bool};
+    use infer::InferredType::{All, Bool, Var};
     let src =
         "fn main() -> bool { id = (x -> x : forall a. a -> a); if true { false } else { true } }";
     let checked = check(src).unwrap();
-    let ty = |expr: &str| {
-        let start = src.find(expr).unwrap();
-        checked.type_at(mutual::Span {
-            start,
-            end: start + expr.len(),
-        })
+    use infer::hir::{
+        ExprKind::{Ann, Block, If},
+        Stmt,
     };
-    assert_eq!(ty("if true { false } else { true }"), Some(&Bool));
-    assert_eq!(ty("{ false }"), Some(&Bool));
-    assert!(matches!(ty("x -> x"), Some(All(..))));
-    assert!(matches!(ty("(x -> x : forall a. a -> a)"), Some(All(..))));
+    let Block(stmts, Some(branch)) = &checked.module().functions[0].body.kind else {
+        panic!()
+    };
+    let If(_, yes, _) = &branch.kind else {
+        panic!()
+    };
+    let Stmt::Bind(_, _, annotation) = &stmts[0] else {
+        panic!()
+    };
+    let Ann(lambda, _) = &annotation.kind else {
+        panic!()
+    };
+    assert_eq!(checked.type_at(branch.id), Some(&Bool));
+    assert_eq!(checked.type_at(yes.id), Some(&Bool));
+    let Some(All(binders, _)) = checked.type_at(lambda.id) else {
+        panic!("expected a quantified lambda");
+    };
+    let infer::hir::ExprKind::Lam(_, body) = &lambda.kind else {
+        panic!("expected a lambda");
+    };
+    assert_eq!(checked.type_at(body.id), Some(&Var(binders[0])));
+    assert!(matches!(checked.type_at(annotation.id), Some(All(..))));
 }
 
 #[test]
 fn parse_diagnostic_preserves_previous_operator() {
-    let src = "fn f() { a < b < c }";
-    let errors = check(src).unwrap_err();
-    let (span, label) = errors[0].related.unwrap();
-    assert_eq!(span, mutual::Span { start: 11, end: 12 });
-    assert_eq!(label, "previous operator here");
-    assert_eq!(errors[0].span.start, 15);
+    let errors = check("fn f() { a < b < c }").unwrap_err();
+    let e = &errors[0];
+    assert_eq!(
+        e.kind,
+        mutual::DiagnosticKind::Syntax(syntax::ErrorKind::NonAssociative {
+            op: syntax::SyntaxKind::LT
+        })
+    );
+    assert_eq!(usize::from(e.span.start()), 15);
+    assert_eq!(
+        e.related,
+        Some((
+            syntax::TextRange::new(11.into(), 12.into()),
+            "previous operator here"
+        ))
+    );
+    assert_eq!(e.help, Some("use parentheses to group the operators"));
 }

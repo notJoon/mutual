@@ -1,37 +1,46 @@
 use super::*;
 
 #[derive(Debug, Default)]
+/// The resolved expression types, literals, and function signatures of a module.
 pub struct Checked {
-    types: HashMap<Span, Ty>,
-    literals: HashMap<Span, integer::Integer>,
+    types: HashMap<ExprId, InferredType>,
+    literals: HashMap<ExprId, integer::Integer>,
     signatures: HashMap<String, String>,
 }
 
 impl Checked {
-    pub fn type_at(&self, span: Span) -> Option<&InferredType> {
-        self.types.get(&span)
+    /// Returns the expression type when fully determined.
+    pub fn type_at(&self, id: ExprId) -> Option<&InferredType> {
+        self.types.get(&id)
     }
 
-    pub fn literal(&self, span: Span) -> Option<integer::Integer> {
-        self.literals.get(&span).copied()
+    /// Returns the checked value of an integer literal.
+    pub fn literal(&self, id: ExprId) -> Option<integer::Integer> {
+        self.literals.get(&id).copied()
     }
 
+    /// Returns the rendered signature of a named function.
     pub fn signature(&self, name: &str) -> Option<&str> {
         self.signatures.get(name).map(String::as_str)
     }
 }
 
 #[derive(Debug)]
+/// Describes a type checking error at its source location.
 pub struct Diagnostic {
-    pub kind: Error,
-    pub span: Span,
+    /// Identifies the type error.
+    pub kind: ErrorKind,
+    /// Locates the error in bytes.
+    pub span: TextRange,
+    /// Describes the error for the user.
     pub message: String,
     /// Secondary source range and its explanatory label.
-    pub related: Option<(Span, &'static str)>,
+    pub related: Option<(TextRange, &'static str)>,
     /// Suggested correction, when available.
     pub help: Option<&'static str>,
 }
 
+/// Checks a module whose expressions each have a unique identifier.
 pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     let mut cx = Infer::default();
     let a = cx.fresh();
@@ -43,7 +52,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     let mut bodies = Vec::new();
     for f in &module.functions {
         if checked.signatures.contains_key(&f.name) {
-            errors.push(diagnostic(Error::DuplicateFunction, f.name_span));
+            errors.push(diagnostic(ErrorKind::DuplicateFunction, f.name_span));
             continue;
         }
         let ids = cx.bind_types(&f.type_params);
@@ -52,7 +61,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
                 .params
                 .iter()
                 .map(|(n, t)| Ok((n.clone(), cx.resolve(t)?, false)))
-                .collect::<Result<_, Error>>()?;
+                .collect::<Result<_, ErrorKind>>()?;
             let result = cx.resolve(&f.result)?;
             let mut ty = arrow(
                 params.iter().map(|(_, t, _)| t.clone()).collect(),
@@ -61,10 +70,9 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
             if !ids.is_empty() {
                 ty = All(ids, ty.into());
             }
-            checked.signatures.insert(
-                f.name.clone(),
-                render(&ty, 0, &mut HashMap::new()).replace("Bool", "bool"),
-            );
+            checked
+                .signatures
+                .insert(f.name.clone(), render(&ty, 0, &mut HashMap::new()));
             cx.env.push((f.name.clone(), ty, false));
             Ok((params, result))
         })();
@@ -91,18 +99,24 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
             .iter()
             .find(|(id, _)| matches!(cx.zonk(&Meta(*id)), Meta(_)))
         {
-            errors.push(diagnostic(Error::AmbiguousInteger, *span));
+            errors.push(diagnostic(ErrorKind::AmbiguousInteger, *span));
         } else {
-            for (span, ty) in std::mem::take(&mut cx.types) {
-                checked.types.insert(span, cx.zonk(&ty));
+            for (id, ty) in std::mem::take(&mut cx.types) {
+                if let Some(ty) = cx.zonk(&ty).resolved() {
+                    checked.types.insert(id, ty);
+                }
             }
-            for (span, text) in &cx.literals {
-                if let Some(Integer(name)) = checked.types.get(span) {
-                    match integer::Integer::parse(name, text) {
+            for (id, span, text) in &cx.literals {
+                if let Some(InferredType::Integer(ty)) = checked.types.get(id) {
+                    match text
+                        .parse()
+                        .ok()
+                        .and_then(|v| integer::Integer::new(*ty, v))
+                    {
                         Some(value) => {
-                            checked.literals.insert(*span, value);
+                            checked.literals.insert(*id, value);
                         }
-                        None => errors.push(diagnostic(Error::IntegerOutOfRange, *span)),
+                        None => errors.push(diagnostic(ErrorKind::IntegerOutOfRange, *span)),
                     }
                 }
             }
@@ -123,24 +137,22 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     Err(errors)
 }
 
-fn diagnostic(kind: Error, span: Span) -> Diagnostic {
+fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
     Diagnostic {
         related: None,
         help: None,
         message: match kind {
-            Error::DuplicateFunction => "duplicate function definition",
-            Error::ArityMismatch => "wrong number of arguments",
-            Error::IntegerOutOfRange => "integer literal out of range",
-            Error::Mismatch => "incompatible types",
-            Error::AmbiguousInteger => "integer type is ambiguous",
-            Error::NotMutable => "assignment requires a mutable local",
-            Error::BreakOutsideLoop => "break and continue require an enclosing loop",
-            Error::UnboundVariable => "name is not in scope",
-            Error::OccursCheck => "a type would contain itself",
-            Error::SkolemEscape => "a quantified type variable escapes its scope",
-            Error::Unsupported => "unsupported expression",
-            Error::Parse => "invalid syntax",
-            Error::NestingLimit => "nesting limit exceeded",
+            ErrorKind::DuplicateFunction => "duplicate function definition",
+            ErrorKind::ArityMismatch => "wrong number of arguments",
+            ErrorKind::IntegerOutOfRange => "integer literal out of range",
+            ErrorKind::Mismatch => "incompatible types",
+            ErrorKind::AmbiguousInteger => "integer type is ambiguous",
+            ErrorKind::NotMutable => "assignment requires a mutable local",
+            ErrorKind::BreakOutsideLoop => "break and continue require an enclosing loop",
+            ErrorKind::UnboundVariable => "name is not in scope",
+            ErrorKind::OccursCheck => "a type would contain itself",
+            ErrorKind::SkolemEscape => "a quantified type variable escapes its scope",
+            ErrorKind::Unsupported => "unsupported expression",
         }
         .into(),
         kind,

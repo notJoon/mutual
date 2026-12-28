@@ -1,37 +1,74 @@
-//! Integer literals retain their checked machine type through evaluation.
+//! Machine integer types and their range-checked values.
+macro_rules! integer_types {
+    ($($variant:ident => $primitive:ident),+ $(,)?) => {
+        /// Identifies a Mutual integer type.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum IntTy {
+            $(#[doc = concat!("Represents a `", stringify!($primitive), "` integer.")] $variant,)+
+        }
+
+        impl IntTy {
+            /// Recognizes an integer type name or literal suffix.
+            pub fn from_suffix(suffix: &str) -> Option<Self> {
+                match suffix {
+                    $(stringify!($primitive) => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            /// Returns the source spelling.
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($primitive),)+ }
+            }
+
+            /// Returns the bit width on the current target.
+            pub fn bits(self) -> u32 {
+                match self { $(Self::$variant => $primitive::BITS,)+ }
+            }
+
+            /// Reports whether negative values are representable.
+            pub fn signed(self) -> bool {
+                match self { $(Self::$variant => $primitive::MIN != 0,)+ }
+            }
+
+            /// Returns the inclusive bounds of this type.
+            pub fn bounds(self) -> std::ops::RangeInclusive<i128> {
+                match self { $(Self::$variant => $primitive::MIN as i128..=$primitive::MAX as i128,)+ }
+            }
+
+            /// Truncates a value to this type with two's-complement wrapping.
+            pub fn wrap(self, value: i128) -> i128 {
+                match self { $(Self::$variant => value as $primitive as i128,)+ }
+            }
+        }
+    };
+}
+
+integer_types! {
+    U8 => u8, U16 => u16, U32 => u32, U64 => u64, Usize => usize,
+    I8 => i8, I16 => i16, I32 => i32, I64 => i64, Isize => isize,
+}
+
+/// A machine integer whose value fits its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Integer {
-    U8(u8),
-    U16(u16),
-    U32(u32),
-    U64(u64),
-    Usize(usize),
-    I8(i8),
-    I16(i16),
-    I32(i32),
-    I64(i64),
-    Isize(isize),
+pub struct Integer {
+    ty: IntTy,
+    value: i128,
 }
 
 impl Integer {
-    pub(crate) fn parse(name: &str, digits: &str) -> Option<Self> {
-        let digits = if digits.starts_with('-') && digits[1..].bytes().all(|b| b == b'0') {
-            "0"
-        } else {
-            digits
-        };
-        Some(match name {
-            "u8" => Self::U8(digits.parse().ok()?),
-            "u16" => Self::U16(digits.parse().ok()?),
-            "u32" => Self::U32(digits.parse().ok()?),
-            "u64" => Self::U64(digits.parse().ok()?),
-            "usize" => Self::Usize(digits.parse().ok()?),
-            "i8" => Self::I8(digits.parse().ok()?),
-            "i16" => Self::I16(digits.parse().ok()?),
-            "i32" => Self::I32(digits.parse().ok()?),
-            "i64" => Self::I64(digits.parse().ok()?),
-            "isize" => Self::Isize(digits.parse().ok()?),
-            _ => return None,
-        })
+    /// Constructs a value if it is representable.
+    pub fn new(ty: IntTy, value: i128) -> Option<Self> {
+        ty.bounds().contains(&value).then_some(Self { ty, value })
+    }
+
+    /// Returns the machine integer type.
+    pub fn ty(self) -> IntTy {
+        self.ty
+    }
+
+    /// Returns the mathematical value.
+    pub fn value(self) -> i128 {
+        self.value
     }
 }

@@ -1,98 +1,99 @@
-use mutual::{check, eval, eval::RuntimeKind, Span};
-use std::{env, fs, io, path::Path, process::ExitCode};
+use clap::{Parser, ValueEnum};
+use mutual::{check, eval, Diagnostic, DiagnosticKind, RuntimeKind};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use syntax::{LineIndex, TextRange};
 
-fn diagnostic(
+/// Check or run a mutual program.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    mode: Mode,
+    file: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Mode {
+    /// Parse and type check the file.
+    Check,
+    /// Type check the file and run its `main`.
+    Run,
+}
+
+fn location(
     file: &Path,
     src: &str,
-    index: &syntax::LineIndex,
-    span: Span,
+    index: &LineIndex,
+    span: TextRange,
     category: impl std::fmt::Display,
     message: impl std::fmt::Display,
 ) {
-    let (line, col) = index.line_col(span.start.try_into().unwrap());
-    let width = src[span.start..span.end]
-        .split('\n')
-        .next()
-        .unwrap()
-        .chars()
-        .count()
-        .max(1);
+    let (line, col) = index.line_col(span.start());
+    let width = src[span].split('\n').next().unwrap().chars().count().max(1);
     eprintln!(
-        "{}:{line}:{}: {category}: {message}\n{}\n{}{}",
+        "{}:{line}:{col}: {category}: {message}\n{}\n{}{}",
         file.display(),
-        col,
         index.line_text(line).unwrap(),
         " ".repeat(col - 1),
         "^".repeat(width)
     );
 }
 
-fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = || {
-        eprintln!("usage: mutual <check|run> <file>");
-        ExitCode::from(2)
+/// Prints a diagnostic and returns the process exit code it implies.
+fn render(file: &Path, src: &str, index: &LineIndex, e: &Diagnostic) -> u8 {
+    let (kind, code) = match &e.kind {
+        DiagnosticKind::Syntax(_) => ("Parse".to_owned(), 1),
+        DiagnosticKind::Lower(k) => (format!("{k:?}"), 1),
+        DiagnosticKind::Type(k) => (format!("{k:?}"), 1),
+        DiagnosticKind::Runtime(k @ (RuntimeKind::InvalidMain | RuntimeKind::MissingMain)) => {
+            (format!("{k:?}"), 1)
+        }
+        DiagnosticKind::Runtime(k) => (format!("{k:?}"), 3),
     };
-    let [command, file] = args.as_slice() else {
-        return usage();
-    };
-    if command != "check" && command != "run" {
-        return usage();
+    let category = if code == 3 { "runtime error" } else { "error" };
+    location(
+        file,
+        src,
+        index,
+        e.span,
+        format!("{category}[{kind}]"),
+        &e.message,
+    );
+    if let Some((span, label)) = e.related {
+        location(file, src, index, span, "note", label);
     }
-    let path = Path::new(file);
+    if let Some(help) = e.help {
+        eprintln!("help: {help}");
+    }
+    code
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let path = cli.file.as_path();
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
-            diagnostic(
-                path,
-                "",
-                &syntax::LineIndex::new(""),
-                Span::default(),
-                "error[Io]",
-                e,
-            );
+            eprintln!("{}: error[Io]: {e}", path.display());
             return ExitCode::from(1);
         }
     };
-    let index = syntax::LineIndex::new(&src);
+    let index = LineIndex::new(&src);
     let checked = match check(&src) {
         Ok(p) => p,
         Err(errors) => {
             for e in errors {
-                diagnostic(
-                    path,
-                    &src,
-                    &index,
-                    e.span,
-                    format_args!("error[{:?}]", e.kind),
-                    e.message,
-                );
-                if let Some((span, label)) = e.related {
-                    diagnostic(path, &src, &index, span, "note", label);
-                }
-                if let Some(help) = e.help {
-                    eprintln!("help: {help}");
-                }
+                render(path, &src, &index, &e);
             }
             return ExitCode::from(1);
         }
     };
-    if command == "run" {
+    if cli.mode == Mode::Run {
         if let Err(e) = eval(&checked, &mut io::stdout().lock()) {
-            let entry = matches!(e.kind, RuntimeKind::MissingMain | RuntimeKind::InvalidMain);
-            diagnostic(
-                path,
-                &src,
-                &index,
-                e.span,
-                format_args!(
-                    "{}[{:?}]",
-                    if entry { "error" } else { "runtime error" },
-                    e.kind
-                ),
-                e.kind,
-            );
-            return ExitCode::from(if entry { 1 } else { 3 });
+            return ExitCode::from(render(path, &src, &index, &e));
         }
     }
     ExitCode::SUCCESS

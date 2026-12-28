@@ -137,7 +137,7 @@ fn unicode_column_and_display() {
     let src = body("f(\"한글\", ) + )");
     let err = &parse(&src).errors[0];
     assert_eq!(LineIndex::new(&src).line_col(err.span.start()), (2, 13));
-    assert_eq!(&src[std::ops::Range::<usize>::from(err.span)], ")");
+    assert_eq!(&src[err.span], ")");
     assert_eq!(err.to_string(), "expected expression, found \")\"");
 }
 
@@ -382,4 +382,65 @@ fn typed_operator_tokens() {
             R_BRACE
         ]
     );
+}
+
+#[test]
+fn excessive_nesting_reports_an_error() {
+    let n = 8192;
+    for body in [
+        format!("{}0{}", "(".repeat(n), ")".repeat(n)),
+        format!("{}0", "x -> ".repeat(n)),
+        format!("(0 : {}u8)", "u8 -> ".repeat(n)),
+        format!("(0 : {}u8)", "forall a. ".repeat(n)),
+        format!("f{}", "(true)".repeat(n)),
+    ] {
+        let src = format!("fn f() {{ {body} }}");
+        assert!(parse(&src)
+            .errors
+            .iter()
+            .any(|e| e.kind == ErrorKind::NestingLimit));
+    }
+}
+
+#[test]
+fn annotations_share_the_expression_nesting_limit() {
+    let wrap = |s: &str| format!("{}{s}{}", "(".repeat(36), ")".repeat(36));
+    for body in [wrap("1"), format!("(1 : {})", wrap("u8"))] {
+        let src = format!("fn f() {{ {body} }}");
+        assert!(parse(&src).errors.is_empty());
+    }
+    let src = format!("fn f() {{ {} }}", wrap(&format!("(1 : {})", wrap("u8"))));
+    assert!(parse(&src)
+        .errors
+        .iter()
+        .any(|e| e.kind == ErrorKind::NestingLimit));
+}
+
+#[test]
+fn calls_include_the_callee_in_the_nesting_limit() {
+    let calls = "(true)".repeat(36);
+    let src = format!("fn f() {{ f{calls} }}");
+    assert!(parse(&src).errors.is_empty());
+    let src = format!("fn f() {{ (f{calls}){calls} }}");
+    assert!(parse(&src)
+        .errors
+        .iter()
+        .any(|e| e.kind == ErrorKind::NestingLimit));
+}
+
+#[test]
+fn nesting_diagnostic_covers_the_flattened_subtree() {
+    let src = format!("fn f() {{ f{} }}", "  ()".repeat(60));
+    let parsed = parse(&src);
+    let [diagnostic] = parsed.errors.as_slice() else {
+        panic!("expected one nesting diagnostic");
+    };
+    assert_eq!(diagnostic.kind, ErrorKind::NestingLimit);
+    let subtree = parsed
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::ERROR)
+        .unwrap();
+    assert_eq!(diagnostic.span, subtree.text_range());
+    assert!(subtree.text().to_string().contains('f'));
 }
