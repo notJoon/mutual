@@ -172,6 +172,9 @@ impl Infer {
         Meta(self.fresh())
     }
 
+    // TODO: cloning and dropping types is about 40% of checking time. Variable lookups clone
+    // their type and recording an expression zonks a deep copy. Share types through `Rc` or
+    // an arena so lookups and records stop copying.
     fn zonk(&self, t: &Ty) -> Ty {
         t.map(&mut |v| {
             if let Meta(id) = v {

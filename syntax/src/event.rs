@@ -11,6 +11,10 @@ pub(crate) enum Event {
     Error(Error),
 }
 
+// TODO: lexing, token consumption and this pass dominate parsing, and rowan's token
+// interning cache costs about 16%. Profile the lexer's classification, flatten events
+// without the forward-parent pass where possible, and measure the cache against a
+// builder without it.
 pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Error>) -> Parse {
     // Postfix and Pratt loops build nested nodes without nesting parser calls.
     // Walk parents first and flatten just the subtree that crosses the limit.

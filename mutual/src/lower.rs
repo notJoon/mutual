@@ -55,6 +55,10 @@ fn ty(n: ast::Type) -> Result<Type> {
 }
 
 /// Lowers a parsed file to the inference module and reports unsupported forms.
+// TODO: allocation is about 64% of lowering time. Each typed-AST step allocates and frees a
+// rowan red node, and HIR expressions box every child and own every name as a `String`.
+// Walk the green tree or reuse cursors, and store expressions in an arena with interned
+// names. Name ids overlap with the local ids of the planned CFG IR.
 pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
     let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
     let mut functions = Vec::new();
