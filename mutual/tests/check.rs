@@ -205,3 +205,30 @@ rejects! {
         h(g -> { t = g(1i32); g(true) })
     }" => Type(Mismatch),
 }
+
+accepts! {
+    diverging_loop: "fn main() -> i32 { loop { return 1 } }",
+    unreachable_break: "fn f() -> bool { loop { loop { break }; continue; break } }",
+}
+
+rejects! {
+    while_condition_break_falls_through: "fn f() -> bool { while { break } {}; }" => Type(Mismatch),
+}
+
+accepts! {
+    tuple_subsumption: "fn pass(p: (forall a. a -> a, bool)) -> (forall b. b -> b, bool) { p }",
+}
+
+#[test]
+fn assignment_to_capture_reports_value_semantics() {
+    let errors = check("fn main() { mut n = 0u8; next = () -> { n := n + 1; n } }").unwrap_err();
+    assert_eq!(errors[0].kind, Type(NotMutable));
+    assert_eq!(
+        errors[0].help,
+        Some("closures capture by value; return the new value instead")
+    );
+}
+
+rejects! {
+    double_reference: "fn f(p: &&u8) {}" => Lower(LowerKind::Unsupported), "&&u8",
+}

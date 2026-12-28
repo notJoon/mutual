@@ -3,8 +3,8 @@
 ## 시작하기
 
 ```sh
-cargo build --offline -p mutual
-cargo run --offline -p mutual -- run examples/hello.mt
+cargo build -p mutual
+cargo run -p mutual -- run examples/hello.mt
 ```
 
 출력

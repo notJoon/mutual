@@ -107,10 +107,6 @@ impl CmpOp {
 #[derive(Debug, Clone)]
 /// A type annotation in the source program.
 pub enum Type {
-    /// A fixed machine integer type.
-    Int(IntTy),
-    /// The Boolean type.
-    Bool,
     /// The empty tuple type.
     Unit,
     /// A type name and its source location.
@@ -133,6 +129,8 @@ pub struct Module {
 #[derive(Debug)]
 /// A function declaration with its signature and body.
 pub struct Function {
+    /// Declared visibility, used by public-boundary summaries.
+    pub public: bool,
     /// The source range of the function name.
     pub name_span: TextRange,
     /// The declared function name.

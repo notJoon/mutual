@@ -1,7 +1,6 @@
 use crate::{Diagnostic, DiagnosticKind, LowerKind};
 use infer::hir::*;
 use infer::IntTy;
-use std::cell::Cell;
 use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -14,7 +13,10 @@ fn unsupported(n: &Node) -> Diagnostic {
     )
 }
 
-fn name(n: Node) -> Result<String> {
+fn name(mut n: Node) -> Result<String> {
+    while n.kind() == GROUP {
+        n = n.first_child().ok_or_else(|| unsupported(&n))?;
+    }
     ast::Atom::cast(n.clone())
         .and_then(|a| a.name())
         .map(|t| t.to_string())
@@ -26,11 +28,7 @@ fn ty(n: ast::Type) -> Result<Type> {
     Ok(match &n {
         ast::Type::Name(a) => {
             let token = a.name().ok_or_else(missing)?;
-            match token.text() {
-                "bool" => Type::Bool,
-                name => IntTy::from_suffix(name)
-                    .map_or_else(|| Type::Name(name.into(), token.text_range()), Type::Int),
-            }
+            Type::Name(token.to_string(), token.text_range())
         }
         ast::Type::Unit(_) => Type::Unit,
         ast::Type::Tuple(t) => Type::Tuple(t.elements().map(ty).collect::<Result<_>>()?),
@@ -57,10 +55,10 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
     let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
     let mut functions = Vec::new();
     let mut errors = Vec::new();
-    let cx = Cx::default();
+    let mut cx = Cx::default();
     for item in file.items() {
         match item {
-            ast::Item::Fn(f) => match function(f, &cx) {
+            ast::Item::Fn(f) => match function(f, &mut cx) {
                 Ok(f) => functions.push(f),
                 Err(e) => errors.push(e),
             },
@@ -75,18 +73,18 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
 
 #[derive(Default)]
 struct Cx {
-    next: Cell<usize>,
+    next: usize,
 }
 
 impl Cx {
-    fn next_id(&self) -> ExprId {
-        let id = self.next.get();
-        self.next.set(id + 1);
+    fn next_id(&mut self) -> ExprId {
+        let id = self.next;
+        self.next += 1;
         ExprId(id)
     }
 }
 
-fn function(f: ast::FnDef, cx: &Cx) -> Result<Function> {
+fn function(f: ast::FnDef, cx: &mut Cx) -> Result<Function> {
     let missing = || unsupported(f.syntax());
     let fname = f.name().ok_or_else(missing)?;
     let type_params = f.generics().map(name).collect::<Result<Vec<_>>>()?;
@@ -104,6 +102,7 @@ fn function(f: ast::FnDef, cx: &Cx) -> Result<Function> {
     }
     let body = f.body().ok_or_else(missing)?;
     Ok(Function {
+        public: f.is_public(),
         name_span: fname.text_range(),
         name: fname.to_string(),
         body: expr(ast::Expr::Block(body), cx)?,
@@ -113,7 +112,7 @@ fn function(f: ast::FnDef, cx: &Cx) -> Result<Function> {
     })
 }
 
-fn block(b: &ast::Block, cx: &Cx) -> Result<ExprKind> {
+fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     let mut stmts = Vec::new();
     let mut tail = None;
     let missing = || unsupported(b.syntax());
@@ -183,13 +182,14 @@ fn integer(token: &syntax::SyntaxToken, negative: bool) -> Result<ExprKind> {
     Ok(ExprKind::Integer { value, suffix: ty })
 }
 
-fn expr(n: ast::Expr, cx: &Cx) -> Result<Expr> {
+fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
     use ast::Expr as A;
     use ExprKind as E;
     let syntax = n.syntax();
     let missing = || unsupported(syntax);
-    let operand = |node: Option<A>| expr(node.ok_or_else(missing)?, cx).map(Box::new);
-    let optional = |node: Option<A>| node.map(|n| expr(n, cx).map(Box::new)).transpose();
+    let operand = |node: Option<A>, cx: &mut Cx| expr(node.ok_or_else(missing)?, cx).map(Box::new);
+    let optional =
+        |node: Option<A>, cx: &mut Cx| node.map(|n| expr(n, cx).map(Box::new)).transpose();
     let kind = match &n {
         A::Atom(atom) => {
             let token = atom.token().ok_or_else(missing)?;
@@ -201,18 +201,18 @@ fn expr(n: ast::Expr, cx: &Cx) -> Result<Expr> {
         }
         A::Unit(_) => E::Unit,
         A::Group(g) => return expr(g.expr().ok_or_else(missing)?, cx),
-        A::Annotation(a) => E::Ann(operand(a.value())?, ty(a.ty().ok_or_else(missing)?)?),
+        A::Annotation(a) => E::Ann(operand(a.value(), cx)?, ty(a.ty().ok_or_else(missing)?)?),
         A::Block(b) => block(b, cx)?,
         A::If(i) => E::If(
-            operand(i.condition())?,
-            operand(i.then_branch())?,
-            optional(i.else_branch())?,
+            operand(i.condition(), cx)?,
+            operand(i.then_branch(), cx)?,
+            optional(i.else_branch(), cx)?,
         ),
-        A::While(w) => E::While(operand(w.condition())?, operand(w.body())?),
-        A::Loop(l) => E::Loop(operand(l.body())?),
+        A::While(w) => E::While(operand(w.condition(), cx)?, operand(w.body(), cx)?),
+        A::Loop(l) => E::Loop(operand(l.body(), cx)?),
         A::Break(_) => E::Break,
         A::Continue(_) => E::Continue,
-        A::Return(r) => E::Return(optional(r.value())?),
+        A::Return(r) => E::Return(optional(r.value(), cx)?),
         A::Binary(b) => {
             let op = match b.op().ok_or_else(missing)? {
                 PLUS_PERCENT => BinOp::Arith(ArithOp::WrappingAdd),
@@ -240,7 +240,7 @@ fn expr(n: ast::Expr, cx: &Cx) -> Result<Expr> {
                 GT_GT => BinOp::Arith(ArithOp::Shr),
                 _ => return Err(missing()),
             };
-            E::Binary(op, operand(b.lhs())?, operand(b.rhs())?)
+            E::Binary(op, operand(b.lhs(), cx)?, operand(b.rhs(), cx)?)
         }
         A::Prefix(p) => {
             let op = match p.op().ok_or_else(missing)? {
@@ -276,7 +276,7 @@ fn expr(n: ast::Expr, cx: &Cx) -> Result<Expr> {
                     p.ty().map(ty).transpose()?,
                 ));
             }
-            E::Lam(args, operand(l.body())?)
+            E::Lam(args, operand(l.body(), cx)?)
         }
         _ => return Err(missing()),
     };

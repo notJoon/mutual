@@ -7,6 +7,8 @@ pub(crate) enum Event {
     FlatError(usize),
     OmitWrap,
     Token,
+    FirstAmp,
+    SecondAmp,
     Shift(SyntaxKind),
     Error(Error),
 }
@@ -37,7 +39,8 @@ pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Ve
     let mut checkpoints = Vec::with_capacity(events.len());
     let mut tokens = tokens.iter();
     for event in events {
-        let offset = tokens.as_slice()[0].span.start();
+        let offset = tokens.as_slice()[0].span.start()
+            + crate::TextSize::from(u32::from(matches!(event, Event::SecondAmp)));
         checkpoints.push((builder.checkpoint(), offset));
         match event {
             Event::Wrap(kind, at) => {
@@ -55,6 +58,12 @@ pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Ve
                 builder.finish_node();
             }
             Event::OmitWrap => {}
+            Event::FirstAmp | Event::SecondAmp => {
+                if matches!(event, Event::SecondAmp) {
+                    tokens.next().unwrap();
+                }
+                builder.token(MutualLang::kind_to_raw(SyntaxKind::AMP), "&");
+            }
             Event::Shift(kind) => {
                 tokens.next().unwrap();
                 tokens.next().unwrap();

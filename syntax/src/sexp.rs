@@ -39,9 +39,6 @@ pub fn sexp(node: &SyntaxNode) -> String {
             let mut tokens = tokens(node);
             let token = tokens.next().unwrap();
             let modifier: String = tokens.map(|t| t.text().to_owned()).collect();
-            if node.kind() == PREFIX && token.kind() == AMP_AMP {
-                return format!("(& {})", form(&format!("&{modifier}"), children));
-            }
             return form(&format!("{token}{modifier}"), children);
         }
         PUB_ITEM => "pub",

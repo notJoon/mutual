@@ -75,6 +75,11 @@ impl SourceFile {
 }
 
 impl FnDef {
+    /// Returns whether the declaration has a public visibility modifier.
+    pub fn is_public(&self) -> bool {
+        self.0.parent().is_some_and(|p| p.kind() == PUB_ITEM)
+    }
+
     /// Returns the underlying declaration node.
     pub fn syntax(&self) -> &SyntaxNode {
         &self.0

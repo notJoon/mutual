@@ -659,9 +659,9 @@ impl<'a> Parser<'a> {
             while !self.eat(DOT) {
                 self.name_atom()?;
             }
-            self.ty()?;
+            let function = self.ty()?;
             self.finish(start, FORALL);
-            return Ok(false);
+            return Ok(function);
         }
         let mode = matches!(self.kind(), MUT_KW | ONCE_KW);
         if mode {
@@ -689,13 +689,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn borrow_operand(&mut self, operand: fn(&mut Self) -> Result<bool>) -> Result {
+        let inner = if self.kind() == AMP_AMP {
+            self.events.push(Event::FirstAmp);
+            let inner = self.events.len();
+            self.consume(AMP_AMP, Event::SecondAmp);
+            Some(inner)
+        } else {
+            self.bump();
+            None
+        };
+        self.borrow();
+        self.nested(operand)?;
+        if let Some(inner) = inner {
+            self.finish(inner, PREFIX);
+        }
+        Ok(())
+    }
+
     fn base_ty(&mut self) -> Result<bool> {
         let start = self.mark();
         let kind = match self.kind() {
-            AMP => {
-                self.bump();
-                self.borrow();
-                self.nested(Self::base_ty)?;
+            AMP | AMP_AMP => {
+                self.borrow_operand(Self::base_ty)?;
                 PREFIX
             }
             L_PAREN => return self.tuple(false, Self::ty),
@@ -962,11 +978,13 @@ impl<'a> Parser<'a> {
 
     fn prefix(&mut self) -> Result<bool> {
         let start = self.mark();
-        if matches!(self.kind(), AMP_AMP | AMP | STAR | MINUS | BANG) {
+        if matches!(self.kind(), AMP | AMP_AMP) {
+            self.borrow_operand(Self::prefix)?;
+            self.finish(start, PREFIX);
+            return Ok(false);
+        }
+        if matches!(self.kind(), STAR | MINUS | BANG) {
             let op = self.bump();
-            if matches!(op, AMP | AMP_AMP) {
-                self.borrow();
-            }
             let place = self.nested(Self::prefix)?;
             self.finish(start, PREFIX);
             return Ok(place && op == STAR);

@@ -105,7 +105,7 @@ enum Task<'a> {
     Call(usize),
     Return,
     Loop(Option<&'a Expr>, &'a Expr),
-    LoopTest(Option<&'a Expr>, &'a Expr),
+    LoopTest(&'a Expr),
     LoopEnd(Option<&'a Expr>, &'a Expr, usize, usize),
 }
 
@@ -138,6 +138,17 @@ impl<'a> Frame<'a> {
 
 /// Runs main and writes its output to the supplied writer.
 pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
+    let (main, value) = eval_main(program, out)?;
+    if !matches!(&main.result, Type::Unit) {
+        writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
+    }
+    Ok(())
+}
+
+fn eval_main<'a>(
+    program: &'a Program,
+    out: &mut dyn Write,
+) -> Result<(&'a Function, Value<'a>), Diagnostic> {
     let functions: std::collections::HashMap<_, _> = program
         .module
         .functions
@@ -169,11 +180,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 caller.values.push(value);
                 continue;
             }
-            if !matches!(&main.result, Type::Unit) {
-                writeln!(out, "{value}")
-                    .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
-            }
-            return Ok(());
+            return Ok((main, value));
         };
         let error = |kind| runtime(kind, span);
         match task {
@@ -202,7 +209,20 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 E::Lam(params, body) => frame.values.push(Value::Closure(Rc::new(Closure {
                     params,
                     body,
-                    captures: frame.env.clone(),
+                    captures: program
+                        .types
+                        .captures(e.id)
+                        .iter()
+                        .map(|n| {
+                            frame
+                                .env
+                                .iter()
+                                .rev()
+                                .find(|(name, _)| *name == n)
+                                .expect("checked free local")
+                                .clone()
+                        })
+                        .collect(),
                 }))),
                 E::App(f, args) => {
                     frame.push(Task::Call(args.len()), span);
@@ -317,25 +337,23 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 _ => return Err(error(RuntimeKind::InvalidValue)),
             },
             Task::Loop(c, b) => {
+                frame.push(
+                    Task::LoopEnd(c, b, frame.env.len(), frame.values.len()),
+                    span,
+                );
+
                 if let Some(cond) = c {
-                    frame.push(Task::LoopTest(c, b), span);
+                    frame.push(Task::LoopTest(b), span);
                     frame.expr(cond);
                 } else {
-                    frame.push(
-                        Task::LoopEnd(c, b, frame.env.len(), frame.values.len()),
-                        span,
-                    );
                     frame.expr(b);
                 }
             }
-            Task::LoopTest(c, b) => {
+            Task::LoopTest(b) => {
                 if matches!(frame.pop(), Value::Bool(true)) {
-                    frame.push(
-                        Task::LoopEnd(c, b, frame.env.len(), frame.values.len()),
-                        span,
-                    );
                     frame.expr(b);
                 } else {
+                    frame.todo.pop().expect("loop boundary");
                     frame.values.push(Value::Unit);
                 }
             }
@@ -417,5 +435,27 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 frames.push(next);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_closures_only_retains_the_free_binding() {
+        let program = crate::check(
+            "fn main() -> () -> u8 {
+            mut f = () -> 0u8; x = false; mut i = 0u8;
+            while i < 10 { x = i; f := () -> x; i := i + 1 }; f
+        }",
+        )
+        .unwrap();
+        let (_, Value::Closure(last)) = eval_main(&program, &mut Vec::new()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(last.captures.len(), 1);
+        assert_eq!(last.captures[0].0, "x");
+        assert_eq!(last.captures[0].1.as_ref().unwrap().to_string(), "9");
     }
 }

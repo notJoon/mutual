@@ -5,10 +5,16 @@ use super::*;
 pub struct Checked {
     types: Vec<Option<InferredType>>,
     literals: Vec<Option<integer::Integer>>,
+    captures: HashMap<ExprId, Vec<String>>,
     signatures: HashMap<String, String>,
 }
 
 impl Checked {
+    /// Returns the free local names used by a lambda or its nested lambdas.
+    pub fn captures(&self, id: ExprId) -> &[String] {
+        self.captures.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns the expression type when fully determined.
     pub fn type_at(&self, id: ExprId) -> Option<&InferredType> {
         self.types.get(id.0)?.as_ref()
@@ -88,6 +94,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
         }
     }
 
+    cx.globals = cx.env.len();
     for (f, vars, params, result) in bodies {
         let start = cx.env.len();
         cx.vars = vars;
@@ -131,6 +138,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     }
 
     if errors.is_empty() {
+        checked.captures = cx.captures;
         return Ok(checked);
     }
 

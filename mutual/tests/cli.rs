@@ -108,3 +108,18 @@ fn missing_main_has_no_location() {
         )
     );
 }
+
+#[test]
+fn underline_preserves_tabs() {
+    let file = std::env::temp_dir().join(format!("mutual-tabs-{}.mt", std::process::id()));
+    fs::write(&file, "fn f() {\n\tprint(\tmissing)\n}").unwrap();
+    let o = cli(&["check", file.to_str().unwrap()]);
+    fs::remove_file(file).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert!(stderr.contains(":2:9: error[UnboundVariable]"), "{stderr}");
+    assert!(
+        stderr.contains("\n\tprint(\tmissing)\n\t      \t^^^^^^^\n"),
+        "{stderr}"
+    );
+}

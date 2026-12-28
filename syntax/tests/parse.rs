@@ -21,30 +21,13 @@ fn check(src: &str, expected: &str) {
     );
 }
 
-macro_rules! example {
-    ($name:ident, $n:literal) => {
-        #[test]
-        fn $name() {
-            let chunk = include_str!("examples.mt")
-                .split("// example ")
-                .nth($n)
-                .unwrap();
-            let (number, src) = chunk.split_once('\n').unwrap();
-            assert_eq!(number, stringify!($n));
-            parse(src).into_result().unwrap();
-        }
-    };
+#[test]
+fn examples_round_trip_without_errors() {
+    for chunk in include_str!("examples.mt").split("// example ").skip(1) {
+        let (_, src) = chunk.split_once('\n').unwrap();
+        parse(src).into_result().unwrap();
+    }
 }
-example!(example_1, 1);
-example!(example_2, 2);
-example!(example_3, 3);
-example!(example_4, 4);
-example!(example_5, 5);
-example!(example_6, 6);
-example!(example_7, 7);
-example!(example_8, 8);
-example!(example_9, 9);
-example!(example_10, 10);
 
 #[test]
 fn precedence() {
@@ -443,4 +426,28 @@ fn nesting_diagnostic_covers_the_flattened_subtree() {
         .unwrap();
     assert_eq!(diagnostic.span, subtree.text_range());
     assert!(subtree.text().to_string().contains('f'));
+}
+
+#[test]
+fn quantified_function_wrappers() {
+    for ty in ["fn(forall a. a -> a)", "dyn(forall a. a -> a)"] {
+        parse(&format!("fn f(p: {ty}) {{}}")).into_result().unwrap();
+    }
+}
+
+#[test]
+fn double_borrow_has_two_prefix_nodes() {
+    for src in ["fn f(p: &&u8) {}", "fn f() { &&x }"] {
+        let root = parse(src).into_result().unwrap();
+        let outer = root
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::PREFIX)
+            .unwrap();
+        let inner = outer.first_child().unwrap();
+        assert_eq!(inner.kind(), SyntaxKind::PREFIX);
+        for node in [outer, inner] {
+            let amp = node.first_token().unwrap();
+            assert_eq!((amp.kind(), amp.text()), (SyntaxKind::AMP, "&"));
+        }
+    }
 }

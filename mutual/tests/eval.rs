@@ -73,3 +73,23 @@ fn builtin_print_runs_in_the_last_guest_frame() {
     eval(&check(src).unwrap(), &mut out).unwrap();
     assert_eq!(out, b"1\n");
 }
+
+#[test]
+fn while_condition_handles_its_own_loop_control() {
+    for src in [
+        "fn main() -> bool { loop { while { break } {}; return true }; false }",
+        "fn main() -> bool { mut n = 0u8; while { n := n + 1; if n == 1 { continue }; break } {}; n == 2 }",
+    ] {
+        let mut out = Vec::new();
+        eval(&check(src).unwrap(), &mut out).unwrap();
+        assert_eq!(out, b"true\n");
+    }
+}
+
+#[test]
+fn grouped_binding_introduces_a_local() {
+    let program = check("fn main() { (x) = true; print(x) }").unwrap();
+    let mut out = Vec::new();
+    eval(&program, &mut out).unwrap();
+    assert_eq!(out, b"true\n");
+}

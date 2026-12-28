@@ -32,12 +32,18 @@ fn location(
     message: impl std::fmt::Display,
 ) {
     let (line, col) = index.line_col(span.start());
+    let source_line = index.line_text(line).unwrap();
+    let indent: String = source_line
+        .chars()
+        .take(col - 1)
+        .map(|c| if c == '\t' { c } else { ' ' })
+        .collect();
     let width = src[span].split('\n').next().unwrap().chars().count().max(1);
     eprintln!(
         "{}:{line}:{col}: {category}: {message}\n{}\n{}{}",
         file.display(),
-        index.line_text(line).unwrap(),
-        " ".repeat(col - 1),
+        source_line,
+        indent,
         "^".repeat(width)
     );
 }

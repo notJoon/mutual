@@ -145,6 +145,9 @@ struct Infer {
     error: Option<Diagnostic>,
     result: Option<Ty>,
     loops: usize,
+    globals: usize,
+    lambdas: Vec<(ExprId, usize)>,
+    captures: HashMap<ExprId, Vec<String>>,
     returned: bool,
 }
 
@@ -289,7 +292,14 @@ impl Infer {
         let target = self.deep(self.zonk(b), &mut sk);
         let source = self.open(self.zonk(a), None);
         let mut is_forall = |t: &Ty| matches!(t, All(..));
-        if source.any(&mut is_forall) || target.any(&mut is_forall) {
+        if let (Tuple(xs), Tuple(ys)) = (&source, &target) {
+            if xs.len() != ys.len() {
+                return Err(ErrorKind::Mismatch);
+            }
+            for (x, y) in xs.iter().zip(ys) {
+                self.sub(x, y)?;
+            }
+        } else if source.any(&mut is_forall) || target.any(&mut is_forall) {
             let count = match (&source, &target) {
                 (Arr(args, _), _) | (_, Arr(args, _)) => args.len(),
                 _ => return Err(ErrorKind::Mismatch),
@@ -323,7 +333,7 @@ impl Infer {
                     };
                     bindings.push((name.clone(), ty, false));
                 }
-                self.lambda(bindings, body, Some(res))?;
+                self.lambda(e.id, bindings, body, Some(res))?;
             }
             ExprKind::Block(stmts, tail) => {
                 self.block(stmts, tail.as_deref(), Some(&target))?;
@@ -345,14 +355,25 @@ impl Infer {
         let t = match &e.kind {
             // xxx: a variable in value position always reads, so a non-`Copy` value can be
             // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
-            ExprKind::Var(n) => self
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _, _)| k == n)
-                .ok_or(ErrorKind::UnboundVariable)?
-                .1
-                .clone(),
+            ExprKind::Var(n) => {
+                let index = self
+                    .env
+                    .iter()
+                    .rposition(|(k, _, _)| k == n)
+                    .ok_or(ErrorKind::UnboundVariable)?;
+                if index >= self.globals {
+                    for &(id, start) in self.lambdas.iter().rev() {
+                        if index >= start {
+                            break;
+                        }
+                        let names = self.captures.entry(id).or_default();
+                        if !names.contains(n) {
+                            names.push(n.clone());
+                        }
+                    }
+                }
+                self.env[index].1.clone()
+            }
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
             ExprKind::Integer { value: None, .. } => return Err(ErrorKind::IntegerOutOfRange),
@@ -389,7 +410,7 @@ impl Infer {
                     args.push(arg.clone());
                     bindings.push((name.clone(), arg, false));
                 }
-                arrow(args, self.lambda(bindings, body, None)?)
+                arrow(args, self.lambda(e.id, bindings, body, None)?)
             }
             ExprKind::Block(stmts, tail) => self.block(stmts, tail.as_deref(), None)?,
             ExprKind::If(cond, yes, no) => {
@@ -404,13 +425,16 @@ impl Infer {
                 }
             }
             ExprKind::While(cond, body) => {
-                self.check(cond, &Bool)?;
-                self.loop_body(body)?;
+                self.loop_body(Some(cond), body)?;
                 Unit
             }
             ExprKind::Loop(body) => {
-                self.loop_body(body)?;
-                Unit
+                self.loop_body(None, body)?;
+                if flow(body).breaks {
+                    Unit
+                } else {
+                    self.meta()
+                }
             }
             ExprKind::Break | ExprKind::Continue => {
                 if self.loops == 0 {
@@ -549,19 +573,23 @@ impl Infer {
 
     fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
         Ok(match ty {
-            Type::Int(t) => self.bound_type(t.name()).unwrap_or(Integer(*t)),
-            Type::Bool => self.bound_type("bool").unwrap_or(Bool),
             Type::Unit => Unit,
-            Type::Name(n, span) => self.bound_type(n).ok_or_else(|| {
-                self.error = Some(Diagnostic {
-                    kind: ErrorKind::UnknownType,
-                    message: format!("unknown type {n}"),
-                    span: *span,
-                    related: None,
-                    help: None,
-                });
-                ErrorKind::UnknownType
-            })?,
+            Type::Name(n, span) => self
+                .bound_type(n)
+                .or_else(|| match n.as_str() {
+                    "bool" => Some(Bool),
+                    name => IntTy::from_suffix(name).map(Integer),
+                })
+                .ok_or_else(|| {
+                    self.error = Some(Diagnostic {
+                        kind: ErrorKind::UnknownType,
+                        message: format!("unknown type {n}"),
+                        span: *span,
+                        related: None,
+                        help: None,
+                    });
+                    ErrorKind::UnknownType
+                })?,
             Type::Tuple(a) => Tuple(
                 a.iter()
                     .map(|t| self.resolve(t))
@@ -646,6 +674,7 @@ impl Infer {
 
     fn lambda(
         &mut self,
+        id: ExprId,
         bindings: Vec<(String, Ty, bool)>,
         body: &Expr,
         expected: Option<Ty>,
@@ -655,6 +684,7 @@ impl Infer {
         let loops = std::mem::take(&mut self.loops);
         let returned = std::mem::take(&mut self.returned);
         let start = self.env.len();
+        self.lambdas.push((id, start));
         self.env.extend(bindings);
         let result = (|| {
             let cx = &mut *self;
@@ -674,15 +704,21 @@ impl Infer {
             }
         })();
         self.env.truncate(start);
+        self.lambdas.pop();
         self.returned = returned;
         self.result = outer;
         self.loops = loops;
         result
     }
 
-    fn loop_body(&mut self, body: &Expr) -> Result<(), ErrorKind> {
+    fn loop_body(&mut self, cond: Option<&Expr>, body: &Expr) -> Result<(), ErrorKind> {
         self.loops += 1;
-        let result = self.check(body, &Unit);
+        let result = (|| {
+            if let Some(cond) = cond {
+                self.check(cond, &Bool)?;
+            }
+            self.check(body, &Unit)
+        })();
         self.loops -= 1;
         result
     }
@@ -717,19 +753,27 @@ impl Infer {
                         self.env.push((n.clone(), ty, true));
                     }
                     Stmt::Store(Place::Var { name: n, span }, value) => {
-                        let entry = self.env.iter().rev().find(|(k, _, _)| k == n);
-                        let ty = match entry {
-                            Some((_, ty, true)) => ty.clone(),
-                            _ => {
-                                let kind = if entry.is_some() {
-                                    ErrorKind::NotMutable
-                                } else {
+                        let index =
+                            self.env
+                                .iter()
+                                .rposition(|(k, _, _)| k == n)
+                                .ok_or_else(|| {
+                                    self.error =
+                                        Some(module::diagnostic(ErrorKind::UnboundVariable, *span));
                                     ErrorKind::UnboundVariable
-                                };
-                                self.error = Some(module::diagnostic(kind, *span));
-                                return Err(kind);
+                                })?;
+                        let captured = index >= self.globals
+                            && self.lambdas.last().is_some_and(|(_, start)| index < *start);
+                        if captured || !self.env[index].2 {
+                            let mut diagnostic = module::diagnostic(ErrorKind::NotMutable, *span);
+                            if captured {
+                                diagnostic.help =
+                                    Some("closures capture by value; return the new value instead");
                             }
-                        };
+                            self.error = Some(diagnostic);
+                            return Err(ErrorKind::NotMutable);
+                        }
+                        let ty = self.env[index].1.clone();
                         self.check(value, &ty)?;
                     }
                     Stmt::Expr(e) => {
@@ -743,7 +787,7 @@ impl Infer {
                     Ok(t.clone())
                 }
                 (Some(e), None) => self.infer(e),
-                (None, _) if stmts.iter().any(stmt_exits) => Ok(self.meta()),
+                (None, _) if stmts.iter().any(|s| !stmt_flow(s).next) => Ok(self.meta()),
                 (None, Some(t)) => {
                     self.sub(&Unit, t)?;
                     Ok(Unit)
@@ -756,27 +800,91 @@ impl Infer {
     }
 }
 
-fn stmt_exits(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Bind(_, _, e) | Stmt::Store(_, e) | Stmt::Expr(e) => exits(e),
-        Stmt::Declare(..) => false,
+// Possible exits relevant to the immediately enclosing loop.
+#[derive(Clone, Copy)]
+struct Flow {
+    next: bool,
+    breaks: bool,
+}
+
+impl Flow {
+    const NEXT: Self = Self {
+        next: true,
+        breaks: false,
+    };
+    const STOP: Self = Self {
+        next: false,
+        breaks: false,
+    };
+
+    fn then(self, following: Self) -> Self {
+        Self {
+            next: self.next && following.next,
+            breaks: self.breaks || (self.next && following.breaks),
+        }
+    }
+
+    fn either(self, other: Self) -> Self {
+        Self {
+            next: self.next || other.next,
+            breaks: self.breaks || other.breaks,
+        }
     }
 }
 
-fn exits(e: &Expr) -> bool {
+fn stmt_flow(stmt: &Stmt) -> Flow {
+    match stmt {
+        Stmt::Bind(_, _, e) | Stmt::Store(_, e) | Stmt::Expr(e) => flow(e),
+        Stmt::Declare(..) => Flow::NEXT,
+    }
+}
+
+fn flow(e: &Expr) -> Flow {
+    use ExprKind as E;
     match &e.kind {
-        ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue => true,
-        ExprKind::Block(stmts, tail) => {
-            stmts.iter().any(stmt_exits) || tail.as_deref().is_some_and(exits)
+        E::Break => Flow {
+            next: false,
+            breaks: true,
+        },
+        E::Continue => Flow::STOP,
+        E::Return(value) => value.as_deref().map_or(Flow::NEXT, flow).then(Flow::STOP),
+        E::Block(stmts, tail) => stmts
+            .iter()
+            .map(stmt_flow)
+            .chain(tail.as_deref().map(flow))
+            .fold(Flow::NEXT, Flow::then),
+        E::If(cond, yes, no) => {
+            let alternative = || no.as_deref().map_or(Flow::NEXT, flow);
+            let branches = match cond.kind {
+                E::Bool(true) => flow(yes),
+                E::Bool(false) => alternative(),
+                _ => flow(yes).either(alternative()),
+            };
+            flow(cond).then(branches)
         }
-        ExprKind::If(cond, yes, no) => {
-            exits(cond) || (exits(yes) && no.as_deref().is_some_and(exits))
+        E::While(cond, body) => {
+            let test = flow(cond);
+            Flow {
+                next: test.breaks
+                    || (test.next && (!matches!(cond.kind, E::Bool(true)) || flow(body).breaks)),
+                breaks: false,
+            }
         }
-        ExprKind::While(cond, _) | ExprKind::Unary(_, cond) | ExprKind::Ann(cond, _) => exits(cond),
-        ExprKind::App(f, args) => exits(f) || args.iter().any(exits),
-        ExprKind::Binary(op, left, right) => {
-            exits(left) || (!matches!(op, BinOp::Logic(_)) && exits(right))
+        E::Loop(body) => Flow {
+            next: flow(body).breaks,
+            breaks: false,
+        },
+        E::Unary(_, x) | E::Ann(x, _) => flow(x),
+        E::App(f, args) => args.iter().map(flow).fold(flow(f), Flow::then),
+        E::Binary(BinOp::Logic(op), left, right) => {
+            let rhs = match left.kind {
+                E::Bool(b) if b == (*op == hir::LogicOp::Or) => Flow::NEXT,
+                E::Bool(_) => flow(right),
+                _ => Flow::NEXT.either(flow(right)),
+            };
+            flow(left).then(rhs)
         }
-        _ => false,
+        E::Binary(_, left, right) => flow(left).then(flow(right)),
+        E::Lam(..) | E::Unit | E::Bool(_) | E::Integer { .. } | E::Var(_) => Flow::NEXT,
     }
 }
