@@ -9,4 +9,4 @@ status: 결정
 - 없는 것: `self: T` 명시형, `&out self`, `self: Box<Self>`. 초기화는 `fn init(dst: &out Self)`.
 - 다시 넣은 이유: 뺐던 전제("타입별 메서드 조회에는 모듈 시스템이 필요")가 `impl`로 사라졌다.
 
-출처: 커밋 `aae1814`, `4ecc58c`. `struct-impl` 브랜치에 구현, `implementation`에는 미병합
+출처: 커밋 `aae1814`, `4ecc58c`. `implementation` 브랜치에 구현

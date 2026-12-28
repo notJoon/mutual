@@ -8,4 +8,4 @@ status: 결정
 - 공개 경계의 기본 상한 때문에 호출이 거부되면, 실제로 거부를 풀어 주는 `from` 절만 진단에 제안한다. `disjoint`는 제안하지 않는다.
 - derive와 새 연산자는 기각: `from`은 타입 구조가 아니라 본문의 성질이다.
 
-출처: 커밋 `71c1357`. `struct-impl` 브랜치에 구현, `implementation`에는 미병합
+출처: 커밋 `71c1357`. `implementation` 브랜치에 구현

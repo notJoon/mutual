@@ -8,7 +8,7 @@ status: 결정
 - 항목은 모듈 값 이름공간이 아니라 `T.` 아래에 들어간다. `Stack.push`와 `Heap.push`가 공존한다.
 - 블록 안에서 맨 이름 `push`는 항목을 가리키지 않는다. `Self.push`나 `self.push()`로 쓴다.
 - `pub` 항목은 공개 경계이고, 표시 없는 항목은 본문에서 요약을 추론한다.
-- 트레이트 구현은 계속 `instance`로 쓴다.
+- 트레이트 구현도 같은 키워드를 쓴다 → [[트레이트 구현은 impl Trait for T]].
 - 관련: [[self와 Self]], [[점 호출 규칙]], [[필드 가시성]].
 
-출처: 커밋 `aae1814`. `struct-impl` 브랜치에 구현, `implementation`에는 미병합
+출처: 커밋 `aae1814`. `implementation` 브랜치에 구현
