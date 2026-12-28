@@ -343,6 +343,8 @@ impl Infer {
 
     fn infer_inner(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         let t = match &e.kind {
+            // xxx: a variable in value position always reads, so a non-`Copy` value can be
+            // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
             ExprKind::Var(n) => self
                 .env
                 .iter()
@@ -708,6 +710,9 @@ impl Infer {
                         self.env.push((n.clone(), ty, *mutable));
                     }
                     Stmt::Declare(n, annotation) => {
+                        // xxx: the binding is treated as initialized, so `mut x: u8; x` type
+                        // checks and fails only at run time. Definite initialization belongs to
+                        // the planned CFG pass.
                         let ty = self.resolve(annotation)?;
                         self.env.push((n.clone(), ty, true));
                     }
