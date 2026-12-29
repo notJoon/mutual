@@ -1,0 +1,3 @@
+examples/errors/nonexhaustive.mt:1:17: error[NonExhaustive]: missing pattern: false
+fn f(x: bool) { match x { true -> () } }
+                ^^^^^^^^^^^^^^^^^^^^^^

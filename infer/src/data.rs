@@ -1,0 +1,483 @@
+use super::*;
+use hir::Data;
+use std::collections::HashSet;
+
+#[derive(Clone)]
+pub(super) struct Constructor {
+    shape: Shape,
+    params: Vec<usize>,
+    fields: Vec<Ty>,
+    owner: String,
+}
+
+impl Constructor {
+    fn fields(&self, args: &[Ty]) -> Vec<Ty> {
+        self.fields
+            .iter()
+            .map(|t| {
+                t.map(&mut |v| {
+                    let Rigid(id) = v else { return None };
+                    self.params
+                        .iter()
+                        .position(|i| i == id)
+                        .map(|i| args[i].clone())
+                })
+            })
+            .collect()
+    }
+}
+
+// A nominal argument contributes to size only if its corresponding parameter is stored inline.
+fn inline_names<'a>(
+    t: &'a Type,
+    used: &HashMap<String, HashSet<usize>>,
+    names: &mut Vec<(&'a str, TextRange)>,
+) {
+    match t {
+        Type::Name(n, s) => names.push((n, *s)),
+        Type::Apply(n, s, args) => {
+            names.push((n, *s));
+            if let Some(indices) = used.get(n) {
+                for (i, a) in args.iter().enumerate() {
+                    if indices.contains(&i) {
+                        inline_names(a, used, names);
+                    }
+                }
+            }
+        }
+        Type::Tuple(ts) => {
+            for t in ts {
+                inline_names(t, used, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finite_layouts(data: &[Data]) -> Result<(), Diagnostic> {
+    let mut used = HashMap::<String, HashSet<usize>>::new();
+    let mut edges = HashMap::new();
+    loop {
+        let mut changed = false;
+        for d in data {
+            let mut names = Vec::new();
+            for (_, fields) in &d.constructors {
+                for t in fields {
+                    inline_names(t, &used, &mut names);
+                }
+            }
+            names.retain(|(n, _)| {
+                if let Some(i) = d.params.iter().position(|p| p == n) {
+                    changed |= used.entry(d.name.clone()).or_default().insert(i);
+                    return false;
+                }
+                true
+            });
+            edges.insert(d.name.as_str(), names);
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    fn visit<'a>(
+        n: &'a str,
+        edges: &HashMap<&str, Vec<(&'a str, TextRange)>>,
+        visiting: &mut HashSet<&'a str>,
+        done: &mut HashSet<&'a str>,
+    ) -> Result<(), Diagnostic> {
+        if done.contains(n) {
+            return Ok(());
+        }
+        visiting.insert(n);
+        if let Some(next) = edges.get(n) {
+            for &(m, span) in next {
+                if visiting.contains(m) {
+                    return Err(module::diagnostic(ErrorKind::RecursiveType, span));
+                }
+                visit(m, edges, visiting, done)?;
+            }
+        }
+        visiting.remove(n);
+        done.insert(n);
+        Ok(())
+    }
+    let mut done = HashSet::new();
+    for d in data {
+        visit(&d.name, &edges, &mut HashSet::new(), &mut done)?;
+    }
+    Ok(())
+}
+
+impl Infer {
+    pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
+        self.data_bounds.insert("Box".into(), vec![false]);
+        for d in data {
+            self.data_bounds.insert(
+                d.name.clone(),
+                d.params.iter().map(|p| d.ord.contains(p)).collect(),
+            );
+        }
+        for d in data {
+            let ids = self.bind_types(&d.params);
+            for (id, bound) in ids.iter().zip(&self.data_bounds[&d.name]) {
+                if *bound {
+                    self.ordered.insert(*id);
+                }
+            }
+            for (shape, fields) in &d.constructors {
+                let fields = fields
+                    .iter()
+                    .map(|t| self.resolve(t))
+                    .collect::<Result<_, _>>()
+                    .map_err(|k| {
+                        self.error
+                            .take()
+                            .unwrap_or_else(|| module::diagnostic(k, d.span))
+                    })?;
+                let (Shape::Record(n, _) | Shape::Variant(n)) = shape else {
+                    unreachable!()
+                };
+                self.constructors.insert(
+                    n.clone(),
+                    Constructor {
+                        shape: shape.clone(),
+                        params: ids.clone(),
+                        owner: d.name.clone(),
+                        fields,
+                    },
+                );
+            }
+            self.vars.clear();
+        }
+        finite_layouts(data)
+    }
+
+    pub(super) fn fail<T>(&mut self, kind: ErrorKind, span: TextRange) -> Result<T, ErrorKind> {
+        self.error = Some(module::diagnostic(kind, span));
+        Err(kind)
+    }
+
+    pub(super) fn nominal(
+        &mut self,
+        n: &str,
+        s: TextRange,
+        args: &[Type],
+    ) -> Result<Ty, ErrorKind> {
+        let Some(bounds) = self.data_bounds.get(n) else {
+            return self.fail(ErrorKind::UnknownType, s);
+        };
+        if bounds.len() != args.len() {
+            return self.fail(ErrorKind::ArityMismatch, s);
+        }
+        let mut types = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let t = self.resolve(arg)?;
+            if self.data_bounds[n][i] {
+                self.constrain(&t, Constraint::Comparable)?;
+            }
+            types.push(t);
+        }
+        Ok(Named(n.into(), types))
+    }
+
+    pub(super) fn constructor(&mut self, n: &str) -> (Vec<Ty>, Ty) {
+        let params = self.constructors[n].params.clone();
+        let args = params
+            .iter()
+            .map(|p| {
+                let id = self.fresh();
+                if self.ordered.contains(p) {
+                    self.constraints[id - self.first_id] = Some(Constraint::Comparable);
+                }
+                Meta(id)
+            })
+            .collect::<Vec<_>>();
+        let c = &self.constructors[n];
+        (c.fields(&args), Named(c.owner.clone(), args))
+    }
+
+    pub(super) fn product(
+        &mut self,
+        shape: &Shape,
+        args: &[(usize, Expr)],
+        expected: Option<&Ty>,
+    ) -> Result<Ty, ErrorKind> {
+        let (fields, result) = match shape {
+            Shape::Tuple => {
+                let fields = args.iter().map(|_| self.meta()).collect::<Vec<_>>();
+                (fields.clone(), Tuple(fields))
+            }
+            Shape::Box => {
+                let field = self.meta();
+                (vec![field.clone()], Named("Box".into(), vec![field]))
+            }
+            Shape::Record(n, _) | Shape::Variant(n) => self.constructor(n),
+        };
+        if fields.len() != args.len() {
+            return Err(ErrorKind::ArityMismatch);
+        }
+        if let Some(expected) = expected {
+            self.sub(&result, expected)?;
+        }
+        for (i, a) in args {
+            self.check(a, &fields[*i])?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn field(&self, ty: &Ty, field: &str) -> Result<(usize, Ty), ErrorKind> {
+        let bad = ErrorKind::UnknownField;
+        match self.zonk(ty) {
+            Tuple(ts) => {
+                let i = field.parse::<usize>().map_err(|_| bad)?;
+                Ok((i, ts.get(i).ok_or(bad)?.clone()))
+            }
+            Named(n, args) => {
+                let c = self.constructors.get(&n).ok_or(bad)?;
+                let Shape::Record(_, labels) = &c.shape else {
+                    return Err(bad);
+                };
+                let i = labels.iter().position(|l| l == field).ok_or(bad)?;
+                Ok((i, c.fields(&args)[i].clone()))
+            }
+            _ => Err(bad),
+        }
+    }
+
+    pub(super) fn pattern(
+        &mut self,
+        p: &Pattern,
+        t: &Ty,
+        span: TextRange,
+    ) -> Result<(), ErrorKind> {
+        match p {
+            Pattern::Any(n) => {
+                if let Some(n) = n {
+                    self.env.push((n.clone(), t.clone(), false));
+                }
+            }
+            Pattern::Unit => self.unify(t, &Unit)?,
+            Pattern::Bool(_) => self.unify(t, &Bool)?,
+            Pattern::Integer(n, suffix) => {
+                let ty = suffix.map_or_else(|| self.integer(span), Integer);
+                self.unify(t, &ty)?;
+                self.pattern_integers.push((ty, *n, span));
+            }
+            Pattern::Product(shape, ps) => {
+                let (fields, result) = match shape {
+                    Shape::Variant(n) => self.constructor(n),
+                    Shape::Tuple => {
+                        let ts = ps.iter().map(|_| self.meta()).collect::<Vec<_>>();
+                        (ts.clone(), Tuple(ts))
+                    }
+                    _ => unreachable!(),
+                };
+                self.unify(t, &result)?;
+                if ps.len() != fields.len() {
+                    return Err(ErrorKind::ArityMismatch);
+                }
+                for (p, t) in ps.iter().zip(fields) {
+                    self.pattern(p, &t, span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn match_expr(
+        &mut self,
+        x: &Expr,
+        arms: &[Arm],
+        span: TextRange,
+        result: &Ty,
+    ) -> Result<(), ErrorKind> {
+        let ty = self.infer(x)?;
+        let before = self.diverges;
+        let mut diverges = true;
+        let mut rows = Vec::new();
+        for Arm(p, g, b) in arms {
+            let scope = self.env.len();
+            self.diverges = before;
+            self.pattern(p, &ty, span)?;
+            if let Some(g) = g {
+                self.check(g, &Bool)?;
+            } else {
+                rows.push(vec![p.clone()]);
+            }
+            self.check(b, result)?;
+            diverges &= self.diverges;
+            self.env.truncate(scope);
+        }
+        self.diverges = diverges;
+        if let Some(w) = self.witness(&[self.zonk(&ty)], rows) {
+            let mut d = module::diagnostic(ErrorKind::NonExhaustive, span);
+            d.message = format!("missing pattern: {}", w[0]);
+            self.error = Some(d);
+            return Err(ErrorKind::NonExhaustive);
+        }
+        Ok(())
+    }
+
+    // Value existence depends only on whether each type argument has an inhabitant.
+    // Revisiting the same application on one path cannot produce a finite value.
+    fn inhabited(
+        &self,
+        t: &Ty,
+        vars: &[(usize, bool)],
+        active: &mut HashSet<(String, Vec<bool>)>,
+    ) -> bool {
+        match t {
+            Named(n, args) if n == "Box" => self.inhabited(&args[0], vars, active),
+            Named(n, args) => {
+                let args = args
+                    .iter()
+                    .map(|a| self.inhabited(a, vars, active))
+                    .collect::<Vec<_>>();
+                let key = (n.clone(), args.clone());
+                if !active.insert(key.clone()) {
+                    return false;
+                }
+                let exists = self
+                    .constructors
+                    .values()
+                    .filter(|c| &c.owner == n)
+                    .any(|c| {
+                        let vars = c
+                            .params
+                            .iter()
+                            .copied()
+                            .zip(args.iter().copied())
+                            .collect::<Vec<_>>();
+                        c.fields.iter().all(|t| self.inhabited(t, &vars, active))
+                    });
+                active.remove(&key);
+                exists
+            }
+            Rigid(id) => vars.iter().find(|(i, _)| i == id).is_none_or(|(_, v)| *v),
+            Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, active)),
+            _ => true,
+        }
+    }
+
+    // Specialize the first column and prepend its payload columns before recursing.
+    pub(super) fn witness(&self, types: &[Ty], rows: Vec<Vec<Pattern>>) -> Option<Vec<String>> {
+        let (ty, tail) = types.split_first()?;
+        if rows
+            .iter()
+            .any(|r| r.iter().all(|p| matches!(p, Pattern::Any(_))))
+        {
+            return None;
+        }
+        if !rows.is_empty() && rows.iter().all(|row| matches!(row[0], Pattern::Any(_))) {
+            if !self.inhabited(&self.zonk(ty), &[], &mut HashSet::new()) {
+                return None;
+            }
+            let tails = rows
+                .into_iter()
+                .map(|r| r.into_iter().skip(1).collect())
+                .collect();
+            let witness = self.witness(tail, tails)?;
+            return Some(std::iter::once("_".into()).chain(witness).collect());
+        }
+        let wild = Pattern::Any(None);
+        let mut heads = Vec::new();
+        match self.zonk(ty) {
+            Bool => heads.extend([false, true].map(|b| (Pattern::Bool(b), vec![]))),
+            Unit => heads.push((Pattern::Unit, vec![])),
+            Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![]), ts)),
+            Named(n, args) if n != "Box" => {
+                let mut cs = self
+                    .constructors
+                    .values()
+                    .filter(|c| c.owner == n)
+                    .collect::<Vec<_>>();
+                cs.sort_by_key(|c| match &c.shape {
+                    Shape::Variant(n) | Shape::Record(n, _) => n.as_str(),
+                    _ => "",
+                });
+                for c in cs {
+                    heads.push((Pattern::Product(c.shape.clone(), vec![]), c.fields(&args)));
+                }
+            }
+            t => {
+                if !self.inhabited(&t, &[], &mut HashSet::new()) {
+                    return None;
+                }
+                let mut ints = rows
+                    .iter()
+                    .filter_map(|r| match r[0] {
+                        Pattern::Integer(n, _) => Some(n),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                ints.sort_unstable();
+                ints.dedup();
+                if let Integer(i) = t {
+                    let mut missing = *i.bounds().start();
+                    for &n in &ints {
+                        if n == missing {
+                            missing += 1;
+                        }
+                    }
+                    if i.bounds().contains(&missing) {
+                        ints.push(missing);
+                    }
+                } else {
+                    heads.push((wild.clone(), vec![]));
+                }
+                for n in ints {
+                    heads.push((Pattern::Integer(n, None), vec![]));
+                }
+            }
+        }
+        for (head, fields) in heads {
+            let count = fields.len();
+            let mut next = Vec::new();
+            for row in &rows {
+                let mut prefix = match (&row[0], &head) {
+                    (Pattern::Any(_), _) => vec![wild.clone(); count],
+                    (Pattern::Product(s, ps), Pattern::Product(t, _)) if s == t => ps.clone(),
+                    (Pattern::Integer(a, _), Pattern::Integer(b, _)) if a == b => vec![],
+                    (Pattern::Bool(a), Pattern::Bool(b)) if a == b => vec![],
+                    (Pattern::Unit, Pattern::Unit) => vec![],
+                    _ => continue,
+                };
+                prefix.extend_from_slice(&row[1..]);
+                next.push(prefix);
+            }
+            let mut ts = fields;
+            ts.extend_from_slice(tail);
+            let mut parts = if next.is_empty() {
+                if !ts
+                    .iter()
+                    .all(|t| self.inhabited(t, &[], &mut HashSet::new()))
+                {
+                    continue;
+                }
+                vec!["_".to_owned(); ts.len()]
+            } else if let Some(w) = self.witness(&ts, next) {
+                w
+            } else {
+                continue;
+            };
+            let rest = parts.split_off(count);
+            let value = match head {
+                Pattern::Any(_) => "_".into(),
+                Pattern::Unit => "()".into(),
+                Pattern::Bool(b) => b.to_string(),
+                Pattern::Integer(n, _) => n.to_string(),
+                Pattern::Product(Shape::Variant(n), _) if count == 0 => n,
+                Pattern::Product(Shape::Variant(n), _) => format!("{n}({})", parts.join(", ")),
+                Pattern::Product(Shape::Tuple, _) => format!(
+                    "({}{})",
+                    parts.join(", "),
+                    if count == 1 { "," } else { "" }
+                ),
+                _ => "_".into(),
+            };
+            return Some(std::iter::once(value).chain(rest).collect());
+        }
+        None
+    }
+}

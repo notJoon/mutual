@@ -111,6 +111,8 @@ pub enum Type {
     Unit,
     /// A type name and its source location.
     Name(String, TextRange),
+    /// A nominal type constructor applied to arguments.
+    Apply(String, TextRange, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
     /// A function domain and result.
@@ -119,9 +121,161 @@ pub enum Type {
     Forall(Vec<String>, Box<Type>),
 }
 
+/// Built-in polymorphic functions.
+#[derive(Debug, Clone, Copy)]
+pub enum Builtin {
+    /// Writes the operand and a newline.
+    Print,
+    /// Wraps its operand.
+    Box,
+    /// Extracts a boxed value.
+    Unbox,
+}
+
+impl Builtin {
+    /// Looks up a built-in function in the prelude.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "print" => Some(Self::Print),
+            "box" => Some(Self::Box),
+            "unbox" => Some(Self::Unbox),
+            _ => None,
+        }
+    }
+}
+
+/// A product or variant layout, in declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape {
+    /// Tuple elements use numeric projections.
+    Tuple,
+    /// A named record with ordered field labels.
+    Record(String, Vec<String>),
+    /// A tagged enum payload.
+    Variant(String),
+    /// A box containing one value.
+    Box,
+}
+
+impl Shape {
+    /// Formats a constructed value in source notation.
+    pub fn display<'a, T: std::fmt::Display>(
+        &'a self,
+        values: &'a [T],
+        f: &mut std::fmt::Formatter<'_>,
+        product: impl Fn(&'a T) -> Option<(&'a Shape, &'a [T])>,
+    ) -> std::fmt::Result {
+        enum Part<'a, T> {
+            Text(&'a str),
+            Value(&'a T),
+            Product(&'a Shape, &'a [T]),
+        }
+        let mut pending = vec![Part::Product(self, values)];
+        while let Some(part) = pending.pop() {
+            match part {
+                Part::Text(s) => f.write_str(s)?,
+                Part::Value(v) => match product(v) {
+                    Some((shape, fields)) => pending.push(Part::Product(shape, fields)),
+                    None => v.fmt(f)?,
+                },
+                Part::Product(shape, values) => {
+                    match shape {
+                        Shape::Box => {
+                            pending.push(Part::Value(&values[0]));
+                            continue;
+                        }
+                        Shape::Variant(n) if values.is_empty() => {
+                            f.write_str(n)?;
+                            continue;
+                        }
+                        Shape::Record(n, _) | Shape::Variant(n) => f.write_str(n)?,
+                        Shape::Tuple => {}
+                    }
+                    if matches!(shape, Shape::Record(..)) {
+                        if values.is_empty() {
+                            f.write_str(" {}")?;
+                            continue;
+                        }
+                        f.write_str(" { ")?;
+                        pending.push(Part::Text(" }"));
+                    } else {
+                        f.write_str("(")?;
+                        pending.push(Part::Text(")"));
+                    }
+                    if *shape == Shape::Tuple && values.len() == 1 {
+                        pending.push(Part::Text(","));
+                    }
+                    for (i, v) in values.iter().enumerate().rev() {
+                        pending.push(Part::Value(v));
+                        if let Shape::Record(_, labels) = shape {
+                            pending.push(Part::Text(": "));
+                            pending.push(Part::Text(&labels[i]));
+                        }
+                        if i != 0 {
+                            pending.push(Part::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One declared nominal type.
+#[derive(Debug, Clone)]
+pub struct Data {
+    /// Declared type name.
+    pub name: String,
+    /// Source location of the name.
+    pub span: TextRange,
+    /// Formal type parameters.
+    pub params: Vec<String>,
+    /// Comparable type parameters.
+    pub ord: Vec<String>,
+    /// Constructors and their ordered payload types.
+    pub constructors: Vec<(Shape, Vec<Type>)>,
+}
+
+/// A checked-by-context pattern.
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    /// Matches any value, optionally binding it.
+    Any(Option<String>),
+    /// Matches a tuple or enum variant.
+    Product(Shape, Vec<Pattern>),
+    /// Matches a Boolean.
+    Bool(bool),
+    /// Matches a machine integer.
+    Integer(i128, Option<IntTy>),
+    /// Matches unit.
+    Unit,
+}
+
+impl Pattern {
+    /// Appends bound names in depth-first order.
+    pub fn bindings<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Any(Some(n)) => out.push(n),
+            Self::Product(_, ps) => {
+                for p in ps {
+                    p.bindings(out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A pattern, optional guard and result.
+#[derive(Debug)]
+pub struct Arm(pub Pattern, pub Option<Expr>, pub Expr);
+
 #[derive(Debug)]
 /// A source module ready for checking.
 pub struct Module {
+    /// Declared nominal types.
+    pub data: Vec<Data>,
     /// The top-level functions in source order.
     pub functions: Vec<Function>,
 }
@@ -135,6 +289,10 @@ pub struct Function {
     pub name: String,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
+    /// Parameters constrained to comparable values.
+    pub ord: Vec<String>,
+    /// Whether this method takes a value receiver.
+    pub receiver: bool,
     /// Parameter names and declared types.
     pub params: Vec<(String, Type)>,
     /// The declared return type.
@@ -170,6 +328,14 @@ pub enum ExprKind {
     Unit,
     /// A variable reference.
     Var(String),
+    /// Constructs a product from source-ordered (field index, initializer) pairs.
+    Make(Shape, Vec<(usize, Expr)>),
+    /// Projects a named or numeric field.
+    Field(Box<Expr>, String),
+    /// Dispatches an inherent method on its first argument.
+    Method(String, Vec<Expr>, TextRange),
+    /// Selects the first matching guarded arm.
+    Match(Box<Expr>, Vec<Arm>),
     /// A function applied to arguments.
     App(Box<Expr>, Vec<Expr>),
     /// A lambda with optionally annotated parameters.
@@ -206,6 +372,8 @@ pub enum ExprKind {
 pub enum Stmt {
     /// Binds a name with a mutability flag and initializer.
     Bind(String, bool, Expr),
+    /// Destructures an irrefutable pattern.
+    Destructure(Pattern, TextRange, Expr),
     /// Declares a mutable local with an explicit type.
     Declare(String, Type),
     /// Writes a value to a place.
@@ -221,6 +389,10 @@ pub enum Place {
     Var {
         /// The variable name.
         name: String,
+        /// Identifier for the checked projection path.
+        id: ExprId,
+        /// Field selectors in projection order.
+        fields: Vec<String>,
         /// Location of the variable name.
         span: TextRange,
     },
@@ -250,6 +422,10 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                             visit(value, bound, names, outer);
                             bound.push(n);
                         }
+                        Stmt::Destructure(p, _, v) => {
+                            visit(v, bound, names, outer);
+                            p.bindings(bound);
+                        }
                         Stmt::Declare(n, _) => bound.push(n),
                         Stmt::Store(Place::Var { name, .. }, value) => {
                             record(name, bound, names);
@@ -268,6 +444,29 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                 visit(a, bound, names, outer);
                 if let Some(b) = b {
                     visit(b, bound, names, outer);
+                }
+            }
+            E::Make(_, args) => {
+                for (_, a) in args {
+                    visit(a, bound, names, outer);
+                }
+            }
+            E::Method(_, args, _) => {
+                for a in args {
+                    visit(a, bound, names, outer);
+                }
+            }
+            E::Field(x, _) => visit(x, bound, names, outer),
+            E::Match(x, arms) => {
+                visit(x, bound, names, outer);
+                for Arm(p, g, b) in arms {
+                    let start = bound.len();
+                    p.bindings(bound);
+                    if let Some(g) = g {
+                        visit(g, bound, names, outer);
+                    }
+                    visit(b, bound, names, outer);
+                    bound.truncate(start);
                 }
             }
             E::App(f, args) => {

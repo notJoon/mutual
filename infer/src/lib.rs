@@ -1,7 +1,9 @@
 //! Type inference and checking for Mutual modules.
+mod data;
 pub mod hir;
 pub mod integer;
 mod module;
+use hir::{Arm, Pattern, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic};
@@ -37,6 +39,24 @@ pub enum ErrorKind {
     BreakOutsideLoop,
     /// Two functions have the same name.
     DuplicateFunction,
+    /// Match does not cover all values.
+    NonExhaustive,
+    /// Missing field.
+    MissingField,
+    /// Duplicate field.
+    DuplicateField,
+    /// Unknown field.
+    UnknownField,
+    /// Duplicate constructor.
+    DuplicateConstructor,
+    /// Recursive type has infinite size.
+    RecursiveType,
+    /// Binding requires an irrefutable pattern.
+    RefutableBinding,
+    /// Unknown method.
+    UnknownMethod,
+    /// Receiver type requires an annotation.
+    UnknownReceiver,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +67,7 @@ enum Ty {
     Meta(usize),
     Rigid(usize),
     Skolem { fresh: usize, binder: usize },
+    Named(String, Vec<Ty>),
     Tuple(Vec<Ty>),
     Arr(Vec<Ty>, Box<Ty>),
     All(Vec<usize>, Box<Ty>),
@@ -63,6 +84,8 @@ pub enum InferredType {
     Unit,
     /// A quantified type variable identified by its binder.
     Var(usize),
+    /// A nominal type with its type arguments.
+    Named(String, Vec<Self>),
     /// An ordered tuple of types.
     Tuple(Vec<Self>),
     /// The parameter types and result of a function.
@@ -80,6 +103,10 @@ impl Infer {
             Unit => T::Unit,
             Rigid(i) | Skolem { binder: i, .. } => T::Var(*i),
             Meta(id) => return self.resolved(self.solutions[*id - self.first_id].as_ref()?),
+            Named(n, ts) => T::Named(
+                n.clone(),
+                ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?,
+            ),
             Tuple(ts) => T::Tuple(ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?),
             Arr(ts, r) => T::Arr(
                 ts.iter().map(|t| self.resolved(t)).collect::<Option<_>>()?,
@@ -107,6 +134,7 @@ impl Ty {
             return t;
         }
         match self {
+            Named(n, a) => Named(n.clone(), a.iter().map(|x| x.map(f)).collect()),
             Tuple(a) => Tuple(a.iter().map(|x| x.map(f)).collect()),
             Arr(a, b) => arrow(a.iter().map(|x| x.map(f)).collect(), b.map(f)),
             All(ids, b) => All(ids.clone(), b.map(f).into()),
@@ -117,7 +145,7 @@ impl Ty {
     fn any(&self, p: &mut impl FnMut(&Ty) -> bool) -> bool {
         p(self)
             || match self {
-                Tuple(a) => a.iter().any(|x| x.any(p)),
+                Named(_, a) | Tuple(a) => a.iter().any(|x| x.any(p)),
                 Arr(a, b) => a.iter().any(|x| x.any(p)) || b.any(p),
                 All(_, b) => b.any(p),
                 _ => false,
@@ -134,6 +162,13 @@ enum Constraint {
 #[derive(Default)]
 struct Infer {
     // Tables cover the current body, while binder IDs remain unique across the module.
+    data_bounds: HashMap<String, Vec<bool>>,
+    constructors: HashMap<String, data::Constructor>,
+    methods: HashMap<String, (usize, bool)>,
+    targets: HashMap<ExprId, usize>,
+    paths: HashMap<ExprId, Vec<usize>>,
+    ordered: std::collections::HashSet<usize>,
+    pattern_integers: Vec<(Ty, i128, TextRange)>,
     first_id: usize,
     solutions: Vec<Option<Ty>>,
     globals: HashMap<String, Ty>,
@@ -193,6 +228,9 @@ impl Infer {
                 .into_iter()
                 .map(|i| {
                     let n = self.fresh();
+                    if self.ordered.contains(&i) {
+                        self.constraints[n - self.first_id] = Some(Constraint::Comparable);
+                    }
                     let v = if let Some(s) = &mut skolems {
                         s.push(n);
                         Skolem {
@@ -246,6 +284,7 @@ impl Infer {
                 self.relate_list(&a, &c, Self::unify)?;
                 self.unify(&b, &d)
             }
+            (Named(n, a), Named(m, b)) if n == m => self.relate_list(&a, &b, Self::unify),
             (Tuple(a), Tuple(b)) => self.relate_list(&a, &b, Self::unify),
             _ => Err(ErrorKind::Mismatch),
         }
@@ -326,6 +365,10 @@ impl Infer {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(t), &mut sk);
         match &e.kind {
+            ExprKind::Match(x, arms) => self.match_expr(x, arms, e.span, &target)?,
+            ExprKind::Make(shape, args) => {
+                self.product(shape, args, Some(&target))?;
+            }
             ExprKind::Lam {
                 params,
                 captures,
@@ -368,6 +411,11 @@ impl Infer {
         let t = match &e.kind {
             // xxx: a variable in value position always reads, so a non-`Copy` value can be
             // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
+            ExprKind::Var(n) if n.contains("::") => {
+                let &(target, _) = self.methods.get(n).ok_or(ErrorKind::UnknownMethod)?;
+                self.targets.insert(e.id, target);
+                self.globals[n].clone()
+            }
             ExprKind::Var(n) => self
                 .env
                 .iter()
@@ -388,6 +436,37 @@ impl Infer {
                 let t = self.resolve(t)?;
                 self.check(e, &t)?;
                 t
+            }
+            ExprKind::Make(shape, args) => self.product(shape, args, None)?,
+            ExprKind::Field(x, field) => {
+                let ty = self.infer(x)?;
+                let (i, t) = self.field(&ty, field)?;
+                self.paths.insert(e.id, vec![i]);
+                t
+            }
+            ExprKind::Method(method, args, span) => {
+                let receiver = self.infer(&args[0])?;
+                let name = match self.zonk(&receiver) {
+                    Named(n, _) => format!("{n}::{method}"),
+                    Meta(_) => return self.fail(ErrorKind::UnknownReceiver, args[0].span),
+                    _ => return self.fail(ErrorKind::UnknownMethod, *span),
+                };
+                let Some(&(target, true)) = self.methods.get(&name) else {
+                    return self.fail(ErrorKind::UnknownMethod, *span);
+                };
+                self.targets.insert(e.id, target);
+                let sig = self.open(self.globals[&name].clone(), None);
+                let (params, result) = self.parts(sig, args.len())?;
+                self.sub(&receiver, &params[0])?;
+                for (a, t) in args[1..].iter().zip(&params[1..]) {
+                    self.check(a, t)?;
+                }
+                result
+            }
+            ExprKind::Match(x, arms) => {
+                let result = self.meta();
+                self.match_expr(x, arms, e.span, &result)?;
+                result
             }
             ExprKind::App(f, xs) => {
                 let t = self.infer(f)?;
@@ -500,10 +579,14 @@ impl Infer {
     }
 }
 
-fn tuple_text(args: &[Ty], names: &mut HashMap<usize, String>) -> String {
+fn tuple_text(
+    args: &[Ty],
+    names: &mut HashMap<usize, String>,
+    ordered: &std::collections::HashSet<usize>,
+) -> String {
     let items = args
         .iter()
-        .map(|t| render(t, 0, names))
+        .map(|t| render(t, 0, names, ordered))
         .collect::<Vec<_>>()
         .join(", ");
     if args.len() == 1 {
@@ -513,7 +596,12 @@ fn tuple_text(args: &[Ty], names: &mut HashMap<usize, String>) -> String {
     }
 }
 
-fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
+fn render(
+    t: &Ty,
+    prec: u8,
+    names: &mut HashMap<usize, String>,
+    ordered: &std::collections::HashSet<usize>,
+) -> String {
     let (s, p) = match t {
         Integer(name) => (name.name().into(), 3),
         Unit => ("()".into(), 3),
@@ -531,17 +619,31 @@ fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
             }
             (names.entry(*i).or_insert(name).clone(), 3)
         }
-        Tuple(items) => (tuple_text(items, names), 3),
+        Named(n, items) => {
+            let args = items
+                .iter()
+                .map(|t| render(t, 0, names, ordered))
+                .collect::<Vec<_>>();
+            (
+                if args.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{n}<{}>", args.join(", "))
+                },
+                3,
+            )
+        }
+        Tuple(items) => (tuple_text(items, names, ordered), 3),
         Arr(args, b) => {
             let domain = match args.as_slice() {
-                [arg @ (Tuple(_) | Unit)] => format!("({})", render(arg, 2, names)),
-                [arg] => render(arg, 2, names),
-                args => tuple_text(args, names),
+                [arg @ (Tuple(_) | Unit)] => format!("({})", render(arg, 2, names, ordered)),
+                [arg] => render(arg, 2, names, ordered),
+                args => tuple_text(args, names, ordered),
             };
-            (format!("{domain} -> {}", render(b, 1, names)), 1)
+            (format!("{domain} -> {}", render(b, 1, names, ordered)), 1)
         }
         All(ids, b) => {
-            let body = render(b, 0, names);
+            let body = render(b, 0, names, ordered);
             let mut order = Vec::new();
             b.any(&mut |x| {
                 if let Rigid(i) = x {
@@ -553,7 +655,7 @@ fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
             });
             for i in ids {
                 if !order.contains(i) {
-                    render(&Rigid(*i), 0, names);
+                    render(&Rigid(*i), 0, names, ordered);
                     order.push(*i)
                 }
             }
@@ -562,7 +664,11 @@ fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>) -> String {
                     "forall {}. {}",
                     order
                         .iter()
-                        .map(|i| names[i].as_str())
+                        .map(|i| if ordered.contains(i) {
+                            format!("{}: Ord", names[i])
+                        } else {
+                            names[i].clone()
+                        })
                         .collect::<Vec<_>>()
                         .join(" "),
                     body
@@ -590,6 +696,12 @@ impl Infer {
     fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
         Ok(match ty {
             Type::Unit => Unit,
+            Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
+            Type::Name(n, span)
+                if self.bound_type(n).is_none() && self.data_bounds.contains_key(n) =>
+            {
+                self.nominal(n, *span, &[])?
+            }
             Type::Name(n, span) => self
                 .bound_type(n)
                 .or_else(|| match n.as_str() {
@@ -652,6 +764,11 @@ impl Infer {
                 if constraint == Constraint::Integer {
                     *entry = constraint;
                 }
+                Ok(())
+            }
+            Rigid(i) | Skolem { binder: i, .. }
+                if constraint == Constraint::Comparable && self.ordered.contains(i) =>
+            {
                 Ok(())
             }
             Integer(_) => Ok(()),
@@ -758,6 +875,13 @@ impl Infer {
                         };
                         self.env.push((n.clone(), ty, *mutable));
                     }
+                    Stmt::Destructure(p, span, v) => {
+                        let ty = self.infer(v)?;
+                        self.pattern(p, &ty, *span)?;
+                        if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
+                            return self.fail(ErrorKind::RefutableBinding, *span);
+                        }
+                    }
                     Stmt::Declare(n, annotation) => {
                         // xxx: the binding is treated as initialized, so `mut x: u8; x` type
                         // checks and fails only at run time. Definite initialization belongs to
@@ -765,7 +889,15 @@ impl Infer {
                         let ty = self.resolve(annotation)?;
                         self.env.push((n.clone(), ty, true));
                     }
-                    Stmt::Store(Place::Var { name: n, span }, value) => {
+                    Stmt::Store(
+                        Place::Var {
+                            name: n,
+                            span,
+                            fields,
+                            id,
+                        },
+                        value,
+                    ) => {
                         let index =
                             self.env
                                 .iter()
@@ -789,7 +921,18 @@ impl Infer {
                             self.error = Some(diagnostic);
                             return Err(ErrorKind::NotMutable);
                         }
-                        let ty = self.env[index].1.clone();
+                        let mut ty = self.env[index].1.clone();
+                        let mut path = Vec::new();
+                        for field in fields {
+                            let (i, t) = self.field(&ty, field).inspect_err(|k| {
+                                self.error = Some(module::diagnostic(*k, *span))
+                            })?;
+                            path.push(i);
+                            ty = t;
+                        }
+                        if !path.is_empty() {
+                            self.paths.insert(*id, path);
+                        }
                         self.check(value, &ty)?;
                     }
                     Stmt::Expr(e) => {

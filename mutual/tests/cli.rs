@@ -26,6 +26,10 @@ fn usage_and_check() {
 #[test]
 fn golden() {
     for name in [
+        "tree",
+        "state",
+        "point",
+        "errors/nonexhaustive",
         "hello",
         "fib",
         "gcd",

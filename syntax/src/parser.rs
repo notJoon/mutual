@@ -915,7 +915,7 @@ impl<'a> Parser<'a> {
 
     fn binary(&mut self, min: u8, before_body: bool) -> Result<bool> {
         let start = self.mark();
-        let mut place = self.prefix()?;
+        let mut place = self.prefix(before_body)?;
         let mut previous = None;
         while let Some((op, prec)) = self.operator() {
             if prec < min {
@@ -964,21 +964,21 @@ impl<'a> Parser<'a> {
         Ok(place)
     }
 
-    fn prefix(&mut self) -> Result<bool> {
+    fn prefix(&mut self, before_body: bool) -> Result<bool> {
         let start = self.mark();
         if self.eat(AMP) {
             self.borrow();
-            self.nested(Self::prefix)?;
+            self.nested(|p| p.prefix(before_body))?;
             self.finish(start, PREFIX);
             return Ok(false);
         }
         if matches!(self.kind(), STAR | MINUS | BANG) {
             let op = self.bump();
-            let place = self.nested(Self::prefix)?;
+            let place = self.nested(|p| p.prefix(before_body))?;
             self.finish(start, PREFIX);
             return Ok(place && op == STAR);
         }
-        let mut place = self.primary()?;
+        let mut place = self.primary(before_body)?;
         loop {
             let kind = match self.kind() {
                 DOT => {
@@ -998,17 +998,7 @@ impl<'a> Parser<'a> {
                 }
                 L_PAREN => {
                     self.bump();
-                    self.list(R_PAREN, |p| {
-                        if p.kind() != IDENT || p.next() != COLON {
-                            return p.expr().map(drop);
-                        }
-                        let arg = p.mark();
-                        p.name_atom()?;
-                        p.need(COLON)?;
-                        p.expr()?;
-                        p.finish(arg, CONSTRAINT);
-                        Ok(())
-                    })?;
+                    self.list(R_PAREN, |p| p.expr().map(drop))?;
                     CALL
                 }
                 COLON_COLON => {
@@ -1043,14 +1033,28 @@ impl<'a> Parser<'a> {
         Ok(ARRAY)
     }
 
-    fn primary(&mut self) -> Result<bool> {
+    fn primary(&mut self, before_body: bool) -> Result<bool> {
         let start = self.mark();
         let kind = match self.kind() {
             s if self.literal() || s == SELF_KW => {
                 self.atom();
                 return Ok(s == SELF_KW);
             }
-            _ if self.kind() == IDENT => return self.path(),
+            _ if self.kind() == IDENT => {
+                let place = self.path()?;
+                if before_body || !self.eat(L_BRACE) {
+                    return Ok(place);
+                }
+                self.list(R_BRACE, |p| {
+                    let field = p.mark();
+                    p.name_atom()?;
+                    p.need(COLON)?;
+                    p.expr()?;
+                    p.finish(field, CONSTRAINT);
+                    Ok(())
+                })?;
+                RECORD
+            }
             L_PAREN => return self.tuple(true, Self::expr),
             L_BRACK => self.array()?,
             L_BRACE => {
@@ -1063,7 +1067,7 @@ impl<'a> Parser<'a> {
                 self.block()?;
                 if self.eat(ELSE_KW) {
                     if self.kind() == IF_KW {
-                        self.nested(Self::primary)?;
+                        self.nested(|p| p.primary(before_body))?;
                     } else {
                         self.block()?;
                     }

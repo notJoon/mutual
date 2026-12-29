@@ -126,3 +126,62 @@ fn call_depth_boundary_includes_main() {
         assert_execution(&src, "", error);
     }
 }
+
+#[test]
+fn data_examples_agree_with_goldens() {
+    for (src, expected) in [
+        (
+            include_str!("../../../examples/tree.mt"),
+            include_str!("../../../examples/tree.out"),
+        ),
+        (
+            include_str!("../../../examples/state.mt"),
+            include_str!("../../../examples/state.out"),
+        ),
+        (
+            include_str!("../../../examples/point.mt"),
+            include_str!("../../../examples/point.out"),
+        ),
+    ] {
+        assert_execution(src, expected, None);
+    }
+}
+
+#[test]
+fn generic_methods_preserve_copies_and_constructor_evaluation_order() {
+    assert_execution(
+        "struct Pair<a> { x: a, y: a }
+         impl Pair<t> {
+           fn new(x,y: t) -> Pair<t> { Pair { x: x, y: y } }
+           fn first(self) -> t { self.x }
+         }
+         fn main() {
+           mut i = 1u8
+           mut p = Pair { y: { i := i + 1; (i,i) }, x: { i := i + 1; (i,i) } }
+           q = p
+           p.x.0 := q.y.1
+           print(p)
+           print(q)
+           print(Pair::new(true,false).first())
+         }",
+        "Pair { x: (2, 3), y: (2, 2) }\nPair { x: (3, 3), y: (2, 2) }\ntrue\n",
+        None,
+    );
+}
+
+#[test]
+fn nested_patterns_guard_fallthrough_and_capture() {
+    assert_execution(
+        "enum E { A, B((i8,bool)) }
+         fn f(x: E) -> () -> i8 {
+           match x {
+             B((-1,b)) if b -> () -> 0
+             B((n,_)) -> () -> n
+             A -> () -> 7
+           }
+         }
+         fn main() { print(f(B((-1,false)))()); print(f(B((-1,true)))()); print(f(A)()) }",
+        "-1\n0\n7\n",
+        None,
+    );
+}

@@ -75,6 +75,11 @@ impl SourceFile {
 }
 
 impl FnDef {
+    /// Wraps a function or inherent method declaration.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == FN_DEF).then_some(Self(node))
+    }
+
     /// Returns the underlying declaration node.
     pub fn syntax(&self) -> &SyntaxNode {
         &self.0
@@ -223,7 +228,7 @@ syntax_enum!(Expr, "Views a Mutual expression.",
         RETURN => Return(ReturnExpr), BINARY => Binary(BinExpr), PREFIX => Prefix(PrefixExpr),
         CALL => Call(Call), LAMBDA => Lambda(Lambda) }
     leaves { UNIT => Unit, BREAK => Break, CONTINUE => Continue }
-    other { FIELD, TRY, INDEX, SPECIALIZE, ARRAY, REPEAT, MATCH, FOR, UNSAFE, TUPLE, CONSTRAINT, ERROR });
+    other { FIELD, TRY, INDEX, SPECIALIZE, ARRAY, REPEAT, MATCH, FOR, UNSAFE, TUPLE, RECORD, ERROR });
 
 syntax_enum!(Type, "Views a Mutual type.",
     nodes { ATOM => Name(Atom), GROUP => Group(Group), TUPLE => Tuple(Tuple),

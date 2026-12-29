@@ -4,7 +4,10 @@
 //! 128 bits, so it shares no evaluation code with `mutual::eval`. Keep it simple rather than
 //! fast: its only job is to define what the VM must print and report.
 use infer::{
-    hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, Function, LogicOp, Place, Stmt, Type, UnOp},
+    hir::{
+        ArithOp, Arm, BinOp, Builtin, CmpOp, Expr, ExprKind as E, Function, LogicOp, Pattern,
+        Place, Shape, Stmt, Type, UnOp,
+    },
     InferredType, IntTy,
 };
 use mutual::{eval::MAX_CALL_DEPTH, Diagnostic, DiagnosticKind, EntryKind, Program, RuntimeKind};
@@ -98,17 +101,22 @@ impl Drop for Closure<'_> {
 
 #[derive(Clone)]
 enum Value<'a> {
+    Product(&'a Shape, Vec<Value<'a>>),
     Integer(Integer),
     Bool(bool),
     Unit,
     Function(&'a Function),
     Closure(Rc<Closure<'a>>),
-    Print,
+    Builtin(Builtin),
 }
 
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Product(s, vs) => s.display(vs, f, |v| match v {
+                Value::Product(s, vs) => Some((*s, vs)),
+                _ => None,
+            }),
             Self::Integer(n) => n.value.fmt(f),
             Self::Bool(b) => b.fmt(f),
             Self::Unit => f.write_str("()"),
@@ -118,13 +126,18 @@ impl fmt::Display for Value<'_> {
 }
 
 enum Task<'a> {
+    Make(&'a Shape, &'a [(usize, Expr)]),
+    Field(usize),
+    Choose(&'a [Arm]),
+    Guard(Value<'a>, &'a [Arm], &'a Expr, usize),
+    Destructure(&'a Pattern),
     Expr(&'a Expr),
     Stmt(&'a Stmt),
     Drop,
     Unit,
     Scope(usize),
     Bind(&'a str),
-    Store(&'a str),
+    Store(&'a str, &'a [usize]),
     Unary(UnOp),
     Arith(ArithOp),
     Cmp(CmpOp),
@@ -227,12 +240,14 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 E::Bool(b) => frame.values.push(Value::Bool(*b)),
                 E::Unit => frame.values.push(Value::Unit),
                 E::Var(n) => {
-                    let value = if let Some(v) = frame.lookup(n) {
+                    let value = if let Some(target) = program.target(e.id) {
+                        Value::Function(&program.module().functions[target])
+                    } else if let Some(v) = frame.lookup(n) {
                         v.clone().ok_or_else(|| error(RuntimeKind::Uninitialized))?
                     } else if let Some(f) = functions.get(n.as_str()) {
                         Value::Function(f)
-                    } else if n == "print" {
-                        Value::Print
+                    } else if let Some(builtin) = Builtin::named(n) {
+                        Value::Builtin(builtin)
                     } else {
                         return Err(error(RuntimeKind::InvalidValue));
                     };
@@ -257,6 +272,29 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                         body,
                         captures,
                     })));
+                }
+                E::Make(s, args) => {
+                    frame.push(Task::Make(s, args), span);
+                    for (_, a) in args.iter().rev() {
+                        frame.expr(a);
+                    }
+                }
+                E::Field(x, _) => {
+                    frame.push(Task::Field(program.path(e.id)[0]), span);
+                    frame.expr(x);
+                }
+                E::Match(x, arms) => {
+                    frame.push(Task::Choose(arms), span);
+                    frame.expr(x);
+                }
+                E::Method(_, args, _) => {
+                    frame.values.push(Value::Function(
+                        &program.module().functions[program.target(e.id).unwrap()],
+                    ));
+                    frame.push(Task::Call(args.len()), span);
+                    for a in args.iter().rev() {
+                        frame.expr(a);
+                    }
                 }
                 E::App(f, args) => {
                     frame.push(Task::Call(args.len()), span);
@@ -333,8 +371,30 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.expr(e);
                 }
                 Stmt::Declare(n, _) => frame.env.push((n, None)),
-                Stmt::Store(Place::Var { name, span }, e) => {
-                    frame.push(Task::Store(name), *span);
+                Stmt::Destructure(p, span, e) => {
+                    frame.push(Task::Destructure(p), *span);
+                    frame.expr(e);
+                }
+                Stmt::Store(
+                    Place::Var {
+                        name,
+                        span,
+                        fields,
+                        id,
+                    },
+                    e,
+                ) => {
+                    frame.push(
+                        Task::Store(
+                            name,
+                            if fields.is_empty() {
+                                &[]
+                            } else {
+                                program.path(*id)
+                            },
+                        ),
+                        *span,
+                    );
                     frame.expr(e);
                 }
             },
@@ -342,11 +402,76 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 let v = frame.pop();
                 frame.env.push((n, Some(v)));
             }
-            Task::Store(n) => {
+            Task::Store(n, path) => {
                 let v = frame.pop();
-                *frame
+                let slot = frame
                     .lookup(n)
-                    .ok_or_else(|| error(RuntimeKind::InvalidValue))? = Some(v);
+                    .ok_or_else(|| error(RuntimeKind::InvalidValue))?;
+                if path.is_empty() {
+                    *slot = Some(v);
+                    continue;
+                }
+                let mut field = slot
+                    .as_mut()
+                    .ok_or_else(|| error(RuntimeKind::Uninitialized))?;
+                for &i in path {
+                    let Value::Product(_, vs) = field else {
+                        return Err(error(RuntimeKind::InvalidValue));
+                    };
+                    field = &mut vs[i];
+                }
+                *field = v;
+            }
+            Task::Make(s, args) => {
+                let mut values = vec![Value::Unit; args.len()];
+                for (i, _) in args.iter().rev() {
+                    values[*i] = frame.pop();
+                }
+                frame.values.push(Value::Product(s, values));
+            }
+            Task::Field(i) => {
+                let Value::Product(_, vs) = frame.pop() else {
+                    return Err(error(RuntimeKind::InvalidValue));
+                };
+                frame.values.push(vs.into_iter().nth(i).unwrap());
+            }
+            Task::Destructure(p) => {
+                let v = frame.pop();
+                if !bind(p, &v, &mut frame.env) {
+                    return Err(error(RuntimeKind::InvalidValue));
+                }
+            }
+            Task::Choose(arms) => {
+                let v = frame.pop();
+                let scope = frame.env.len();
+                let mut rest = arms;
+                loop {
+                    let Some((Arm(p, g, b), later)) = rest.split_first() else {
+                        return Err(error(RuntimeKind::InvalidValue));
+                    };
+                    if bind(p, &v, &mut frame.env) {
+                        if let Some(g) = g {
+                            frame.push(Task::Guard(v, later, b, scope), span);
+                            frame.expr(g);
+                        } else {
+                            frame.push(Task::Scope(scope), span);
+                            frame.expr(b);
+                        }
+                        break;
+                    }
+                    frame.env.truncate(scope);
+                    rest = later;
+                }
+            }
+            Task::Guard(v, later, b, scope) => {
+                if matches!(frame.pop(), Value::Bool(true)) {
+                    frame.push(Task::Scope(scope), span);
+                    frame.expr(b);
+                    continue;
+                }
+                frame.env.truncate(scope);
+                frame.values.push(v);
+                frame.push(Task::Choose(later), span);
             }
             Task::Scope(len) => frame.env.truncate(len),
             Task::Drop => {
@@ -416,7 +541,19 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 let args = frame.values.split_off(frame.values.len() - n);
                 let callee = frame.pop();
                 let next = match callee {
-                    Value::Print => {
+                    Value::Builtin(Builtin::Box) => {
+                        frame.values.push(Value::Product(&Shape::Box, args));
+                        continue;
+                    }
+                    Value::Builtin(Builtin::Unbox) => {
+                        let Some(Value::Product(Shape::Box, mut values)) = args.into_iter().next()
+                        else {
+                            return Err(error(RuntimeKind::InvalidValue));
+                        };
+                        frame.values.push(values.pop().unwrap());
+                        continue;
+                    }
+                    Value::Builtin(Builtin::Print) => {
                         writeln!(out, "{}", args[0]).map_err(|_| error(RuntimeKind::Output))?;
                         frame.values.push(Value::Unit);
                         continue;
@@ -446,6 +583,23 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 }
                 frames.push(next);
             }
+        }
+    }
+}
+
+fn bind<'a>(p: &'a Pattern, v: &Value<'a>, env: &mut Env<'a>) -> bool {
+    match p {
+        Pattern::Any(n) => {
+            if let Some(n) = n {
+                env.push((n, Some(v.clone())));
+            }
+            true
+        }
+        Pattern::Unit => matches!(v, Value::Unit),
+        Pattern::Integer(n, _) => matches!(v,Value::Integer(i) if i.value==*n),
+        Pattern::Bool(b) => matches!(v,Value::Bool(i) if i==b),
+        Pattern::Product(shape, ps) => {
+            matches!(v,Value::Product(s,vs) if *s==shape && ps.iter().zip(vs).all(|(p,v)|bind(p,v,env)))
         }
     }
 }

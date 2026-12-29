@@ -5,7 +5,10 @@
 //! caller placed the arguments, and the result replaces the callee slot.
 use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
-    hir::{ArithOp, BinOp, CmpOp, Expr, ExprKind as E, LogicOp, Place, Stmt, Type, UnOp},
+    hir::{
+        ArithOp, Arm, BinOp, Builtin, CmpOp, Expr, ExprKind as E, LogicOp, Pattern, Place, Shape,
+        Stmt, Type, UnOp,
+    },
     integer::Integer,
     InferredType, IntTy,
 };
@@ -91,12 +94,10 @@ impl Closure {
         }
     }
 
-    fn take_closures(&mut self, pending: &mut Vec<Rc<Closure>>) {
+    fn take_children(&mut self, pending: &mut Vec<Value>) {
         for value in self.inline.iter_mut().chain(self.spill.iter_mut()) {
-            if let Value::Closure(_) = value {
-                if let Value::Closure(child) = std::mem::replace(value, Value::Unit) {
-                    pending.push(child);
-                }
+            if matches!(value, Value::Closure(_) | Value::Product(_)) {
+                pending.push(std::mem::replace(value, Value::Unit));
             }
         }
     }
@@ -106,19 +107,46 @@ impl Drop for Closure {
     fn drop(&mut self) {
         #[cfg(test)]
         probe::closure_dropped();
-        // A chain of captured functions can outlive all its call frames.
         let mut pending = Vec::new();
-        self.take_closures(&mut pending);
-        while let Some(child) = pending.pop() {
-            if let Ok(mut child) = Rc::try_unwrap(child) {
-                child.take_closures(&mut pending);
+        self.take_children(&mut pending);
+        drop_values(pending);
+    }
+}
+
+#[derive(Clone)]
+struct Product {
+    shape: Rc<Shape>,
+    fields: Vec<Value>,
+}
+
+impl Drop for Product {
+    fn drop(&mut self) {
+        drop_values(std::mem::take(&mut self.fields));
+    }
+}
+
+// Data and closures can contain each other to arbitrary depth.
+fn drop_values(mut pending: Vec<Value>) {
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Closure(c) => {
+                if let Ok(mut c) = Rc::try_unwrap(c) {
+                    c.take_children(&mut pending);
+                }
             }
+            Value::Product(p) => {
+                if let Ok(mut p) = Rc::try_unwrap(p) {
+                    pending.append(&mut p.fields);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 #[derive(Clone)]
 enum Value {
+    Product(Rc<Product>),
     Integer(Integer),
     Bool(bool),
     Unit,
@@ -127,7 +155,7 @@ enum Value {
     Uninit,
     Function(u32),
     Closure(Rc<Closure>),
-    Print,
+    Builtin(Builtin),
 }
 const _: () = assert!(std::mem::size_of::<Value>() <= 16);
 
@@ -136,6 +164,10 @@ impl fmt::Display for Value {
         match self {
             Self::Integer(n) => n.value().fmt(f),
             Self::Bool(b) => b.fmt(f),
+            Self::Product(p) => p.shape.display(&p.fields, f, |v| match v {
+                Value::Product(p) => Some((&p.shape, &p.fields)),
+                _ => None,
+            }),
             Self::Unit => f.write_str("()"),
             _ => f.write_str("<fn>"),
         }
@@ -157,11 +189,15 @@ type Reg = u32;
 /// One instruction: destination first, then sources, then any jump target.
 #[derive(Clone, Copy, Debug)]
 enum Op {
+    Make(Reg, Reg, u32, u32),
+    Field(Reg, Reg, usize),
+    Matches(Reg, Reg, u32),
+    StorePath(Reg, Reg, infer::hir::ExprId),
     Int(Reg, Integer),
     Bool(Reg, bool),
     Unit(Reg),
     Function(Reg, u32),
-    Print(Reg),
+    Builtin(Reg, Builtin),
     Closure(Reg, u32),
     /// Raises an error that only occurs when the code runs.
     Fail(RuntimeKind),
@@ -204,7 +240,7 @@ impl Op {
             | Op::Bool(d, _)
             | Op::Unit(d)
             | Op::Function(d, _)
-            | Op::Print(d)
+            | Op::Builtin(d, _)
             | Op::Closure(d, _)
             | Op::Check(d)
             | Op::Clear(d)
@@ -214,7 +250,11 @@ impl Op {
             | Op::CallFunction(d, _)
             | Op::CallPrint(d)
             | Op::Ret(d) => [Some(d), None, None],
-            Op::Move(d, s)
+            Op::Field(d, s, _)
+            | Op::Matches(d, s, _)
+            | Op::StorePath(d, s, _)
+            | Op::Make(d, s, ..)
+            | Op::Move(d, s)
             | Op::Unary(_, d, s)
             | Op::ArithImm(_, d, s, _)
             | Op::CmpImm(_, d, s, _)
@@ -230,6 +270,8 @@ impl Op {
 type Spans = [TextRange; 3];
 
 struct Code {
+    shapes: Vec<Rc<Shape>>,
+    patterns: Vec<Pattern>,
     ops: Vec<Op>,
     spans: Vec<Spans>,
     registers: u32,
@@ -264,6 +306,8 @@ struct Local<'a> {
 
 /// Compiles one function or lambda body.
 struct Body<'a> {
+    shapes: Vec<Rc<Shape>>,
+    patterns: Vec<Pattern>,
     ops: Vec<Op>,
     spans: Vec<Spans>,
     scope: Vec<Local<'a>>,
@@ -276,6 +320,8 @@ struct Body<'a> {
 impl<'a> Body<'a> {
     fn new(scope: Vec<Local<'a>>, next: Reg) -> Self {
         Self {
+            shapes: Vec::new(),
+            patterns: Vec::new(),
             ops: Vec::new(),
             spans: Vec::new(),
             scope,
@@ -354,6 +400,8 @@ impl<'a> Body<'a> {
             );
         }
         Code {
+            shapes: self.shapes,
+            patterns: self.patterns,
             ops: self.ops,
             spans: self.spans,
             registers: self.registers,
@@ -409,10 +457,19 @@ fn store_free(e: &Expr) -> bool {
         | E::Return(None) => true,
         // A lambda body assigns only its own frame.
         E::Lam { .. } => true,
+        E::Make(_, args) => args.iter().all(|(_, a)| store_free(a)),
+        E::Method(_, args, _) => args.iter().all(store_free),
+        E::Field(x, _) => store_free(x),
+        E::Match(x, arms) => {
+            store_free(x)
+                && arms
+                    .iter()
+                    .all(|Arm(_, g, b)| g.as_ref().is_none_or(store_free) && store_free(b))
+        }
         E::App(f, args) => store_free(f) && args.iter().all(store_free),
         E::Block(stmts, tail) => {
             stmts.iter().all(|s| match s {
-                Stmt::Bind(_, _, e) | Stmt::Expr(e) => store_free(e),
+                Stmt::Destructure(_, _, e) | Stmt::Bind(_, _, e) | Stmt::Expr(e) => store_free(e),
                 Stmt::Declare(..) => true,
                 Stmt::Store(..) => false,
             }) && tail.as_deref().is_none_or(store_free)
@@ -449,7 +506,7 @@ impl<'a> Compiler<'a> {
         let mut body = Body::new(scope.collect(), f.params.len() as Reg);
         for (i, (_, ty)) in f.params.iter().enumerate() {
             let scalar = match ty {
-                Type::Unit | Type::Tuple(_) => true,
+                Type::Unit => true,
                 Type::Name(n, _) => {
                     !f.type_params.contains(n) && (n == "bool" || IntTy::from_suffix(n).is_some())
                 }
@@ -466,12 +523,7 @@ impl<'a> Compiler<'a> {
     fn may_hold_closure(ty: Option<&InferredType>) -> bool {
         !matches!(
             ty,
-            Some(
-                InferredType::Integer(_)
-                    | InferredType::Bool
-                    | InferredType::Unit
-                    | InferredType::Tuple(_)
-            )
+            Some(InferredType::Integer(_) | InferredType::Bool | InferredType::Unit)
         )
     }
 
@@ -491,6 +543,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn callee(&self, b: &Body<'a>, e: &Expr) -> Callee {
+        if let Some(target) = self
+            .program
+            .target(strip(e).id)
+            .filter(|_| matches!(strip(e).kind, E::Var(_)))
+        {
+            return Callee::Function(target as u32);
+        }
         match &strip(e).kind {
             E::Var(n) if b.resolve(n).is_none() => match self.globals.get(n.as_str()) {
                 Some(&f) => Callee::Function(f),
@@ -505,7 +564,9 @@ impl<'a> Compiler<'a> {
     fn pure(&self, b: &Body<'a>, e: &Expr) -> bool {
         match &strip(e).kind {
             E::Var(n) => {
-                b.resolve(n).is_some() || self.globals.contains_key(n.as_str()) || n == "print"
+                b.resolve(n).is_some()
+                    || self.globals.contains_key(n.as_str())
+                    || Builtin::named(n).is_some()
             }
             E::Bool(_) | E::Unit => true,
             E::Integer { .. } => self.literal(e).is_some(),
@@ -645,6 +706,73 @@ impl<'a> Compiler<'a> {
             b.closure_regs.insert(dst);
         }
         match &e.kind {
+            E::Make(shape, args) => {
+                let start = b.next;
+                for _ in args {
+                    b.temp();
+                }
+                for (i, a) in args {
+                    self.to(b, a, start + *i as Reg);
+                }
+                let layout = b.shapes.len() as u32;
+                b.shapes.push(Rc::new(shape.clone()));
+                b.emit(
+                    Op::Make(
+                        dst,
+                        if args.is_empty() { dst } else { start },
+                        args.len() as u32,
+                        layout,
+                    ),
+                    [span; 3],
+                );
+            }
+            E::Field(x, _) => {
+                let r = self.any(b, x);
+                b.emit(
+                    Op::Field(dst, r, self.program.types.path(e.id)[0]),
+                    [span, x.span, x.span],
+                );
+            }
+            E::Method(_, args, _) => {
+                let r = b.temp();
+                for a in args {
+                    let slot = b.temp();
+                    self.to(b, a, slot);
+                }
+                b.emit(
+                    Op::CallFunction(r, self.program.target(e.id).expect("checked method") as u32),
+                    [span; 3],
+                );
+                b.emit(Op::Move(dst, r), [span; 3]);
+            }
+            E::Match(x, arms) => {
+                let src = b.temp();
+                self.to(b, x, src);
+                let scope = b.scope.len();
+                let first = b.next;
+                let mut ends = Vec::new();
+                for Arm(p, g, body) in arms {
+                    let flag = b.temp();
+                    let index = b.patterns.len() as u32;
+                    b.patterns.push(p.clone());
+                    b.emit(Op::Matches(flag, src, index), [span; 3]);
+                    let miss = b.emit(Op::JumpIf(flag, false, 0), [span; 3]);
+                    bind_pattern(b, p, src, span);
+                    let guard = g.as_ref().map(|g| self.branch(b, g, false, g.span));
+                    self.to(b, body, dst);
+                    ends.push(b.emit(Op::Jump(0), [span; 3]));
+                    if let Some(at) = guard {
+                        b.patch(at);
+                    }
+                    b.patch(miss);
+                    b.scope.truncate(scope);
+                    b.next = first;
+                }
+                b.emit(Op::Fail(RuntimeKind::InvalidValue), [span; 3]);
+                for end in ends {
+                    b.patch(end);
+                }
+            }
             E::Integer { .. } => {
                 let op = self
                     .literal(e)
@@ -658,12 +786,14 @@ impl<'a> Compiler<'a> {
                 b.emit(Op::Unit(dst), [span; 3]);
             }
             E::Var(n) => {
-                let op = if let Some(local) = b.resolve(n) {
+                let op = if let Some(target) = self.program.target(e.id) {
+                    Op::Function(dst, target as u32)
+                } else if let Some(local) = b.resolve(n) {
                     Op::Move(dst, local.reg)
                 } else if let Some(&f) = self.globals.get(n.as_str()) {
                     Op::Function(dst, f)
-                } else if n == "print" {
-                    Op::Print(dst)
+                } else if let Some(builtin) = Builtin::named(n) {
+                    Op::Builtin(dst, builtin)
                 } else {
                     Op::Fail(RuntimeKind::InvalidValue)
                 };
@@ -900,9 +1030,27 @@ impl<'a> Compiler<'a> {
                 b.emit(Op::Clear(r), [TextRange::default(); 3]);
                 b.bind(n, r, true);
             }
-            Stmt::Store(Place::Var { name, span }, e) => {
+            Stmt::Destructure(p, span, e) => {
+                let r = b.temp();
+                self.to(b, e, r);
+                bind_pattern(b, p, r, *span);
+            }
+            Stmt::Store(
+                Place::Var {
+                    name,
+                    span,
+                    fields,
+                    id,
+                },
+                e,
+            ) => {
                 let mark = b.next;
                 match b.resolve(name) {
+                    Some(local) if !fields.is_empty() => {
+                        let r = b.temp();
+                        self.to(b, e, r);
+                        b.emit(Op::StorePath(local.reg, r, *id), [*span; 3]);
+                    }
                     Some(local) if Self::writes_last(e) => self.to(b, e, local.reg),
                     Some(local) => {
                         let t = b.temp();
@@ -922,6 +1070,33 @@ impl<'a> Compiler<'a> {
                 b.next = mark;
             }
         }
+    }
+}
+
+fn bind_pattern<'a>(b: &mut Body<'a>, p: &'a Pattern, src: Reg, span: TextRange) {
+    match p {
+        Pattern::Any(Some(n)) => b.bind(n, src, false),
+        Pattern::Product(_, ps) => {
+            for (i, p) in ps.iter().enumerate() {
+                let r = b.temp();
+                b.emit(Op::Field(r, src, i), [span; 3]);
+                b.closure_regs.insert(r);
+                bind_pattern(b, p, r, span);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn matches_pattern(value: &Value, p: &Pattern) -> bool {
+    match (p, value) {
+        (Pattern::Any(_), _) | (Pattern::Unit, Value::Unit) => true,
+        (Pattern::Integer(n, _), Value::Integer(v)) => *n == v.value(),
+        (Pattern::Bool(b), Value::Bool(v)) => b == v,
+        (Pattern::Product(s, ps), Value::Product(v)) => {
+            s == v.shape.as_ref() && ps.iter().zip(&v.fields).all(|(p, v)| matches_pattern(v, p))
+        }
+        _ => false,
     }
 }
 
@@ -1058,11 +1233,45 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
         let op = *unsafe { ops.get_unchecked(pc) };
         pc += 1;
         match op {
+            Op::Make(d, start, count, i) => {
+                let values = regs[start as usize..start as usize + count as usize].to_vec();
+                set!(
+                    d,
+                    Value::Product(Rc::new(Product {
+                        shape: code.shapes[i as usize].clone(),
+                        fields: values
+                    }))
+                );
+            }
+            Op::Field(d, r, i) => {
+                let Value::Product(p) = read!(r, 1) else {
+                    fail!(RuntimeKind::InvalidValue, 0)
+                };
+                set!(d, p.fields[i].clone());
+            }
+            Op::Matches(d, r, i) => set!(
+                d,
+                Value::Bool(matches_pattern(read!(r, 1), &code.patterns[i as usize]))
+            ),
+            Op::StorePath(r, s, id) => {
+                let value = read!(s, 1).clone();
+                let mut slot = &mut regs[r as usize];
+                for &i in program.types.path(id) {
+                    if matches!(slot, Value::Uninit) {
+                        fail!(RuntimeKind::Uninitialized, 0);
+                    }
+                    let Value::Product(p) = slot else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    slot = &mut Rc::make_mut(p).fields[i];
+                }
+                *slot = value;
+            }
             Op::Int(d, n) => set!(d, Value::Integer(n)),
             Op::Bool(d, v) => set!(d, Value::Bool(v)),
             Op::Unit(d) => set!(d, Value::Unit),
             Op::Function(d, f) => set!(d, Value::Function(f)),
-            Op::Print(d) => set!(d, Value::Print),
+            Op::Builtin(d, b) => set!(d, Value::Builtin(b)),
             Op::Fail(kind) => fail!(kind, 0),
             Op::Move(d, s) => {
                 let value = read!(s, 1).clone();
@@ -1143,7 +1352,25 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             }
             Op::Call(r, argc) => {
                 let (target, captured) = match &regs[r as usize] {
-                    Value::Print => {
+                    Value::Builtin(Builtin::Box) => {
+                        let value = regs[r as usize + 1].clone();
+                        set!(
+                            r,
+                            Value::Product(Rc::new(Product {
+                                shape: Rc::new(Shape::Box),
+                                fields: vec![value]
+                            }))
+                        );
+                        continue;
+                    }
+                    Value::Builtin(Builtin::Unbox) => {
+                        let Value::Product(p) = &regs[r as usize + 1] else {
+                            fail!(RuntimeKind::InvalidValue, 0)
+                        };
+                        set!(r, p.fields[0].clone());
+                        continue;
+                    }
+                    Value::Builtin(Builtin::Print) => {
                         let r = r as usize;
                         writeln!(out, "{}", regs[r + 1])
                             .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;

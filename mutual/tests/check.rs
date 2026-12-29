@@ -16,6 +16,9 @@ macro_rules! accepts {
 }
 
 accepts! {
+    ord_comparison: "fn lt<a: Ord>(x, y: a) -> bool { x < y }\nfn f() -> bool { lt(true, false) }",
+    field_path: "struct P { pair: (u8,bool) }\nfn f() { mut p = P { pair: (0u8,true) }; p.pair.0 := 2 }",
+    guard: "fn f(x: bool) -> bool { match x { y if y -> true, _ -> false } }",
     add: "fn add(x, y: i32) -> i32 { x + y }" => ["add": "(i32, i32) -> i32"],
     fact: "fn fact(n: u64) -> u64 { if n == 0 { 1 } else { n * fact(n - 1) } }" => ["fact": "u64 -> u64"],
     parity: "fn even(n: u8) -> bool { if n == 0 { true } else { odd(n - 1) } }
@@ -83,6 +86,15 @@ macro_rules! rejects {
 }
 
 rejects! {
+    nested_match: "enum E { A, B(bool) }\nfn f(x: E) { match x { A -> (), B(true) -> () } }" => Type(NonExhaustive), "match x { A -> (), B(true) -> () }",
+    missing_field: "struct P { x: bool }\nfn f() -> P { P {} }" => Type(MissingField), "P {}",
+    repeated_field: "struct P { x: bool }\nfn f() -> P { P { x: true, x: false } }" => Type(DuplicateField), "x",
+    extra_field: "struct P { x: bool }\nfn f() -> P { P { z: true } }" => Type(UnknownField), "z",
+    duplicate_variant: "enum A { X }\nenum B { X }" => Type(DuplicateConstructor), "X",
+    recursive_type: "enum T { A(T) }" => Type(RecursiveType), "T",
+    refutable: "enum E { A, B(bool) }\nfn f(e: E) { B(x) = e }" => Type(RefutableBinding), "B(x)",
+    unknown_method: "struct P {}\nfn f(p: P) { p.m() }" => Type(UnknownMethod), "m",
+    ambiguous_receiver: "fn f() { g = x -> x.m() }" => Type(UnknownReceiver), "x",
     ambiguous: "// 한글\nfn f() { x = 1 }" => Type(AmbiguousInteger), "1",
     integer_bool: "fn f() -> bool { 1 }" => Type(Mismatch), "1",
     widening: "fn f(x: i32) -> i64 { x }" => Type(Mismatch), "x",
@@ -90,12 +102,12 @@ rejects! {
     outside: "fn f() { break }" => Type(BreakOutsideLoop), "break",
     condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Type(Mismatch), "x",
     unbound: "fn f() -> i32 { g() }" => Type(UnboundVariable), "g",
-    structure: "struct S { }" => Lower(LowerKind::Unsupported), "struct S { }",
+    trait_decl: "trait S { }" => Lower(LowerKind::Unsupported), "trait S { }",
     reference: "fn f(x: &i32) { }" => Lower(LowerKind::Unsupported), "&i32",
     escape: "fn f() { g = x -> (y -> x : forall a. a -> a) }" => Type(SkolemEscape), "y -> x",
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
-    bound: "fn f<a: Ord>() {}" => Lower(LowerKind::Unsupported), "a: Ord",
+    bound: "fn f<a: Eq>() {}" => Lower(LowerKind::Unsupported), "a: Eq",
     arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => Type(ArityMismatch), "add(1)",
     too_big: "fn f() -> u8 { 300 }" => Type(IntegerOutOfRange), "300",
     suffix_range: "fn f() { print(256u8) }" => Type(IntegerOutOfRange), "256u8",
@@ -225,4 +237,48 @@ fn lambda_captures_free_locals_through_nested_lambdas() {
         panic!()
     };
     assert_eq!(captures, &["y", "x"]);
+}
+
+#[test]
+fn guarded_arm_preserves_nested_missing_witness() {
+    let src = "enum E { A, B((bool,bool)) }
+fn f(e: E) { match e { A -> (), B((true,_)) -> (), B((_,false)) -> (), B(t) if t.1 -> () } }";
+    let errors = check(src).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].kind, Type(NonExhaustive));
+    assert!(errors[0].message.contains("B((false, true))"), "{errors:?}");
+}
+
+rejects! {
+    ord_call: "fn lt<a: Ord>(x,y: a) -> bool { x <= y }\nfn f() -> bool { lt(box(true),box(false)) }" => Type(Mismatch),"box(true)",
+    recursive_wrapper: "struct Inline<a> { x: a }\nenum T { A(Inline<T>) }" => Type(RecursiveType),"T",
+    immutable_field: "struct P { x: u8 }\nfn f(p: P) { p.x := 1 }" => Type(NotMutable),"p",
+    borrowed_receiver: "struct P {}\nimpl P { fn f(&self) {} }" => Lower(LowerKind::Unsupported),"&self",
+    repeated_method: "struct P {}\nimpl P { fn f(self) {} }\nimpl P { fn f() {} }" => Type(DuplicateFunction),"f",
+}
+
+accepts! {
+    boxed_wrapper: "struct Indirect<a> { x: Box<a> }\nenum T { A(Indirect<T>) }",
+}
+
+accepts! {
+    record_context: "struct P {}\nimpl P { fn yes(self) -> bool { true } }\nstruct F<a> { f: a -> bool }\nfn make() -> F<P> { F { f: p -> p.yes() } }",
+}
+
+accepts! {
+    impossible_payload: "enum Void {}\nenum E { Never(Box<Void>), Yes }\nfn f(e: E) { match e { Yes -> () } }",
+}
+
+accepts! {
+    bounded_record_method: "struct P<a: Ord> { x: a }\nimpl P<t> { fn before(self, v: t) -> bool { self.x < v } }\nfn f() -> bool { P { x: 1u8 }.before(2) }",
+}
+
+rejects! {
+    bounded_variant_payload: "enum E<a: Ord> { Wrap(a) }\nfn f() { x = Wrap(box(true)) }" => Type(Mismatch),"box(true)",
+}
+
+accepts! {
+    match_arms_use_annotated_result: "struct P {}
+        impl P { fn ok(self) -> bool { true } }
+        fn choose(b: bool) -> P -> bool { match b { true -> p -> p.ok(), false -> _p -> false } }",
 }

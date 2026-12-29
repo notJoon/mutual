@@ -34,6 +34,17 @@ fn ty(n: ast::Type) -> Result<Type> {
             let token = a.name().ok_or_else(missing)?;
             Type::Name(token.to_string(), token.text_range())
         }
+        ast::Type::Other(node) if node.kind() == APPLY => {
+            let head = node.first_child().ok_or_else(missing)?;
+            Type::Apply(
+                name(head.clone())?,
+                head.text_range(),
+                node.children()
+                    .skip(1)
+                    .map(node_ty)
+                    .collect::<Result<_>>()?,
+            )
+        }
         ast::Type::Unit(_) => Type::Unit,
         ast::Type::Tuple(t) => Type::Tuple(t.elements().map(ty).collect::<Result<_>>()?),
         ast::Type::Group(g) => ty(g.ty().ok_or_else(missing)?)?,
@@ -65,22 +76,42 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
     let mut errors = Vec::new();
     let mut cx = Cx::default();
     for item in file.items() {
+        if let ast::Item::Other(n) = item {
+            if matches!(n.kind(), STRUCT | ENUM) {
+                if let Err(e) = cx.data(&n) {
+                    errors.push(e);
+                }
+            }
+        }
+    }
+    for item in file.items() {
         match item {
-            ast::Item::Fn(f) => match function(f, &mut cx) {
+            ast::Item::Fn(f) => match function(f, &mut cx, None) {
                 Ok(f) => functions.push(f),
                 Err(e) => errors.push(e),
             },
+            ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {}
+            ast::Item::Other(n) if n.kind() == IMPL => {
+                if let Err(e) = cx.methods(&n, &mut functions) {
+                    errors.push(e);
+                }
+            }
             ast::Item::Other(n) => errors.push(unsupported(&n)),
         }
     }
     if errors.is_empty() {
-        return Ok(Module { functions });
+        return Ok(Module {
+            functions,
+            data: cx.data,
+        });
     }
     Err(errors)
 }
 
 #[derive(Default)]
 struct Cx {
+    data: Vec<Data>,
+    shapes: std::collections::HashMap<String, Shape>,
     next: usize,
     locals: Vec<String>,
 }
@@ -97,13 +128,52 @@ impl Cx {
     }
 }
 
-fn function(f: ast::FnDef, cx: &mut Cx) -> Result<Function> {
+fn generic(n: &Node, type_params: &mut Vec<String>, ord: &mut Vec<String>) -> Result<()> {
+    let param = if n.kind() == CONSTRAINT
+        && n.last_child().and_then(|v| name(v).ok()).as_deref() == Some("Ord")
+    {
+        let p = name(first(n)?)?;
+        ord.push(p.clone());
+        p
+    } else {
+        name(n.clone())?
+    };
+    if type_params.contains(&param) {
+        return Err(unsupported(n));
+    }
+    type_params.push(param);
+    Ok(())
+}
+
+fn function(
+    f: ast::FnDef,
+    cx: &mut Cx,
+    owner: Option<(&Type, &[String], &str)>,
+) -> Result<Function> {
     let missing = || unsupported(f.syntax());
     let fname = f.name().ok_or_else(missing)?;
-    let type_params = f.generics().map(name).collect::<Result<Vec<_>>>()?;
+    let mut type_params = owner.map_or_else(Vec::new, |(_, p, _)| p.to_vec());
+    let mut ord = Vec::new();
+    for n in f.generics() {
+        generic(&n, &mut type_params, &mut ord)?;
+    }
+    let mut receiver = false;
     let mut params = Vec::new();
     for group in f.params() {
-        let group = group.map_err(|n| unsupported(&n))?;
+        let group = match group {
+            Ok(g) => g,
+            Err(n)
+                if n.kind() == ATOM
+                    && n.text() == "self"
+                    && params.is_empty()
+                    && owner.is_some() =>
+            {
+                params.push(("self".into(), owner.unwrap().0.clone()));
+                receiver = true;
+                continue;
+            }
+            Err(n) => return Err(unsupported(&n)),
+        };
         let t = ty(group.ty().ok_or_else(missing)?)?;
         for param in group.names() {
             params.push((name(param)?, t.clone()));
@@ -117,7 +187,9 @@ fn function(f: ast::FnDef, cx: &mut Cx) -> Result<Function> {
     cx.locals = params.iter().map(|(n, _)| n.clone()).collect();
     Ok(Function {
         name_span: fname.text_range(),
-        name: fname.to_string(),
+        name: owner.map_or_else(|| fname.to_string(), |(_, _, n)| format!("{n}::{fname}")),
+        receiver,
+        ord,
         body: expr(ast::Expr::Block(body), cx)?,
         type_params,
         params,
@@ -133,21 +205,42 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     let mut statements = b.statements().peekable();
     while let Some(statement) = statements.next() {
         let stmt = match statement {
-            ast::Statement::Bind(s) => Stmt::Bind(
-                name(ungroup(s.pattern().ok_or_else(missing)?)?)?,
-                s.is_mutable(),
-                expr(s.value().ok_or_else(missing)?, cx)?,
-            ),
+            ast::Statement::Bind(s) => {
+                let n = ungroup(s.pattern().ok_or_else(missing)?)?;
+                let value = expr(s.value().ok_or_else(missing)?, cx)?;
+                match cx.pattern(&n)? {
+                    Pattern::Any(Some(name)) => Stmt::Bind(name, s.is_mutable(), value),
+                    p => {
+                        let mut names = Vec::new();
+                        p.bindings(&mut names);
+                        cx.locals.extend(names.into_iter().map(str::to_owned));
+                        Stmt::Destructure(p, n.text_range(), value)
+                    }
+                }
+            }
             ast::Statement::Declare(s) => Stmt::Declare(
                 name(s.name().ok_or_else(missing)?)?,
                 ty(s.ty().ok_or_else(missing)?)?,
             ),
             ast::Statement::Store(s) => {
-                let target = ungroup(s.place().ok_or_else(missing)?.syntax().clone())?;
+                let mut target = ungroup(s.place().ok_or_else(missing)?.syntax().clone())?;
+                let mut fields = Vec::new();
+                while target.kind() == FIELD {
+                    fields.push(last(&target)?.text().to_string());
+                    target = ungroup(first(&target)?)?;
+                }
+                fields.reverse();
                 let span = target.text_range();
                 let name = name(target)?;
+                let id = ExprId(cx.next);
+                cx.next += 1;
                 Stmt::Store(
-                    Place::Var { name, span },
+                    Place::Var {
+                        name,
+                        span,
+                        fields,
+                        id,
+                    },
                     expr(s.value().ok_or_else(missing)?, cx)?,
                 )
             }
@@ -205,7 +298,14 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             match token.kind() {
                 INTEGER => integer(&token, false)?,
                 TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
-                _ => E::Var(atom.name().ok_or_else(missing)?.to_string()),
+                IDENT | SELF_KW => {
+                    let n = path(syntax);
+                    match cx.shapes.get(&n) {
+                        Some(shape @ Shape::Variant(_)) => E::Make(shape.clone(), Vec::new()),
+                        _ => E::Var(n),
+                    }
+                }
+                _ => return Err(missing()),
             }
         }
         A::Unit(_) => E::Unit,
@@ -275,13 +375,72 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         }
         A::Call(c) => {
             let callee = c.callee().ok_or_else(missing)?;
-            if callee.syntax().kind() == FIELD {
-                return Err(missing());
+            let node = callee.syntax();
+            if node.kind() == FIELD {
+                let mut args = vec![node_expr(first(node)?, cx)?];
+                for arg in c.args() {
+                    args.push(expr(arg, cx)?);
+                }
+                let method = last(node)?;
+                E::Method(name(method.clone())?, args, method.text_range())
+            } else if let Some(shape @ Shape::Variant(_)) = cx
+                .shapes
+                .get(&path(node))
+                .filter(|_| node.kind() == ATOM)
+                .cloned()
+            {
+                if c.args().next().is_none() {
+                    return Err(invalid(
+                        infer::ErrorKind::ArityMismatch,
+                        syntax,
+                        "use the bare variant name",
+                    ));
+                }
+                E::Make(
+                    shape,
+                    c.args()
+                        .enumerate()
+                        .map(|(i, a)| Ok((i, expr(a, cx)?)))
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                E::App(
+                    expr(callee, cx)?.into(),
+                    c.args().map(|n| expr(n, cx)).collect::<Result<_>>()?,
+                )
             }
-            E::App(
-                expr(callee, cx)?.into(),
-                c.args().map(|n| expr(n, cx)).collect::<Result<_>>()?,
-            )
+        }
+        A::Other(n) if n.kind() == RECORD => cx.record(n)?,
+        A::Other(n) if n.kind() == FIELD => E::Field(
+            node_expr(first(n)?, cx)?.into(),
+            last(n)?.text().to_string(),
+        ),
+        A::Other(n) if n.kind() == TUPLE => E::Make(
+            Shape::Tuple,
+            n.children()
+                .enumerate()
+                .map(|(i, n)| Ok((i, node_expr(n, cx)?)))
+                .collect::<Result<_>>()?,
+        ),
+        A::Other(n) if n.kind() == MATCH => {
+            let subject = node_expr(first(n)?, cx)?;
+            let mut arms = Vec::new();
+            for arm in n.children().skip(1) {
+                let pat = cx.pattern(&first(&arm)?)?;
+                let start = cx.locals.len();
+                let mut names = Vec::new();
+                pat.bindings(&mut names);
+                cx.locals.extend(names.into_iter().map(str::to_owned));
+                let guard = arm
+                    .children()
+                    .find(|n| n.kind() == GUARD)
+                    .map(|g| node_expr(first(&g)?, cx))
+                    .transpose()?;
+                let body = node_expr(last(&arm)?, cx)?;
+                arms.push(Arm(pat, guard, body));
+                cx.locals.truncate(start);
+            }
+            E::Match(subject.into(), arms)
         }
         A::Lambda(l) => {
             let mut args = Vec::new();
@@ -305,4 +464,249 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         _ => return Err(missing()),
     };
     Ok(cx.expr(syntax.text_range(), kind))
+}
+
+fn first(n: &Node) -> Result<Node> {
+    n.first_child().ok_or_else(|| unsupported(n))
+}
+
+fn last(n: &Node) -> Result<Node> {
+    n.last_child().ok_or_else(|| unsupported(n))
+}
+
+fn node_ty(n: Node) -> Result<Type> {
+    ty(ast::Type::cast(n.clone()).ok_or_else(|| unsupported(&n))?)
+}
+
+fn node_expr(n: Node, cx: &mut Cx) -> Result<Expr> {
+    expr(
+        ast::Expr::cast(n.clone()).ok_or_else(|| unsupported(&n))?,
+        cx,
+    )
+}
+
+fn path(n: &Node) -> String {
+    n.children_with_tokens()
+        .filter(|e| !e.kind().is_trivia())
+        .map(|e| e.to_string())
+        .collect()
+}
+
+fn invalid(kind: infer::ErrorKind, n: &Node, message: &str) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::Type(kind), n.text_range(), message)
+}
+
+impl Cx {
+    fn data(&mut self, n: &Node) -> Result<()> {
+        use infer::ErrorKind::*;
+        let head = first(n)?;
+        let id = name(head.clone())?;
+        if self.data.iter().any(|d| d.name == id) || id == "Box" {
+            return Err(invalid(DuplicateConstructor, &head, "duplicate type name"));
+        }
+        let mut params = Vec::new();
+        let mut ord = Vec::new();
+        let mut constructors = Vec::new();
+        let mut labels = Vec::new();
+        let mut fields = Vec::new();
+        for part in n.children().skip(1) {
+            match part.kind() {
+                GENERICS => {
+                    for param in part.children() {
+                        generic(&param, &mut params, &mut ord)?;
+                    }
+                }
+                CONSTRAINT => {
+                    let field = first(&part)?;
+                    let label = name(field.clone())?;
+                    if labels.contains(&label) {
+                        return Err(invalid(DuplicateField, &field, "duplicate field"));
+                    }
+                    labels.push(label);
+                    fields.push(node_ty(last(&part)?)?);
+                }
+                _ => {
+                    let head = if part.kind() == APPLY {
+                        first(&part)?
+                    } else {
+                        part.clone()
+                    };
+                    let label = name(head.clone())?;
+                    let shape = Shape::Variant(label.clone());
+                    if self.shapes.insert(label, shape.clone()).is_some() {
+                        return Err(invalid(
+                            DuplicateConstructor,
+                            &head,
+                            "duplicate constructor",
+                        ));
+                    }
+                    constructors.push((
+                        shape,
+                        part.children()
+                            .skip(1)
+                            .map(node_ty)
+                            .collect::<Result<_>>()?,
+                    ));
+                }
+            }
+        }
+        if n.kind() == STRUCT {
+            let shape = Shape::Record(id.clone(), labels);
+            if self.shapes.insert(id.clone(), shape.clone()).is_some() {
+                return Err(invalid(
+                    DuplicateConstructor,
+                    &head,
+                    "duplicate constructor",
+                ));
+            }
+            constructors.push((shape, fields));
+        }
+        self.data.push(Data {
+            name: id,
+            span: head.text_range(),
+            params,
+            ord,
+            constructors,
+        });
+        Ok(())
+    }
+
+    fn methods(&mut self, n: &Node, functions: &mut Vec<Function>) -> Result<()> {
+        let owner = node_ty(first(n)?)?;
+        let mut vars = Vec::new();
+        let id = match &owner {
+            Type::Name(id, _) => id,
+            Type::Apply(id, _, args) => {
+                for arg in args {
+                    let Type::Name(var, _) = arg else {
+                        return Err(unsupported(n));
+                    };
+                    if vars.contains(var)
+                        || self.data.iter().any(|d| &d.name == var)
+                        || IntTy::from_suffix(var).is_some()
+                        || matches!(var.as_str(), "Box" | "bool")
+                    {
+                        return Err(unsupported(n));
+                    }
+                    vars.push(var.clone());
+                }
+                id
+            }
+            _ => return Err(unsupported(n)),
+        };
+        let Some(d) = self.data.iter().find(|d| &d.name == id) else {
+            return Err(unsupported(n));
+        };
+        if d.params.len() != vars.len() || n.children().any(|v| v.kind() == FOR_TYPE) {
+            return Err(unsupported(n));
+        }
+        let bounds: Vec<_> = d
+            .params
+            .iter()
+            .zip(&vars)
+            .filter(|(p, _)| d.ord.contains(p))
+            .map(|(_, v)| v.clone())
+            .collect();
+        for method in n.children().skip(1) {
+            let f = ast::FnDef::cast(if method.kind() == PUB_ITEM {
+                first(&method)?
+            } else {
+                method.clone()
+            })
+            .ok_or_else(|| unsupported(&method))?;
+            let mut method = function(f, self, Some((&owner, &vars, id)))?;
+            method.ord.extend_from_slice(&bounds);
+            functions.push(method);
+        }
+        Ok(())
+    }
+
+    fn pattern(&self, n: &Node) -> Result<Pattern> {
+        let product = |shape, skip| {
+            Ok(Pattern::Product(
+                shape,
+                n.children()
+                    .skip(skip)
+                    .map(|p| self.pattern(&p))
+                    .collect::<Result<_>>()?,
+            ))
+        };
+        match n.kind() {
+            GROUP => self.pattern(&first(n)?),
+            UNIT => Ok(Pattern::Unit),
+            TUPLE => product(Shape::Tuple, 0),
+            APPLY => {
+                let id = name(first(n)?)?;
+                match self.shapes.get(&id) {
+                    Some(shape @ Shape::Variant(_)) => product(shape.clone(), 1),
+                    _ => Err(invalid(
+                        infer::ErrorKind::UnboundVariable,
+                        n,
+                        "unknown variant",
+                    )),
+                }
+            }
+            ATOM => {
+                let token = n.first_token().ok_or_else(|| unsupported(n))?;
+                match token.kind() {
+                    UNDERSCORE => Ok(Pattern::Any(None)),
+                    TRUE_KW | FALSE_KW => Ok(Pattern::Bool(token.kind() == TRUE_KW)),
+                    INTEGER | MINUS => {
+                        let token = n.last_token().ok_or_else(|| unsupported(n))?;
+                        let ExprKind::Integer { value, suffix } =
+                            integer(&token, n.first_token().is_some_and(|t| t.kind() == MINUS))?
+                        else {
+                            unreachable!()
+                        };
+                        Ok(Pattern::Integer(
+                            value.ok_or_else(|| {
+                                invalid(
+                                    infer::ErrorKind::IntegerOutOfRange,
+                                    n,
+                                    "integer literal out of range",
+                                )
+                            })?,
+                            suffix,
+                        ))
+                    }
+                    _ => {
+                        let id = name(n.clone())?;
+                        match self.shapes.get(&id) {
+                            Some(shape @ Shape::Variant(_)) => product(shape.clone(), 0),
+                            _ => Ok(Pattern::Any(Some(id))),
+                        }
+                    }
+                }
+            }
+            _ => Err(unsupported(n)),
+        }
+    }
+
+    fn record(&mut self, n: &Node) -> Result<ExprKind> {
+        use infer::ErrorKind::*;
+        let head = first(n)?;
+        let Some(Shape::Record(record_name, labels)) = self.shapes.get(&path(&head)).cloned()
+        else {
+            return Err(invalid(UnknownType, &head, "expected a struct name"));
+        };
+        let mut args = Vec::new();
+        let mut seen = vec![false; labels.len()];
+        for node in n.children().skip(1) {
+            let field = first(&node)?;
+            let label = name(field.clone())?;
+            let i = labels
+                .iter()
+                .position(|n| n == &label)
+                .ok_or_else(|| invalid(UnknownField, &field, "unknown field"))?;
+            if std::mem::replace(&mut seen[i], true) {
+                return Err(invalid(DuplicateField, &field, "duplicate field"));
+            }
+            let value = node_expr(last(&node)?, self)?;
+            args.push((i, value));
+        }
+        if args.len() != labels.len() {
+            return Err(invalid(MissingField, n, "missing field"));
+        }
+        Ok(ExprKind::Make(Shape::Record(record_name, labels), args))
+    }
 }

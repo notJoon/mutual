@@ -78,6 +78,7 @@ kinds! {
         FN_DEF => "Represents a function declaration.",
         IMPL => "Represents an implementation.",
         TRAIT => "Represents a trait declaration.",
+        RECORD => "Represents a struct literal.",
         STRUCT => "Represents a structure declaration.",
         ENUM => "Represents an enumeration declaration.",
         FOR_TYPE => "Represents the target of an implementation.",

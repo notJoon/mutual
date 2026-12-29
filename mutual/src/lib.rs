@@ -110,6 +110,16 @@ impl Program {
         self.types.literal(id)
     }
 
+    /// Returns the resolved method function index.
+    pub fn target(&self, id: ExprId) -> Option<usize> {
+        self.types.target(id)
+    }
+
+    /// Returns the resolved field indices for a read or store.
+    pub fn path(&self, id: ExprId) -> &[usize] {
+        self.types.path(id)
+    }
+
     /// Returns the inferred signature of a named function.
     pub fn signature(&self, name: &str) -> Option<&str> {
         self.types.signature(name)

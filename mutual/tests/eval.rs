@@ -129,3 +129,29 @@ fn uninitialized_read_through_annotation_reports_the_local() {
         (mutual::DiagnosticKind::Runtime(Uninitialized), "u")
     );
 }
+
+#[test]
+fn box_builtins_work_in_the_last_guest_frame() {
+    let src = "fn f(n: u32) { if n == 0 { print(unbox(box(true))) } else { f(n - 1) } }
+               fn main() { f(9998) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"true\n");
+}
+
+#[test]
+fn deeply_nested_data_prints_and_drops_on_a_bounded_host_stack() {
+    let src = "enum List { End, Link(Box<List>) }
+               fn main() {
+                   mut list = End
+                   mut n = 0u32
+                   while n < 20000 { list := Link(box(list)); n := n + 1 }
+                   print(list)
+               }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(
+        out,
+        format!("{}End{}\n", "Link(".repeat(20000), ")".repeat(20000)).as_bytes()
+    );
+}
