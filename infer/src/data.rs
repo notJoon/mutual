@@ -27,30 +27,45 @@ impl Constructor {
     }
 }
 
+enum Inline<'a> {
+    Nominal(&'a str, TextRange),
+    Parameter(usize),
+}
+
 // A nominal argument contributes to size only if its corresponding parameter is stored inline.
 fn inline_names<'a>(
     t: &'a Type,
     used: &HashMap<String, HashSet<usize>>,
-    names: &mut Vec<(&'a str, TextRange)>,
+    scope: &mut Vec<&'a str>,
+    names: &mut Vec<Inline<'a>>,
 ) {
     match t {
-        Type::Name(n, s) => names.push((n, *s)),
+        Type::Name(n, s) => match scope.iter().rposition(|p| *p == n) {
+            Some(i) => names.push(Inline::Parameter(i)),
+            None => names.push(Inline::Nominal(n, *s)),
+        },
         Type::Apply(n, s, args) => {
-            names.push((n, *s));
+            names.push(Inline::Nominal(n, *s));
             if let Some(indices) = used.get(n) {
                 for (i, a) in args.iter().enumerate() {
                     if indices.contains(&i) {
-                        inline_names(a, used, names);
+                        inline_names(a, used, scope, names);
                     }
                 }
             }
         }
         Type::Tuple(ts) => {
             for t in ts {
-                inline_names(t, used, names);
+                inline_names(t, used, scope, names);
             }
         }
-        _ => {}
+        Type::Forall(params, body) => {
+            let start = scope.len();
+            scope.extend(params.iter().map(String::as_str));
+            inline_names(body, used, scope, names);
+            scope.truncate(start);
+        }
+        Type::Unit | Type::Arrow(..) => {}
     }
 }
 
@@ -60,20 +75,24 @@ fn finite_layouts(data: &[Data]) -> Result<(), Diagnostic> {
     loop {
         let mut changed = false;
         for d in data {
+            let mut scope = d.params.iter().map(String::as_str).collect();
             let mut names = Vec::new();
             for (_, fields) in &d.constructors {
                 for t in fields {
-                    inline_names(t, &used, &mut names);
+                    inline_names(t, &used, &mut scope, &mut names);
                 }
             }
-            names.retain(|(n, _)| {
-                if let Some(i) = d.params.iter().position(|p| p == n) {
-                    changed |= used.entry(d.name.clone()).or_default().insert(i);
-                    return false;
+            let mut dependencies = Vec::new();
+            for name in names {
+                match name {
+                    Inline::Nominal(n, span) => dependencies.push((n, span)),
+                    Inline::Parameter(i) if i < d.params.len() => {
+                        changed |= used.entry(d.name.clone()).or_default().insert(i);
+                    }
+                    Inline::Parameter(_) => {}
                 }
-                true
-            });
-            edges.insert(d.name.as_str(), names);
+            }
+            edges.insert(d.name.as_str(), dependencies);
         }
         if !changed {
             break;
@@ -107,6 +126,13 @@ fn finite_layouts(data: &[Data]) -> Result<(), Diagnostic> {
         visit(&d.name, &edges, &mut HashSet::new(), &mut done)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Inhabitance {
+    active: HashSet<(String, Vec<bool>)>,
+    known: HashMap<(String, Vec<bool>), bool>,
+    cycle_hits: usize,
 }
 
 impl Infer {
@@ -205,7 +231,10 @@ impl Infer {
     ) -> Result<Ty, ErrorKind> {
         let (fields, result) = match shape {
             Shape::Tuple => {
-                let fields = args.iter().map(|_| self.meta()).collect::<Vec<_>>();
+                let fields = match expected {
+                    Some(Tuple(fields)) => fields.clone(),
+                    _ => args.iter().map(|_| self.meta()).collect(),
+                };
                 (fields.clone(), Tuple(fields))
             }
             Shape::Box => {
@@ -217,7 +246,7 @@ impl Infer {
         if fields.len() != args.len() {
             return Err(ErrorKind::ArityMismatch);
         }
-        if let Some(expected) = expected {
+        if let Some(expected) = expected.filter(|ty| **ty != result) {
             self.sub(&result, expected)?;
         }
         for (i, a) in args {
@@ -321,23 +350,23 @@ impl Infer {
 
     // Value existence depends only on whether each type argument has an inhabitant.
     // Revisiting the same application on one path cannot produce a finite value.
-    fn inhabited(
-        &self,
-        t: &Ty,
-        vars: &[(usize, bool)],
-        active: &mut HashSet<(String, Vec<bool>)>,
-    ) -> bool {
+    fn inhabited(&self, t: &Ty, vars: &[(usize, bool)], search: &mut Inhabitance) -> bool {
         match t {
-            Named(n, args) if n == "Box" => self.inhabited(&args[0], vars, active),
+            Named(n, args) if n == "Box" => self.inhabited(&args[0], vars, search),
             Named(n, args) => {
                 let args = args
                     .iter()
-                    .map(|a| self.inhabited(a, vars, active))
+                    .map(|a| self.inhabited(a, vars, search))
                     .collect::<Vec<_>>();
                 let key = (n.clone(), args.clone());
-                if !active.insert(key.clone()) {
+                if let Some(&exists) = search.known.get(&key) {
+                    return exists;
+                }
+                if !search.active.insert(key.clone()) {
+                    search.cycle_hits += 1;
                     return false;
                 }
+                let cycle_hits = search.cycle_hits;
                 let exists = self
                     .constructors
                     .values()
@@ -349,13 +378,23 @@ impl Infer {
                             .copied()
                             .zip(args.iter().copied())
                             .collect::<Vec<_>>();
-                        c.fields.iter().all(|t| self.inhabited(t, &vars, active))
+                        c.fields.iter().all(|t| self.inhabited(t, &vars, search))
                     });
-                active.remove(&key);
+                search.active.remove(&key);
+                // A failed search cut short by an ancestor may succeed on another path.
+                if exists || search.cycle_hits == cycle_hits {
+                    search.known.insert(key, exists);
+                }
                 exists
             }
+            All(ids, body) => {
+                // A polymorphic value must exist even for empty type arguments.
+                let mut vars = vars.to_vec();
+                vars.extend(ids.iter().map(|&id| (id, false)));
+                self.inhabited(body, &vars, search)
+            }
             Rigid(id) => vars.iter().find(|(i, _)| i == id).is_none_or(|(_, v)| *v),
-            Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, active)),
+            Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, search)),
             _ => true,
         }
     }
@@ -370,7 +409,7 @@ impl Infer {
             return None;
         }
         if !rows.is_empty() && rows.iter().all(|row| matches!(row[0], Pattern::Any(_))) {
-            if !self.inhabited(&self.zonk(ty), &[], &mut HashSet::new()) {
+            if !self.inhabited(&self.zonk(ty), &[], &mut Inhabitance::default()) {
                 return None;
             }
             let tails = rows
@@ -401,7 +440,7 @@ impl Infer {
                 }
             }
             t => {
-                if !self.inhabited(&t, &[], &mut HashSet::new()) {
+                if !self.inhabited(&t, &[], &mut Inhabitance::default()) {
                     return None;
                 }
                 let mut ints = rows
@@ -451,7 +490,7 @@ impl Infer {
             let mut parts = if next.is_empty() {
                 if !ts
                     .iter()
-                    .all(|t| self.inhabited(t, &[], &mut HashSet::new()))
+                    .all(|t| self.inhabited(t, &[], &mut Inhabitance::default()))
                 {
                     continue;
                 }

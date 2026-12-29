@@ -282,3 +282,38 @@ accepts! {
         impl P { fn ok(self) -> bool { true } }
         fn choose(b: bool) -> P -> bool { match b { true -> p -> p.ok(), false -> _p -> false } }",
 }
+
+rejects! {
+    recursive_quantified_payload: "enum R { End, More(forall a. R) }" => Type(RecursiveType), "R",
+    recursive_applied_head: "struct R<R> { next: R<R> }" => Type(RecursiveType),
+}
+
+accepts! {
+    quantified_parameter_shadows_record: "struct R { x: forall R. R }",
+}
+
+accepts! {
+    tuple_with_polymorphic_function: "fn pair() -> (forall a. a -> a, bool) { (x -> x, true) }
+        fn both() { t = pair(); print(t.0(1u8)); print(t.0(true)) }",
+}
+
+accepts! {
+    impossible_quantified_payload: "enum Void {}
+        enum E { NoVoid(forall a. Void), NoValue(forall a. a), Yes }
+        fn f(e: E) { match e { Yes -> () } }",
+}
+
+#[test]
+fn exhaustiveness_handles_shared_payload_types() {
+    let mut src = String::from("struct S0 {}\n");
+    for i in 1..=40 {
+        let prev = i - 1;
+        src.push_str(&format!("struct S{i} {{ a: S{prev}, b: S{prev} }}\n"));
+    }
+    src.push_str("fn f(x: S40, b: bool) { match (x,b) { (_,true) -> (), (_,false) -> () } }");
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(check(&src).is_ok()).unwrap());
+    assert!(result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap());
+}

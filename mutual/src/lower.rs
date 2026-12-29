@@ -300,8 +300,8 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                 TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
                 IDENT | SELF_KW => {
                     let n = path(syntax);
-                    match cx.shapes.get(&n) {
-                        Some(shape @ Shape::Variant(_)) => E::Make(shape.clone(), Vec::new()),
+                    match cx.visible_variant(&n) {
+                        Some(shape) => E::Make(shape.clone(), Vec::new()),
                         _ => E::Var(n),
                     }
                 }
@@ -376,17 +376,20 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         A::Call(c) => {
             let callee = c.callee().ok_or_else(missing)?;
             let node = callee.syntax();
-            if node.kind() == FIELD {
+            let method = node
+                .last_child()
+                .filter(|_| node.kind() == FIELD)
+                .and_then(ast::Atom::cast)
+                .and_then(|field| field.name());
+            if let Some(method) = method {
                 let mut args = vec![node_expr(first(node)?, cx)?];
                 for arg in c.args() {
                     args.push(expr(arg, cx)?);
                 }
-                let method = last(node)?;
-                E::Method(name(method.clone())?, args, method.text_range())
-            } else if let Some(shape @ Shape::Variant(_)) = cx
-                .shapes
-                .get(&path(node))
-                .filter(|_| node.kind() == ATOM)
+                E::Method(method.to_string(), args, method.text_range())
+            } else if let Some(shape) = (node.kind() == ATOM)
+                .then(|| cx.visible_variant(&path(node)))
+                .flatten()
                 .cloned()
             {
                 if c.args().next().is_none() {
@@ -619,6 +622,12 @@ impl Cx {
             functions.push(method);
         }
         Ok(())
+    }
+
+    fn visible_variant(&self, name: &str) -> Option<&Shape> {
+        self.shapes.get(name).filter(|shape| {
+            matches!(shape, Shape::Variant(_)) && !self.locals.iter().any(|local| local == name)
+        })
     }
 
     fn pattern(&self, n: &Node) -> Result<Pattern> {

@@ -155,3 +155,21 @@ fn deeply_nested_data_prints_and_drops_on_a_bounded_host_stack() {
         format!("{}End{}\n", "Link(".repeat(20000), ")".repeat(20000)).as_bytes()
     );
 }
+
+#[test]
+fn parameters_shadow_variants_in_expressions_and_calls() {
+    let src = "enum E { X, F(bool) }
+               fn show(X: bool, F: bool -> bool) { print(X); print(F(false)) }
+               fn main() { show(true, x -> x) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"true\nfalse\n");
+}
+
+#[test]
+fn call_function_in_tuple_field() {
+    let src = "fn main() { t = ((x: bool) -> x, false); print(t.0(true)) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"true\n");
+}
