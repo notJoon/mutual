@@ -143,12 +143,12 @@ theorem accEv_ne_create (pg : Prog) (b : Bool) (a : Acc) (t p m) : accEv pg b a 
   simp [accEv]
 
 theorem mem_inline {pg : Prog} {e} :
-    e ∈ pg.body.flatMap (inlineEvs pg) ↔
-      ∃ a ∈ pg.body, e = accEv pg false a ∨ ∃ v, parent pg a.slot = some v ∧ e = .touch (.user v) := by
+    e ∈ pg.effects.flatMap (inlineEvs pg) ↔
+      ∃ a ∈ pg.effects, e = accEv pg false a ∨ ∃ v, parent pg a.slot = some v ∧ e = .touch (.user v) := by
   simp [inlineEvs]
   simp [eq_comm]
 
-theorem inline_use_view {pg : Prog} {u v} (hu : u ∈ pg.body.flatMap (inlineEvs pg))
+theorem inline_use_view {pg : Prog} {u v} (hu : u ∈ pg.effects.flatMap (inlineEvs pg))
     (huse : u.isUseOf (.user v) = true) : Arg.view v ∈ pg.args := by
   obtain ⟨a, _, rfl | ⟨w, hp, rfl⟩⟩ := mem_inline.1 hu
   · exact isUseOf_user_accEv huse
@@ -158,7 +158,7 @@ theorem inline_use_view {pg : Prog} {u v} (hu : u ∈ pg.body.flatMap (inlineEvs
     simp [hp, huse]
 
 theorem inline_no_create {pg : Prog} {t p m} :
-    Ev.create t p m ∉ pg.body.flatMap (inlineEvs pg) := by
+    Ev.create t p m ∉ pg.effects.flatMap (inlineEvs pg) := by
   intro h
   obtain ⟨a, _, h | ⟨_, _, h⟩⟩ := mem_inline.1 h
   · exact accEv_ne_create _ _ _ _ _ _ h.symm
@@ -182,7 +182,7 @@ theorem call_no_looser (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
   apply viol_transfer
   · intro t p m e u hcP he hu hpos
     obtain ⟨v₀, rfl⟩ := P_create hcP
-    have heM : e ∈ pg.body.flatMap (inlineEvs pg) := by
+    have heM : e ∈ pg.effects.flatMap (inlineEvs pg) := by
       rcases hpos with h | h
       · exact h.subset (by simp)
       · exact h.1
@@ -193,7 +193,7 @@ theorem call_no_looser (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
       hits_coarse (accEv_key pg false a) (by rw [accEv_key, hslot]) (by simp) hpre hm he
     have hy : ∃ u' ∈ touchViews pg ++ pg.post.map (stmtEv pg), u'.isUseOf (.user v₀) = true := by
       rcases hpos with h | ⟨_, huQ⟩
-      · have huM : u ∈ pg.body.flatMap (inlineEvs pg) := h.subset (by simp)
+      · have huM : u ∈ pg.effects.flatMap (inlineEvs pg) := h.subset (by simp)
         exact ⟨_, mem_append_left _ (touchViews_mem (inline_use_view huM hu)), by simp [Ev.isUseOf]⟩
       · exact ⟨u, mem_append_right _ huQ, hu⟩
     obtain ⟨u', hu'm, hu'⟩ := hy
@@ -268,13 +268,13 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
   · -- a caller loan hit inside the call
     intro t p m e u hcP he hu hpos
     obtain ⟨v₀, rfl⟩ := P_create hcP
-    have heM : e ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg := by
+    have heM : e ∈ createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg := by
       rcases hpos with h | h
       · exact h.subset (by simp)
       · exact h.1
     have hy : ∃ u' ∈ touchViews pg ++ pg.post.map (stmtEv pg), u'.isUseOf (.user v₀) = true := by
       rcases hpos with h | ⟨_, huQ⟩
-      · have huM : u ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg :=
+      · have huM : u ∈ createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg :=
           h.subset (by simp)
         rcases mem_append.1 huM with h' | h'
         · rcases mem_append.1 h' with h'' | h''
@@ -310,9 +310,9 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
     · obtain ⟨_, rfl⟩ := mem_touchTmps h; simp [Ev.isUseOf, slotTag] at huse
   · -- a temporary loan of the call is hit inside the call
     intro t p m e u he _ h
-    have hcM : Ev.create t p m ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg :=
+    have hcM : Ev.create t p m ∈ createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg :=
       h.subset (by simp)
-    have hcCr : Ev.create t p m ∈ createEvs pg pg.body := by
+    have hcCr : Ev.create t p m ∈ createEvs pg pg.effects := by
       rcases mem_append.1 hcM with h' | h'
       · rcases mem_append.1 h' with h'' | h''
         · exact h''
@@ -324,7 +324,7 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
     obtain ⟨sa, hsa, hslota, hprea, hma⟩ := hc a ha
     have hpsa : validSlot pg sa.slot = true := hslota ▸ hpa
     have hcS : createOf pg sa ∈ createEvs pg sum := mem_createEvs.2 ⟨sa, hsa, hpsa, rfl⟩
-    have heM : e ∈ createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg :=
+    have heM : e ∈ createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg :=
       h.subset (by simp)
     rcases mem_append.1 heM with h' | h'
     · rcases mem_append.1 h' with hcr | hac
@@ -481,6 +481,31 @@ private theorem guard_mono {xs ys : List Ev} (h : Viol xs → Viol ys) :
 
 theorem callOk_runtimeOk (pg : Prog) : callOk pg = true → runtimeOk pg = true :=
   guard_mono (call_sound pg _ (summarize_covers pg.body))
+
+/-- The restoring store contributes the write even if the move was counted as a read. -/
+private theorem restored_effect_mem {body : List BodyAcc} (h : restoresMoves body = true) :
+    ∀ a ∈ body, a.effect ∈ body.map moveAsRead := by
+  induction body with
+  | nil => simp
+  | cons x rest ih =>
+    obtain ⟨next, tail⟩ := Bool.and_eq_true_iff.mp h
+    intro a ha
+    rcases mem_cons.1 ha with rfl | ha
+    · by_cases hm : a.mode = .move
+      · simp [hm] at next
+        have store := mem_of_find?_eq_some next
+        apply mem_cons_of_mem
+        exact mem_map.2 ⟨_, store, by simp [moveAsRead, BodyAcc.effect, hm]⟩
+      · simp [moveAsRead, hm]
+    · exact mem_cons_of_mem _ (ih tail a ha)
+
+/-- No normally returning body with all moves restored can witness need_moveW. -/
+theorem restored_moveAsRead_sound (pg : Prog) (h : restoresMoves pg.body = true) :
+    callWithEffect pg moveAsRead = true → runtimeOk pg = true := by
+  apply guard_mono (call_sound pg _ ?_)
+  intro e he
+  obtain ⟨a, ha, rfl⟩ := mem_map.1 he
+  exact compact_covers _ _ (restored_effect_mem h a ha)
 
 theorem callOk_inlineOk (pg : Prog) : callOk pg = true → inlineOk pg = true :=
   guard_mono (call_no_looser pg _ (summarize_covers pg.body))

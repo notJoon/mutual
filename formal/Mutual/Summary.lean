@@ -6,11 +6,11 @@ namespace Mutual
 open List
 
 /-- Every body access is covered by a summary entry on an ancestor path with a mode at least as strong. -/
-def Covers (body sum : List Acc) : Prop :=
-  ∀ a ∈ body, ∃ e ∈ sum, e.slot = a.slot ∧ e.path <+: a.path ∧ a.mode.le e.mode = true
+def Covers (body : List BodyAcc) (sum : List Acc) : Prop :=
+  ∀ a ∈ body.map BodyAcc.effect, ∃ e ∈ sum, e.slot = a.slot ∧ e.path <+: a.path ∧ a.mode.le e.mode = true
 
-/-- Every summary entry is an actual body access. -/
-def Exact (body sum : List Acc) : Prop := ∀ e ∈ sum, e ∈ body
+/-- Every summary entry is the loan effect of an actual body operation. -/
+def Exact (body : List BodyAcc) (sum : List Acc) : Prop := ∀ e ∈ sum, e ∈ body.map BodyAcc.effect
 
 theorem Mode.le_refl (m : Mode) : m.le m = true := by cases m <;> rfl
 
@@ -97,9 +97,9 @@ theorem foldl_join_covers {body acc : List Acc} :
       exact ⟨e₂, h₂, hs₂.trans hs₁, hp₂.trans hp₁, Mode.le_trans hm₁ hm₂⟩
     · exact ih x hx
 
-theorem summarize_exact (body : List Acc) : Exact body (summarize body) := by
+theorem summarize_exact (body : List BodyAcc) : Exact body (summarize body) := by
   intro e he
-  simp only [summarize, mem_filter] at he
+  simp only [summarize, compact, mem_filter] at he
   simpa using foldl_join_sub e he.1
 
 /-- An entry dropped by the filter has a kept ancestor that covers it. -/
@@ -136,10 +136,15 @@ theorem filter_covers (j : List Acc) :
       exact ⟨e', h', hs'.trans hs, hp'.trans hpre, Mode.le_trans hm hm'⟩
     · exact ⟨e, mem_filter.2 ⟨he, by simpa using hkeep⟩, rfl, prefix_refl _, Mode.le_refl _⟩
 
-theorem summarize_covers (body : List Acc) : Covers body (summarize body) := by
+theorem compact_covers (effects : List Acc) :
+    ∀ a ∈ effects, ∃ e ∈ compact effects, e.slot = a.slot ∧ e.path <+: a.path ∧
+      a.mode.le e.mode = true := by
   intro a ha
   obtain ⟨e, he, hs, hp, hm⟩ := foldl_join_covers (acc := []) a ha
   obtain ⟨e', he', hs', hp', hm'⟩ := filter_covers _ _ e he (Nat.le_refl _)
   exact ⟨e', he', hs'.trans hs, hp ▸ hp', Mode.le_trans hm hm'⟩
+
+theorem summarize_covers (body : List BodyAcc) : Covers body (summarize body) :=
+  compact_covers (body.map BodyAcc.effect)
 
 end Mutual

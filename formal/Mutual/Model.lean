@@ -41,12 +41,33 @@ abbrev Path := List Nat
 
 def overlap (p q : Path) : Bool := p.isPrefixOf q || q.isPrefixOf p
 
-/-- One access in the helper body, relative to a parameter slot. -/
-structure Acc where
+/-- A body operation or footprint entry, relative to a parameter slot. -/
+structure SlotAccess (α : Type) where
   slot : Nat
   path : Path
-  mode : Mode
+  mode : α
   deriving DecidableEq, Repr
+
+abbrev Acc := SlotAccess Mode
+
+inductive BodyOp
+  | R | W | move
+  deriving DecidableEq, Repr
+
+abbrev BodyAcc := SlotAccess BodyOp
+
+/-- A move takes the value out. Its loan effect is a write at that very path. -/
+def BodyAcc.effect (a : BodyAcc) : Acc :=
+  ⟨a.slot, a.path, match a.mode with | .R => .R | .W | .move => .W⟩
+
+/-- Until the exact slot and path are stored again, overlapping parts of that
+    slot are uninitialized. Disjoint fields remain available. -/
+def restoresMoves : List BodyAcc → Bool
+  | [] => true
+  | a :: rest =>
+    (a.mode != .move ||
+      rest.find? (fun b => b.slot == a.slot && overlap a.path b.path) ==
+        some ⟨a.slot, a.path, .W⟩) && restoresMoves rest
 
 inductive Arg
   /-- A caller place borrowed at the argument position. -/
@@ -64,10 +85,12 @@ inductive Stmt
 
 structure Prog where
   pre : List Stmt
-  body : List Acc
+  body : List BodyAcc
   args : List Arg
   post : List Stmt
   deriving Repr
+
+def Prog.effects (pg : Prog) : List Acc := pg.body.map BodyAcc.effect
 
 inductive Tag
   | user (v : Nat)
@@ -135,7 +158,7 @@ def wellFormed (pg : Prog) : Bool :=
   | none => false
   | some seen =>
     (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
-    pg.body.all (validSlot pg ·.slot) && (declaredAfter seen pg.post).isSome
+    pg.body.all (validSlot pg ·.slot) && restoresMoves pg.body && (declaredAfter seen pg.post).isSome
 
 /-- Origin and mode of a caller view: its unique declaration in a well-formed program. -/
 def originOf (pg : Prog) (v : Nat) : Path × Mode :=
@@ -190,10 +213,10 @@ def inlineEvs (pg : Prog) (a : Acc) : List Ev :=
   accEv pg false a :: ((parent pg a.slot).map fun v => Ev.touch (.user v)).toList
 
 def inlineTrace (pg : Prog) : List Ev :=
-  wrap pg (pg.body.flatMap (inlineEvs pg))
+  wrap pg (pg.effects.flatMap (inlineEvs pg))
 
 def runtimeTrace (pg : Prog) : List Ev :=
-  wrap pg (createEvs pg pg.body ++ pg.body.map (accEv pg true) ++ touchTmps pg)
+  wrap pg (createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg)
 
 /-- The call checker: entry loans from the summary, view arguments live through the call. -/
 def summaryTrace (pg : Prog) (sum : List Acc) : List Ev :=
@@ -207,15 +230,28 @@ def joinInto (acc : List Acc) (a : Acc) : List Acc :=
   else acc ++ [a]
 
 /-- Join modes per path, then drop entries an ancestor already covers. -/
-def summarize (body : List Acc) : List Acc :=
+def compact (body : List Acc) : List Acc :=
   let j := body.foldl joinInto []
   j.filter fun e => !j.any fun a =>
     a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode
+
+def summarize (body : List BodyAcc) : List Acc := compact (body.map BodyAcc.effect)
 
 def inlineOk (pg : Prog) : Bool := !violates (inlineTrace pg)
 def runtimeOk (pg : Prog) : Bool := !violates (runtimeTrace pg)
 def callOk (pg : Prog) : Bool :=
   !violates (summaryTrace pg (summarize pg.body))
+
+/-! Alternative move entries for testing the footprint rule. -/
+
+def moveAsRead (a : BodyAcc) : Acc :=
+  if a.mode == .move then ⟨a.slot, a.path, .R⟩ else a.effect
+
+def moveAtRoot (a : BodyAcc) : Acc :=
+  if a.mode == .move then ⟨a.slot, [], .W⟩ else a.effect
+
+def callWithEffect (pg : Prog) (effect : BodyAcc → Acc) : Bool :=
+  !violates (summaryTrace pg (compact (pg.body.map effect)))
 
 /-! ## Side conditions of the verdict equivalence (spec §8) -/
 
@@ -229,7 +265,7 @@ def viewArgsLiveOut (pg : Prog) : Bool :=
 
 /-- Accesses through different slots never conflict on the caller's places. -/
 def slotsDisjoint (pg : Prog) : Bool :=
-  pg.body.all fun a => pg.body.all fun b =>
+  pg.effects.all fun a => pg.effects.all fun b =>
     a.slot == b.slot ||
       !(overlap (target pg false a).2 (target pg false b).2 && a.mode.clash b.mode)
 
