@@ -104,6 +104,7 @@ fn main() -> ExitCode {
             }
         }
     };
+
     let path = file.as_path();
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -112,6 +113,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
     if matches!(cli.mode, Mode::Highlight { .. }) {
         let mut out = io::stdout().lock();
         let text = if out.is_terminal() && color_enabled() {
@@ -125,6 +127,7 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+
     let index = LineIndex::new(&src);
     let checked = match check(&src) {
         Ok(p) => p,
@@ -135,18 +138,13 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
     if matches!(cli.mode, Mode::Run { .. }) {
-        let stdout = io::stdout();
-        // Someone watching a terminal must see each line when it is printed; pipes and files
-        // take bulk writes. Either way, flush before reporting anything.
-        let (result, flushed) = if stdout.is_terminal() {
-            let mut out = stdout.lock();
-            (eval(&checked, &mut out), out.flush())
-        } else {
-            // FIXME: 파이프에서는 print 출력이 늦고 쓰기 오류가 해당 print 위치로 보고되지 않는다. IO 설계에서 다시 다룬다.
-            let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
-            (eval(&checked, &mut out), out.flush())
-        };
+        // Keep each print line-buffered even when stdout is redirected.
+        // ref: https://github.com/rust-lang/rust/issues/60673
+        let mut out = io::LineWriter::new(io::stdout().lock());
+        let result = eval(&checked, &mut out);
+        let flushed = out.flush();
         if let Err(e) = result {
             return ExitCode::from(render(path, &src, &index, &e));
         }
@@ -156,5 +154,6 @@ fn main() -> ExitCode {
             return ExitCode::from(render(path, &src, &index, &e));
         }
     }
+
     ExitCode::SUCCESS
 }

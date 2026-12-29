@@ -1,7 +1,7 @@
 use std::{
     fs,
-    path::Path,
-    process::{Command, Output},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
 };
 
 fn mutual() -> Command {
@@ -200,31 +200,35 @@ fn terminal_pair() -> (fs::File, fs::File) {
     (controller, terminal)
 }
 
-/// Runs the CLI with its stdout on a pseudo-terminal and returns the first line it shows.
-#[cfg(unix)]
-fn first_terminal_line(src: &str) -> Option<String> {
+fn run_print_loop(name: &str, stdout: Stdio) -> (Child, PathBuf) {
+    let file = std::env::temp_dir().join(format!("mutual-{name}-{}.mt", std::process::id()));
+    fs::write(&file, "fn main() { print(true); loop {} }").unwrap();
+    let child = mutual()
+        .args(["run", file.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    (child, file)
+}
+
+fn first_line(
+    mut child: Child,
+    reader: impl std::io::Read + Send + 'static,
+    file: PathBuf,
+) -> Option<String> {
     use std::{
         io::{BufRead, BufReader},
-        process::Stdio,
         sync::mpsc,
         thread,
         time::Duration,
     };
 
-    let file = std::env::temp_dir().join(format!("mutual-tty-{}.mt", std::process::id()));
-    fs::write(&file, src).unwrap();
-    let (controller, terminal) = terminal_pair();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mutual"))
-        .args(["run", file.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .stdout(terminal)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
-        let _ = BufReader::new(controller).read_line(&mut line);
+        let _ = BufReader::new(reader).read_line(&mut line);
         let _ = tx.send(line);
     });
     let line = rx.recv_timeout(Duration::from_secs(10)).ok();
@@ -237,8 +241,34 @@ fn first_terminal_line(src: &str) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn terminal_output_appears_while_the_program_runs() {
-    let line = first_terminal_line("fn main() { print(true); loop {} }");
+    let (controller, terminal) = terminal_pair();
+    let (child, file) = run_print_loop("tty", terminal.into());
+    let line = first_line(child, controller, file);
     assert_eq!(line.as_deref().map(str::trim_end), Some("true"));
+}
+
+#[test]
+fn pipe_output_appears_while_the_program_runs() {
+    let (mut child, file) = run_print_loop("pipe", Stdio::piped());
+    let stdout = child.stdout.take().unwrap();
+    assert_eq!(first_line(child, stdout, file).as_deref(), Some("true\n"));
+}
+
+#[test]
+fn closed_pipe_reports_the_first_print_location() {
+    let file = std::env::temp_dir().join(format!("mutual-closed-pipe-{}.mt", std::process::id()));
+    fs::write(&file, "fn main() { print(1u8); print(2u8) }").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let o = mutual()
+        .args(["run", file.to_str().unwrap()])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    fs::remove_file(file).unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert!(stderr.contains(":1:13: runtime error[Output]"), "{stderr}");
 }
 
 #[cfg(unix)]
