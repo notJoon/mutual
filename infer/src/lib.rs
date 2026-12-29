@@ -1,11 +1,19 @@
 //! Type inference and checking for Mutual modules.
 //!
 //! Use [`check_module`] for a complete module or [`Session`] to check successive fragments.
-//! An immutable local keeps any declared `forall` in its initializer's type. Local bindings
-//! never acquire new quantifiers through inference. A `mut` binding inferred from an initializer
-//! shares one instantiation across all uses. An explicit declaration keeps its annotated type.
-//! Type variables can be instantiated only with monotypes, which contain no `forall`.
-//! The same restriction applies to nominal type arguments, including the argument of `Box`.
+//!
+//! NOTE: Arbitrary rank types come with these limits.
+//! - Polymorphism comes only from annotations. Local bindings never acquire new quantifiers
+//!   through inference. An immutable local keeps any declared `forall` in its initializer's type.
+//! - A `mut` binding inferred from an initializer shares one instantiation across all uses.
+//!   An explicit declaration or an annotated initializer keeps its annotated type.
+//! - Instantiation is predicative. Type variables take only monotypes, which contain no
+//!   `forall`. The same holds for nominal type arguments, including the argument of `Box`.
+//! - In inference mode, `if` and `match` stay polymorphic only when every branch is.
+//!   Mixed branches are instantiated and joined as monotypes.
+//! - A polymorphic argument has no single type known at its call site, so a backend cannot
+//!   monomorphize every function as Rust does. It needs a uniform value representation,
+//!   such as boxing or dictionary passing.
 //!
 //! Rule and section references follow Peyton Jones et al., “Practical type inference for
 //! arbitrary-rank types” (JFP, 2007).
@@ -580,11 +588,13 @@ impl Infer {
                 self.check(cond, &Bool)?;
                 let before = self.diverges;
                 if let Some(no) = no {
-                    let ty = self.infer_sigma(yes)?;
+                    // Both branches start from the divergence state after the condition.
+                    let yes_ty = self.infer_sigma(yes)?;
                     let left = std::mem::replace(&mut self.diverges, before);
-                    self.check(no, &ty)?;
-                    self.diverges &= left;
-                    ty
+                    let no_ty = self.infer_sigma(no)?;
+                    let right = self.diverges;
+                    self.diverges = left && right;
+                    self.join(vec![(yes_ty, left, yes.span), (no_ty, right, no.span)])?
                 } else {
                     self.check(yes, &Unit)?;
                     self.diverges = before;
@@ -865,10 +875,7 @@ impl Infer {
             .inspect(|()| {
                 self.type_slot(e.id).get_or_insert_with(|| t.clone());
             })
-            .inspect_err(|kind| {
-                self.error
-                    .get_or_insert_with(|| module::diagnostic(*kind, e.span));
-            })
+            .inspect_err(|kind| self.blame(*kind, e.span))
     }
 
     fn infer(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
@@ -890,10 +897,41 @@ impl Infer {
                     self.literals.push((e.id, e.span, *value));
                 }
             })
-            .inspect_err(|kind| {
-                self.error
-                    .get_or_insert_with(|| module::diagnostic(*kind, e.span));
-            })
+            .inspect_err(|kind| self.blame(*kind, e.span))
+    }
+
+    // Joins `if` and `match` branches in inference mode (§7.1). The result is a polytype only
+    // when every branch has a top level `forall`. Otherwise all branches are instantiated.
+    // Either way every branch must be equivalent to the first under `sub` in both directions,
+    // so the verdict does not depend on branch order. A diverged branch whose type is an
+    // unconstrained meta is skipped. A constrained one, such as an integer literal, still joins.
+    pub(crate) fn join(
+        &mut self,
+        mut branches: Vec<(Ty, bool, TextRange)>,
+    ) -> Result<Ty, ErrorKind> {
+        branches.retain(|(t, diverges, _)| {
+            !(*diverges
+                && matches!(self.zonk(t), Meta(i) if self.constraints[i - self.first_id].is_none()))
+        });
+        let poly = branches.iter().all(|(t, _, _)| matches!(t, All(..)));
+        let mut branches = branches.into_iter();
+        let Some((first, _, _)) = branches.next() else {
+            return Ok(self.meta());
+        };
+        let first = if poly { first } else { self.open(first, None) };
+        for (t, _, span) in branches {
+            let t = if poly { t } else { self.open(t, None) };
+            self.sub(&t, &first)
+                .and_then(|()| self.sub(&first, &t))
+                .inspect_err(|kind| self.blame(*kind, span))?;
+        }
+        Ok(first)
+    }
+
+    // Keeps the first diagnostic, which comes from the innermost failing expression.
+    fn blame(&mut self, kind: ErrorKind, span: TextRange) {
+        self.error
+            .get_or_insert_with(|| module::diagnostic(kind, span));
     }
 
     fn lambda(
@@ -965,7 +1003,10 @@ impl Infer {
         for stmt in stmts {
             match stmt {
                 Stmt::Bind(n, mutable, e) => {
-                    let ty = if *mutable {
+                    // A `mut` slot is polymorphic only when its type is written down.
+                    // `mut x = (e : T)` gives the slot type T, the same as declaring `mut x: T` and assigning e.
+                    // Any other initializer is instantiated, so all uses share one monotype.
+                    let ty = if *mutable && !matches!(e.kind, ExprKind::Ann(..)) {
                         self.infer(e)?
                     } else {
                         self.infer_sigma(e)?

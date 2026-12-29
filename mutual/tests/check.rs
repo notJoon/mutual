@@ -134,6 +134,7 @@ rejects! {
     predicative_instantiation: "fn id<a>(x: a) -> a { x }
         fn f() { g = id((x -> x : forall b. b -> b)); print(g(1u8)); print(g(true)) }" => Type(Mismatch), "true",
     declared_mut_keeps_polymorphic_type: "fn f() { mut g: forall a. a -> a; g := x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
+    annotated_mut_keeps_polymorphic_type_on_store: "fn f() { mut g = (x -> x : forall a. a -> a); g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
     rank_three_wrong_result: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
         h(g -> { t = g(1i32); g(true) })
@@ -427,10 +428,37 @@ accepts! {
         fn main() { a = if true { hr } else { hr }; b = match true { _ -> hr } }",
 }
 
-rejects! {
-    sigma_check_later_arm: "fn id<a>(x: a) -> a { x }
+accepts! {
+    mixed_branches_join_either_order: "fn id<a>(x: a) -> a { x }
 
-        fn f(b: bool) { g = match b { true -> id, false -> (x: i32) -> x } }" => Type(Mismatch),
+        fn inc(x: i32) -> i32 { x + 1 }
+
+        fn main() {
+            print((if true { id } else { inc })(1i32)); print((if true { inc } else { id })(1i32))
+            print((match true { true -> id, _ -> inc })(1i32)); print((match true { true -> inc, _ -> id })(1i32))
+        }",
+    diverging_branch_keeps_sigma_either_order: "fn id<a>(x: a) -> a { x }
+
+        fn main() {
+            g = if true { id } else { return }; h = if true { return } else { id }
+            print(g(1u8)); print(g(true)); print(h(1u8)); print(h(true))
+        }",
+    diverging_branch_literal_joins: "fn f(b: bool) -> u8 {
+            x = if b { return 0; 1 } else { 2u8 }; y = match b { true -> { return 0; 1 }, _ -> 2u8 }; x + y
+        }",
+}
+
+rejects! {
+    mixed_branches_are_monomorphic: "fn id<a>(x: a) -> a { x }
+
+        fn inc(x: i32) -> i32 { x + 1 }
+
+        fn f(b: bool) { g = if b { id } else { inc }; print(g(true)) }" => Type(Mismatch), "true",
+    polytype_branches_must_agree: "fn id<a>(x: a) -> a { x }
+
+        fn konst<a>(x: a) -> i32 { 1 }
+
+        fn f(b: bool) { g = match b { true -> konst, _ -> id } }" => Type(Mismatch),
 }
 
 accepts! {
@@ -439,6 +467,7 @@ accepts! {
         fn inc(x: i32) -> i32 { x + 1 }
 
         fn main() { mut g = id; g := inc; print(g(1i32)) }",
+    annotated_mut_keeps_polymorphic_type: "fn main() { mut g = (x -> x : forall a. a -> a); print(g(1u8)); print(g(true)); g := y -> y }",
 }
 
 rejects! {

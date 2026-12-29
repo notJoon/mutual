@@ -324,17 +324,19 @@ impl Infer {
         Ok(())
     }
 
+    // With `result`, every arm is checked against it. Without it, arms are inferred and joined.
     pub(super) fn match_expr(
         &mut self,
         x: &Expr,
         arms: &[Arm],
         span: TextRange,
-        mut result: Option<Ty>,
+        result: Option<Ty>,
     ) -> Result<Ty, ErrorKind> {
         let ty = self.infer(x)?;
         let before = self.diverges;
         let mut diverges = true;
         let mut rows = Vec::new();
+        let mut branches = Vec::new();
         for Arm(p, g, b) in arms {
             let scope = self.env.len();
             self.diverges = before;
@@ -347,7 +349,7 @@ impl Infer {
             if let Some(ty) = &result {
                 self.check(b, ty)?;
             } else {
-                result = Some(self.infer_sigma(b)?);
+                branches.push((self.infer_sigma(b)?, self.diverges, b.span));
             }
             diverges &= self.diverges;
             self.env.truncate(scope);
@@ -359,7 +361,10 @@ impl Infer {
             self.error = Some(d);
             return Err(ErrorKind::NonExhaustive);
         }
-        Ok(result.unwrap_or_else(|| self.meta()))
+        match result {
+            Some(ty) => Ok(ty),
+            None => self.join(branches),
+        }
     }
 
     // Value existence depends only on whether each type argument has an inhabitant.
