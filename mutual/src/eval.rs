@@ -186,7 +186,7 @@ enum Op {
     Make(Reg, Reg, u32, u32),
     Field(Reg, Reg, usize),
     Matches(Reg, Reg, u32),
-    StorePath(Reg, Reg, infer::hir::ExprId),
+    StorePath(Reg, Reg, u32),
     Int(Reg, Integer),
     Bool(Reg, bool),
     Unit(Reg),
@@ -266,15 +266,17 @@ type Spans = [TextRange; 3];
 struct Code {
     shapes: Vec<Rc<Shape>>,
     patterns: Vec<Pattern>,
+    paths: Vec<Box<[usize]>>,
     ops: Vec<Op>,
     spans: Vec<Spans>,
     registers: u32,
     closure_regs: Vec<Reg>,
 }
 
+#[derive(Clone)]
 struct Lambda {
-    code: u32,
-    captures: Vec<Reg>,
+    code: Rc<Code>,
+    captures: Rc<[Reg]>,
 }
 
 struct Loop {
@@ -291,31 +293,33 @@ enum Rhs {
 }
 
 /// A named register, flagged when it may hold an uninitialized local.
-#[derive(Clone, Copy)]
-struct Local<'a> {
-    name: &'a str,
+#[derive(Clone)]
+struct Local {
+    name: Rc<str>,
     reg: Reg,
     unset: bool,
 }
 
 /// Compiles one function or lambda body.
-struct Body<'a> {
+struct Body {
     shapes: Vec<Rc<Shape>>,
     patterns: Vec<Pattern>,
+    paths: Vec<Box<[usize]>>,
     ops: Vec<Op>,
     spans: Vec<Spans>,
-    scope: Vec<Local<'a>>,
+    scope: Vec<Local>,
     next: Reg,
     registers: Reg,
     closure_regs: BTreeSet<Reg>,
     loops: Vec<Loop>,
 }
 
-impl<'a> Body<'a> {
-    fn new(scope: Vec<Local<'a>>, next: Reg) -> Self {
+impl Body {
+    fn new(scope: Vec<Local>, next: Reg) -> Self {
         Self {
             shapes: Vec::new(),
             patterns: Vec::new(),
+            paths: Vec::new(),
             ops: Vec::new(),
             spans: Vec::new(),
             scope,
@@ -348,12 +352,20 @@ impl<'a> Body<'a> {
         r
     }
 
-    fn bind(&mut self, name: &'a str, reg: Reg, unset: bool) {
-        self.scope.push(Local { name, reg, unset });
+    fn bind(&mut self, name: &str, reg: Reg, unset: bool) {
+        self.scope.push(Local {
+            name: name.into(),
+            reg,
+            unset,
+        });
     }
 
-    fn resolve(&self, name: &str) -> Option<Local<'a>> {
-        self.scope.iter().rev().find(|l| l.name == name).copied()
+    fn resolve(&self, name: &str) -> Option<Local> {
+        self.scope
+            .iter()
+            .rev()
+            .find(|l| l.name.as_ref() == name)
+            .cloned()
     }
 
     fn release_from(&mut self, first: Reg, span: TextRange) {
@@ -396,6 +408,7 @@ impl<'a> Body<'a> {
         Code {
             shapes: self.shapes,
             patterns: self.patterns,
+            paths: self.paths,
             ops: self.ops,
             spans: self.spans,
             registers: self.registers,
@@ -482,16 +495,15 @@ enum Callee {
 }
 
 // xxx: HIR에서 바로 만든 바이트코드는 두 번째 제어 흐름 IR이다. CFG에서 바이트코드로 내리는 작업은 CFG 단계에서 다룬다.
-struct Compiler<'a> {
+struct Compiler<'a, 'vm> {
     types: &'a infer::Checked,
-    codes: Vec<Option<Code>>,
-    lambdas: Vec<Lambda>,
+    lambdas: &'vm mut Rc<Vec<Lambda>>,
 }
 
-impl<'a> Compiler<'a> {
-    fn function(&mut self, index: usize, f: &'a Function) {
+impl Compiler<'_, '_> {
+    fn function(&mut self, f: &Function) -> Code {
         let scope = f.params.iter().enumerate().map(|(i, (n, _))| Local {
-            name: n.as_str(),
+            name: n.as_str().into(),
             reg: i as Reg,
             unset: false,
         });
@@ -507,7 +519,7 @@ impl<'a> Compiler<'a> {
             }
         }
         self.tail(&mut body, &f.body);
-        self.codes[index] = Some(body.finish());
+        body.finish()
     }
 
     fn may_hold_closure(ty: Option<&InferredType>) -> bool {
@@ -525,14 +537,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn local(&self, b: &Body<'a>, e: &Expr) -> Option<Local<'a>> {
+    fn local(&self, b: &Body, e: &Expr) -> Option<Local> {
         match &strip(e).kind {
             E::Var(n) => b.resolve(n),
             _ => None,
         }
     }
 
-    fn callee(&self, b: &Body<'a>, e: &Expr) -> Callee {
+    fn callee(&self, b: &Body, e: &Expr) -> Callee {
         if let Some(target) = self
             .types
             .target(strip(e).id)
@@ -547,7 +559,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Reports whether evaluation can neither fail, diverge nor write a local.
-    fn pure(&self, b: &Body<'a>, e: &Expr) -> bool {
+    fn pure(&self, b: &Body, e: &Expr) -> bool {
         match &strip(e).kind {
             E::Var(n) => {
                 b.resolve(n).is_some()
@@ -574,7 +586,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Returns a register holding the value, reading a local in place.
-    fn any(&mut self, b: &mut Body<'a>, e: &'a Expr) -> Reg {
+    fn any(&mut self, b: &mut Body, e: &Expr) -> Reg {
         if let Some(local) = self.local(b, e) {
             return local.reg;
         }
@@ -583,7 +595,7 @@ impl<'a> Compiler<'a> {
         t
     }
 
-    fn operands(&mut self, b: &mut Body<'a>, x: &'a Expr, y: &'a Expr) -> (Reg, Rhs) {
+    fn operands(&mut self, b: &mut Body, x: &Expr, y: &Expr) -> (Reg, Rhs) {
         // A local read in place must not observe the right operand's effects or errors.
         let a = match self.local(b, x) {
             Some(l) if self.pure(b, y) || (!l.unset && store_free(y)) => l.reg,
@@ -602,11 +614,11 @@ impl<'a> Compiler<'a> {
 
     fn lambda(
         &mut self,
-        b: &Body<'a>,
+        b: &Body,
         ty: Option<&InferredType>,
-        params: &'a [(String, Option<Type>)],
-        captures: &'a [String],
-        body: &'a Expr,
+        params: &[(String, Option<Type>)],
+        captures: &[String],
+        body: &Expr,
     ) -> u32 {
         let outer: Vec<_> = captures
             .iter()
@@ -619,10 +631,10 @@ impl<'a> Compiler<'a> {
             .enumerate()
             .map(|(i, l)| Local {
                 reg: arity + i as Reg,
-                ..*l
+                ..l.clone()
             })
             .chain(params.iter().enumerate().map(|(i, (n, _))| Local {
-                name: n.as_str(),
+                name: n.as_str().into(),
                 reg: i as Reg,
                 unset: false,
             }));
@@ -646,10 +658,8 @@ impl<'a> Compiler<'a> {
             }
         }
         self.tail(&mut inner, body);
-        let code = self.codes.len() as u32;
-        self.codes.push(Some(inner.finish()));
-        self.lambdas.push(Lambda {
-            code,
+        Rc::make_mut(self.lambdas).push(Lambda {
+            code: Rc::new(inner.finish()),
             captures: outer.iter().map(|l| l.reg).collect(),
         });
         self.lambdas.len() as u32 - 1
@@ -657,7 +667,7 @@ impl<'a> Compiler<'a> {
 
     // xxx: tail, to, effect가 결과를 쓰는 위치에 따라 HIR 순회를 중복한다. 목적지를 명시해 합치는 일은 CFG 단계에서 다룬다.
     /// Evaluates the expression and returns its value from the frame.
-    fn tail(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+    fn tail(&mut self, b: &mut Body, e: &Expr) {
         let mark = b.next;
         match &e.kind {
             E::Ann(x, _) => self.tail(b, x),
@@ -684,7 +694,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates into `dst`, which the expression itself cannot read.
-    fn to(&mut self, b: &mut Body<'a>, e: &'a Expr, dst: Reg) {
+    fn to(&mut self, b: &mut Body, e: &Expr, dst: Reg) {
         let mark = b.next;
         let span = e.span;
         let holds_closure = Self::may_hold_closure(self.types.type_at(e.id));
@@ -881,7 +891,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates only for effects and errors.
-    fn effect(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+    fn effect(&mut self, b: &mut Body, e: &Expr) {
         let mark = b.next;
         let span = e.span;
         match &e.kind {
@@ -933,7 +943,7 @@ impl<'a> Compiler<'a> {
         b.next = mark;
     }
 
-    fn repeat(&mut self, b: &mut Body<'a>, body: &'a Expr, result: Option<Reg>) {
+    fn repeat(&mut self, b: &mut Body, body: &Expr, result: Option<Reg>) {
         let start = b.here();
         b.loops.push(Loop {
             start,
@@ -948,7 +958,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn control(&mut self, b: &mut Body<'a>, e: &'a Expr) {
+    fn control(&mut self, b: &mut Body, e: &Expr) {
         let span = [e.span; 3];
         let Some(target) = b.loops.last() else {
             b.emit(Op::Fail(RuntimeKind::InvalidValue), span);
@@ -967,7 +977,7 @@ impl<'a> Compiler<'a> {
         b.loops.last_mut().expect("open loop").breaks.push(at);
     }
 
-    fn ret(&mut self, b: &mut Body<'a>, value: Option<&'a Expr>, span: TextRange) {
+    fn ret(&mut self, b: &mut Body, value: Option<&Expr>, span: TextRange) {
         let (r, inner) = match value {
             Some(v) => (self.any(b, v), strip(v).span),
             None => {
@@ -980,7 +990,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates a condition and emits a jump taken when it equals `when`.
-    fn branch(&mut self, b: &mut Body<'a>, c: &'a Expr, when: bool, span: TextRange) -> usize {
+    fn branch(&mut self, b: &mut Body, c: &Expr, when: bool, span: TextRange) -> usize {
         let mark = b.next;
         let at = match &strip(c).kind {
             E::Binary(BinOp::Cmp(op), x, y) => {
@@ -1000,7 +1010,7 @@ impl<'a> Compiler<'a> {
         at
     }
 
-    fn stmt(&mut self, b: &mut Body<'a>, s: &'a Stmt) {
+    fn stmt(&mut self, b: &mut Body, s: &Stmt) {
         match s {
             Stmt::Expr(e) => self.effect(b, e),
             Stmt::Bind(n, _, e) => {
@@ -1033,7 +1043,9 @@ impl<'a> Compiler<'a> {
                     Some(local) if !fields.is_empty() => {
                         let r = b.temp();
                         self.to(b, e, r);
-                        b.emit(Op::StorePath(local.reg, r, *id), [*span; 3]);
+                        let path = b.paths.len() as u32;
+                        b.paths.push(self.types.path(*id).into());
+                        b.emit(Op::StorePath(local.reg, r, path), [*span; 3]);
                     }
                     Some(local) if Self::writes_last(e) => self.to(b, e, local.reg),
                     Some(local) => {
@@ -1057,7 +1069,7 @@ impl<'a> Compiler<'a> {
     }
 }
 
-fn bind_pattern<'a>(b: &mut Body<'a>, p: &'a Pattern, src: Reg, span: TextRange) {
+fn bind_pattern(b: &mut Body, p: &Pattern, src: Reg, span: TextRange) {
     match p {
         Pattern::Any(Some(n)) => b.bind(n, src, false),
         Pattern::Product(_, ps) => {
@@ -1084,91 +1096,26 @@ fn matches_pattern(value: &Value, p: &Pattern) -> bool {
     }
 }
 
-fn compile<'a>(
-    functions: impl Iterator<Item = &'a Function> + Clone,
-    types: &'a infer::Checked,
-) -> (Vec<Code>, Vec<Lambda>) {
-    let mut compiler = Compiler {
-        types,
-        codes: functions.clone().map(|_| None).collect(),
-        lambdas: Vec::new(),
-    };
-    for (i, f) in functions.enumerate() {
-        compiler.function(i, f);
-    }
-    let codes = compiler.codes.into_iter().flatten().collect();
-    (codes, compiler.lambdas)
+#[derive(Clone, Default)]
+pub(crate) struct Vm {
+    functions: Rc<Vec<Rc<Code>>>,
+    lambdas: Rc<Vec<Lambda>>,
+    scope: Vec<Local>,
+    // Saved registers that may hold closures, for capture tracking in later chunks.
+    closure_regs: BTreeSet<Reg>,
+    stack: Vec<Value>,
 }
 
-struct Frame {
-    code: u32,
+struct Frame<'a> {
+    code: &'a Code,
     pc: usize,
     base: usize,
 }
 
 /// Runs main and writes its output to the supplied writer.
 pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
-    let (main, value) = run_entry(program.module.functions.iter(), &program.types, "main", out)?;
-    if !matches!(main.result, Some(Type::Unit)) {
-        writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
-    }
-    Ok(())
-}
-
-struct ReplayWriter<'a> {
-    out: &'a mut dyn Write,
-    skip: usize,
-    position: usize,
-}
-
-impl Write for ReplayWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let skipped = self.skip.saturating_sub(self.position).min(bytes.len());
-        self.out.write_all(&bytes[skipped..])?;
-        self.position += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
-    }
-}
-
-/// Runs a REPL entry and echoes a non-unit result. Reports whether it echoed.
-pub(crate) fn eval_repl(
-    functions: &[Function],
-    types: &infer::Checked,
-    entry: &Function,
-    out: &mut dyn Write,
-    replay_bytes: &mut usize,
-) -> Result<bool, Diagnostic> {
-    let mut writer = ReplayWriter {
-        out,
-        skip: *replay_bytes,
-        position: 0,
-    };
-    let (entry, value) = run_entry(
-        functions.iter().chain([entry]),
-        types,
-        &entry.name,
-        &mut writer,
-    )?;
-    // Only explicit prints recur on the next replay.
-    *replay_bytes = writer.position;
-    if matches!(value, Value::Unit) {
-        return Ok(false);
-    }
-    writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, entry.body.span))?;
-    Ok(true)
-}
-
-fn run_entry<'p>(
-    functions: impl Iterator<Item = &'p Function> + Clone,
-    types: &'p infer::Checked,
-    name: &str,
-    out: &mut dyn Write,
-) -> Result<(&'p Function, Value), Diagnostic> {
-    let Some((entry, main)) = functions.clone().enumerate().find(|(_, f)| f.name == name) else {
+    let functions = &program.module.functions;
+    let Some((entry, main)) = functions.iter().enumerate().find(|(_, f)| f.name == "main") else {
         return Err(Diagnostic::new(
             DiagnosticKind::Entry(EntryKind::MissingMain),
             None,
@@ -1183,275 +1130,387 @@ fn run_entry<'p>(
         ));
     }
 
-    let (codes, lambdas) = compile(functions, types);
+    let mut vm = Vm::default();
+    vm.compile(functions, &program.types);
+    let value = vm.functions[entry].run(&vm.functions, &vm.lambdas, &mut vm.stack, out)?;
+    if !matches!(main.result, Some(Type::Unit)) {
+        writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
+    }
+    Ok(())
+}
 
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut current = entry as u32;
-    let mut code = &codes[current as usize];
-    let mut ops = code.ops.as_slice();
-    let mut pc = 0;
-    // The register below a frame's base is its callee slot; main gets a placeholder.
-    let mut base = 1;
-    let mut stack = vec![Value::Unit; base + code.registers as usize];
-    // The running frame's registers, re-sliced whenever the frame or the stack changes.
-    let mut regs = &mut stack[base..];
-
-    macro_rules! fail {
-        ($kind:expr, $which:expr) => {
-            return Err(runtime($kind, code.spans[pc - 1][$which]))
+impl Vm {
+    pub(crate) fn compile(&mut self, functions: &[Function], types: &infer::Checked) {
+        if functions.is_empty() {
+            return;
+        }
+        let mut compiler = Compiler {
+            types,
+            lambdas: &mut self.lambdas,
         };
-    }
-    // SAFETY (for `get`, `set` and the instruction fetch): the checks at the end of
-    // `Body::finish` prove every register operand is below `code.registers`, every jump lands
-    // inside `code.ops` and the last instruction cannot fall through. `regs` always holds at
-    // least `code.registers` values (see `enter!`).
-    macro_rules! get {
-        ($r:expr) => {
-            unsafe { regs.get_unchecked($r as usize) }
-        };
-    }
-    macro_rules! set {
-        ($r:expr, $value:expr) => {{
-            let value = $value;
-            *unsafe { regs.get_unchecked_mut($r as usize) } = value;
-        }};
-    }
-    macro_rules! read {
-        ($r:expr, $which:expr) => {{
-            let value = get!($r);
-            if let Value::Uninit = value {
-                fail!(RuntimeKind::Uninitialized, $which);
-            }
-            value
-        }};
-    }
-    // xxx: 연산마다 실행 중 정수 타입을 판별한다. 타입이 정해진 연산으로 내리는 일은 CFG 단계에서 다룬다.
-    macro_rules! int {
-        ($r:expr, $which:expr) => {
-            match get!($r) {
-                Value::Integer(n) => *n,
-                Value::Uninit => fail!(RuntimeKind::Uninitialized, $which),
-                _ => fail!(RuntimeKind::InvalidValue, 0),
-            }
-        };
-    }
-    macro_rules! arith {
-        ($op:expr, $a:expr, $b:expr) => {
-            match arithmetic::binary($op, $a, $b) {
-                Ok(n) => Value::Integer(n),
-                Err(kind) => fail!(kind, 0),
-            }
-        };
-    }
-    // Enters `target` with its callee slot at the given absolute index.
-    macro_rules! enter {
-        ($target:expr, $slot:expr) => {{
-            let (target, slot) = ($target, $slot);
-            if frames.len() + 1 >= MAX_CALL_DEPTH {
-                fail!(RuntimeKind::StackOverflow, 0);
-            }
-            frames.push(Frame {
-                code: current,
-                pc,
-                base,
-            });
-            current = target;
-            code = &codes[current as usize];
-            ops = code.ops.as_slice();
-            pc = 0;
-            base = slot + 1;
-            let end = base + code.registers as usize;
-            if stack.len() < end {
-                stack.resize(end, Value::Unit);
-            }
-        }};
+        Rc::make_mut(&mut self.functions)
+            .extend(functions.iter().map(|f| Rc::new(compiler.function(f))));
     }
 
-    loop {
-        let op = *unsafe { ops.get_unchecked(pc) };
-        pc += 1;
-        match op {
-            Op::Make(d, start, count, i) => {
-                let values = regs[start as usize..start as usize + count as usize].to_vec();
-                set!(
-                    d,
-                    Value::Product(Rc::new(Product {
-                        shape: code.shapes[i as usize].clone(),
-                        fields: values
-                    }))
-                );
+    pub(crate) fn statements(
+        &mut self,
+        block: &Expr,
+        types: &infer::Checked,
+        out: &mut dyn Write,
+    ) -> Result<bool, Diagnostic> {
+        // The chunk only pushes onto the saved scope, so truncation restores it.
+        let scope = self.scope.len();
+        let stack = self.stack.clone();
+        let lambdas = self.lambdas.len();
+        self.run_statements(block, types, out).inspect_err(|_| {
+            self.scope.truncate(scope);
+            self.stack = stack;
+            if self.lambdas.len() > lambdas {
+                Rc::make_mut(&mut self.lambdas).truncate(lambdas);
             }
-            Op::Field(d, r, i) => {
-                let Value::Product(p) = read!(r, 1) else {
-                    fail!(RuntimeKind::InvalidValue, 0)
-                };
-                set!(d, p.fields[i].clone());
+        })
+    }
+
+    fn run_statements(
+        &mut self,
+        block: &Expr,
+        types: &infer::Checked,
+        out: &mut dyn Write,
+    ) -> Result<bool, Diagnostic> {
+        let E::Block(stmts, tail) = &block.kind else {
+            unreachable!("lowered REPL block")
+        };
+        let mut compiler = Compiler {
+            types,
+            lambdas: &mut self.lambdas,
+        };
+        let mut body = Body::new(std::mem::take(&mut self.scope), self.stack.len() as Reg);
+        body.closure_regs = self.closure_regs.clone();
+        for stmt in stmts {
+            compiler.stmt(&mut body, stmt);
+        }
+        // Return through a temporary so Ret cannot consume a persistent local.
+        let result = body.temp();
+        if let Some(tail) = tail {
+            compiler.to(&mut body, tail, result);
+        } else {
+            body.emit(Op::Unit(result), [block.span; 3]);
+        }
+        body.emit(Op::Ret(result), [block.span; 3]);
+        self.scope = std::mem::take(&mut body.scope);
+        // The entry frame never clears its closure registers, so its code needs no list.
+        let mut closure_regs = std::mem::take(&mut body.closure_regs);
+        closure_regs.split_off(&result);
+        let value = body
+            .finish()
+            .run(&self.functions, &self.lambdas, &mut self.stack, out)?;
+        self.stack.truncate(result as usize);
+        let echo = !matches!(value, Value::Unit);
+        if echo {
+            writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, block.span))?;
+        }
+        self.closure_regs = closure_regs;
+        self.release_unreachable();
+        Ok(echo)
+    }
+
+    /// Drops values no name can reach, such as shadowed bindings and destructured temporaries.
+    /// Closures keep their own copies of captured values.
+    fn release_unreachable(&mut self) {
+        let mut names = std::collections::HashSet::new();
+        let visible: Vec<_> = self
+            .scope
+            .iter()
+            .rev()
+            .map(|local| names.insert(&*local.name))
+            .collect();
+        let mut visible = visible.into_iter().rev();
+        self.scope.retain(|_| visible.next().unwrap());
+        let mut live = vec![false; self.stack.len()];
+        for local in &self.scope {
+            live[local.reg as usize] = true;
+        }
+        self.closure_regs.retain(|&r| live[r as usize]);
+        for (value, live) in self.stack.iter_mut().zip(live) {
+            if !live {
+                *value = Value::Unit;
             }
-            Op::Matches(d, r, i) => set!(
-                d,
-                Value::Bool(matches_pattern(read!(r, 1), &code.patterns[i as usize]))
-            ),
-            Op::StorePath(r, s, id) => {
-                let value = read!(s, 1).clone();
-                let mut slot = &mut regs[r as usize];
-                for &i in types.path(id) {
-                    if matches!(slot, Value::Uninit) {
-                        fail!(RuntimeKind::Uninitialized, 0);
-                    }
-                    let Value::Product(p) = slot else {
+        }
+    }
+}
+
+impl Code {
+    fn run(
+        &self,
+        functions: &[Rc<Code>],
+        lambdas: &[Lambda],
+        stack: &mut Vec<Value>,
+        out: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        let mut frames = Vec::new();
+        let mut code = self;
+        let mut ops = code.ops.as_slice();
+        let mut pc = 0;
+        let mut base = 0;
+        // Grow the entry frame around the saved locals before borrowing its registers.
+        stack.resize(code.registers as usize, Value::Unit);
+        // The running frame's registers, re-sliced whenever the frame or the stack changes.
+        let mut regs = &mut stack[..];
+
+        macro_rules! fail {
+            ($kind:expr, $which:expr) => {
+                return Err(runtime($kind, code.spans[pc - 1][$which]))
+            };
+        }
+        // SAFETY (for `get`, `set` and the instruction fetch): the checks at the end of
+        // `Body::finish` prove every register operand is below `code.registers`, every jump lands
+        // inside `code.ops` and the last instruction cannot fall through. `regs` always holds at
+        // least `code.registers` values: entry and `enter!` resize before slicing, and returns
+        // never shrink the stack.
+        macro_rules! get {
+            ($r:expr) => {
+                unsafe { regs.get_unchecked($r as usize) }
+            };
+        }
+        macro_rules! set {
+            ($r:expr, $value:expr) => {{
+                let value = $value;
+                *unsafe { regs.get_unchecked_mut($r as usize) } = value;
+            }};
+        }
+        macro_rules! read {
+            ($r:expr, $which:expr) => {{
+                let value = get!($r);
+                if let Value::Uninit = value {
+                    fail!(RuntimeKind::Uninitialized, $which);
+                }
+                value
+            }};
+        }
+        // xxx: 연산마다 실행 중 정수 타입을 판별한다. 타입이 정해진 연산으로 내리는 일은 CFG 단계에서 다룬다.
+        macro_rules! int {
+            ($r:expr, $which:expr) => {
+                match get!($r) {
+                    Value::Integer(n) => *n,
+                    Value::Uninit => fail!(RuntimeKind::Uninitialized, $which),
+                    _ => fail!(RuntimeKind::InvalidValue, 0),
+                }
+            };
+        }
+        macro_rules! arith {
+            ($op:expr, $a:expr, $b:expr) => {
+                match arithmetic::binary($op, $a, $b) {
+                    Ok(n) => Value::Integer(n),
+                    Err(kind) => fail!(kind, 0),
+                }
+            };
+        }
+        // Enters the callee with its slot at the given absolute index.
+        macro_rules! enter {
+            ($code:expr, $slot:expr) => {{
+                let slot = $slot;
+                if frames.len() + 1 >= MAX_CALL_DEPTH {
+                    fail!(RuntimeKind::StackOverflow, 0);
+                }
+                frames.push(Frame { code, pc, base });
+                code = $code;
+                ops = code.ops.as_slice();
+                pc = 0;
+                base = slot + 1;
+                let end = base + code.registers as usize;
+                if stack.len() < end {
+                    stack.resize(end, Value::Unit);
+                }
+            }};
+        }
+
+        loop {
+            let op = *unsafe { ops.get_unchecked(pc) };
+            pc += 1;
+            match op {
+                Op::Make(d, start, count, i) => {
+                    let values = regs[start as usize..start as usize + count as usize].to_vec();
+                    set!(
+                        d,
+                        Value::Product(Rc::new(Product {
+                            shape: code.shapes[i as usize].clone(),
+                            fields: values
+                        }))
+                    );
+                }
+                Op::Field(d, r, i) => {
+                    let Value::Product(p) = read!(r, 1) else {
                         fail!(RuntimeKind::InvalidValue, 0)
                     };
-                    slot = &mut Rc::make_mut(p).fields[i];
+                    set!(d, p.fields[i].clone());
                 }
-                *slot = value;
-            }
-            Op::Int(d, n) => set!(d, Value::Integer(n)),
-            Op::Bool(d, v) => set!(d, Value::Bool(v)),
-            Op::Unit(d) => set!(d, Value::Unit),
-            Op::Function(d, f) => set!(d, Value::Function(f)),
-            Op::Builtin(d, b) => set!(d, Value::Builtin(b)),
-            Op::Fail(kind) => fail!(kind, 0),
-            Op::Move(d, s) => {
-                let value = read!(s, 1).clone();
-                set!(d, value);
-            }
-            Op::Check(r) => {
-                read!(r, 1);
-            }
-            Op::Clear(r) => set!(r, Value::Uninit),
-            Op::Jump(target) => pc = target as usize,
-            Op::JumpIf(r, when, target) => match read!(r, 1) {
-                Value::Bool(v) => {
-                    if *v == when {
+                Op::Matches(d, r, i) => set!(
+                    d,
+                    Value::Bool(matches_pattern(read!(r, 1), &code.patterns[i as usize]))
+                ),
+                Op::StorePath(r, s, path) => {
+                    let value = read!(s, 1).clone();
+                    let mut slot = &mut regs[r as usize];
+                    for &i in &code.paths[path as usize] {
+                        if matches!(slot, Value::Uninit) {
+                            fail!(RuntimeKind::Uninitialized, 0);
+                        }
+                        let Value::Product(p) = slot else {
+                            fail!(RuntimeKind::InvalidValue, 0)
+                        };
+                        slot = &mut Rc::make_mut(p).fields[i];
+                    }
+                    *slot = value;
+                }
+                Op::Int(d, n) => set!(d, Value::Integer(n)),
+                Op::Bool(d, v) => set!(d, Value::Bool(v)),
+                Op::Unit(d) => set!(d, Value::Unit),
+                Op::Function(d, f) => set!(d, Value::Function(f)),
+                Op::Builtin(d, b) => set!(d, Value::Builtin(b)),
+                Op::Fail(kind) => fail!(kind, 0),
+                Op::Move(d, s) => {
+                    let value = read!(s, 1).clone();
+                    set!(d, value);
+                }
+                Op::Check(r) => {
+                    read!(r, 1);
+                }
+                Op::Clear(r) => set!(r, Value::Uninit),
+                Op::Jump(target) => pc = target as usize,
+                Op::JumpIf(r, when, target) => match read!(r, 1) {
+                    Value::Bool(v) => {
+                        if *v == when {
+                            pc = target as usize;
+                        }
+                    }
+                    _ => fail!(RuntimeKind::InvalidValue, 0),
+                },
+                Op::Unary(op, d, s) => {
+                    let value = match (op, read!(s, 1)) {
+                        (UnOp::Not, Value::Bool(v)) => Value::Bool(!v),
+                        (UnOp::Neg, Value::Integer(n)) => match arithmetic::negate(*n) {
+                            Ok(n) => Value::Integer(n),
+                            Err(kind) => fail!(kind, 0),
+                        },
+                        _ => fail!(RuntimeKind::InvalidValue, 0),
+                    };
+                    set!(d, value);
+                }
+                Op::Arith(op, d, a, b) => {
+                    let (a, b) = (int!(a, 1), int!(b, 2));
+                    set!(d, arith!(op, a, b));
+                }
+                Op::ArithImm(op, d, a, b) => {
+                    let a = int!(a, 1);
+                    set!(d, arith!(op, a, b));
+                }
+                Op::Cmp(op, d, a, b) => {
+                    let Some(order) = order(read!(a, 1), read!(b, 2)) else {
+                        fail!(RuntimeKind::InvalidValue, 0);
+                    };
+                    set!(d, Value::Bool(op.compare(order)));
+                }
+                Op::CmpImm(op, d, a, b) => {
+                    let a = int!(a, 1);
+                    set!(d, Value::Bool(op.compare(a.cmp(&b))));
+                }
+                Op::JumpCmp(op, a, b, when, target) => {
+                    let Some(order) = order(read!(a, 1), read!(b, 2)) else {
+                        fail!(RuntimeKind::InvalidValue, 0);
+                    };
+                    if op.compare(order) == when {
                         pc = target as usize;
                     }
                 }
-                _ => fail!(RuntimeKind::InvalidValue, 0),
-            },
-            Op::Unary(op, d, s) => {
-                let value = match (op, read!(s, 1)) {
-                    (UnOp::Not, Value::Bool(v)) => Value::Bool(!v),
-                    (UnOp::Neg, Value::Integer(n)) => match arithmetic::negate(*n) {
-                        Ok(n) => Value::Integer(n),
-                        Err(kind) => fail!(kind, 0),
-                    },
-                    _ => fail!(RuntimeKind::InvalidValue, 0),
-                };
-                set!(d, value);
-            }
-            Op::Arith(op, d, a, b) => {
-                let (a, b) = (int!(a, 1), int!(b, 2));
-                set!(d, arith!(op, a, b));
-            }
-            Op::ArithImm(op, d, a, b) => {
-                let a = int!(a, 1);
-                set!(d, arith!(op, a, b));
-            }
-            Op::Cmp(op, d, a, b) => {
-                let Some(order) = order(read!(a, 1), read!(b, 2)) else {
-                    fail!(RuntimeKind::InvalidValue, 0);
-                };
-                set!(d, Value::Bool(op.compare(order)));
-            }
-            Op::CmpImm(op, d, a, b) => {
-                let a = int!(a, 1);
-                set!(d, Value::Bool(op.compare(a.cmp(&b))));
-            }
-            Op::JumpCmp(op, a, b, when, target) => {
-                let Some(order) = order(read!(a, 1), read!(b, 2)) else {
-                    fail!(RuntimeKind::InvalidValue, 0);
-                };
-                if op.compare(order) == when {
-                    pc = target as usize;
+                Op::JumpCmpImm(op, a, b, when, target) => {
+                    let a = int!(a, 1);
+                    if op.compare(a.cmp(&b)) == when {
+                        pc = target as usize;
+                    }
                 }
-            }
-            Op::JumpCmpImm(op, a, b, when, target) => {
-                let a = int!(a, 1);
-                if op.compare(a.cmp(&b)) == when {
-                    pc = target as usize;
+                Op::Closure(d, index) => {
+                    let lambda = &lambdas[index as usize];
+                    let captures = lambda.captures.iter().map(|&r| regs[r as usize].clone());
+                    let closure = Closure::new(index, captures);
+                    set!(d, Value::Closure(Rc::new(closure)));
                 }
-            }
-            Op::Closure(d, index) => {
-                let lambda = &lambdas[index as usize];
-                let captures = lambda.captures.iter().map(|&r| regs[r as usize].clone());
-                let closure = Closure::new(lambda.code, captures);
-                set!(d, Value::Closure(Rc::new(closure)));
-            }
-            Op::CallPrint(r) => {
-                let r = r as usize;
-                writeln!(out, "{}", regs[r + 1])
-                    .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
-                regs[r] = Value::Unit;
-            }
-            Op::CallFunction(r, f) => {
-                set!(r, Value::Unit);
-                enter!(f, base + r as usize);
-                regs = &mut stack[base..];
-            }
-            Op::Call(r, argc) => {
-                let (target, captured) = match &regs[r as usize] {
-                    Value::Builtin(Builtin::Box) => {
-                        let value = regs[r as usize + 1].clone();
-                        set!(
-                            r,
-                            Value::Product(Rc::new(Product {
-                                shape: Rc::new(Shape::Box),
-                                fields: vec![value]
-                            }))
-                        );
-                        continue;
-                    }
-                    Value::Builtin(Builtin::Unbox) => {
-                        let Value::Product(p) = &regs[r as usize + 1] else {
-                            fail!(RuntimeKind::InvalidValue, 0)
-                        };
-                        set!(r, p.fields[0].clone());
-                        continue;
-                    }
-                    Value::Builtin(Builtin::Print) => {
-                        let r = r as usize;
-                        writeln!(out, "{}", regs[r + 1])
-                            .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
-                        regs[r] = Value::Unit;
-                        continue;
-                    }
-                    Value::Function(f) => (*f, 0),
-                    Value::Closure(c) => (c.code, c.len),
-                    _ => fail!(RuntimeKind::InvalidValue, 0),
-                };
-                let slot = base + r as usize;
-                enter!(target, slot);
-                // A closure stays in the callee slot, so copy its captures from there.
-                let at = base + argc as usize;
-                for i in 0..captured {
-                    let Value::Closure(closure) = &stack[slot] else {
-                        unreachable!("callee slot changed")
+                Op::CallPrint(r) => {
+                    let r = r as usize;
+                    writeln!(out, "{}", regs[r + 1])
+                        .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
+                    regs[r] = Value::Unit;
+                }
+                Op::CallFunction(r, f) => {
+                    set!(r, Value::Unit);
+                    enter!(&*functions[f as usize], base + r as usize);
+                    regs = &mut stack[base..];
+                }
+                Op::Call(r, argc) => {
+                    let (callee, captured) = match &regs[r as usize] {
+                        Value::Builtin(Builtin::Box) => {
+                            let value = regs[r as usize + 1].clone();
+                            set!(
+                                r,
+                                Value::Product(Rc::new(Product {
+                                    shape: Rc::new(Shape::Box),
+                                    fields: vec![value]
+                                }))
+                            );
+                            continue;
+                        }
+                        Value::Builtin(Builtin::Unbox) => {
+                            let Value::Product(p) = &regs[r as usize + 1] else {
+                                fail!(RuntimeKind::InvalidValue, 0)
+                            };
+                            set!(r, p.fields[0].clone());
+                            continue;
+                        }
+                        Value::Builtin(Builtin::Print) => {
+                            let r = r as usize;
+                            writeln!(out, "{}", regs[r + 1])
+                                .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
+                            regs[r] = Value::Unit;
+                            continue;
+                        }
+                        Value::Function(f) => (&*functions[*f as usize], 0),
+                        Value::Closure(c) => (&*lambdas[c.code as usize].code, c.len),
+                        _ => fail!(RuntimeKind::InvalidValue, 0),
                     };
-                    let value = closure.capture(i).clone();
-                    stack[at + i] = value;
+                    let slot = base + r as usize;
+                    enter!(callee, slot);
+                    // A closure stays in the callee slot, so copy its captures from there.
+                    let at = base + argc as usize;
+                    for i in 0..captured {
+                        let Value::Closure(closure) = &stack[slot] else {
+                            unreachable!("callee slot changed")
+                        };
+                        let value = closure.capture(i).clone();
+                        stack[at + i] = value;
+                    }
+                    stack[slot] = Value::Unit;
+                    regs = &mut stack[base..];
                 }
-                stack[slot] = Value::Unit;
-                regs = &mut stack[base..];
-            }
-            Op::Ret(r) => {
-                read!(r, 1);
-                let value =
-                    std::mem::replace(unsafe { regs.get_unchecked_mut(r as usize) }, Value::Unit);
-                let Some(caller) = frames.pop() else {
-                    return Ok((main, value));
-                };
-                // Drop closures left in the callee's registers without shrinking `stack`, so the
-                // next call reuses the capacity without resizing.
-                for &r in &code.closure_regs {
-                    regs[r as usize] = Value::Unit;
+                Op::Ret(r) => {
+                    read!(r, 1);
+                    let value = std::mem::replace(
+                        unsafe { regs.get_unchecked_mut(r as usize) },
+                        Value::Unit,
+                    );
+                    let Some(caller) = frames.pop() else {
+                        return Ok(value);
+                    };
+                    // Drop closures left in the callee's registers without shrinking `stack`, so the
+                    // next call reuses the capacity without resizing.
+                    for &r in &code.closure_regs {
+                        regs[r as usize] = Value::Unit;
+                    }
+                    stack[base - 1] = value;
+                    code = caller.code;
+                    ops = code.ops.as_slice();
+                    pc = caller.pc;
+                    base = caller.base;
+                    regs = &mut stack[base..];
                 }
-                stack[base - 1] = value;
-                current = caller.code;
-                code = &codes[current as usize];
-                ops = code.ops.as_slice();
-                pc = caller.pc;
-                base = caller.base;
-                regs = &mut stack[base..];
             }
         }
     }
@@ -1463,15 +1522,21 @@ mod probe {
     use std::cell::Cell;
 
     thread_local! {
+        static CREATED: Cell<usize> = const { Cell::new(0) };
         static LIVE: Cell<usize> = const { Cell::new(0) };
         static PEAK: Cell<usize> = const { Cell::new(0) };
         static JUMPS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn closure_created() {
+        CREATED.set(CREATED.get() + 1);
         let live = LIVE.get() + 1;
         LIVE.set(live);
         PEAK.set(PEAK.get().max(live));
+    }
+
+    pub(super) fn creations() -> usize {
+        CREATED.get()
     }
 
     pub(super) fn closure_dropped() {
@@ -1492,10 +1557,104 @@ mod probe {
 mod tests {
     use super::*;
 
-    fn compiled(src: &str) -> (Vec<Code>, Vec<Lambda>) {
+    fn compiled(src: &str) -> Vm {
         let program = crate::check(src).unwrap_or_else(|e| panic!("{e:?}"));
         probe::take();
-        compile(program.module.functions.iter(), &program.types)
+        let mut vm = Vm::default();
+        vm.compile(&program.module.functions, &program.types);
+        vm
+    }
+
+    #[test]
+    fn appending_functions_preserves_lambda_targets() {
+        let program = crate::check(
+            "fn first() -> i32 { f = () -> 17i32; f() }
+             fn second() -> i32 { g = () -> 25i32; first() + g() }",
+        )
+        .unwrap();
+        let (first, second) = program.module.functions.split_at(1);
+        let mut vm = Vm::default();
+        vm.compile(first, &program.types);
+        assert_eq!(
+            vm.functions[0]
+                .run(&vm.functions, &vm.lambdas, &mut vec![], &mut Vec::new())
+                .unwrap()
+                .to_string(),
+            "17"
+        );
+        vm.compile(second, &program.types);
+        assert_eq!(
+            vm.functions[1]
+                .run(&vm.functions, &vm.lambdas, &mut vec![], &mut Vec::new())
+                .unwrap()
+                .to_string(),
+            "42"
+        );
+    }
+
+    #[test]
+    fn repl_releases_values_no_name_can_reach() {
+        let parse = |s| syntax::parse_submission(s).into_result().unwrap();
+        let mut session = crate::ReplSession::default();
+        for input in [
+            "_ = () -> 1u8",
+            "x = () -> 1u8",
+            "x = 2u8",
+            "(a, b) = (() -> 3u8, 4u8)",
+        ] {
+            session.submit(parse(input), &mut Vec::new()).unwrap();
+        }
+        let closures = session.vm.stack.iter();
+        assert_eq!(
+            closures.filter(|v| matches!(v, Value::Closure(_))).count(),
+            1
+        );
+        assert_eq!(session.vm.scope.len(), 3);
+    }
+
+    #[test]
+    fn repl_keeps_closure_registers_when_the_echo_fails() {
+        struct Broken;
+
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let parse = |s| syntax::parse_submission(s).into_result().unwrap();
+        let mut session = crate::ReplSession::default();
+        session
+            .submit(parse("mut x = 1u8"), &mut Vec::new())
+            .unwrap();
+        assert!(session
+            .submit(parse("f = () -> x; 9u8"), &mut Broken)
+            .is_err());
+        assert!(session.vm.closure_regs.is_empty());
+    }
+
+    #[test]
+    fn repl_reuses_the_previous_closure() {
+        let parse = |s| syntax::parse_submission(s).into_result().unwrap();
+        let mut out = Vec::new();
+        let mut session = crate::ReplSession::default();
+        session
+            .submit(parse("mut x = 1u8; f = () -> x; x"), &mut out)
+            .unwrap();
+        let creations = probe::creations();
+        session.submit(parse("x := x + 1; x"), &mut out).unwrap();
+        assert_eq!(probe::creations(), creations);
+        assert!(session
+            .submit(parse("x := 9; print(x); 255u8 + 1"), &mut out)
+            .is_err());
+        session
+            .submit(parse("old = x; x = 7u8; old + f()"), &mut out)
+            .unwrap();
+        assert_eq!(out, b"1\n2\n9\n3\n");
     }
 
     #[test]
@@ -1557,8 +1716,8 @@ mod tests {
             "loop { break }\n".repeat(2000),
             "loop { loop { break }; continue }\n".repeat(256)
         );
-        let (codes, _) = compiled(&src);
-        let ops: usize = codes.iter().map(|c| c.ops.len()).sum();
+        let vm = compiled(&src);
+        let ops: usize = vm.functions.iter().map(|c| c.ops.len()).sum();
         let (_, jumps) = probe::take();
         assert!(
             jumps <= 4 * ops,

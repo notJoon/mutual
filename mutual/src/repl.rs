@@ -208,16 +208,19 @@ pub(super) fn run() -> io::Result<()> {
             Submission::Complete(input, tree) => (input, tree),
         };
         if let Some(file) = file {
-            let before = loaded.as_ref().map_or(&session, |old| &old.before);
-            let range = before.next_range(&input);
-            match before.submit(tree, &mut io::sink()) {
-                Ok((candidate, _)) => {
+            let base = loaded.as_ref().map_or(&session, |old| &old.before);
+            let range = base.next_range(&input);
+            let mut candidate = base.clone();
+            match candidate.submit(tree, &mut io::sink()) {
+                Ok(_) => {
+                    let previous = std::mem::replace(&mut session, candidate);
+                    // The first load's prior session stays the base for later file switches.
+                    let before = loaded.take().map_or(previous, |old| old.before);
                     loaded = Some(LoadedFile {
                         path: file.to_owned(),
                         range,
-                        before: before.clone(),
+                        before,
                     });
-                    session = candidate;
                 }
                 Err(rejected) => report(&rejected.source, rejected.diagnostics, range, path, None)?,
             }
@@ -227,15 +230,14 @@ pub(super) fn run() -> io::Result<()> {
         let range = session.next_range(&input);
         let result = session.submit(tree, &mut out);
         out.flush()?;
-        match result {
-            Ok((candidate, _)) => session = candidate,
-            Err(rejected) => report(
+        if let Err(rejected) = result {
+            report(
                 &rejected.source,
                 rejected.diagnostics,
                 range,
                 path,
                 loaded.as_ref(),
-            )?,
+            )?;
         }
     }
     if !pending.is_empty() {

@@ -210,14 +210,16 @@ impl Session {
         Err(errors)
     }
 
-    /// Checks the next fragment of the open statement block. Its `let` bindings stay in scope
-    /// for later fragments, and a later fragment can determine the type of an earlier binding.
+    /// Checks the next fragment of the open statement block and returns the session that
+    /// accepts it, so the caller can commit only after execution succeeds. Its `let` bindings
+    /// stay in scope for later fragments, and a later fragment can determine the type of an
+    /// earlier binding. The receiver is unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::Unsupported`] if `block` is not a block expression, or the type
     /// errors of the fragment.
-    pub fn statements(&mut self, block: &Expr) -> Result<(), Vec<Diagnostic>> {
+    pub fn with_statements(&self, block: &Expr) -> Result<Self, Vec<Diagnostic>> {
         let ExprKind::Block(stmts, tail) = &block.kind else {
             return Err(vec![diagnostic(ErrorKind::Unsupported, block.span)]);
         };
@@ -229,8 +231,7 @@ impl Session {
         let mut errors = Vec::new();
         cx.finish(result, block.span, &mut candidate.checked, &mut errors);
         if errors.is_empty() {
-            *self = candidate;
-            return Ok(());
+            return Ok(candidate);
         }
         Err(errors)
     }

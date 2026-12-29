@@ -5,7 +5,7 @@ pub mod eval;
 mod lower;
 pub use eval::{eval, RuntimeKind};
 use infer::{
-    hir::{ExprId, ExprKind, Function, Module, Stmt},
+    hir::{ExprId, Module},
     integer::Integer,
 };
 use syntax::{SyntaxNode, TextRange, TextSize};
@@ -206,37 +206,38 @@ pub fn eval_submission(
         let tree = parse(input)
             .into_result()
             .map_err(|errors| session.reject(input, errors))?;
-        (session, echo) = session.submit(tree, out)?;
+        echo = session.submit(tree, out)?;
     }
     Ok(echo)
 }
-
-const REPL_ENTRY: &str = "<repl>";
 
 /// The accepted declarations and statements of an interactive session, in submission order.
 ///
 /// Each declaration group is lowered and type checked once, when it is submitted. Each
 /// statement block is checked against the bindings that existed when it was submitted, so a
-/// later declaration never changes the meaning of earlier code. Statements are not kept as
-/// live VM state: every statement submission replays all accepted statements.
+/// later declaration never changes the meaning of earlier code. Only the new statements
+/// run, and their top-level bindings and values carry over to the next submission.
 ///
-/// A session is immutable. [`submit`](Self::submit) returns a new session and leaves the
-/// receiver unchanged, so a failed submission needs no rollback.
+/// A successful [`submit`](Self::submit) updates the session in place. A failed submission
+/// leaves the session unchanged.
+///
+/// A session is single threaded. It shares values and compiled code through `Rc`, so it is
+/// neither `Send` nor `Sync`.
 ///
 /// ```
 /// use mutual::ReplSession;
 ///
 /// let parse = |src| syntax::parse_submission(src).into_result().unwrap();
-/// let session = ReplSession::default();
-/// let (session, _) = session
+/// let mut session = ReplSession::default();
+/// session
 ///     .submit(parse("fn double(x: i64) -> i64 { x * 2 }"), &mut Vec::new())
 ///     .unwrap();
 /// let mut first = Vec::new();
-/// let (session, _) = session.submit(parse("print(1i64); 7i64"), &mut first).unwrap();
+/// session.submit(parse("print(1i64); 7i64"), &mut first).unwrap();
 /// assert_eq!(first, b"1\n7\n");
 ///
 /// let mut out = Vec::new();
-/// let (_, echoed) = session.submit(parse("double(21i64)"), &mut out).unwrap();
+/// let echoed = session.submit(parse("double(21i64)"), &mut out).unwrap();
 /// assert!(echoed);
 /// assert_eq!(out, b"42\n");
 /// ```
@@ -244,10 +245,8 @@ const REPL_ENTRY: &str = "<repl>";
 pub struct ReplSession {
     lower: lower::Cx,
     infer: infer::Session,
-    functions: Vec<Function>,
-    entry: Option<Function>,
+    vm: eval::Vm,
     source: String,
-    replay_bytes: usize,
 }
 
 impl ReplSession {
@@ -282,80 +281,41 @@ impl ReplSession {
         }
     }
 
-    fn append(&mut self, input: &str, tree: SyntaxNode) -> Result<(), Rejected> {
-        let offset = push_input(&mut self.source, input);
-        self.check_input(syntax::rebase(tree, offset))
-            .map_err(|diagnostics| Rejected {
-                source: self.source.clone(),
-                diagnostics,
-            })
-    }
-
-    fn check_input(&mut self, tree: SyntaxNode) -> Result<(), Vec<Diagnostic>> {
+    fn execute(
+        &mut self,
+        tree: SyntaxNode,
+        out: &mut dyn std::io::Write,
+    ) -> Result<bool, Vec<Diagnostic>> {
         if tree.kind() == syntax::SyntaxKind::FILE {
             let module = self.lower.declarations(&tree)?;
             self.infer.declarations(&module).map_err(type_errors)?;
-            self.functions.extend(module.functions);
-            return Ok(());
+            self.vm.compile(&module.functions, self.infer.checked());
+            return Ok(false);
         }
         let body = self.lower.statements(&tree).map_err(|e| vec![e])?;
-        self.infer.statements(&body).map_err(type_errors)?;
-        if let Some(entry) = &mut self.entry {
-            let ExprKind::Block(stmts, tail) = &mut entry.body.kind else {
-                unreachable!()
-            };
-            if let Some(value) = tail.take() {
-                stmts.push(Stmt::Expr(*value));
-            }
-            let ExprKind::Block(next, last) = body.kind else {
-                unreachable!()
-            };
-            stmts.extend(next);
-            *tail = last;
-            entry.body.span = entry.body.span.cover(body.span);
-            entry.body.id = body.id;
-            return Ok(());
-        }
-        self.entry = Some(Function {
-            name: REPL_ENTRY.into(),
-            name_span: TextRange::empty(body.span.start()),
-            type_params: Vec::new(),
-            ord: Vec::new(),
-            receiver: false,
-            params: Vec::new(),
-            result: None,
-            body,
-        });
-        Ok(())
+        let infer = self.infer.with_statements(&body).map_err(type_errors)?;
+        let echo = self
+            .vm
+            .statements(&body, infer.checked(), out)
+            .map_err(|e| vec![e])?;
+        self.infer = infer;
+        Ok(echo)
     }
 
-    fn replay(&mut self, out: &mut dyn std::io::Write) -> Result<bool, Diagnostic> {
-        let Some(entry) = &self.entry else {
-            return Ok(false);
-        };
-        eval::eval_repl(
-            &self.functions,
-            self.infer.checked(),
-            entry,
-            out,
-            &mut self.replay_bytes,
-        )
-    }
-
-    /// Checks one input against this session and returns the session that includes it.
+    /// Checks and executes one input against this session.
     ///
     /// `tree` must be an error-free parse of one input, such as the root returned by
     /// [`syntax::parse_submission`] or [`syntax::parse_file`]. A `FILE` root is a declaration
     /// group. Any other root is lowered as a statement block, and a root that is not a
     /// `BLOCK` is rejected as unsupported.
     ///
-    /// On success, returns the new session and whether the final expression was echoed.
+    /// On success, updates the session and returns whether the final expression was echoed.
     /// Declarations never run code, so the flag is `false` for them.
     ///
     /// # Errors
     ///
     /// Returns the session source with the input appended and the diagnostics, whose spans
-    /// index that source. Errors can come from lowering, type checking or the replay. The
+    /// index that source. Errors can come from lowering, type checking or execution. The
     /// receiver is unchanged.
     ///
     /// # Output
@@ -363,19 +323,23 @@ impl ReplSession {
     /// Only output from this input is written to `out`, including any final echo.
     /// Output written before a runtime error stays written.
     pub fn submit(
-        &self,
+        &mut self,
         tree: SyntaxNode,
         out: &mut dyn std::io::Write,
-    ) -> Result<(Self, bool), Rejected> {
-        let statements = tree.kind() == syntax::SyntaxKind::BLOCK;
-        let mut candidate = self.clone();
-        candidate.append(&tree.text().to_string(), tree)?;
-        let echo = statements
-            && candidate.replay(out).map_err(|e| Rejected {
-                source: candidate.source.clone(),
-                diagnostics: vec![e],
-            })?;
-        Ok((candidate, echo))
+    ) -> Result<bool, Rejected> {
+        let lower = self.lower.clone();
+        let len = self.source.len();
+        let offset = push_input(&mut self.source, &tree.text().to_string());
+        self.execute(syntax::rebase(tree, offset), out)
+            .map_err(|diagnostics| {
+                self.lower = lower;
+                let source = self.source.clone();
+                self.source.truncate(len);
+                Rejected {
+                    source,
+                    diagnostics,
+                }
+            })
     }
 }
 
@@ -398,6 +362,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repl_discards_shapes_from_a_rejected_declaration() {
+        let parse = |src| syntax::parse_file(src).into_result().unwrap();
+        let mut session = ReplSession::default();
+        let mut out = Vec::new();
+        let rejected = session
+            .submit(parse("struct P { x: Missing }"), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            rejected.diagnostics[0].kind,
+            DiagnosticKind::Type(infer::ErrorKind::UnknownType)
+        );
+        assert_eq!(session.next_range("struct P {}").start(), TextSize::from(0));
+        session.submit(parse("struct P {}"), &mut out).unwrap();
+    }
+
+    #[test]
     fn inference_session_keeps_only_accepted_inputs() {
         let mut lower = lower::Cx::default();
         let mut session = infer::Session::default();
@@ -418,9 +398,11 @@ mod tests {
                 .statements(&syntax::parse_submission(src).into_result().unwrap())
                 .unwrap()
         };
-        session.statements(&statements("x = f()")).unwrap();
-        assert!(session.statements(&statements("y = x; missing")).is_err());
-        assert!(session.statements(&statements("y")).is_err());
-        session.statements(&statements("x")).unwrap();
+        session = session.with_statements(&statements("x = f()")).unwrap();
+        assert!(session
+            .with_statements(&statements("y = x; missing"))
+            .is_err());
+        assert!(session.with_statements(&statements("y")).is_err());
+        session.with_statements(&statements("x")).unwrap();
     }
 }
