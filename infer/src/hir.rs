@@ -1,11 +1,11 @@
-//! Typed syntax consumed by the checker.
+//! Input to the type checker after lowering. Source ranges are byte offsets.
 use crate::IntTy;
 use text_size::TextRange;
 
-/// Identifies an expression within one module.
+/// Identifies an expression or store target across all fragments of one [`crate::Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExprId(
-    /// The expression index within its module.
+    /// The index assigned by the caller.
     pub usize,
 );
 
@@ -81,7 +81,7 @@ pub enum CmpOp {
     Ge,
 }
 
-/// A short-circuit Boolean operator.
+/// A Boolean operator whose left operand can determine the result on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicOp {
     /// Applies `&&`.
@@ -111,11 +111,11 @@ pub enum Type {
     Unit,
     /// A type name and its source location.
     Name(String, TextRange),
-    /// A nominal type constructor applied to arguments.
+    /// A nominal type name, its source range, and arguments that must contain no `forall`.
     Apply(String, TextRange, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
-    /// A function domain and result.
+    /// The parameters of a single call and its result. A tuple parameter counts as one argument.
     Arrow(Vec<Type>, Box<Type>),
     /// Type variables bound over a body.
     Forall(Vec<String>, Box<Type>),
@@ -128,7 +128,7 @@ impl Type {
     }
 }
 
-/// Built-in polymorphic functions.
+/// Polymorphic functions available in the prelude.
 #[derive(Debug, Clone, Copy)]
 pub enum Builtin {
     /// Writes the operand and a newline.
@@ -140,7 +140,7 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    /// Looks up a built-in function in the prelude.
+    /// Recognizes `print`, `box`, and `unbox` by their source names.
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "print" => Some(Self::Print),
@@ -165,7 +165,12 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// Formats a constructed value in source notation.
+    /// Writes `values` in declaration order to `f` using source notation and propagates formatting errors.
+    /// For each nested value, `product` supplies its shape and fields or `None` to use its own formatter.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an empty box or a record with fewer labels than values.
     pub fn display<'a, T: std::fmt::Display>(
         &'a self,
         values: &'a [T],
@@ -240,11 +245,11 @@ pub struct Data {
     pub params: Vec<String>,
     /// Comparable type parameters.
     pub ord: Vec<String>,
-    /// Constructors and their ordered payload types.
+    /// Record or variant constructors with their payload types in declaration order.
     pub constructors: Vec<(Shape, Vec<Type>)>,
 }
 
-/// A checked-by-context pattern.
+/// A pattern whose expected type comes from the value being matched.
 #[derive(Debug, Clone)]
 pub enum Pattern {
     /// Matches any value, optionally binding it.
@@ -260,7 +265,7 @@ pub enum Pattern {
 }
 
 impl Pattern {
-    /// Appends bound names in depth-first order.
+    /// Appends bound names to `out` in the order they occur from left to right.
     pub fn bindings<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::Any(Some(n)) => out.push(n),
@@ -274,7 +279,8 @@ impl Pattern {
     }
 }
 
-/// A pattern, optional guard and result.
+/// A match arm with a pattern (`.0`), an optional Boolean guard (`.1`), and a result (`.2`).
+/// Only an arm without a guard counts towards exhaustiveness.
 #[derive(Debug, Clone)]
 pub struct Arm(pub Pattern, pub Option<Expr>, pub Expr);
 
@@ -283,7 +289,7 @@ pub struct Arm(pub Pattern, pub Option<Expr>, pub Expr);
 pub struct Module {
     /// Declared nominal types.
     pub data: Vec<Data>,
-    /// The top-level functions in source order.
+    /// Module functions in source order.
     pub functions: Vec<Function>,
 }
 
@@ -309,9 +315,9 @@ pub struct Function {
 }
 
 #[derive(Debug, Clone)]
-/// An expression with its source location and module-local identity.
+/// An expression with its source range and identity.
 pub struct Expr {
-    /// A unique identifier within this module.
+    /// An identifier unique across the checking session.
     pub id: ExprId,
     /// The source range in bytes.
     pub span: TextRange,
@@ -335,11 +341,11 @@ pub enum ExprKind {
     Unit,
     /// A variable reference.
     Var(String),
-    /// Constructs a product from source-ordered (field index, initializer) pairs.
+    /// Constructs a product from initializers in source order, each paired with its declaration index.
     Make(Shape, Vec<(usize, Expr)>),
     /// Projects a named or numeric field.
     Field(Box<Expr>, String),
-    /// Dispatches an inherent method on its first argument.
+    /// Calls the named method with the receiver as its first argument. The range spans the method name.
     Method(String, Vec<Expr>, TextRange),
     /// Selects the first matching guarded arm.
     Match(Box<Expr>, Vec<Arm>),
@@ -377,11 +383,12 @@ pub enum ExprKind {
 #[derive(Debug, Clone)]
 /// A statement in a block.
 pub enum Stmt {
-    /// Binds a name with a mutability flag and initializer.
+    /// Binds a name to an initializer. A true flag shares one instantiation across uses of the
+    /// mutable local. An immutable local preserves the initializer's declared quantifiers.
     Bind(String, bool, Expr),
     /// Destructures an irrefutable pattern.
     Destructure(Pattern, TextRange, Expr),
-    /// Declares a mutable local with an explicit type.
+    /// Declares a mutable local whose assignments must satisfy the full type, including any `forall`.
     Declare(String, Type),
     /// Writes a value to a place.
     Store(Place, Expr),
@@ -405,7 +412,8 @@ pub enum Place {
     },
 }
 
-/// Finds enclosing locals used by the lambda, including through nested lambdas.
+/// Returns names from `outer` that the lambda captures, once each in order of first use.
+/// Parameters and locals shadow outer names. Nested lambdas contribute their declared captures.
 pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Expr) -> Vec<String> {
     fn visit<'a>(e: &'a Expr, bound: &mut Vec<&'a str>, names: &mut Vec<String>, outer: &[String]) {
         use ExprKind as E;

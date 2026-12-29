@@ -1,4 +1,4 @@
-//! Machine integer types and their range-checked values.
+//! Machine integer types and values representable at each width.
 macro_rules! integer_types {
     ($($variant:ident => $primitive:ident),+ $(,)?) => {
         /// Identifies a Mutual integer type.
@@ -33,7 +33,7 @@ macro_rules! integer_types {
                 match self { $(Self::$variant => $primitive::MIN != 0,)+ }
             }
 
-            /// Returns the inclusive bounds as sign- or zero-extended machine words.
+            /// Returns the inclusive minimum and maximum as 64 bit words, with negative bounds extended by ones.
             #[inline]
             pub fn bounds_bits(self) -> (u64, u64) {
                 match self { $(Self::$variant => ($primitive::MIN as u64, $primitive::MAX as u64),)+ }
@@ -45,7 +45,7 @@ macro_rules! integer_types {
                 i128::from(min as i64)..=i128::from(max)
             }
 
-            /// Truncates a value to this type with two's-complement wrapping.
+            /// Wraps `value` modulo two to the power of the bit width and interprets it at this type.
             pub fn wrap(self, value: i128) -> i128 {
                 match self { $(Self::$variant => value as $primitive as i128,)+ }
             }
@@ -59,6 +59,7 @@ integer_types! {
 }
 
 /// A machine integer whose value fits its type.
+/// Ordering compares the [`IntTy`] first and the mathematical value within each type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Integer {
     ty: IntTy,
@@ -76,7 +77,7 @@ impl Integer {
     /// Interprets the low bits at the declared width.
     #[inline]
     pub fn from_bits(ty: IntTy, bits: u64) -> Self {
-        // Shifting the value through the top of the word sign- or zero-extends it.
+        // The stored word represents the entire value even when the declared type is narrower.
         let unused = 64 - ty.bits();
         let bits = if ty.signed() {
             (((bits << unused) as i64) >> unused) as u64
@@ -92,7 +93,7 @@ impl Integer {
         self.ty
     }
 
-    /// Returns the zero- or sign-extended bits of the value.
+    /// Returns the 64 bit representation, with ones in the upper bits for negative values.
     #[inline]
     pub fn bits(self) -> u64 {
         self.bits

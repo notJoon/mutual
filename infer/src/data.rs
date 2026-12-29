@@ -64,6 +64,7 @@ fn inline_names<'a>(
     }
 }
 
+// A cycle implies infinite size only through inline fields, including those of later declarations.
 fn finite_layouts(
     data: &[Data],
     used: &mut HashMap<String, HashSet<usize>>,
@@ -180,6 +181,7 @@ impl Infer {
         Err(kind)
     }
 
+    // Nominal arguments are monotypes (§7.4), so their variance cannot affect subsumption.
     pub(super) fn nominal(
         &mut self,
         n: &str,
@@ -206,6 +208,7 @@ impl Infer {
         Ok(Named(n.into(), types))
     }
 
+    // Each constructor use gets its own monotype arguments, as in instDataCon (§7.4).
     pub(super) fn constructor(&mut self, n: &str) -> (Vec<Ty>, Ty) {
         let params = self.bindings.constructors[n].params.clone();
         let args = params
@@ -229,6 +232,7 @@ impl Infer {
         expected: Option<&Ty>,
     ) -> Result<Ty, ErrorKind> {
         let (fields, result) = match shape {
+            // Rules tup1 and tup2 (§7.4) allow an expected tuple to supply polymorphic field types.
             Shape::Tuple => {
                 let Some(expected) = expected else {
                     return args
@@ -410,7 +414,7 @@ impl Infer {
         }
     }
 
-    // Specialize the first column and prepend its payload columns before recursing.
+    // A witness describes an inhabited combination of values missed by every unguarded row.
     pub(super) fn witness(&self, types: &[Ty], rows: Vec<Vec<Pattern>>) -> Option<Vec<String>> {
         let (ty, tail) = types.split_first()?;
         if rows

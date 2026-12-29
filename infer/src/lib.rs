@@ -1,4 +1,14 @@
 //! Type inference and checking for Mutual modules.
+//!
+//! Use [`check_module`] for a complete module or [`Session`] to check successive fragments.
+//! An immutable local keeps any declared `forall` in its initializer's type. Local bindings
+//! never acquire new quantifiers through inference. A `mut` binding inferred from an initializer
+//! shares one instantiation across all uses. An explicit declaration keeps its annotated type.
+//! Type variables can be instantiated only with monotypes, which contain no `forall`.
+//! The same restriction applies to nominal type arguments, including the argument of `Box`.
+//!
+//! Rule and section references follow Peyton Jones et al., “Practical type inference for
+//! arbitrary-rank types” (JFP, 2007).
 mod data;
 pub mod hir;
 pub mod integer;
@@ -29,13 +39,13 @@ pub enum ErrorKind {
     UnknownType,
     /// An integer type could not be determined.
     AmbiguousInteger,
-    /// A function received the wrong number of arguments.
+    /// A function or constructor received the wrong number of arguments.
     ArityMismatch,
     /// An integer literal exceeds its type bounds.
     IntegerOutOfRange,
     /// The expression cannot be checked in this context.
     Unsupported,
-    /// An assignment targets an immutable local.
+    /// An assignment targets a global, an immutable local, or a local captured by a closure.
     NotMutable,
     /// A loop control statement occurs outside a loop.
     BreakOutsideLoop,
@@ -43,21 +53,21 @@ pub enum ErrorKind {
     DuplicateFunction,
     /// Match does not cover all values.
     NonExhaustive,
-    /// Missing field.
+    /// A record initializer omits a required field.
     MissingField,
-    /// Duplicate field.
+    /// A record field name occurs twice.
     DuplicateField,
-    /// Unknown field.
+    /// The selected field name or tuple index does not exist on the receiver.
     UnknownField,
-    /// Duplicate constructor.
+    /// A type or constructor name is already in use.
     DuplicateConstructor,
     /// Recursive type has infinite size.
     RecursiveType,
     /// Binding requires an irrefutable pattern.
     RefutableBinding,
-    /// Unknown method.
+    /// The named method is unavailable for this receiver or call form.
     UnknownMethod,
-    /// Receiver type requires an annotation.
+    /// The receiver type is still unknown when the checker must select a method.
     UnknownReceiver,
 }
 
@@ -145,6 +155,7 @@ impl Ty {
     }
 
     fn subst(&self, replacements: &HashMap<usize, Ty>) -> Ty {
+        // An inner forall owns its bound IDs, so substitution leaves those occurrences intact.
         self.map(&mut |t| match t {
             Rigid(id) => replacements.get(id).cloned(),
             All(ids, body) if ids.iter().any(|id| replacements.contains_key(id)) => {
@@ -183,6 +194,7 @@ enum Constraint {
 struct Bindings {
     next_parameter: usize,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
+    // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,
     data_bounds: HashMap<String, Vec<bool>>,
     constructors: HashMap<String, data::Constructor>,
@@ -230,6 +242,7 @@ impl Infer {
         slot
     }
 
+    // Consecutive IDs give each variable the same offset in the solution and constraint vectors.
     fn fresh(&mut self) -> usize {
         let id = self.first_id + self.solutions.len();
         self.solutions.push(None);
@@ -282,7 +295,7 @@ impl Infer {
         t
     }
 
-    // pr moves only result-side quantifiers past arrows. Fresh IDs prevent capture.
+    // skolemise (§6.4) follows pr (Fig. 7) under arrow results only, with fresh IDs to avoid capture.
     fn deep(&mut self, t: Ty, sk: &mut Vec<usize>) -> Ty {
         match self.open(t, Some(sk)) {
             Arr(a, b) => arrow(a, self.deep(*b, sk)),
@@ -290,7 +303,7 @@ impl Infer {
         }
     }
 
-    // Only monotypes may participate in unification.
+    // Predicative unification rejects forall anywhere in either type, so its verdict is independent of constraint order (§5.7).
     fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let (a, b) = (self.zonk(a), self.zonk(b));
         if a.contains_forall() || b.contains_forall() {
@@ -336,6 +349,7 @@ impl Infer {
         Ok(())
     }
 
+    // Mutual's unifyFun (§5.4) requires the full argument list because functions have fixed arity.
     fn parts(&mut self, t: Ty, count: usize) -> Result<(Vec<Ty>, Ty), ErrorKind> {
         if let Arr(a, b) = t {
             if a.len() != count {
@@ -365,7 +379,8 @@ impl Infer {
         if sk.is_empty() {
             return Ok(());
         }
-        // Global signatures are closed and cannot contain escaping skolems.
+        // Only after checking can a solved variable expose a skolem in a local or a related type (§§6.4, 6.5).
+        // A return can also constrain an enclosing result slot. Closed global signatures need no check.
         if self
             .env
             .iter()
@@ -383,11 +398,13 @@ impl Infer {
         Ok(())
     }
 
+    // subsCheck and subsCheckRho (§6.5) ask whether a value of type a can be used at type b.
     fn sub(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(b), &mut sk);
         let source = self.open(self.zonk(a), None);
         match (&source, &target) {
+            // The structural tuple rule (§7.4) admits polymorphic fields and compares each covariantly.
             (Tuple(xs), Tuple(ys)) => self.relate_list(xs, ys, Self::sub)?,
             (Arr(xs, x), Arr(ys, y)) => {
                 self.relate_list(ys, xs, Self::sub)?;
@@ -412,6 +429,7 @@ impl Infer {
         self.escape(&sk, &[a, b])
     }
 
+    // checkSigma and tcRho in Check mode (§§6.1, 6.4) give the expression its expected type.
     fn check_inner(&mut self, e: &Expr, t: &Ty) -> Result<(), ErrorKind> {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(t), &mut sk);
@@ -813,6 +831,7 @@ impl Infer {
             .collect()
     }
 
+    // An integer metavariable needs a concrete width and signedness by the end of checking.
     fn integer(&mut self, span: TextRange) -> Ty {
         let id = self.fresh();
         self.constraints[id - self.first_id] = Some(Constraint::Integer);
@@ -820,6 +839,7 @@ impl Infer {
         Meta(id)
     }
 
+    // Mutual adds constraints for operators. Integer implies Comparable, so the narrower bound wins.
     fn constrain(&mut self, ty: &Ty, constraint: Constraint) -> Result<(), ErrorKind> {
         match ty {
             Meta(id) => {
@@ -858,7 +878,7 @@ impl Infer {
         Ok(ty)
     }
 
-    // Preserve the result scheme until its caller requests an instantiation.
+    // inferSigma (§5.5) without quantify preserves declared schemes without generalizing local bindings.
     fn infer_sigma(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         self.infer_inner(e)
             .inspect(|ty| {

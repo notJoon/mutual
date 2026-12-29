@@ -13,11 +13,16 @@ pub struct Checked {
 impl Checked {
     /// Returns the index of the function a variable or method call refers to. Functions are
     /// numbered in declaration order across every group checked by the same [`Session`].
+    /// Returns `None` for local variables, prelude functions, and other expressions.
     pub fn target(&self, id: ExprId) -> Option<usize> {
         self.targets.get(&id).copied()
     }
 
-    /// Returns the field indices for a read or store.
+    /// Returns field indices from the base value to the selected field.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `id` identifies a checked field read or a store with at least one selector.
     pub fn path(&self, id: ExprId) -> &[usize] {
         &self.paths[&id]
     }
@@ -32,7 +37,7 @@ impl Checked {
         self.literals.get(id.0).copied().flatten()
     }
 
-    /// Returns the rendered signature of a named function.
+    /// Returns the rendered signature of a declared function, or `None` for an unregistered name.
     pub fn signature(&self, name: &str) -> Option<&str> {
         self.signatures.get(name).map(String::as_str)
     }
@@ -53,7 +58,12 @@ pub struct Diagnostic {
     pub help: Option<&'static str>,
 }
 
-/// Checks a module whose expressions each have a unique identifier.
+/// Checks a module in a fresh [`Session`] and returns its expression types and function signatures.
+/// Each expression and store target must have its own [`ExprId`].
+///
+/// # Errors
+///
+/// Returns the diagnostics from [`Session::declarations`], with byte ranges in the input source.
 pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
     let mut session = Session::default();
     session.declarations(module)?;
@@ -67,6 +77,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
 /// whole session, because every fragment records into one [`Checked`].
 ///
 /// A failed declaration group or statement fragment leaves the session unchanged.
+/// A new session provides the `Box` type and the functions `print`, `box`, and `unbox`.
 #[derive(Clone)]
 pub struct Session {
     entry: Infer,
@@ -112,8 +123,10 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns every signature and body error in the group, or the first error in its data
-    /// declarations.
+    /// Returns the first data declaration error, such as [`ErrorKind::RecursiveType`] for
+    /// an infinite layout. Otherwise collects diagnostics across functions, including
+    /// [`ErrorKind::DuplicateFunction`] for a repeated name and [`ErrorKind::Mismatch`]
+    /// for a body incompatible with its signature.
     pub fn declarations(&mut self, module: &hir::Module) -> Result<(), Vec<Diagnostic>> {
         let mut cx = Infer {
             bindings: self.entry.bindings.clone(),
@@ -219,7 +232,8 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`ErrorKind::Unsupported`] if `block` is not a block expression, or the type
-    /// errors of the fragment.
+    /// errors of the fragment. [`ErrorKind::AmbiguousInteger`] means an integer type still
+    /// needs an annotation or a suffix at the end of this fragment.
     pub fn with_statements(&self, block: &Expr) -> Result<Self, Vec<Diagnostic>> {
         let ExprKind::Block(stmts, tail) = &block.kind else {
             return Err(vec![diagnostic(ErrorKind::Unsupported, block.span)]);
