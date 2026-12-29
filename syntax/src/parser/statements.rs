@@ -48,7 +48,7 @@ impl Parser<'_> {
                 let binding_candidate = match self.kind() {
                     L_PAREN => true,
                     MINUS => self.next() == INTEGER,
-                    _ if self.kind() == IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN),
+                    IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
                     token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
                 };
                 if binding_candidate {
@@ -104,6 +104,17 @@ impl Parser<'_> {
             if self.eat(L_PAREN) {
                 self.list(R_PAREN, Self::pattern)?;
                 self.finish(start, APPLY);
+            } else if self.eat(L_BRACE) {
+                self.list(R_BRACE, |p| {
+                    let field = p.mark();
+                    p.name_atom()?;
+                    if p.eat(COLON) {
+                        p.pattern()?;
+                    }
+                    p.finish(field, CONSTRAINT);
+                    Ok(())
+                })?;
+                self.finish(start, RECORD);
             }
         }
         Ok(())

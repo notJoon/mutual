@@ -241,8 +241,9 @@ pub struct Data {
     pub name: String,
     /// Source location of the name.
     pub span: TextRange,
-    /// Whether this declaration can be copied when its arguments can.
-    pub copy: bool,
+    /// Declared minimum grade (`copy` -> `Copy`, default -> `Affine`, `linear` -> `Linear`).
+    /// Generic `Affine` declarations with unconditionally linear fields promote to `Linear`.
+    pub grade: crate::Grade,
     /// Formal type parameters.
     pub params: Vec<String>,
     /// Comparable type parameters.
@@ -268,9 +269,13 @@ impl<T> std::ops::Deref for Bound<T> {
 /// A pattern whose expected type comes from the value being matched.
 #[derive(Debug, Clone)]
 pub enum Pattern {
-    /// Matches any value, optionally binding it.
+    /// Matches any value, binding a name when `Some` or acting as an unlocated synthetic wildcard
+    /// when `None` (used internally during exhaustiveness checking).
     Any(Option<Bound<String>>),
-    /// Matches a tuple or enum variant.
+    /// A source `_` wildcard, recording an [`ExprId`] for its matched [`crate::Grade`] and its
+    /// span so ownership checking can reject discarding a linear value.
+    Discard(ExprId, TextRange),
+    /// Matches a tuple, record, or enum variant in declaration order.
     Product(Shape, Vec<Pattern>),
     /// Matches a Boolean.
     Bool(bool),
@@ -281,7 +286,7 @@ pub enum Pattern {
 }
 
 impl Pattern {
-    /// Appends bound names to `out` in the order they occur from left to right.
+    /// Appends bound names to `out` in product layout order.
     pub fn bindings<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::Any(Some(n)) => out.push(n),
@@ -406,7 +411,8 @@ pub enum Stmt {
     Destructure(Pattern, TextRange, Expr),
     /// Declares a mutable local whose assignments must satisfy the full type, including any `forall`.
     Declare(Bound<String>, Type),
-    /// Writes a value to a place.
+    /// Writes a value to a place. When `Place::Var::fields` is non-empty, [`Place::Var::id`]
+    /// records both the resolved projection path and the target field's [`crate::Grade`].
     Store(Place, Expr),
     /// Evaluates an expression for its effects.
     Expr(Expr),

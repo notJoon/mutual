@@ -136,20 +136,17 @@ struct Inhabitance {
 impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
         for d in data {
-            if d.copy {
-                self.bindings.copy.insert(d.name.clone());
-            }
-            self.bindings.data_bounds.insert(
-                d.name.clone(),
-                d.params.iter().map(|p| d.ord.contains(p)).collect(),
-            );
+            let bounds = d.params.iter().map(|p| d.ord.contains(p)).collect();
+            self.bindings.data.insert(d.name.clone(), (d.grade, bounds));
         }
         for d in data {
             let ids = self.bind_types(&d.params);
-            for (id, bound) in ids.iter().zip(&self.bindings.data_bounds[&d.name]) {
-                if *bound {
-                    self.bindings.ordered.insert(*id);
+            for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].1) {
+                let mut c = [Constraint::ANY, Constraint::COMPARABLE][usize::from(ord)];
+                if d.grade == Grade::Copy {
+                    c.usage = Grade::Copy;
                 }
+                self.bindings.parameters[id] = c;
             }
             for (shape, fields) in &d.constructors {
                 let fields: Vec<_> = fields
@@ -161,8 +158,7 @@ impl Infer {
                             .take()
                             .unwrap_or_else(|| module::diagnostic(k, d.span))
                     })?;
-                let copy = &self.bindings.copy;
-                if d.copy && !fields.iter().all(|t| t.is_copy(copy, &ids, &mut |_| false)) {
+                if d.grade == Grade::Copy && fields.iter().any(|t| self.grade(t) != Grade::Copy) {
                     return Err(module::diagnostic(ErrorKind::NonCopyField, d.span));
                 }
                 let (Shape::Record(n, _) | Shape::Variant(n)) = shape else {
@@ -178,7 +174,32 @@ impl Infer {
                     },
                 );
             }
+            // Switching parameters to `Copy` after checking constructors makes `self.grade(t)`
+            // test parameter-independent linearity for the promotion fixed point below.
+            for &id in &ids {
+                self.bindings.parameters[id].usage = Grade::Copy;
+            }
             self.vars.clear();
+        }
+        // Generic `Affine` wrappers with fixed linear fields promote to `Linear`. Non-generic
+        // declarations also scan inside `->` (`Grade::Copy`) so hidden linear mentions are caught.
+        while let Some(d) = data.iter().find(|d| {
+            self.bindings.data[&d.name].0 != Grade::Linear
+                && self.bindings.constructors.values().any(|c| {
+                    c.owner == d.name
+                        && c.fields.iter().any(|t| {
+                            self.grade(t) == Grade::Linear
+                                || d.params.is_empty()
+                                    && t.any(&mut |p| {
+                                        matches!(p, Named(n, _) if self.bindings.data[n].0 == Grade::Linear)
+                                    })
+                        })
+                })
+        }) {
+            if d.params.is_empty() {
+                return Err(module::diagnostic(ErrorKind::LinearField, d.span));
+            }
+            self.bindings.data.get_mut(&d.name).unwrap().0 = Grade::Linear;
         }
         finite_layouts(data, &mut self.bindings.inline_params)
     }
@@ -195,7 +216,7 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some(bounds) = self.bindings.data_bounds.get(n) else {
+        let Some((_, bounds)) = self.bindings.data.get(n) else {
             return self.fail(ErrorKind::UnknownType, s);
         };
         if bounds.len() != args.len() {
@@ -207,8 +228,8 @@ impl Infer {
             if t.contains_forall() {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
-            if self.bindings.data_bounds[n][i] {
-                self.constrain(&t, (Numeric::Comparable, None))?;
+            if self.bindings.data[n].1[i] {
+                self.constrain(&t, Constraint::COMPARABLE)?;
             }
             types.push(t);
         }
@@ -222,8 +243,8 @@ impl Infer {
             .iter()
             .map(|p| {
                 let id = self.fresh();
-                if self.bindings.ordered.contains(p) {
-                    self.constraints[id - self.first_id].0 = Numeric::Comparable;
+                if self.bindings.parameters[*p].numeric == Numeric::Comparable {
+                    self.constraints[id - self.first_id] = Constraint::COMPARABLE;
                 }
                 Meta(id)
             })
@@ -303,6 +324,7 @@ impl Infer {
                     self.bind(n, t.clone(), false);
                 }
             }
+            Pattern::Discard(id, _) => *self.type_slot(*id) = Some(t.clone()),
             Pattern::Unit => self.unify(t, &Unit)?,
             Pattern::Bool(_) => self.unify(t, &Bool)?,
             Pattern::Integer(n, suffix) => {
@@ -312,13 +334,13 @@ impl Infer {
             }
             Pattern::Product(shape, ps) => {
                 let fields = match shape {
-                    Shape::Variant(n) => {
+                    Shape::Variant(n) | Shape::Record(n, _) => {
                         let (fields, result) = self.constructor(n);
                         self.unify(t, &result)?;
                         fields
                     }
                     Shape::Tuple => self.tuple_parts(self.zonk(t), ps.len())?,
-                    _ => unreachable!(),
+                    Shape::Box => unreachable!(),
                 };
                 if ps.len() != fields.len() {
                     return Err(ErrorKind::ArityMismatch);
@@ -429,13 +451,11 @@ impl Infer {
     // A witness describes an inhabited combination of values missed by every unguarded row.
     pub(super) fn witness(&self, types: &[Ty], rows: Vec<Vec<Pattern>>) -> Option<Vec<String>> {
         let (ty, tail) = types.split_first()?;
-        if rows
-            .iter()
-            .any(|r| r.iter().all(|p| matches!(p, Pattern::Any(_))))
-        {
+        let is_any = |p: &Pattern| matches!(p, Pattern::Any(_) | Pattern::Discard(..));
+        if rows.iter().any(|r| r.iter().all(is_any)) {
             return None;
         }
-        if !rows.is_empty() && rows.iter().all(|row| matches!(row[0], Pattern::Any(_))) {
+        if !rows.is_empty() && rows.iter().all(|row| is_any(&row[0])) {
             if !self.inhabited(&self.zonk(ty), &[], &mut Inhabitance::default()) {
                 return None;
             }
@@ -503,7 +523,7 @@ impl Infer {
             let mut next = Vec::new();
             for row in &rows {
                 let mut prefix = match (&row[0], &head) {
-                    (Pattern::Any(_), _) => vec![wild.clone(); count],
+                    (Pattern::Any(_) | Pattern::Discard(..), _) => vec![wild.clone(); count],
                     (Pattern::Product(s, ps), Pattern::Product(t, _)) if s == t => ps.clone(),
                     (Pattern::Integer(a, _), Pattern::Integer(b, _)) if a == b => vec![],
                     (Pattern::Bool(a), Pattern::Bool(b)) if a == b => vec![],
@@ -530,7 +550,7 @@ impl Infer {
             };
             let rest = parts.split_off(count);
             let value = match head {
-                Pattern::Any(_) => "_".into(),
+                Pattern::Any(_) | Pattern::Discard(..) => "_".into(),
                 Pattern::Unit => "()".into(),
                 Pattern::Bool(b) => b.to_string(),
                 Pattern::Integer(n, _) => n.to_string(),
@@ -541,7 +561,11 @@ impl Infer {
                     parts.join(", "),
                     if count == 1 { "," } else { "" }
                 ),
-                _ => "_".into(),
+                Pattern::Product(Shape::Box, _) => unreachable!(),
+                Pattern::Product(Shape::Record(n, ls), _) => {
+                    let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));
+                    format!("{n} {{ {} }}", s.collect::<Vec<_>>().join(", "))
+                }
             };
             return Some(std::iter::once(value).chain(rest).collect());
         }

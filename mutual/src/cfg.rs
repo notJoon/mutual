@@ -1,10 +1,14 @@
 //! Lowers checked expressions to basic blocks with explicit storage lifetimes.
+//!
+//! Both [`crate::ownership`] and [`crate::eval`] consume this graph. Deciding `Read` versus
+//! `Move`, explicit `Drop` edges, and `CheckDrop` barriers here keeps runtime execution free of
+//! ownership bookkeeping beyond clearing moved whole-local registers.
 use crate::RuntimeKind;
 use infer::hir::{
     self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern,
     Place::Var, Stmt,
 };
-use infer::{integer::Integer, Checked, InferredType as T};
+use infer::{integer::Integer, Checked, Grade, InferredType as T};
 use syntax::TextRange;
 use {Action::*, Exit::*, Input::*, Rhs::*};
 
@@ -18,8 +22,8 @@ pub(crate) struct Local {
     pub name: Option<String>,
     /// May hold a non-scalar value, so dropping the local must clear its register.
     pub closure: bool,
-    /// Copy grade after inference.
-    pub copy: bool,
+    /// Ownership grade after inference.
+    pub grade: Grade,
     /// Key for the type in Checked, also retained by saved REPL bindings.
     pub type_id: Option<ExprId>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
@@ -32,7 +36,7 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
     Local {
         name: n.map(Into::into),
         closure: closure(t.type_at(s)),
-        copy: t.is_copy(s),
+        grade: t.grade(s),
         type_id: Some(s),
         unset,
         saved,
@@ -103,6 +107,9 @@ pub(crate) enum Action {
     /// Ends a local's lifetime. An uninitialized local has no value to release.
     Drop(Id),
     GuardViolation,
+    /// Statically rejects a live linear local on `_` discard, projected field overwrite, REPL
+    /// shadowing, or an unconsumed REPL tail without clearing registers captured by closures.
+    CheckDrop(Id),
 }
 
 #[derive(Debug)]
@@ -130,6 +137,7 @@ pub(crate) struct Graph {
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
     pub result: Id,
+    pub entry_span: TextRange,
 }
 
 struct Builder<'a> {
@@ -155,9 +163,9 @@ fn closure(ty: Option<&T>) -> bool {
 }
 
 /// Builds a graph. Debug builds verify it and panic on a violation.
-fn build(types: &Checked, locals: Vec<Local>, body: &Expr, saved: bool) -> Graph {
+fn build(t: &Checked, locals: Vec<Local>, body: &Expr, saved: bool, entry: TextRange) -> Graph {
     let mut b = Builder {
-        types,
+        types: t,
         saved,
         current: Some(0),
         graph: Graph::default(),
@@ -166,14 +174,15 @@ fn build(types: &Checked, locals: Vec<Local>, body: &Expr, saved: bool) -> Graph
         guards: vec![],
         loops: vec![],
     };
+    b.graph.entry_span = entry;
     b.block();
     b.graph.result = locals.len() as Id;
     for l in locals {
         b.alloc(l);
     }
-    let res = local(types, None, body.id, false, false);
+    let res = local(t, None, body.id, false, false);
     b.graph.locals.push(res);
-    b.ret(Some(body), strip(body).span);
+    b.ret(Some(body), TextRange::empty(body.span.end()), saved);
     #[cfg(debug_assertions)]
     b.graph.verify();
     b.graph
@@ -273,9 +282,9 @@ impl Builder<'_> {
         Some(Operand(v, inner.span))
     }
 
-    fn value(&mut self, mut op: Operand, src: ExprId) -> Operand {
-        if let Read(p) = &op.0 {
-            if !(p.1.is_empty() && self.graph.locals[p.0 as usize].copy
+    fn value(&mut self, mut op: Operand, src: ExprId, take: bool) -> Operand {
+        if let (true, Read(p)) = (take, &op.0) {
+            if !(p.1.is_empty() && self.graph.locals[p.0 as usize].grade == Grade::Copy
                 || !p.1.is_empty() && self.types.is_copy(src))
             {
                 if self.guards.iter().any(|g| g.contains(p) || p.contains(g)) {
@@ -288,18 +297,19 @@ impl Builder<'_> {
     }
 
     fn operand(&mut self, e: &Expr, snapshot: bool, take: bool) -> Operand {
-        let Some(mut op) = self.atomic(e) else {
-            return read_id(self.temp(e), strip(e).span);
+        let op = match self.atomic(e) {
+            Some(op) => {
+                let op = self.value(op, strip(e).id, take);
+                if !snapshot || !matches!(op.0, Read(_) | Move(_)) {
+                    return op;
+                }
+                let id = self.slot(e.id);
+                self.assign(id, Use(op), e.span);
+                read_id(id, e.span)
+            }
+            None => read_id(self.temp(e), strip(e).span),
         };
-        if take {
-            op = self.value(op, strip(e).id);
-        }
-        if snapshot && matches!(op.0, Read(_) | Move(_)) {
-            let id = self.slot(e.id);
-            self.assign(id, Use(op), e.span);
-            return read_id(id, e.span);
-        }
-        op
+        self.value(op, e.id, take)
     }
 
     fn operands<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>, take: bool) -> Vec<Operand> {
@@ -365,7 +375,7 @@ impl Builder<'_> {
                 None
             }
             E::Return(v) => {
-                self.ret(v.as_deref(), span);
+                self.ret(v.as_deref(), span, false);
                 None
             }
             E::Binary(BinOp::Logic(op), x, y) => {
@@ -387,7 +397,7 @@ impl Builder<'_> {
             E::Unary(op, x) => Some(Unary(*op, self.operand(x, false, true))),
             E::Field(x, _) if self.atomic(e).is_none() => {
                 let p = Place(self.temp(x), self.types.path(e.id).to_vec());
-                Some(Use(Operand(Read(p), x.span)))
+                Some(Use(self.value(Operand(Read(p), e.span), e.id, true)))
             }
             E::Make(shape, args) => {
                 let mut fs = vec![Operand(Unit, span); args.len()];
@@ -417,7 +427,9 @@ impl Builder<'_> {
                 self.match_arms(x, arms, dst, span);
                 None
             }
-            _ if self.atomic(e).is_some() => Some(Use(self.value(self.atomic(e).unwrap(), e.id))),
+            _ if self.atomic(e).is_some() => {
+                Some(Use(self.value(self.atomic(e).unwrap(), e.id, true)))
+            }
             _ => {
                 self.end(Fail(RuntimeKind::InvalidValue), span);
                 None
@@ -426,7 +438,11 @@ impl Builder<'_> {
         if let Some(rhs) = rhs {
             self.assign(dst, rhs, span);
         }
-        self.leave(mark, span);
+        let mut end = span;
+        if matches!(e.kind, E::Block(..)) {
+            end = TextRange::empty(span.end());
+        }
+        self.leave(mark, end);
     }
 
     fn lambda(&mut self, e: &Expr, ps: &Params<Option<hir::Type>>, cs: &[String], b: &Expr) -> Rhs {
@@ -447,7 +463,7 @@ impl Builder<'_> {
                 id
             })
             .collect();
-        Closure(Box::new(build(self.types, locals, b, false)), ids)
+        Closure(Box::new(build(self.types, locals, b, false, e.span)), ids)
     }
 
     fn optional(&mut self, e: Option<&Expr>, dst: Id, span: TextRange) {
@@ -457,8 +473,11 @@ impl Builder<'_> {
         }
     }
 
-    fn ret(&mut self, v: Option<&Expr>, span: TextRange) {
+    fn ret(&mut self, v: Option<&Expr>, span: TextRange, saved: bool) {
         self.optional(v, self.graph.result, span);
+        if saved && self.graph.locals[self.graph.result as usize].grade == Grade::Linear {
+            self.step(CheckDrop(self.graph.result), v.unwrap().span);
+        }
         self.drops(0, span);
         let src = v.map_or(span, |e| strip(e).span);
         self.end(Return(read_id(self.graph.result, src)), span);
@@ -485,7 +504,7 @@ impl Builder<'_> {
 
     fn match_arms(&mut self, x: &Expr, arms: &[Arm], dst: Id, span: TextRange) {
         if arms.is_empty() {
-            self.expr(x, None);
+            self.temp(x);
             return self.end(Fail(RuntimeKind::InvalidValue), span);
         }
         let (src, source) = match self.atomic(x) {
@@ -500,17 +519,15 @@ impl Builder<'_> {
                 b.assign(flag, Matches(input.clone(), p.clone()), span);
                 read_id(flag, span)
             });
-            let mut bindings = vec![];
-            projections(p, &src, &mut bindings);
             if let Some(g) = guard {
-                self.names.extend(bindings.iter().cloned());
+                projections(p, &src, self.types, &mut self.names);
                 self.guards.push(src.clone());
                 self.branch_on(miss, g.span, |b| b.operand(g, false, false));
                 self.guards.pop();
                 self.names.truncate(names);
             }
             let arm_mark = self.live.len();
-            self.bind_pat(bindings, source, span, false);
+            self.bind_pat(p, &src, source, false, x.id);
             self.expr(body, Some(dst));
             self.leave(arm_mark, span);
             self.names.truncate(names);
@@ -519,11 +536,33 @@ impl Builder<'_> {
         self.next(Fail(RuntimeKind::InvalidValue), span, end);
     }
 
-    fn bind_pat(&mut self, bs: Vec<(Binding, Place)>, src: TextRange, s: TextRange, sv: bool) {
+    fn check_shadow(&mut self, name: &str, saved: bool, span: TextRange) {
+        if let (true, Some((_, prev))) = (saved, self.resolve(name)) {
+            self.step(CheckDrop(prev.0), span);
+        }
+    }
+
+    fn bind_pat(&mut self, pat: &Pattern, root: &Place, sp: TextRange, sv: bool, src_id: ExprId) {
+        let mut bs = vec![];
+        if let Some(site) = projections(pat, root, self.types, &mut bs) {
+            self.step(CheckDrop(root.0), site);
+        }
+        // Destructuring a linear product reads each field first (avoiding partial-move rejection)
+        // and then consumes the whole root by moving it into a short-lived `Affine` slot.
+        let unpack =
+            self.types.grade(src_id) == Grade::Linear && matches!(pat, Pattern::Product(..));
         for (n, p) in bs {
+            self.check_shadow(&n, sv, sp);
             let id = self.alloc(local(self.types, Some(&n), n.0, false, sv));
-            let op = self.value(Operand(Read(p), src), n.0);
-            self.assign(id, Use(op), s);
+            let op = self.value(Operand(Read(p), sp), n.0, !unpack);
+            self.assign(id, Use(op), sp);
+        }
+        if unpack {
+            let (m, id) = (self.live.len(), self.slot(src_id));
+            self.graph.locals[id as usize].grade = Grade::Affine;
+            let op = self.value(Operand(Read(root.clone()), sp), src_id, true);
+            self.assign(id, Use(op), sp);
+            self.leave(m, sp);
         }
     }
 
@@ -532,18 +571,18 @@ impl Builder<'_> {
             Stmt::Bind(n, _, e) => {
                 let id = self.alloc(local(self.types, None, n.0, false, saved));
                 self.expr(e, Some(id));
+                self.check_shadow(n, saved, e.span);
                 self.graph.locals[id as usize].name = Some(n.1.clone());
                 self.names.push((n.clone(), Place(id, vec![])));
             }
             Stmt::Declare(n, _) => {
+                self.check_shadow(n, saved, self.graph.entry_span);
                 let id = self.alloc(local(self.types, Some(n), n.0, true, saved));
                 self.assign(id, Uninit, TextRange::default());
             }
             Stmt::Destructure(p, span, e) => {
                 let (pos, src) = (self.live.len(), self.temp(e));
-                let mut bindings = vec![];
-                projections(p, &Place(src, vec![]), &mut bindings);
-                self.bind_pat(bindings, *span, *span, saved);
+                self.bind_pat(p, &Place(src, vec![]), *span, saved, e.id);
                 self.step(Drop(src), *span);
                 self.live.remove(pos);
             }
@@ -562,7 +601,12 @@ impl Builder<'_> {
                 if self.guards.iter().any(|g| g.0 == p.0) {
                     self.step(GuardViolation, *span);
                 }
+                let root = p.0;
                 self.step(Assign(p, Use(input)), *span);
+                // Checked after `Assign` so an uninitialized or moved root reports that error first.
+                if !fields.is_empty() && self.types.grade(*id) == Grade::Linear {
+                    self.step(CheckDrop(root), *span);
+                }
                 self.leave(mark, *span);
             }
             Stmt::Expr(e) => self.expr(e, None),
@@ -570,17 +614,24 @@ impl Builder<'_> {
     }
 }
 
-fn projections(p: &Pattern, src: &Place, out: &mut Vec<(Binding, Place)>) {
+fn projections(
+    p: &Pattern,
+    src: &Place,
+    types: &Checked,
+    out: &mut Vec<(Binding, Place)>,
+) -> Option<TextRange> {
     match p {
-        Pattern::Any(Some(n)) => out.push((n.clone(), src.clone())),
-        Pattern::Product(_, ps) => {
-            for (i, p) in ps.iter().enumerate() {
-                let mut field = src.clone();
-                field.1.push(i);
-                projections(p, &field, out);
-            }
+        Pattern::Discard(id, sp) if types.grade(*id) == Grade::Linear => Some(*sp),
+        Pattern::Any(Some(n)) => {
+            out.push((n.clone(), src.clone()));
+            None
         }
-        _ => {}
+        Pattern::Product(_, ps) => ps.iter().enumerate().fold(None, |hit, (i, p)| {
+            let mut field = src.clone();
+            field.1.push(i);
+            hit.or(projections(p, &field, types, out))
+        }),
+        _ => None,
     }
 }
 
@@ -594,13 +645,14 @@ fn param_locals<T>(types: &Checked, ps: &Params<T>) -> Vec<Local> {
 /// Lowers one checked function with its parameters in calling-convention order.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn function(types: &Checked, f: &hir::Function) -> Graph {
-    build(types, param_locals(types, &f.params), &f.body, false)
+    let ps = param_locals(types, &f.params);
+    build(types, ps, &f.body, false, f.name_span)
 }
 
 /// Lowers a submission with its persistent locals kept across calls.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn chunk(types: &Checked, e: &Expr, locals: Vec<Local>) -> Graph {
-    build(types, locals, e, true)
+    build(types, locals, e, true, e.span)
 }
 
 #[cfg(debug_assertions)]
@@ -644,6 +696,7 @@ impl Graph {
             for (step, _) in &b.steps {
                 match step {
                     GuardViolation => {}
+                    CheckDrop(id) => check(*id, &live),
                     Scope(first) => assert!(
                         live.last().is_none_or(|&id| id < *first),
                         "local IDs must be below {first} after Scope in block {i}: {live:?}"
@@ -709,6 +762,7 @@ fn rejects_live_local_at_return() {
     Graph {
         locals: vec![Local::default(); 3],
         result: 2,
+        entry_span: s,
         blocks: vec![
             block(vec![(Live(0), s), (Live(1), s)], Goto(1)),
             block(vec![(Drop(0), s)], Return(Operand(Unit, s))),
@@ -753,7 +807,7 @@ fn local_grades_follow_bindings_through_destructuring_and_shadowing() {
         .filter_map(|l| {
             Some((
                 l.name.as_deref()?,
-                l.copy,
+                l.grade == Grade::Copy,
                 p.types.type_at(l.type_id?).is_some(),
             ))
         })
@@ -766,6 +820,36 @@ fn local_grades_follow_bindings_through_destructuring_and_shadowing() {
             ("y", false, true),
             ("x", true, true),
             ("id", true, false),
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn linear_grades_reach_locals() {
+    let p = crate::check(
+        "linear struct Tx { id: u32 }
+         copy struct Wrap<a> { v: a }
+         fn f(p: forall a. (a -> a, Tx), w: Wrap<Box<Tx>>, a: forall a. (a, bool)) {
+             (_, Tx { id: n }) = p; print(n); Wrap { v } = w; Tx { id } = unbox(v); print(id)
+         }",
+    )
+    .unwrap();
+    let g = function(&p.types, &p.module.functions[0]);
+    let grades: Vec<_> = g
+        .locals
+        .iter()
+        .filter_map(|l| Some((l.name.as_deref()?, l.grade)))
+        .collect();
+    assert_eq!(
+        grades,
+        [
+            ("p", Grade::Linear),
+            ("w", Grade::Linear),
+            ("a", Grade::Affine),
+            ("n", Grade::Copy),
+            ("v", Grade::Linear),
+            ("id", Grade::Copy)
         ]
     );
 }

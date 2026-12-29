@@ -24,9 +24,10 @@ pub enum RuntimeKind {
     DivisionByZero,
     /// The shift count exceeds its permitted range.
     InvalidShift,
-    /// Guest calls exceed the execution depth limit.
+    /// Guest calls exceed [`MAX_CALL_DEPTH`].
     StackOverflow,
-    /// A local has not been initialized.
+    /// A register marked uninitialized after declaration or move was read (defense-in-depth trap
+    /// behind static [`DiagnosticKind::Ownership`] checks).
     Uninitialized,
     /// A value is invalid for the operation.
     InvalidValue,
@@ -429,7 +430,7 @@ impl Compiler<'_> {
             match step {
                 #[cfg(debug_assertions)]
                 Action::Live(_) | Action::Scope(_) => {}
-                Action::GuardViolation => {}
+                Action::GuardViolation | Action::CheckDrop(_) => {}
                 Action::Drop(id) => {
                     if g.locals[*id as usize].closure {
                         self.emit(Op::Unit(*id), [*span; 3]);
@@ -613,7 +614,7 @@ fn final_target(ops: &[Op], start: u32, resolved: &mut [Option<u32>]) -> u32 {
 
 fn matches_pattern(value: &Value, p: &Pattern) -> bool {
     match (p, value) {
-        (Pattern::Any(_), _) | (Pattern::Unit, Value::Unit) => true,
+        (Pattern::Any(_) | Pattern::Discard(..), _) | (Pattern::Unit, Value::Unit) => true,
         (Pattern::Integer(n, _), Value::Integer(v)) => *n == v.value(),
         (Pattern::Bool(b), Value::Bool(v)) => b == v,
         (Pattern::Product(s, ps), Value::Product(v)) => {
@@ -640,7 +641,24 @@ struct Frame<'a> {
     base: usize,
 }
 
-/// Runs main and writes its output to the supplied writer.
+/// Compiles `program`, runs its zero-argument `main` function, and writes output to `out`.
+///
+/// Each `print` call writes a line immediately to `out`. When `main` returns a non-`()` value,
+/// `eval` formats that value followed by a newline at the end.
+///
+/// # Errors
+///
+/// Returns [`DiagnosticKind::Entry`] when `main` is missing ([`EntryKind::MissingMain`]) or
+/// declares parameters ([`EntryKind::InvalidMain`]). Returns [`DiagnosticKind::Runtime`] on
+/// arithmetic traps, exceeding [`MAX_CALL_DEPTH`], or an I/O failure on `out` (located at the
+/// failing `print` call or `main` body, leaving any earlier lines written).
+///
+/// ```
+/// let program = mutual::check("fn main() -> i32 { 20 + 22 }").unwrap();
+/// let mut out = Vec::new();
+/// mutual::eval(&program, &mut out).unwrap();
+/// assert_eq!(out, b"42\n");
+/// ```
 pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
     let functions = &program.module.functions;
     let Some((entry, main)) = functions.iter().enumerate().find(|(_, f)| f.name == "main") else {
@@ -768,7 +786,7 @@ impl Vm {
         for local in &self.scope {
             live[local.reg as usize] = true;
         }
-        self.ownership.retain(|p, _| live[p.0 as usize]);
+        self.ownership.retain(|id| live[id as usize]);
         self.closure_regs.retain(|&r| live[r as usize]);
         for (value, live) in self.stack.iter_mut().zip(live) {
             if !live {

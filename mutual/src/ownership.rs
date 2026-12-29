@@ -1,97 +1,148 @@
-//! Checks definite initialization and possible moves at reachable CFG entries.
-//! Each unavailable place maps to its move site or to `None` for an uninitialized local.
-//! Joins union unavailable paths, so only places initialized on every incoming path remain usable.
-//! Loop back edges revisit a block until its entry state stops changing.
-//! A read, move or capture rejects an unavailable ancestor, descendant or the place itself.
-//! A store restores its destination and descendants but requires every strict ancestor to be available.
-//! A guard violation rejects a move overlapping the subject or a store to the same root.
-use crate::cfg::{Action, Exit, Graph, Input, Operand, Place, Rhs};
+//! Definite initialization, moves, and linear consumption at reachable CFG entries.
+//!
+//! `State` tracks two independent monotone maps across control-flow joins:
+//! - `dead`: unavailable places (`None` when uninitialized, `Some(span)` when moved).
+//!   Joins union unavailable paths, preferring `None` so possible uninitialized reads win.
+//! - `live`: linear root locals still holding an unconsumed value and their origin span.
+//!   Joins also union obligations: if only one branch consumes a linear local, the join keeps it
+//!   in both `dead` (forbidding later reads) and `live` (forbidding scope exit without consumption).
+use crate::cfg::{Action, Exit, Graph, Id, Input, Operand, Place, Rhs};
 use crate::{Diagnostic, DiagnosticKind};
+use infer::Grade::Linear;
 use std::collections::{BTreeMap, VecDeque};
 use syntax::TextRange;
 
-pub(crate) type State = BTreeMap<Place, Option<TextRange>>;
+/// Ownership facts at one program point. See the module documentation for the join rules.
+#[derive(Clone, Default)]
+pub(crate) struct State {
+    /// Places that cannot be read: `None` when uninitialized, `Some(span)` where it was moved.
+    dead: BTreeMap<Place, Option<TextRange>>,
+    /// Linear locals that still hold an unconsumed value, with the span that created it.
+    live: BTreeMap<Id, TextRange>,
+}
+
+impl State {
+    /// Forgets every fact about locals that `keep` rejects.
+    pub(crate) fn retain(&mut self, keep: impl Fn(Id) -> bool) {
+        self.dead.retain(|p, _| keep(p.0));
+        self.live.retain(|id, _| keep(*id));
+    }
+}
+
+fn err(sp: TextRange, msg: &str) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::Ownership, sp, msg)
+}
+
+fn dropped(sp: TextRange, orig: TextRange) -> Diagnostic {
+    let mut d = err(sp, "linear value is dropped without being consumed");
+    d.related = Some((orig, "linear value originated here"));
+    d
+}
 
 fn access(s: &State, p: &Place, sp: TextRange, store: bool) -> Result<(), Diagnostic> {
     if let Some((_, site)) = s
+        .dead
         .iter()
         .find(|(m, _)| (m.contains(p) && (!store || *m != p)) || (!store && p.contains(m)))
     {
         let msg = site.map_or("read of an uninitialized local", |_| {
             "use of a possibly moved value"
         });
-        let mut d = Diagnostic::new(DiagnosticKind::Ownership, sp, msg);
+        let mut d = err(sp, msg);
         d.related = site.map(|at| (at, "value moved here"));
         return Err(d);
     }
     Ok(())
 }
 
-fn op(s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnostic> {
+fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnostic> {
     if let Input::Read(p) | Input::Move(p) = i {
         access(s, p, *sp, false)?;
         if matches!(i, Input::Move(_)) {
-            s.insert(p.clone(), Some(*sp));
+            if !p.1.is_empty() && g.locals[p.0 as usize].grade == Linear {
+                let mut d = err(*sp, "cannot move a field out of a linear value");
+                d.help = Some("destructure the whole value to bind its fields");
+                return Err(d);
+            }
+            if p.1.is_empty() {
+                s.live.remove(&p.0);
+            }
+            s.dead.insert(p.clone(), Some(*sp));
         }
     }
     Ok(())
 }
 
-fn step(s: &mut State, act: &Action, span: TextRange) -> Result<(), Diagnostic> {
+fn step(g: &Graph, s: &mut State, act: &Action, span: TextRange) -> Result<(), Diagnostic> {
     match act {
         Action::GuardViolation => {
             let m = "cannot move or modify the match subject in a guard";
-            return Err(Diagnostic::new(DiagnosticKind::Ownership, span, m));
+            return Err(err(span, m));
         }
-        Action::Drop(id) => s.retain(|p, _| p.0 != *id),
+        Action::Drop(id) | Action::CheckDrop(id) => {
+            if let Some(&orig) = s.live.get(id) {
+                return Err(dropped(span, orig));
+            }
+            if matches!(act, Action::Drop(_)) {
+                s.retain(|other| other != *id);
+            }
+        }
         #[cfg(debug_assertions)]
         Action::Live(_) | Action::Scope(_) => {}
+        Action::Assign(p, Rhs::Uninit) => _ = s.dead.insert(p.clone(), None),
         Action::Assign(p, rhs) => {
             match rhs {
-                Rhs::Use(v) | Rhs::Unary(_, v) | Rhs::Matches(v, _) => op(s, v)?,
-                Rhs::Binary(_, x, y) => [x, y].into_iter().try_for_each(|v| op(s, v))?,
-                Rhs::Make(_, xs) => xs.iter().try_for_each(|v| op(s, v))?,
-                Rhs::Call(f, xs) => std::iter::once(f).chain(xs).try_for_each(|v| op(s, v))?,
-                Rhs::Closure(_, ids) => ids
-                    .iter()
-                    .try_for_each(|&id| access(s, &Place(id, vec![]), span, false))?,
-                Rhs::Uninit => {}
+                Rhs::Use(v) | Rhs::Unary(_, v) | Rhs::Matches(v, _) => op(g, s, v)?,
+                Rhs::Binary(_, x, y) => [x, y].into_iter().try_for_each(|v| op(g, s, v))?,
+                Rhs::Make(_, xs) => xs.iter().try_for_each(|v| op(g, s, v))?,
+                Rhs::Call(f, xs) => std::iter::once(f).chain(xs).try_for_each(|v| op(g, s, v))?,
+                Rhs::Closure(body, ids) => {
+                    ids.iter()
+                        .try_for_each(|&id| access(s, &Place(id, vec![]), span, false))?;
+                    check(body, State::default())?;
+                }
+                Rhs::Uninit => unreachable!(),
             }
             if !p.1.is_empty() {
                 access(s, p, span, true)?;
+            } else if g.locals[p.0 as usize].grade == Linear {
+                if let Some(orig) = s.live.insert(p.0, span) {
+                    return Err(dropped(span, orig));
+                }
             }
-            s.retain(|m, _| !p.contains(m));
-            if matches!(rhs, Rhs::Uninit) {
-                s.insert(p.clone(), None);
-            }
+            s.dead.retain(|m, _| !p.contains(m));
         }
     }
     Ok(())
 }
 
-pub(crate) fn check(graph: &Graph, initial: State) -> Result<State, Diagnostic> {
-    for (act, _) in graph.blocks.iter().flat_map(|b| &b.steps) {
-        if let Action::Assign(_, Rhs::Closure(body, _)) = act {
-            check(body, State::default())?;
+pub(crate) fn check(g: &Graph, mut initial: State) -> Result<State, Diagnostic> {
+    for (id, l) in g.locals[..g.result as usize].iter().enumerate() {
+        if !l.saved && l.grade == Linear {
+            initial.live.insert(id as Id, g.entry_span);
         }
     }
-    let end = graph.blocks.len();
+    let end = g.blocks.len();
     let (mut entries, mut q) = (BTreeMap::from([(0, initial)]), VecDeque::from([0]));
     while let Some(i) = q.pop_front() {
-        let (mut s, b) = (entries[&i].clone(), &graph.blocks[i]);
+        let (mut s, b) = (entries[&i].clone(), &g.blocks[i]);
         for (a, sp) in &b.steps {
-            step(&mut s, a, *sp)?;
+            step(g, &mut s, a, *sp)?;
         }
         let exit = &b.exit.as_ref().unwrap().0;
         if let Exit::If(v, ..) | Exit::Return(v) = exit {
-            op(&mut s, v)?;
+            op(g, &mut s, v)?;
         }
         let mut go = |to, s: &State| {
             let mut ch = !entries.contains_key(&to);
             let dst = entries.entry(to).or_default();
-            for (k, &v) in s {
-                if dst.get(k).is_none_or(|o| v.is_none() && o.is_some()) {
-                    dst.insert(k.clone(), v);
+            for (&id, &orig) in &s.live {
+                ch |= !dst.live.contains_key(&id);
+                dst.live.entry(id).or_insert(orig);
+            }
+            for (k, &v) in &s.dead {
+                if dst.dead.get(k).is_none_or(|o| v.is_none() && o.is_some()) {
+                    dst.dead.insert(k.clone(), v);
                     ch = true;
                 }
             }
@@ -103,7 +154,7 @@ pub(crate) fn check(graph: &Graph, initial: State) -> Result<State, Diagnostic> 
             Exit::Goto(y) => go(*y, &s),
             Exit::If(_, y, n) => [y, n].into_iter().for_each(|&to| go(to, &s)),
             Exit::Return(_) => {
-                s.retain(|p, _| graph.locals[p.0 as usize].saved);
+                s.retain(|id| g.locals[id as usize].saved);
                 go(end, &s);
             }
             Exit::Fail(_) => {}

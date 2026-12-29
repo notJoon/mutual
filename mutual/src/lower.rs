@@ -556,9 +556,11 @@ impl Cx {
     fn data(&mut self, n: &Node) -> Result<Data> {
         use infer::ErrorKind::*;
         let mut parts = n.children().peekable();
-        let copy = parts
-            .next_if(|p| p.first_token().is_some_and(|t| t.kind() == COPY_KW))
-            .is_some();
+        let grade = match parts.peek().and_then(Node::first_token).map(|t| t.kind()) {
+            Some(COPY_KW) => (parts.next(), infer::Grade::Copy).1,
+            Some(LINEAR_KW) => (parts.next(), infer::Grade::Linear).1,
+            _ => infer::Grade::Affine,
+        };
         let head = parts.next().ok_or_else(|| unsupported(n))?;
         let id = name(head.clone())?;
         if self.data_params.contains_key(&id) || id == "Box" {
@@ -624,7 +626,7 @@ impl Cx {
         self.data_params
             .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
         Ok(Data {
-            copy,
+            grade,
             name: id,
             span: head.text_range(),
             params,
@@ -702,6 +704,17 @@ impl Cx {
             GROUP => self.pattern(&first(n)?),
             UNIT => Ok(Pattern::Unit),
             TUPLE => product(self, Shape::Tuple, 0),
+            RECORD => {
+                let (shape, fields) = self.record_fields(n)?;
+                let mut patterns = vec![Pattern::Any(None); fields.len()];
+                for (i, field) in fields {
+                    patterns[i] = match field.children().nth(1) {
+                        Some(p) => self.pattern(&p)?,
+                        None => Pattern::Any(Some(Bound(self.id(), name(first(&field)?)?))),
+                    };
+                }
+                Ok(Pattern::Product(shape, patterns))
+            }
             APPLY => {
                 let id = name(first(n)?)?;
                 match self.shapes.get(&id).cloned() {
@@ -716,7 +729,7 @@ impl Cx {
             ATOM => {
                 let token = n.first_token().ok_or_else(|| unsupported(n))?;
                 match token.kind() {
-                    UNDERSCORE => Ok(Pattern::Any(None)),
+                    UNDERSCORE => Ok(Pattern::Discard(self.id(), token.text_range())),
                     TRUE_KW | FALSE_KW => Ok(Pattern::Bool(token.kind() == TRUE_KW)),
                     INTEGER | MINUS => {
                         let token = n.last_token().ok_or_else(|| unsupported(n))?;
@@ -749,7 +762,7 @@ impl Cx {
         }
     }
 
-    fn record(&mut self, n: &Node) -> Result<ExprKind> {
+    fn record_fields(&self, n: &Node) -> Result<(Shape, Vec<(usize, Node)>)> {
         use infer::ErrorKind::*;
         let head = first(n)?;
         let Some(Shape::Record(record_name, labels)) = self.shapes.get(&path(&head)).cloned()
@@ -768,12 +781,20 @@ impl Cx {
             if std::mem::replace(&mut seen[i], true) {
                 return Err(invalid(DuplicateField, &field, "duplicate field"));
             }
-            let value = node_expr(last(&node)?, self)?;
-            args.push((i, value));
+            args.push((i, node));
         }
         if args.len() != labels.len() {
             return Err(invalid(MissingField, n, "missing field"));
         }
-        Ok(ExprKind::Make(Shape::Record(record_name, labels), args))
+        Ok((Shape::Record(record_name, labels), args))
+    }
+
+    fn record(&mut self, n: &Node) -> Result<ExprKind> {
+        let (shape, fields) = self.record_fields(n)?;
+        fields
+            .into_iter()
+            .map(|(i, f)| Ok((i, node_expr(last(&f)?, self)?)))
+            .collect::<Result<_>>()
+            .map(|args| ExprKind::Make(shape, args))
     }
 }

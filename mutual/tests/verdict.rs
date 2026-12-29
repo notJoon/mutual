@@ -135,3 +135,175 @@ pair!(initialization_at_join,
     "fn f(b: bool) -> u8 { mut x: u8; if b { x := 1 } else { x := 2 }; x }
      fn main() { print(f(false)) }" => "2\n",
     "fn f(b: bool) -> u8 { mut x: u8; if b { x := 1 }; x }" => Ownership, "uninitialized");
+
+use infer::ErrorKind::{
+    DuplicateField, LinearField, LinearTypeArgument, MissingField, NonExhaustive,
+};
+
+macro_rules! tx {
+    ($program:expr) => {
+        concat!("linear struct Tx { id: u32 }\n", $program)
+    };
+}
+
+pair!(record_binding,
+    "struct P { x: i32, y: bool }
+     fn main() { p = P { x: 4, y: true }; P { y, x } = p; print(x); print(y) }" => "4\ntrue\n",
+    "struct P { x: i32, y: bool }
+     fn main() { P { x } = P { x: 4, y: true } }" => DiagnosticKind::Type(MissingField), "missing field");
+
+pair!(record_arm,
+    "struct P { x: i32, y: bool }
+     fn f(p: P) -> i32 { match p { P { y: true, x: n } -> n, P { x, y: false } -> 0 } }
+     fn main() { print(f(P { x: 7, y: true })) }" => "7\n",
+    "struct P { x: i32, y: bool }
+     fn f(p: P) -> i32 { match p { P { x, x: n } -> n } }" => DiagnosticKind::Type(DuplicateField), "duplicate field");
+
+pair!(nested_record_coverage,
+    tx!("linear struct W { t: Tx }
+         fn main() { W { t: Tx { id } } = W { t: Tx { id: 3 } }; print(id) }") => "3\n",
+    "struct P { b: bool }
+     fn f(p: P) -> bool { match p { P { b: false } -> false } }" => DiagnosticKind::Type(NonExhaustive), "P { b: true }");
+
+pair!(linear_field,
+    tx!("linear struct W { t: Tx }
+         fn main() { W { t } = W { t: Tx { id: 3 } }; Tx { id } = t; print(id) }") => "3\n",
+    tx!("struct W { t: Tx }") => DiagnosticKind::Type(LinearField), "linear declaration");
+
+pair!(linear_constructor_argument,
+    tx!("enum R<a> { Ok(()), Err(a) }
+         fn consume(r: R<Tx>) { match r { Err(Tx { id }) -> print(id), Ok(()) -> () } }
+         fn main() { consume(Err(Tx { id: 4 })) }") => "4\n",
+    tx!("fn id<a>(x: a) -> a { x }
+         fn main() { id(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(linear_builtins,
+    tx!("fn main() { b = box(Tx { id: 5 }); t = unbox(b); print(t); Tx { id } = t; print(id) }") => "Tx { id: 5 }\n5\n",
+    tx!("fn main() { f = print; f(Tx { id: 5 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(copy_linear_field,
+    tx!("linear enum Wrap { V(Tx) }
+         fn main() { V(Tx { id }) = V(Tx { id: 7 }); print(id) }") => "7\n",
+    tx!("copy struct C { t: Tx }") => DiagnosticKind::Type(NonCopyField), "Copy fields");
+
+pair!(quantified_linear_field,
+    tx!("linear struct W { f: forall a. a -> Tx }
+         fn main() { W { f } = W { f: x -> Tx { id: 9 } }; Tx { id } = f(true); print(id) }") => "9\n",
+    tx!("struct W { f: forall a. a -> Tx }") => DiagnosticKind::Type(LinearField), "linear declaration");
+
+pair!(linear_method_argument,
+    "struct W<a> { t: a }
+     impl W<a> { fn get(self) -> a { self.t } }
+     fn main() { print(W { t: true }.get()) }" => "true\n",
+    tx!("struct W<a> { t: a }
+         impl W<a> { fn get(self) -> a { self.t } }
+         fn main() { W { t: Tx { id: 1 } }.get() }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(shadowed_print,
+    tx!("fn main() { print = (t: Tx) -> { Tx { id } = t }; print(Tx { id: 1 }) }") => "",
+    tx!("fn main() { print = print; print(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(deferred_structural_bound,
+    "struct W<a> { v: a }
+     fn id<a>(x: a) -> a { x }
+     fn main() { f = x -> id((W { v: box(x) },)); (W { v },) = f(true); print(unbox(v)) }" => "true\n",
+    tx!("struct W<a> { v: a }
+         fn id<a>(x: a) -> a { x }
+         fn main() { f = x -> id((W { v: box(x) },)); f(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(rankn_usage_bound,
+    "fn run(f: forall a. a -> a) -> bool { f(true) }
+     fn main() { print(run(x -> x)) }" => "true\n",
+    tx!("fn run(f: forall a. a -> a) -> Tx { f(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(linear_transaction,
+    include_str!("linear/transaction-ok.mt") => "7\n7\n",
+    include_str!("linear/transaction-bad.mt") => Ownership, "dropped");
+
+pair!(linear_overwrite,
+    include_str!("linear/overwrite-ok.mt") => "7\n7\n",
+    include_str!("linear/overwrite-bad.mt") => Ownership, "dropped");
+
+pair!(linear_field_move,
+    include_str!("linear/field-ok.mt") => "3\n",
+    include_str!("linear/field-bad.mt") => Ownership, "cannot move a field");
+
+pair!(linear_some,
+    include_str!("linear/some-ok.mt") => "7\n",
+    include_str!("linear/some-bad.mt") => Ownership, "dropped");
+
+macro_rules! transaction {
+    ($body:literal) => {
+        tx!(concat!(
+            "fn begin() -> Tx { Tx { id: 3 } }
+                     fn rollback(t: Tx) { Tx { id } = t; print(id) }\n",
+            $body
+        ))
+    };
+}
+
+pair!(linear_expression,
+    transaction!("fn main() { rollback(begin()) }") => "3\n",
+    transaction!("fn main() { begin(); }") => Ownership, "dropped");
+
+pair!(linear_name,
+    transaction!("fn main() { rollback(begin()) }") => "3\n",
+    transaction!("fn main() { t = begin(); t; }") => Ownership, "dropped");
+
+pair!(linear_wildcard,
+    transaction!("fn main() { (t, n) = (begin(), 1u8); rollback(t); print(n) }") => "3\n1\n",
+    transaction!("fn main() { (_, n) = (begin(), 1u8) }") => Ownership, "dropped");
+
+pair!(linear_break,
+    transaction!("fn main() { loop { t = begin(); rollback(t); break } }") => "3\n",
+    transaction!("fn main() { loop { t = begin(); break } }") => Ownership, "dropped");
+
+pair!(linear_infinite,
+    transaction!("fn spin() { t = begin(); loop {} }\nfn main() { print(true) }") => "true\n",
+    transaction!("fn f(t: Tx) {}") => Ownership, "dropped");
+
+pair!(linear_continue,
+    transaction!("fn main() { print(true) }") => "true\n",
+    transaction!("fn f() { loop { t = begin(); continue } }") => Ownership, "dropped");
+
+pair!(linear_return,
+    transaction!("fn main() { rollback(begin()) }") => "3\n",
+    transaction!("fn f(t: Tx) { return }") => Ownership, "dropped");
+
+pair!(linear_projected_store,
+    transaction!("fn main() { mut x = (begin(), true); x.1 := false; (t, _) = x; rollback(t) }") => "3\n",
+    transaction!("fn main() { mut x = (begin(), true); x.0 := begin(); (t, _) = x; rollback(t) }") => Ownership, "dropped");
+
+pair!(linear_conditional_store,
+    transaction!("fn main() { mut t: Tx; t := begin(); rollback(t) }") => "3\n",
+    transaction!("fn f(k: bool) { mut t: Tx; if k { t := begin() }; t := begin(); rollback(t) }") => Ownership, "dropped");
+
+pair!(linear_argument,
+    transaction!("fn main() { t = begin(); print(t); rollback(t) }") => "Tx { id: 3 }\n3\n",
+    transaction!("fn main() { t = begin(); f = print; f(t) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+
+pair!(generic_fixed_linear_field,
+    tx!("struct W<a> { item: a, t: Tx }
+         fn main() { W { item, t: Tx { id } } = W { item: true, t: Tx { id: 3 } }; print(id) }") => "3\n",
+    tx!("struct Outer<a> { inner: W<a> }
+         struct W<a> { item: a, t: Tx }
+         fn f(x: Outer<bool>) {}") => Ownership, "dropped");
+
+pair!(linear_fail,
+    tx!("enum Never {}
+         fn impossible(t: Tx, n: Never) { match n {} }
+         fn main() { print(true) }") => "true\n",
+    tx!("fn possible(t: Tx) {}") => Ownership, "dropped");
+
+#[test]
+fn linear_diagnostics_locate_the_discard_and_parameter() {
+    let src = tx!("fn f(t: Tx) { (_, n) = (t, 1u8) }");
+    let d = check(src).unwrap_err().remove(0);
+    assert_eq!(&src[d.span.unwrap()], "_");
+    assert_eq!(&src[d.related.unwrap().0], "(t, 1u8)");
+
+    let src = tx!("fn id<a>(v: a) -> a { v }\nfn f(t: Tx) -> Tx { id(t) }");
+    let d = check(src).unwrap_err().remove(0);
+    assert_eq!(d.kind, DiagnosticKind::Type(LinearTypeArgument));
+    assert_eq!(&src[d.related.unwrap().0], "a");
+}

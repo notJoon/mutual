@@ -72,3 +72,27 @@ fn submission_rejects_a_declaration_in_statements() {
         DiagnosticKind::Syntax(_)
     ));
 }
+
+#[test]
+fn repl_keeps_a_linear_binding_until_consumed() {
+    let mut repl = mutual::ReplSession::default();
+    let mut out = Vec::new();
+    let mut submit = |src| {
+        repl.submit(
+            syntax::parse_submission(src).into_result().unwrap(),
+            &mut out,
+        )
+    };
+    submit("linear struct Tx { id: u32 }").unwrap();
+    submit("discard = x -> ()").unwrap();
+    assert!(submit("discard(Tx { id: 1 })").is_err());
+    submit("t = Tx { id: 8 }").unwrap();
+    let err = submit("print(false); t = true").unwrap_err();
+    let d = &err.diagnostics[0];
+    assert_eq!(d.kind, DiagnosticKind::Ownership);
+    assert_eq!(&err.source[d.related.unwrap().0], "Tx { id: 8 }");
+    submit("Tx { id } = t").unwrap();
+    submit("t = true").unwrap();
+    submit("print(id)").unwrap();
+    assert_eq!(out, b"8\n");
+}

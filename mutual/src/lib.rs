@@ -1,4 +1,31 @@
 //! Check and execute Mutual source programs.
+//!
+//! Choose an entry point to match how source arrives:
+//! - [`check`] and [`eval()`] verify and run a complete module with a zero-argument `main`.
+//! - [`eval_submission`] runs one block of statements against fixed declarations.
+//! - [`ReplSession`] checks and executes successive declarations and statement blocks, carrying
+//!   top-level bindings, values, and move or linear-consumption obligations across submissions.
+//!
+//! Static verification runs in three stages before any code executes: lossless parsing
+//! ([`DiagnosticKind::Syntax`]), lowering and bidirectional rank-N type and grade inference
+//! ([`DiagnosticKind::Lower`], [`DiagnosticKind::Type`]), and CFG dataflow for definite
+//! initialization, affine moves, linear consumption, closure captures, and match guards
+//! ([`DiagnosticKind::Ownership`]). Keeping ownership in its own stage preserves pure type
+//! verdicts for type-only callers while letting bytecode compilation reuse the verified CFG.
+//!
+//! ```
+//! use mutual::{check, eval};
+//!
+//! let src = "
+//!     linear struct Ticket { id: u32 }
+//!     fn redeem(t: Ticket) -> u32 { Ticket { id } = t; id }
+//!     fn main() { print(redeem(Ticket { id: 7 })) }
+//! ";
+//! let program = check(src).unwrap();
+//! let mut out = Vec::new();
+//! eval(&program, &mut out).unwrap();
+//! assert_eq!(out, b"7\n");
+//! ```
 mod arithmetic;
 mod cfg;
 /// Evaluates checked Mutual modules.
@@ -39,7 +66,7 @@ pub enum DiagnosticKind {
     Syntax(syntax::ErrorKind),
     /// Reports a type checking error.
     Type(infer::ErrorKind),
-    /// Reports a move, initialization, capture or match guard violation in otherwise well-typed code.
+    /// Reports a move, initialization, linear drop, capture or match guard violation in otherwise well-typed code.
     /// Examples include `use of a possibly moved value` and `closure capture requires a Copy value`.
     Ownership,
     /// Reports a lowering error.
@@ -84,6 +111,8 @@ impl Diagnostic {
 
 impl From<infer::Diagnostic> for Diagnostic {
     fn from(e: infer::Diagnostic) -> Self {
+        // Capture bounds are deferred value-usage checks on otherwise well-typed terms, so they
+        // surface under Ownership while structural declaration and type-argument errors stay Type.
         Self {
             kind: if e.kind == infer::ErrorKind::NonCopyCapture {
                 DiagnosticKind::Ownership
@@ -155,7 +184,7 @@ impl Program {
 ///
 /// Returns syntax, lowering or type diagnostics if the source cannot be checked.
 /// [`DiagnosticKind::Ownership`] reports invalid moves, reads before initialization,
-/// non-Copy captures and forbidden operations in match guards.
+/// implicit linear drops, non-Copy captures and forbidden operations in match guards.
 pub fn check(src: &str) -> Result<Program, Vec<Diagnostic>> {
     let tree = parse_tree(src)?;
     check_module(lower::lower(&tree)?)
@@ -239,7 +268,9 @@ pub fn eval_submission(
 /// Each declaration group is lowered and type checked once, when it is submitted. Each
 /// statement block is checked against the bindings that existed when it was submitted, so a
 /// later declaration never changes the meaning of earlier code. Only the new statements
-/// run, and their top-level bindings and values carry over to the next submission.
+/// run, and their top-level bindings, values, and ownership state carry over to the next
+/// submission: moved bindings stay unavailable until reassigned, and live linear bindings
+/// remain in scope until consumed and cannot be shadowed while unconsumed.
 ///
 /// A successful [`submit`](Self::submit) updates the session in place. A failed submission
 /// leaves the session unchanged.

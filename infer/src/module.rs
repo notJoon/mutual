@@ -6,7 +6,7 @@ pub struct Checked {
     targets: HashMap<ExprId, usize>,
     paths: HashMap<ExprId, Vec<usize>>,
     types: Vec<Option<InferredType>>,
-    copy: Vec<Option<bool>>,
+    grades: Vec<Option<Grade>>,
     literals: Vec<Option<integer::Integer>>,
     signatures: HashMap<String, String>,
 }
@@ -28,14 +28,21 @@ impl Checked {
         &self.paths[&id]
     }
 
-    /// Returns the recorded Copy grade of an expression or binding, or `false` for an unknown ID.
+    /// Returns the ownership grade of an expression, binding, or [`Pattern::Discard`] wildcard.
     ///
-    /// Integers, booleans, unit and functions are Copy. Tuples require Copy components,
-    /// and instances of `copy` declarations require Copy arguments. A `forall` binding
-    /// uses the grade of its body with rigid variables. A field use takes its instantiated grade.
-    /// An unresolved type variable counts as Copy only if capture imposed a Copy constraint.
+    /// Primitives and function types (`->`) are [`Grade::Copy`]. Tuples and nominal types combine
+    /// their declaration grade with the maximum grade of their type arguments. A `forall` binding
+    /// takes the grade of its body with its binders treated as unrestricted ([`Grade::Affine`]),
+    /// whereas a field read or call uses the instantiated grade at that use site. An unsolved
+    /// metavariable counts as `Copy` when constrained by a closure capture and `Affine` otherwise.
+    /// Unknown IDs default to `Affine`.
+    pub fn grade(&self, id: ExprId) -> Grade {
+        self.grades.get(id.0).copied().flatten().unwrap_or_default()
+    }
+
+    /// Shorthand for `self.grade(id) == Grade::Copy`.
     pub fn is_copy(&self, id: ExprId) -> bool {
-        self.copy.get(id.0).copied().flatten().unwrap_or(false)
+        self.grade(id) == Grade::Copy
     }
 
     /// Returns the expression or binding type when fully determined.
@@ -99,19 +106,17 @@ pub struct Session {
 impl Default for Session {
     fn default() -> Self {
         let mut entry = Infer::default();
-        entry.bindings.data_bounds.insert("Box".into(), vec![false]);
-        let a = entry.bindings.parameter();
-        let boxed = Named("Box".into(), vec![Rigid(a)]);
-        for (name, arg, result) in [
-            ("print", Rigid(a), Unit),
-            ("box", Rigid(a), boxed.clone()),
-            ("unbox", boxed, Rigid(a)),
-        ] {
-            entry.bindings.globals.insert(
-                name.into(),
-                (All(vec![a], arrow(vec![arg], result).into()), None),
-            );
-        }
+        let b = &mut entry.bindings;
+        b.data.insert("Box".into(), (Grade::Affine, vec![false]));
+        let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Ty, Ty)| {
+            let a = b.parameter(c);
+            let (arg, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
+            let sig = All(vec![a], arrow(vec![arg], res).into());
+            b.globals.insert(name.into(), (sig, None));
+        };
+        def("print", Constraint::UNRESTRICTED, |a, _| (a, Unit));
+        def("box", Constraint::ANY, |a, b| (a, b));
+        def("unbox", Constraint::ANY, |a, b| (b, a));
         Self {
             entry,
             checked: Checked::default(),
@@ -162,7 +167,7 @@ impl Session {
             let ids = cx.bind_types(&f.type_params);
             for (n, id) in f.type_params.iter().zip(&ids) {
                 if f.ord.contains(n) {
-                    cx.bindings.ordered.insert(*id);
+                    cx.bindings.parameters[*id] = Constraint::COMPARABLE;
                 }
             }
             let signature = (|| {
@@ -181,7 +186,7 @@ impl Session {
                 }
                 checked.signatures.insert(
                     f.name.clone(),
-                    render(&ty, 0, &mut HashMap::new(), &cx.bindings.ordered),
+                    render(&ty, 0, &mut HashMap::new(), &cx.bindings.parameters),
                 );
                 if f.name.contains("::") {
                     cx.bindings
@@ -238,7 +243,9 @@ impl Session {
     /// Checks the next fragment of the open statement block and returns the session that
     /// accepts it, so the caller can commit only after execution succeeds. Its `let` bindings
     /// stay in scope for later fragments, and a later fragment can determine the type of an
-    /// earlier binding. The receiver is unchanged.
+    /// earlier binding as long as that type is unrestricted (`<= Grade::Affine`): unsolved
+    /// metavariables from an accepted fragment are clamped against [`Grade::Linear`] because
+    /// earlier code was already compiled without linear drop checks. The receiver is unchanged.
     ///
     /// # Errors
     ///
@@ -256,6 +263,12 @@ impl Session {
         });
         let mut errors = Vec::new();
         cx.finish(result, block.span, &mut candidate.checked, &mut errors);
+        // Earlier bytecode has already checked unsolved monotypes as unrestricted.
+        for (solution, bound) in cx.solutions.iter().zip(&mut cx.constraints) {
+            if solution.is_none() {
+                bound.usage = bound.usage.min(Grade::Affine);
+            }
+        }
         candidate.entry.take_errors(errors)?;
         Ok(candidate)
     }
@@ -287,7 +300,7 @@ impl Infer {
         } else {
             for id in std::mem::take(&mut self.recorded) {
                 let ty = self.types[id.0].take().unwrap();
-                *slot(&mut checked.copy, id) = Some(self.copy_grade(&ty, None));
+                *slot(&mut checked.grades, id) = Some(self.grade(&ty));
                 if let Some(resolved) = self.resolved(&ty) {
                     *slot(&mut checked.types, id) = Some(resolved);
                 } else {
@@ -325,6 +338,9 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
         help: None,
         message: match kind {
             ErrorKind::NonCopyCapture => "closure capture requires a Copy value",
+            ErrorKind::LinearField => {
+                "a field containing a linear type requires a linear declaration"
+            }
             ErrorKind::NonCopyField => "copy declaration requires Copy fields and variant payloads",
             ErrorKind::NonExhaustive => "match does not cover all values",
             ErrorKind::MissingField => "missing field",
@@ -340,6 +356,9 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
             ErrorKind::IntegerOutOfRange => "integer literal out of range",
             ErrorKind::PolymorphicTypeArgument => "type constructor arguments must be monotypes",
             ErrorKind::UnknownType => "unknown type",
+            ErrorKind::LinearTypeArgument => {
+                "a linear value cannot instantiate a function type parameter"
+            }
             ErrorKind::Mismatch => "incompatible types",
             ErrorKind::AmbiguousInteger => "integer type is ambiguous",
             ErrorKind::NotMutable => "assignment requires a mutable local",

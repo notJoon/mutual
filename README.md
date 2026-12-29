@@ -15,9 +15,16 @@ cargo run -p mutual -- repl
 ```
 
 [REPL 사용법](mutual/src/repl/README.md)
+[소유권과 이동](docs/ownership.md) · [소유권 규칙 참조](docs/ownership-reference.md)
 [예제 프로그램](examples/)
 [언어 명세](docs/spec.md)
 [Tree-sitter 문법과 구문 강조](tree-sitter-mutual/README.md)
+
+라이브러리 API 문서(`mutual`, `infer`, `syntax`)
+
+```sh
+cargo doc --workspace --no-deps --open
+```
 
 ## 개발 환경 검사
 

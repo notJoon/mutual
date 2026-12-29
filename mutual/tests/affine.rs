@@ -3,7 +3,18 @@ use std::{fs, path::Path};
 
 #[test]
 fn affine_cases() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/affine");
+    cases("affine");
+}
+
+#[test]
+fn linear_cases() {
+    cases("linear");
+}
+
+fn cases(directory: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(directory);
     let mut cases: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())

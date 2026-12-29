@@ -1,8 +1,10 @@
-//! Type inference and checking for Mutual modules.
+//! Type and ownership-grade inference for Mutual modules.
 //!
 //! Use [`check_module`] for a complete module or [`Session`] to check successive fragments.
 //!
-//! NOTE: Arbitrary rank types come with these limits.
+//! # Polymorphism and Ownership Grades
+//!
+//! Arbitrary-rank polymorphism and structural grades ([`Grade`]) interact under these rules:
 //! - Polymorphism comes only from annotations. Local bindings never acquire new quantifiers
 //!   through inference. An immutable local keeps any declared `forall` in its initializer's type.
 //! - A `mut` binding inferred from an initializer shares one instantiation across all uses.
@@ -11,12 +13,52 @@
 //!   `forall`. The same holds for nominal type arguments, including the argument of `Box`.
 //! - In inference mode, `if` and `match` stay polymorphic only when every branch is.
 //!   Mixed branches are instantiated and joined as monotypes.
-//! - A polymorphic argument has no single type known at its call site, so a backend cannot
-//!   monomorphize every function as Rust does. It needs a uniform value representation,
-//!   such as boxing or dictionary passing.
+//! - Grades are ordered [`Grade::Copy`] < [`Grade::Affine`] < [`Grade::Linear`], defaulting to
+//!   `Affine`. Primitives and functions (`->`) are `Copy`, so higher-order functions may be
+//!   called repeatedly; tuples and nominal types propagate the maximum grade of their arguments.
+//! - Function, `forall`, and `impl` type parameters are unrestricted (`<= Affine`): they never
+//!   assume `Copy` and reject linear arguments with [`ErrorKind::LinearTypeArgument`]. Nominal
+//!   data parameters (including `Box` via `box`/`unbox`) accept `Linear` arguments.
+//! - Closure captures impose a deferred `Copy` constraint on the captured type and report
+//!   [`ErrorKind::NonCopyCapture`] only when the module has no other type errors, keeping pure
+//!   type verdicts independent of ownership.
 //!
 //! Rule and section references follow Peyton Jones et al., “Practical type inference for
 //! arbitrary-rank types” (JFP, 2007).
+//!
+//! ```
+//! use infer::{check_module, hir::*, Grade};
+//! use text_size::TextRange;
+//!
+//! let span = TextRange::default();
+//! let module = Module {
+//!     data: vec![Data {
+//!         name: "Tx".into(),
+//!         span,
+//!         grade: Grade::Linear,
+//!         params: vec![],
+//!         ord: vec![],
+//!         constructors: vec![(Shape::Record("Tx".into(), vec![]), vec![])],
+//!     }],
+//!     functions: vec![Function {
+//!         name_span: span,
+//!         name: "open".into(),
+//!         type_params: vec![],
+//!         ord: vec![],
+//!         receiver: false,
+//!         params: Bound(ExprId(0), vec![]),
+//!         result: Some(Type::Name("Tx".into(), span)),
+//!         body: Expr {
+//!             id: ExprId(1),
+//!             span,
+//!             kind: ExprKind::Make(Shape::Record("Tx".into(), vec![]), vec![]),
+//!         },
+//!     }],
+//! };
+//! let checked = check_module(&module).unwrap();
+//! assert_eq!(checked.grade(ExprId(1)), Grade::Linear);
+//! assert_eq!(checked.signature("open"), Some("() -> Tx"));
+//! ```
 mod data;
 pub mod hir;
 pub mod integer;
@@ -25,7 +67,7 @@ use hir::{Arm, Pattern, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic, Session};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use text_size::TextRange;
 
 use Ty::*;
@@ -38,7 +80,15 @@ pub enum ErrorKind {
     /// A field or variant payload of a `copy` declaration fails the structural Copy check
     /// even with the declaration's own type parameters assumed Copy.
     NonCopyField,
-    /// A closure captures a value that cannot be copied.
+    /// A non-generic declaration mentions a linear type (including inside `forall` or `->`)
+    /// without declaring itself `linear`. Generic `Affine` declarations instead propagate
+    /// linearity from their arguments or promote their base grade when a field is always linear.
+    LinearField,
+    /// A linear type was supplied to an unrestricted function, `forall`, or `impl` type parameter.
+    /// When the parameter has a source declaration, [`Diagnostic::related`] points to it.
+    LinearTypeArgument,
+    /// A closure captures a value whose type is not [`Grade::Copy`]. Reported after type checking
+    /// succeeds so type errors take precedence over deferred capture bounds.
     NonCopyCapture,
     /// Unification would construct an infinite type.
     OccursCheck,
@@ -66,11 +116,11 @@ pub enum ErrorKind {
     DuplicateFunction,
     /// Match does not cover all values.
     NonExhaustive,
-    /// A record initializer omits a required field.
+    /// A record initializer or pattern omits a declared field.
     MissingField,
-    /// A record field name occurs twice.
+    /// A record initializer or pattern names the same field twice.
     DuplicateField,
-    /// The selected field name or tuple index does not exist on the receiver.
+    /// A field name or tuple index does not exist on the target type.
     UnknownField,
     /// A type or constructor name is already in use.
     DuplicateConstructor,
@@ -120,16 +170,10 @@ pub enum InferredType {
 }
 
 impl Infer {
-    fn copy_grade(&mut self, ty: &Ty, capture: Option<TextRange>) -> bool {
-        let ok = self.zonk(ty).is_copy(&self.bindings.copy, &[], &mut |id| {
-            let c = &mut self.constraints[id - self.first_id].1;
-            *c = c.or(capture);
-            c.is_some()
-        });
-        if let (false, Some(s)) = (ok, capture) {
-            self.capture_error.get_or_insert(s);
-        }
-        ok
+    fn grade(&self, ty: &Ty) -> Grade {
+        self.zonk(ty).grade(&self.bindings, &mut |id| {
+            self.constraints[id - self.first_id].meta_grade()
+        })
     }
 
     fn resolved(&self, ty: &Ty) -> Option<InferredType> {
@@ -194,16 +238,18 @@ impl Ty {
         })
     }
 
-    fn is_copy(&self, c: &HashSet<String>, p: &[usize], m: &mut impl FnMut(usize) -> bool) -> bool {
-        match self {
-            Integer(_) | Bool | Unit | Arr(..) => true,
-            Tuple(ts) => ts.iter().all(|t| t.is_copy(c, p, m)),
-            Named(n, ts) => c.contains(n) && ts.iter().all(|t| t.is_copy(c, p, m)),
-            All(_, t) => t.is_copy(c, p, m),
-            Rigid(i) => p.contains(i),
-            Skolem { .. } => false,
-            Meta(i) => m(*i),
-        }
+    fn grade(&self, bindings: &Bindings, meta: &mut impl FnMut(usize) -> Grade) -> Grade {
+        let (base, args) = match self {
+            Integer(_) | Bool | Unit | Arr(..) => return Grade::Copy,
+            Tuple(ts) => (Grade::Copy, ts),
+            Named(n, ts) => (bindings.data[n].0, ts),
+            // Source forall binders already have their unrestricted bound in the context.
+            All(_, t) => return t.grade(bindings, meta),
+            Rigid(i) | Skolem { binder: i, .. } => return bindings.parameters[*i].usage,
+            Meta(i) => return meta(*i),
+        };
+        args.iter()
+            .fold(base, |g, t| g.max(t.grade(bindings, meta)))
     }
 
     fn contains_forall(&self) -> bool {
@@ -229,23 +275,80 @@ enum Numeric {
     Integer,
 }
 
+/// Ownership grade of a value, ordered `Copy < Affine < Linear`.
+///
+/// Composite types take the [`Ord::max`] of their base grade and structural type arguments,
+/// while usage bounds compare with `<=`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Grade {
+    /// May be copied implicitly and discarded at any point.
+    Copy,
+    /// Moves on value use and may be implicitly dropped at scope exit (the default nominal grade).
+    #[default]
+    Affine,
+    /// Moves on value use and must be consumed on every normal execution path without implicit drop.
+    Linear,
+}
+
+/// Product constraint on a type binder or meta.
+/// `Comparable` caps usage at `Affine` so operators never consume linear operands, without implying
+/// `Copy`. Recording `capture_site` makes an unsolved meta grade as `Copy` without rejecting it early.
+#[derive(Clone, Copy)]
+struct Constraint {
+    numeric: Numeric,
+    /// The highest grade the binder or meta may be instantiated with.
+    usage: Grade,
+    /// The source binder that bounded `usage`, for diagnostics.
+    param_site: Option<TextRange>,
+    /// The closure capture that requires `Copy`, for diagnostics.
+    capture_site: Option<TextRange>,
+}
+
+impl Constraint {
+    const ANY: Self = Self {
+        numeric: Numeric::None,
+        usage: Grade::Linear,
+        param_site: None,
+        capture_site: None,
+    };
+    const UNRESTRICTED: Self = Self {
+        usage: Grade::Affine,
+        ..Self::ANY
+    };
+    const COMPARABLE: Self = Self {
+        numeric: Numeric::Comparable,
+        ..Self::UNRESTRICTED
+    };
+
+    fn meta_grade(self) -> Grade {
+        self.capture_site
+            .map_or(self.usage.min(Grade::Affine), |_| Grade::Copy)
+    }
+
+    fn narrow(&mut self, c: Self) -> Grade {
+        self.numeric = self.numeric.max(c.numeric);
+        self.usage = self.usage.min(c.usage);
+        self.param_site = self.param_site.or(c.param_site);
+        self.capture_site = self.capture_site.or(c.capture_site);
+        self.meta_grade()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Bindings {
-    next_parameter: usize,
-    copy: HashSet<String>,
+    parameters: Vec<Constraint>,
+    data: HashMap<String, (Grade, Vec<bool>)>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,
-    data_bounds: HashMap<String, Vec<bool>>,
     constructors: HashMap<String, data::Constructor>,
     methods: HashMap<String, (usize, bool)>,
-    ordered: std::collections::HashSet<usize>,
 }
 
 impl Bindings {
-    fn parameter(&mut self) -> usize {
-        let id = self.next_parameter;
-        self.next_parameter += 1;
+    fn parameter(&mut self, bound: Constraint) -> usize {
+        let id = self.parameters.len();
+        self.parameters.push(bound);
         id
     }
 }
@@ -260,8 +363,9 @@ struct Infer {
     solutions: Vec<Option<Ty>>,
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
-    constraints: Vec<(Numeric, Option<TextRange>)>,
+    constraints: Vec<Constraint>,
     capture_error: Option<TextRange>,
+    linear_argument_site: Option<TextRange>,
     integers: Vec<(usize, TextRange)>,
     types: Vec<Option<Ty>>,
     recorded: Vec<ExprId>,
@@ -292,7 +396,7 @@ impl Infer {
     fn fresh(&mut self) -> usize {
         let id = self.first_id + self.solutions.len();
         self.solutions.push(None);
-        self.constraints.push((Numeric::None, None));
+        self.constraints.push(Constraint::ANY);
         id
     }
 
@@ -321,9 +425,7 @@ impl Infer {
                 .into_iter()
                 .map(|i| {
                     let n = self.fresh();
-                    if self.bindings.ordered.contains(&i) {
-                        self.constraints[n - self.first_id].0 = Numeric::Comparable;
-                    }
+                    self.constraints[n - self.first_id] = self.bindings.parameters[i];
                     let v = if let Some(s) = &mut skolems {
                         s.push(n);
                         Skolem {
@@ -573,7 +675,15 @@ impl Infer {
             }
             ExprKind::Match(x, arms) => self.match_expr(x, arms, e.span, None)?,
             ExprKind::App(f, xs) => {
-                let t = self.infer(f)?;
+                let mut t = self.infer(f)?;
+                // First-class `print` carries an unrestricted parameter bound, whereas a direct
+                // unshadowed call borrows its argument in CFG lowering and may print linear values.
+                if matches!(&f.kind, ExprKind::Var(n) if n == "print" && !self.targets.contains_key(&f.id))
+                    && !self.env.iter().any(|(k, _, _)| k == "print")
+                {
+                    t = arrow(vec![self.meta()], Unit);
+                    *self.type_slot(f.id) = Some(t.clone());
+                }
                 let (args, res) = self.parts(t, xs.len()).inspect_err(|error| {
                     if *error != ErrorKind::ArityMismatch {
                         self.error = Some(module::diagnostic(*error, f.span));
@@ -649,7 +759,7 @@ impl Infer {
                 let ty = match op {
                     BinOp::Cmp(_) => {
                         let ty = self.meta();
-                        self.constrain(&ty, (Numeric::Comparable, None))?;
+                        self.constrain(&ty, Constraint::COMPARABLE)?;
                         ty
                     }
                     BinOp::Logic(_) => Bool,
@@ -672,14 +782,10 @@ impl Infer {
     }
 }
 
-fn tuple_text(
-    args: &[Ty],
-    names: &mut HashMap<usize, String>,
-    ordered: &std::collections::HashSet<usize>,
-) -> String {
+fn tuple_text(args: &[Ty], names: &mut HashMap<usize, String>, bounds: &[Constraint]) -> String {
     let items = args
         .iter()
-        .map(|t| render(t, 0, names, ordered))
+        .map(|t| render(t, 0, names, bounds))
         .collect::<Vec<_>>()
         .join(", ");
     if args.len() == 1 {
@@ -689,12 +795,7 @@ fn tuple_text(
     }
 }
 
-fn render(
-    t: &Ty,
-    prec: u8,
-    names: &mut HashMap<usize, String>,
-    ordered: &std::collections::HashSet<usize>,
-) -> String {
+fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>, bounds: &[Constraint]) -> String {
     let (s, p) = match t {
         Integer(name) => (name.name().into(), 3),
         Unit => ("()".into(), 3),
@@ -715,7 +816,7 @@ fn render(
         Named(n, items) => {
             let args = items
                 .iter()
-                .map(|t| render(t, 0, names, ordered))
+                .map(|t| render(t, 0, names, bounds))
                 .collect::<Vec<_>>();
             (
                 if args.is_empty() {
@@ -726,17 +827,17 @@ fn render(
                 3,
             )
         }
-        Tuple(items) => (tuple_text(items, names, ordered), 3),
+        Tuple(items) => (tuple_text(items, names, bounds), 3),
         Arr(args, b) => {
             let domain = match args.as_slice() {
-                [arg @ (Tuple(_) | Unit)] => format!("({})", render(arg, 2, names, ordered)),
-                [arg] => render(arg, 2, names, ordered),
-                args => tuple_text(args, names, ordered),
+                [arg @ (Tuple(_) | Unit)] => format!("({})", render(arg, 2, names, bounds)),
+                [arg] => render(arg, 2, names, bounds),
+                args => tuple_text(args, names, bounds),
             };
-            (format!("{domain} -> {}", render(b, 1, names, ordered)), 1)
+            (format!("{domain} -> {}", render(b, 1, names, bounds)), 1)
         }
         All(ids, b) => {
-            let body = render(b, 0, names, ordered);
+            let body = render(b, 0, names, bounds);
             let mut order = Vec::new();
             b.any(&mut |x| {
                 if let Rigid(i) = x {
@@ -748,7 +849,7 @@ fn render(
             });
             for i in ids {
                 if !order.contains(i) {
-                    render(&Rigid(*i), 0, names, ordered);
+                    render(&Rigid(*i), 0, names, bounds);
                     order.push(*i)
                 }
             }
@@ -757,7 +858,7 @@ fn render(
                     "forall {}. {}",
                     order
                         .iter()
-                        .map(|i| if ordered.contains(i) {
+                        .map(|i| if bounds[*i].numeric == Numeric::Comparable {
                             format!("{}: Ord", names[i])
                         } else {
                             names[i].clone()
@@ -778,12 +879,12 @@ fn render(
 }
 
 impl Infer {
-    fn bound_type(&self, name: &str) -> Option<Ty> {
+    fn bound_type(&self, name: &str) -> Option<usize> {
         self.vars
             .iter()
             .rev()
             .find(|(n, _)| n == name)
-            .map(|(_, id)| Rigid(*id))
+            .map(|(_, id)| *id)
     }
 
     fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
@@ -791,12 +892,16 @@ impl Infer {
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
             Type::Name(n, span)
-                if self.bound_type(n).is_none() && self.bindings.data_bounds.contains_key(n) =>
+                if self.bound_type(n).is_none() && self.bindings.data.contains_key(n) =>
             {
                 self.nominal(n, *span, &[])?
             }
             Type::Name(n, span) => self
                 .bound_type(n)
+                .map(|id| {
+                    self.bindings.parameters[id].param_site.get_or_insert(*span);
+                    Rigid(id)
+                })
                 .or_else(|| match n.as_str() {
                     "bool" => Some(Bool),
                     name => IntTy::from_suffix(name).map(Integer),
@@ -836,7 +941,7 @@ impl Infer {
         names
             .iter()
             .map(|n| {
-                let id = self.bindings.parameter();
+                let id = self.bindings.parameter(Constraint::UNRESTRICTED);
                 self.vars.push((n.clone(), id));
                 id
             })
@@ -846,29 +951,43 @@ impl Infer {
     // An integer metavariable needs a concrete width and signedness by the end of checking.
     fn integer(&mut self, span: TextRange) -> Ty {
         let id = self.fresh();
-        self.constraints[id - self.first_id].0 = Numeric::Integer;
+        self.constraints[id - self.first_id] = Constraint {
+            numeric: Numeric::Integer,
+            ..Constraint::UNRESTRICTED
+        };
         self.integers.push((id, span));
         Meta(id)
     }
 
-    fn constrain(
-        &mut self,
-        t: &Ty,
-        (n, cap): (Numeric, Option<TextRange>),
-    ) -> Result<(), ErrorKind> {
+    fn constrain(&mut self, t: &Ty, c: Constraint) -> Result<(), ErrorKind> {
         if let Meta(id) = t {
-            let (cur, c) = &mut self.constraints[*id - self.first_id];
-            *cur = (*cur).max(n);
-            *c = c.or(cap);
+            self.constraints[*id - self.first_id].narrow(c);
             return Ok(());
         }
-        if cap.is_some() {
-            self.copy_grade(t, cap);
+        if c.usage < Grade::Linear || c.capture_site.is_some() {
+            let actual = t.grade(&self.bindings, &mut |id| {
+                self.constraints[id - self.first_id].narrow(c)
+            });
+            // Unrestricted type parameters (`Numeric::None` or a declared `Ord` binder with a site)
+            // report `LinearTypeArgument`; unannotated operator metas (`true == tx`) fall through.
+            if actual == Grade::Linear
+                && c.usage == Grade::Affine
+                && (c.numeric == Numeric::None || c.param_site.is_some())
+            {
+                self.linear_argument_site = c.param_site;
+                return Err(ErrorKind::LinearTypeArgument);
+            }
+            if actual > c.usage {
+                return Err(ErrorKind::Mismatch);
+            }
+            if let Some(span) = c.capture_site.filter(|_| actual != Grade::Copy) {
+                self.capture_error.get_or_insert(span);
+            }
         }
-        match (n, t) {
+        match (c.numeric, t) {
             (Numeric::None, _) | (_, Integer(_)) | (Numeric::Comparable, Bool | Unit) => Ok(()),
             (Numeric::Comparable, Rigid(i) | Skolem { binder: i, .. })
-                if self.bindings.ordered.contains(i) =>
+                if self.bindings.parameters[*i].numeric == Numeric::Comparable =>
             {
                 Ok(())
             }
@@ -917,7 +1036,7 @@ impl Infer {
     ) -> Result<Ty, ErrorKind> {
         branches.retain(|(t, diverges, _)| {
             !(*diverges
-                && matches!(self.zonk(t), Meta(i) if self.constraints[i - self.first_id].0 == Numeric::None))
+                && matches!(self.zonk(t), Meta(i) if self.constraints[i - self.first_id].numeric == Numeric::None))
         });
         let poly = branches.iter().all(|(t, _, _)| matches!(t, All(..)));
         let mut branches = branches.into_iter();
@@ -936,8 +1055,15 @@ impl Infer {
 
     // Keeps the first diagnostic, which comes from the innermost failing expression.
     fn blame(&mut self, kind: ErrorKind, span: TextRange) {
-        self.error
+        let d = self
+            .error
             .get_or_insert_with(|| module::diagnostic(kind, span));
+        if kind == ErrorKind::LinearTypeArgument && d.related.is_none() {
+            d.related = self
+                .linear_argument_site
+                .take()
+                .map(|s| (s, "unrestricted type parameter used here"));
+        }
     }
 
     fn lambda(&mut self, e: &Expr, expected: Option<(Vec<Ty>, Ty)>) -> Result<Ty, ErrorKind> {
@@ -979,8 +1105,12 @@ impl Infer {
                 };
                 cx.bind(&hir::Bound(ExprId(params.0 .0 + i), n.clone()), ty, false);
             }
+            let cap = Constraint {
+                capture_site: Some(e.span),
+                ..Constraint::ANY
+            };
             for i in cx.captured_bindings.clone() {
-                cx.copy_grade(&cx.env[i].1.clone(), Some(e.span));
+                cx.constrain(&cx.zonk(&cx.env[i].1), cap)?;
             }
             if let Some(expected) = expected {
                 cx.check(body, &expected)?;
@@ -1091,6 +1221,7 @@ impl Infer {
                     }
                     if !path.is_empty() {
                         self.paths.insert(*id, path);
+                        *self.type_slot(*id) = Some(ty.clone());
                     }
                     self.check(value, &ty)?;
                 }

@@ -595,6 +595,7 @@ fn bind<'a>(p: &'a Pattern, v: &Value<'a>, env: &mut Env<'a>) -> bool {
             }
             true
         }
+        Pattern::Discard(..) => true,
         Pattern::Unit => matches!(v, Value::Unit),
         Pattern::Integer(n, _) => matches!(v,Value::Integer(i) if i.value==*n),
         Pattern::Bool(b) => matches!(v,Value::Bool(i) if i==b),
