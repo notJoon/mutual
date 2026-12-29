@@ -131,6 +131,19 @@ fn uninitialized_read_through_annotation_reports_the_local() {
 }
 
 #[test]
+fn uninitialized_field_read_reports_the_annotated_base() {
+    let src = "fn main() -> i32 { mut u: (i32, i32); (u : (i32, i32)).0 }";
+    let err = eval(&check(src).unwrap(), &mut Vec::new()).unwrap_err();
+    assert_eq!(
+        (err.kind, &src[err.span.unwrap()]),
+        (
+            mutual::DiagnosticKind::Runtime(Uninitialized),
+            "(u : (i32, i32))"
+        )
+    );
+}
+
+#[test]
 fn box_builtins_work_in_the_last_guest_frame() {
     let src = "fn f(n: u32) { if n == 0 { print(unbox(box(true))) } else { f(n - 1) } }
                fn main() { f(9998) }";
@@ -172,4 +185,32 @@ fn call_function_in_tuple_field() {
     let mut out = Vec::new();
     eval(&check(src).unwrap(), &mut out).unwrap();
     assert_eq!(out, b"true\n");
+}
+
+#[test]
+fn break_preserves_a_nested_field_store() {
+    let src = "struct Point { x: i32 }
+               struct Pair { first: Point, second: Point }
+               fn main() -> i32 {
+                   mut p = Pair { first: Point { x: 1 }, second: Point { x: 4 } }
+                   loop { p.first.x := p.second.x + 3; break }
+                   p.first.x
+               }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"7\n");
+}
+
+#[test]
+fn failed_guard_binds_the_original_field_in_the_next_arm() {
+    let src = "fn main() -> i32 {
+                   mut pair = ((3i32, 4i32), false)
+                   match pair.0 {
+                       (x, _) if { pair.0.0 := 9; x == 9 } -> 0,
+                       (x, y) -> x + y
+                   }
+               }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"7\n");
 }

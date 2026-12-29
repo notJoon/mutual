@@ -1,5 +1,6 @@
 //! Check and execute Mutual source programs.
 mod arithmetic;
+mod cfg;
 /// Evaluates checked Mutual modules.
 pub mod eval;
 mod lower;
