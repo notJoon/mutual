@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["syntax", "infer", "mutual"]
+members = ["syntax", "infer", "mutual", "tree-sitter-mutual"]
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -7,6 +7,8 @@ edition = "2021"
 syntax = { path = "../syntax" }
 infer = { path = "../infer" }
 clap = { version = "4.6.10", features = ["derive"] }
+tree-sitter-mutual = { path = "../tree-sitter-mutual" }
+rustyline = { version = "17", default-features = false }
 
 [lints]
 workspace = true

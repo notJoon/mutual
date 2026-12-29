@@ -1,10 +1,12 @@
-use syntax::{parse_file, sexp, ErrorKind, Expected, LineIndex, Parse, SyntaxKind, TextRange};
+use syntax::{
+    parse_file, sexp, ErrorKind, Expected, LineIndex, ParseOutput, SyntaxKind, TextRange,
+};
 
 fn range(start: usize, end: usize) -> TextRange {
     TextRange::new(start.try_into().unwrap(), end.try_into().unwrap())
 }
 
-fn parse(src: &str) -> Parse {
+fn parse(src: &str) -> ParseOutput {
     let parsed = parse_file(src);
     assert_eq!(parsed.syntax().to_string(), src);
     parsed
@@ -455,4 +457,20 @@ fn record_literals_in_control_flow_heads() {
     for src in ["if p == P { x: 1 } {}", "f(x: 1)", "P { x }"] {
         assert!(parse(&body(src)).into_result().is_err(), "{src}");
     }
+}
+
+#[test]
+fn file_and_submission_share_item_parsing_and_recovery() {
+    for src in ["// comment\nfn f() { true }", "fn f() { (1 }\nfn g() {}"] {
+        let file = parse_file(src);
+        let submission = syntax::parse_submission(src);
+        assert_eq!(file.green(), submission.green());
+        assert_eq!(file.errors, submission.errors);
+    }
+
+    let src = "x = 1u8\nx";
+    assert_eq!(parse_file(src).errors[0].kind, ErrorKind::TopLevelStatement);
+    let statements = syntax::parse_submission(src).into_result().unwrap();
+    assert_eq!(statements.kind(), SyntaxKind::BLOCK);
+    assert_eq!(statements.to_string(), src);
 }

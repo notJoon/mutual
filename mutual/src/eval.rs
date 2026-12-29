@@ -6,19 +6,13 @@
 use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
     hir::{
-        ArithOp, Arm, BinOp, Builtin, CmpOp, Expr, ExprKind as E, LogicOp, Pattern, Place, Shape,
-        Stmt, Type, UnOp,
+        ArithOp, Arm, BinOp, Builtin, CmpOp, Expr, ExprKind as E, Function, LogicOp, Pattern,
+        Place, Shape, Stmt, Type, UnOp,
     },
     integer::Integer,
-    InferredType, IntTy,
+    InferredType,
 };
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, HashMap},
-    fmt,
-    io::Write,
-    rc::Rc,
-};
+use std::{cmp::Ordering, collections::BTreeSet, fmt, io::Write, rc::Rc};
 use syntax::TextRange;
 
 /// Maximum number of simultaneously active guest frames, including main.
@@ -489,15 +483,13 @@ enum Callee {
 
 // xxx: HIR에서 바로 만든 바이트코드는 두 번째 제어 흐름 IR이다. CFG에서 바이트코드로 내리는 작업은 CFG 단계에서 다룬다.
 struct Compiler<'a> {
-    program: &'a Program,
-    globals: HashMap<&'a str, u32>,
+    types: &'a infer::Checked,
     codes: Vec<Option<Code>>,
     lambdas: Vec<Lambda>,
 }
 
 impl<'a> Compiler<'a> {
-    fn function(&mut self, index: usize) {
-        let f = &self.program.module.functions[index];
+    fn function(&mut self, index: usize, f: &'a Function) {
         let scope = f.params.iter().enumerate().map(|(i, (n, _))| Local {
             name: n.as_str(),
             reg: i as Reg,
@@ -507,9 +499,7 @@ impl<'a> Compiler<'a> {
         for (i, (_, ty)) in f.params.iter().enumerate() {
             let scalar = match ty {
                 Type::Unit => true,
-                Type::Name(n, _) => {
-                    !f.type_params.contains(n) && (n == "bool" || IntTy::from_suffix(n).is_some())
-                }
+                Type::Name(n, _) => !f.type_params.contains(n) && Type::is_primitive(n),
                 _ => false,
             };
             if !scalar {
@@ -530,7 +520,7 @@ impl<'a> Compiler<'a> {
     fn literal(&self, e: &Expr) -> Option<Integer> {
         let e = strip(e);
         match e.kind {
-            E::Integer { .. } => self.program.types.literal(e.id),
+            E::Integer { .. } => self.types.literal(e.id),
             _ => None,
         }
     }
@@ -544,18 +534,14 @@ impl<'a> Compiler<'a> {
 
     fn callee(&self, b: &Body<'a>, e: &Expr) -> Callee {
         if let Some(target) = self
-            .program
+            .types
             .target(strip(e).id)
             .filter(|_| matches!(strip(e).kind, E::Var(_)))
         {
             return Callee::Function(target as u32);
         }
         match &strip(e).kind {
-            E::Var(n) if b.resolve(n).is_none() => match self.globals.get(n.as_str()) {
-                Some(&f) => Callee::Function(f),
-                None if n == "print" => Callee::Print,
-                None => Callee::Value,
-            },
+            E::Var(n) if n == "print" && b.resolve(n).is_none() => Callee::Print,
             _ => Callee::Value,
         }
     }
@@ -565,7 +551,7 @@ impl<'a> Compiler<'a> {
         match &strip(e).kind {
             E::Var(n) => {
                 b.resolve(n).is_some()
-                    || self.globals.contains_key(n.as_str())
+                    || self.types.target(strip(e).id).is_some()
                     || Builtin::named(n).is_some()
             }
             E::Bool(_) | E::Unit => true,
@@ -701,7 +687,7 @@ impl<'a> Compiler<'a> {
     fn to(&mut self, b: &mut Body<'a>, e: &'a Expr, dst: Reg) {
         let mark = b.next;
         let span = e.span;
-        let holds_closure = Self::may_hold_closure(self.program.type_at(e.id));
+        let holds_closure = Self::may_hold_closure(self.types.type_at(e.id));
         if holds_closure {
             b.closure_regs.insert(dst);
         }
@@ -729,7 +715,7 @@ impl<'a> Compiler<'a> {
             E::Field(x, _) => {
                 let r = self.any(b, x);
                 b.emit(
-                    Op::Field(dst, r, self.program.types.path(e.id)[0]),
+                    Op::Field(dst, r, self.types.path(e.id)[0]),
                     [span, x.span, x.span],
                 );
             }
@@ -740,7 +726,7 @@ impl<'a> Compiler<'a> {
                     self.to(b, a, slot);
                 }
                 b.emit(
-                    Op::CallFunction(r, self.program.target(e.id).expect("checked method") as u32),
+                    Op::CallFunction(r, self.types.target(e.id).expect("checked method") as u32),
                     [span; 3],
                 );
                 b.emit(Op::Move(dst, r), [span; 3]);
@@ -786,12 +772,10 @@ impl<'a> Compiler<'a> {
                 b.emit(Op::Unit(dst), [span; 3]);
             }
             E::Var(n) => {
-                let op = if let Some(target) = self.program.target(e.id) {
+                let op = if let Some(target) = self.types.target(e.id) {
                     Op::Function(dst, target as u32)
                 } else if let Some(local) = b.resolve(n) {
                     Op::Move(dst, local.reg)
-                } else if let Some(&f) = self.globals.get(n.as_str()) {
-                    Op::Function(dst, f)
                 } else if let Some(builtin) = Builtin::named(n) {
                     Op::Builtin(dst, builtin)
                 } else {
@@ -804,7 +788,7 @@ impl<'a> Compiler<'a> {
                 captures,
                 body,
             } => {
-                let index = self.lambda(b, self.program.type_at(e.id), params, captures, body);
+                let index = self.lambda(b, self.types.type_at(e.id), params, captures, body);
                 b.emit(Op::Closure(dst, index), [span; 3]);
             }
             E::App(f, args) => {
@@ -1055,7 +1039,7 @@ impl<'a> Compiler<'a> {
                     Some(local) => {
                         let t = b.temp();
                         self.to(b, e, t);
-                        if Self::may_hold_closure(self.program.type_at(e.id)) {
+                        if Self::may_hold_closure(self.types.type_at(e.id)) {
                             b.closure_regs.insert(local.reg);
                         }
                         b.emit(Op::Move(local.reg, t), [*span; 3]);
@@ -1100,16 +1084,17 @@ fn matches_pattern(value: &Value, p: &Pattern) -> bool {
     }
 }
 
-fn compile<'a>(program: &'a Program, globals: HashMap<&'a str, u32>) -> (Vec<Code>, Vec<Lambda>) {
-    let functions = &program.module.functions;
+fn compile<'a>(
+    functions: impl Iterator<Item = &'a Function> + Clone,
+    types: &'a infer::Checked,
+) -> (Vec<Code>, Vec<Lambda>) {
     let mut compiler = Compiler {
-        program,
-        globals,
-        codes: functions.iter().map(|_| None).collect(),
+        types,
+        codes: functions.clone().map(|_| None).collect(),
         lambdas: Vec::new(),
     };
-    for i in 0..functions.len() {
-        compiler.function(i);
+    for (i, f) in functions.enumerate() {
+        compiler.function(i, f);
     }
     let codes = compiler.codes.into_iter().flatten().collect();
     (codes, compiler.lambdas)
@@ -1123,20 +1108,73 @@ struct Frame {
 
 /// Runs main and writes its output to the supplied writer.
 pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
-    let functions = &program.module.functions;
-    let globals: HashMap<_, _> = functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i as u32))
-        .collect();
-    let Some(&entry) = globals.get("main") else {
+    let (main, value) = run_entry(program.module.functions.iter(), &program.types, "main", out)?;
+    if !matches!(main.result, Some(Type::Unit)) {
+        writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
+    }
+    Ok(())
+}
+
+struct ReplayWriter<'a> {
+    out: &'a mut dyn Write,
+    skip: usize,
+    position: usize,
+}
+
+impl Write for ReplayWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let skipped = self.skip.saturating_sub(self.position).min(bytes.len());
+        self.out.write_all(&bytes[skipped..])?;
+        self.position += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Runs a REPL entry and echoes a non-unit result. Reports whether it echoed.
+pub(crate) fn eval_repl(
+    functions: &[Function],
+    types: &infer::Checked,
+    entry: &Function,
+    out: &mut dyn Write,
+    replay_bytes: &mut usize,
+) -> Result<bool, Diagnostic> {
+    let mut writer = ReplayWriter {
+        out,
+        skip: *replay_bytes,
+        position: 0,
+    };
+    let (entry, value) = run_entry(
+        functions.iter().chain([entry]),
+        types,
+        &entry.name,
+        &mut writer,
+    )?;
+    // Only explicit prints recur on the next replay.
+    *replay_bytes = writer.position;
+    if matches!(value, Value::Unit) {
+        return Ok(false);
+    }
+    writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, entry.body.span))?;
+    Ok(true)
+}
+
+fn run_entry<'p>(
+    functions: impl Iterator<Item = &'p Function> + Clone,
+    types: &'p infer::Checked,
+    name: &str,
+    out: &mut dyn Write,
+) -> Result<(&'p Function, Value), Diagnostic> {
+    let Some((entry, main)) = functions.clone().enumerate().find(|(_, f)| f.name == name) else {
         return Err(Diagnostic::new(
             DiagnosticKind::Entry(EntryKind::MissingMain),
             None,
             "missing main function",
         ));
     };
-    let main = &functions[entry as usize];
     if !main.params.is_empty() {
         return Err(Diagnostic::new(
             DiagnosticKind::Entry(EntryKind::InvalidMain),
@@ -1145,10 +1183,10 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
         ));
     }
 
-    let (codes, lambdas) = compile(program, globals);
+    let (codes, lambdas) = compile(functions, types);
 
     let mut frames: Vec<Frame> = Vec::new();
-    let mut current = entry;
+    let mut current = entry as u32;
     let mut code = &codes[current as usize];
     let mut ops = code.ops.as_slice();
     let mut pc = 0;
@@ -1256,7 +1294,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
             Op::StorePath(r, s, id) => {
                 let value = read!(s, 1).clone();
                 let mut slot = &mut regs[r as usize];
-                for &i in program.types.path(id) {
+                for &i in types.path(id) {
                     if matches!(slot, Value::Uninit) {
                         fail!(RuntimeKind::Uninitialized, 0);
                     }
@@ -1400,11 +1438,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 let value =
                     std::mem::replace(unsafe { regs.get_unchecked_mut(r as usize) }, Value::Unit);
                 let Some(caller) = frames.pop() else {
-                    if !matches!(&main.result, Type::Unit) {
-                        writeln!(out, "{value}")
-                            .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
-                    }
-                    return Ok(());
+                    return Ok((main, value));
                 };
                 // Drop closures left in the callee's registers without shrinking `stack`, so the
                 // next call reuses the capacity without resizing.
@@ -1460,14 +1494,8 @@ mod tests {
 
     fn compiled(src: &str) -> (Vec<Code>, Vec<Lambda>) {
         let program = crate::check(src).unwrap_or_else(|e| panic!("{e:?}"));
-        let functions = &program.module.functions;
-        let globals = functions
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.as_str(), i as u32))
-            .collect();
         probe::take();
-        compile(&program, globals)
+        compile(program.module.functions.iter(), &program.types)
     }
 
     #[test]

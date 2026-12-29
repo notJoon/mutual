@@ -1,0 +1,107 @@
+==================
+REPL bindings and tuple projections
+==================
+mut p = Point { pair: (2i32, true) }
+p.pair.0 := 3i32
+print(p.pair)
+---
+
+(source_file
+  (binding
+    (identifier)
+    (record
+      (path
+        (identifier))
+      (field_initializer
+        (identifier)
+        (tuple
+          (integer)
+          (boolean)))))
+  (assignment
+    (field_expression
+      (field_expression
+        (path
+          (identifier))
+        (identifier))
+      (integer))
+    (integer))
+  (call
+    (path
+      (identifier))
+    (field_expression
+      (path
+        (identifier))
+      (identifier))))
+
+==================
+Generic function with a guarded match
+==================
+fn less<a: Ord>(x,y: a) -> bool {
+  match (x, y) {
+    (a, b) if a < b -> true
+    _ -> false
+  }
+}
+---
+
+(source_file
+  (function_definition
+    (identifier)
+    (generics
+      (constraint
+        (identifier)
+        (type_name
+          (path
+            (identifier)))))
+    (parameters
+      (identifier)
+      (constraint
+        (identifier)
+        (type_name
+          (path
+            (identifier)))))
+    (type_name
+      (path
+        (identifier)))
+    (block
+      (match_expression
+        (tuple
+          (path
+            (identifier))
+          (path
+            (identifier)))
+        (arm
+          (path
+            (identifier))
+          (path
+            (identifier))
+          (binary
+            (path
+              (identifier))
+            (path
+              (identifier)))
+          (boolean))
+        (arm
+          (boolean))))))
+
+==================
+Specialization and an open range before a block
+==================
+for i in 0.. { f::<u8>(i) }
+---
+
+(source_file
+  (identifier)
+  (binary
+    (range
+      (integer)))
+  (block
+    (call
+      (specialization
+        (path
+          (identifier))
+        (type_name
+          (path
+            (identifier))))
+      (path
+        (identifier)))))

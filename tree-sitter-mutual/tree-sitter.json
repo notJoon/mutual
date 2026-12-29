@@ -1,0 +1,9 @@
+{
+  "grammars": [{
+    "name": "mutual",
+    "scope": "source.mutual",
+    "file-types": ["mt"],
+    "highlights": "queries/highlights.scm"
+  }],
+  "metadata": { "version": "0.1.0" }
+}

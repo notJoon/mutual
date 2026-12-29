@@ -72,6 +72,7 @@ kinds! {
         STRING => "Represents a string literal.",
         ERROR => "Represents a token or node recovered after an error.",
         EOF => "Represents the end of the input.",
+        REPL => "Pads a REPL input to its offset in the session source.",
         FILE => "Represents file.",
         PUB_ITEM => "Represents a public item.",
         IMPORT => "Represents import.",

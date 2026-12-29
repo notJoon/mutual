@@ -121,6 +121,13 @@ pub enum Type {
     Forall(Vec<String>, Box<Type>),
 }
 
+impl Type {
+    /// Reports whether `name` spells a primitive type.
+    pub fn is_primitive(name: &str) -> bool {
+        name == "bool" || crate::IntTy::from_suffix(name).is_some()
+    }
+}
+
 /// Built-in polymorphic functions.
 #[derive(Debug, Clone, Copy)]
 pub enum Builtin {
@@ -268,10 +275,10 @@ impl Pattern {
 }
 
 /// A pattern, optional guard and result.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Arm(pub Pattern, pub Option<Expr>, pub Expr);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 /// A source module ready for checking.
 pub struct Module {
     /// Declared nominal types.
@@ -280,7 +287,7 @@ pub struct Module {
     pub functions: Vec<Function>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 /// A function declaration with its signature and body.
 pub struct Function {
     /// The source range of the function name.
@@ -295,13 +302,13 @@ pub struct Function {
     pub receiver: bool,
     /// Parameter names and declared types.
     pub params: Vec<(String, Type)>,
-    /// The declared return type.
-    pub result: Type,
+    /// The declared return type, absent for the inferred REPL entry.
+    pub result: Option<Type>,
     /// The function body.
     pub body: Expr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 /// An expression with its source location and module-local identity.
 pub struct Expr {
     /// A unique identifier within this module.
@@ -312,7 +319,7 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 /// The operation performed by an expression.
 pub enum ExprKind {
     /// A decimal integer literal.
@@ -367,7 +374,7 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 /// A statement in a block.
 pub enum Stmt {
     /// Binds a name with a mutability flag and initializer.
@@ -383,7 +390,7 @@ pub enum Stmt {
 }
 
 /// A storage location.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Place {
     /// A local variable.
     Var {

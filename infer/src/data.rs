@@ -69,8 +69,10 @@ fn inline_names<'a>(
     }
 }
 
-fn finite_layouts(data: &[Data]) -> Result<(), Diagnostic> {
-    let mut used = HashMap::<String, HashSet<usize>>::new();
+fn finite_layouts(
+    data: &[Data],
+    used: &mut HashMap<String, HashSet<usize>>,
+) -> Result<(), Diagnostic> {
     let mut edges = HashMap::new();
     loop {
         let mut changed = false;
@@ -79,7 +81,7 @@ fn finite_layouts(data: &[Data]) -> Result<(), Diagnostic> {
             let mut names = Vec::new();
             for (_, fields) in &d.constructors {
                 for t in fields {
-                    inline_names(t, &used, &mut scope, &mut names);
+                    inline_names(t, used, &mut scope, &mut names);
                 }
             }
             let mut dependencies = Vec::new();
@@ -137,18 +139,17 @@ struct Inhabitance {
 
 impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
-        self.data_bounds.insert("Box".into(), vec![false]);
         for d in data {
-            self.data_bounds.insert(
+            self.bindings.data_bounds.insert(
                 d.name.clone(),
                 d.params.iter().map(|p| d.ord.contains(p)).collect(),
             );
         }
         for d in data {
             let ids = self.bind_types(&d.params);
-            for (id, bound) in ids.iter().zip(&self.data_bounds[&d.name]) {
+            for (id, bound) in ids.iter().zip(&self.bindings.data_bounds[&d.name]) {
                 if *bound {
-                    self.ordered.insert(*id);
+                    self.bindings.ordered.insert(*id);
                 }
             }
             for (shape, fields) in &d.constructors {
@@ -164,7 +165,7 @@ impl Infer {
                 let (Shape::Record(n, _) | Shape::Variant(n)) = shape else {
                     unreachable!()
                 };
-                self.constructors.insert(
+                self.bindings.constructors.insert(
                     n.clone(),
                     Constructor {
                         shape: shape.clone(),
@@ -176,7 +177,7 @@ impl Infer {
             }
             self.vars.clear();
         }
-        finite_layouts(data)
+        finite_layouts(data, &mut self.bindings.inline_params)
     }
 
     pub(super) fn fail<T>(&mut self, kind: ErrorKind, span: TextRange) -> Result<T, ErrorKind> {
@@ -190,7 +191,7 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some(bounds) = self.data_bounds.get(n) else {
+        let Some(bounds) = self.bindings.data_bounds.get(n) else {
             return self.fail(ErrorKind::UnknownType, s);
         };
         if bounds.len() != args.len() {
@@ -199,7 +200,7 @@ impl Infer {
         let mut types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let t = self.resolve(arg)?;
-            if self.data_bounds[n][i] {
+            if self.bindings.data_bounds[n][i] {
                 self.constrain(&t, Constraint::Comparable)?;
             }
             types.push(t);
@@ -208,18 +209,18 @@ impl Infer {
     }
 
     pub(super) fn constructor(&mut self, n: &str) -> (Vec<Ty>, Ty) {
-        let params = self.constructors[n].params.clone();
+        let params = self.bindings.constructors[n].params.clone();
         let args = params
             .iter()
             .map(|p| {
                 let id = self.fresh();
-                if self.ordered.contains(p) {
+                if self.bindings.ordered.contains(p) {
                     self.constraints[id - self.first_id] = Some(Constraint::Comparable);
                 }
                 Meta(id)
             })
             .collect::<Vec<_>>();
-        let c = &self.constructors[n];
+        let c = &self.bindings.constructors[n];
         (c.fields(&args), Named(c.owner.clone(), args))
     }
 
@@ -263,7 +264,7 @@ impl Infer {
                 Ok((i, ts.get(i).ok_or(bad)?.clone()))
             }
             Named(n, args) => {
-                let c = self.constructors.get(&n).ok_or(bad)?;
+                let c = self.bindings.constructors.get(&n).ok_or(bad)?;
                 let Shape::Record(_, labels) = &c.shape else {
                     return Err(bad);
                 };
@@ -368,6 +369,7 @@ impl Infer {
                 }
                 let cycle_hits = search.cycle_hits;
                 let exists = self
+                    .bindings
                     .constructors
                     .values()
                     .filter(|c| &c.owner == n)
@@ -427,6 +429,7 @@ impl Infer {
             Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![]), ts)),
             Named(n, args) if n != "Box" => {
                 let mut cs = self
+                    .bindings
                     .constructors
                     .values()
                     .filter(|c| c.owner == n)

@@ -8,6 +8,7 @@ mod event;
 mod kind;
 mod lexer;
 mod parser;
+pub use parser::{parse_file, parse_statements, parse_submission, rebase};
 mod sexp;
 pub use kind::{MutualLang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use rowan::GreenNode;
@@ -229,13 +230,13 @@ impl std::error::Error for Error {}
 
 /// Holds a lossless tree and all errors recovered during parsing.
 #[derive(Debug)]
-pub struct Parse {
+pub struct ParseOutput {
     green: GreenNode,
     /// Lists diagnostics in source order.
     pub errors: Vec<Error>,
 }
 
-impl Parse {
+impl ParseOutput {
     /// Borrows the immutable green tree.
     pub fn green(&self) -> &GreenNode {
         &self.green
@@ -253,10 +254,4 @@ impl Parse {
         }
         Err(self.errors)
     }
-}
-
-/// Parses a lossless file, reporting a nesting error at the 64-level safety limit.
-pub fn parse_file(src: &str) -> Parse {
-    let (tokens, errors) = lexer::lex(src);
-    parser::parse(tokens, errors)
 }

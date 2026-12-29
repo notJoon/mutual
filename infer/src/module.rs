@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 /// The resolved expression types, literals, and function signatures of a module.
 pub struct Checked {
     targets: HashMap<ExprId, usize>,
@@ -11,7 +11,8 @@ pub struct Checked {
 }
 
 impl Checked {
-    /// Returns the resolved method function index.
+    /// Returns the index of the function a variable or method call refers to. Functions are
+    /// numbered in declaration order across every group checked by the same [`Session`].
     pub fn target(&self, id: ExprId) -> Option<usize> {
         self.targets.get(&id).copied()
     }
@@ -37,7 +38,7 @@ impl Checked {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 /// Describes a type checking error at its source location.
 pub struct Diagnostic {
     /// Identifies the type error.
@@ -54,97 +55,214 @@ pub struct Diagnostic {
 
 /// Checks a module whose expressions each have a unique identifier.
 pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
-    let mut cx = Infer::default();
-    let a = cx.fresh();
-    let builtin = All(vec![a], arrow(vec![Rigid(a)], Unit).into());
-    cx.globals.insert("print".into(), builtin);
-    let boxed = Named("Box".into(), vec![Rigid(a)]);
-    cx.globals.insert(
-        "box".into(),
-        All(vec![a], arrow(vec![Rigid(a)], boxed.clone()).into()),
-    );
-    cx.globals.insert(
-        "unbox".into(),
-        All(vec![a], arrow(vec![boxed], Rigid(a)).into()),
-    );
+    let mut session = Session::default();
+    session.declarations(module)?;
+    Ok(session.checked)
+}
 
-    let mut checked = Checked::default();
-    let mut errors = Vec::new();
-    let mut bodies = Vec::new();
-    if let Err(err) = cx.declarations(&module.data) {
-        return Err(vec![err]);
-    }
-    for (index, f) in module.functions.iter().enumerate() {
-        if checked.signatures.contains_key(&f.name) {
-            errors.push(diagnostic(ErrorKind::DuplicateFunction, f.name_span));
-            continue;
-        }
-        let ids = cx.bind_types(&f.type_params);
-        for (n, id) in f.type_params.iter().zip(&ids) {
-            if f.ord.contains(n) {
-                cx.ordered.insert(*id);
-            }
-        }
-        let signature = (|| {
-            let params: Vec<_> = f
-                .params
-                .iter()
-                .map(|(n, t)| Ok((n.clone(), cx.resolve(t)?, false)))
-                .collect::<Result<_, ErrorKind>>()?;
-            let result = cx.resolve(&f.result)?;
-            let mut ty = arrow(
-                params.iter().map(|(_, t, _)| t.clone()).collect(),
-                result.clone(),
-            );
-            if !ids.is_empty() {
-                ty = All(ids, ty.into());
-            }
-            checked.signatures.insert(
-                f.name.clone(),
-                render(&ty, 0, &mut HashMap::new(), &cx.ordered),
-            );
-            if f.name.contains("::") {
-                cx.methods.insert(f.name.clone(), (index, f.receiver));
-            }
-            cx.globals.insert(f.name.clone(), ty);
-            Ok((params, result))
-        })();
+/// Declaration bindings and the open statement block of an incremental module.
+///
+/// Declaration groups and statement fragments are checked one at a time. Each is checked
+/// against the bindings accepted before it. The caller must keep [`ExprId`]s unique across the
+/// whole session, because every fragment records into one [`Checked`].
+///
+/// A failed declaration group or statement fragment leaves the session unchanged.
+#[derive(Clone)]
+pub struct Session {
+    entry: Infer,
+    checked: Checked,
+    functions: usize,
+}
 
-        let vars = std::mem::take(&mut cx.vars);
-        match signature {
-            Ok((params, result)) => bodies.push((f, vars, params, result)),
-            Err(kind) => errors.push(
-                cx.error
-                    .take()
-                    .unwrap_or_else(|| diagnostic(kind, f.name_span)),
-            ),
+impl Default for Session {
+    fn default() -> Self {
+        let mut entry = Infer::default();
+        entry.bindings.data_bounds.insert("Box".into(), vec![false]);
+        let a = entry.bindings.parameter();
+        let boxed = Named("Box".into(), vec![Rigid(a)]);
+        for (name, arg, result) in [
+            ("print", Rigid(a), Unit),
+            ("box", Rigid(a), boxed.clone()),
+            ("unbox", boxed, Rigid(a)),
+        ] {
+            entry.bindings.globals.insert(
+                name.into(),
+                (All(vec![a], arrow(vec![arg], result).into()), None),
+            );
+        }
+        Self {
+            entry,
+            checked: Checked::default(),
+            functions: 0,
         }
     }
+}
 
-    for (f, vars, params, result) in bodies {
-        let start = cx.env.len();
-        cx.diverges = false;
-        cx.vars = vars;
-        cx.env.extend(params);
-        cx.result = Some(result.clone());
-        if let Err(kind) = cx.check(&f.body, &result) {
-            errors.push(
-                cx.error
-                    .take()
-                    .unwrap_or_else(|| diagnostic(kind, f.body.span)),
-            );
-        } else if let Some((_, span)) = cx
+impl Session {
+    /// Returns the resolved expressions of all accepted declarations and statements.
+    pub fn checked(&self) -> &Checked {
+        &self.checked
+    }
+
+    /// Registers a declaration group and checks its bodies against its own signatures and the
+    /// earlier groups. Functions in the group can call each other.
+    ///
+    /// A function without a result type is checked as an entry body whose type is inferred.
+    /// It is not registered as a callable function.
+    ///
+    /// # Errors
+    ///
+    /// Returns every signature and body error in the group, or the first error in its data
+    /// declarations.
+    pub fn declarations(&mut self, module: &hir::Module) -> Result<(), Vec<Diagnostic>> {
+        let mut cx = Infer {
+            bindings: self.entry.bindings.clone(),
+            ..Infer::default()
+        };
+        let mut checked = self.checked.clone();
+        let mut errors = Vec::new();
+        let mut bodies = Vec::new();
+        if let Err(err) = cx.declarations(&module.data) {
+            return Err(vec![err]);
+        }
+        for (index, f) in module.functions.iter().enumerate() {
+            let index = self.functions + index;
+            let Some(result_type) = &f.result else {
+                bodies.push((f, Vec::new(), Vec::new(), None));
+                continue;
+            };
+            if checked.signatures.contains_key(&f.name) {
+                errors.push(diagnostic(ErrorKind::DuplicateFunction, f.name_span));
+                continue;
+            }
+            let ids = cx.bind_types(&f.type_params);
+            for (n, id) in f.type_params.iter().zip(&ids) {
+                if f.ord.contains(n) {
+                    cx.bindings.ordered.insert(*id);
+                }
+            }
+            let signature = (|| {
+                let params: Vec<_> = f
+                    .params
+                    .iter()
+                    .map(|(n, t)| Ok((n.clone(), cx.resolve(t)?, false)))
+                    .collect::<Result<_, ErrorKind>>()?;
+                let result = cx.resolve(result_type)?;
+                let mut ty = arrow(
+                    params.iter().map(|(_, t, _)| t.clone()).collect(),
+                    result.clone(),
+                );
+                if !ids.is_empty() {
+                    ty = All(ids, ty.into());
+                }
+                checked.signatures.insert(
+                    f.name.clone(),
+                    render(&ty, 0, &mut HashMap::new(), &cx.bindings.ordered),
+                );
+                if f.name.contains("::") {
+                    cx.bindings
+                        .methods
+                        .insert(f.name.clone(), (index, f.receiver));
+                }
+                cx.bindings
+                    .globals
+                    .insert(f.name.clone(), (ty, Some(index)));
+                Ok((params, result))
+            })();
+
+            let vars = std::mem::take(&mut cx.vars);
+            match signature {
+                Ok((params, result)) => bodies.push((f, vars, params, Some(result))),
+                Err(kind) => errors.push(
+                    cx.error
+                        .take()
+                        .unwrap_or_else(|| diagnostic(kind, f.name_span)),
+                ),
+            }
+        }
+
+        for (f, vars, params, result) in bodies {
+            let start = cx.env.len();
+            cx.diverges = false;
+            cx.vars = vars;
+            cx.env.extend(params);
+            cx.result = result.clone();
+            let body = match result {
+                Some(ty) => cx.check(&f.body, &ty),
+                None => cx.infer(&f.body).map(|_| ()),
+            };
+            cx.finish(body, f.body.span, &mut checked, &mut errors);
+            for id in cx.recorded.drain(..) {
+                cx.types[id.0] = None;
+            }
+            cx.env.truncate(start);
+            cx.first_id += cx.solutions.len();
+            cx.constraints.clear();
+            cx.solutions.clear();
+        }
+
+        if errors.is_empty() {
+            self.checked = checked;
+            self.entry.bindings = cx.bindings;
+            self.functions += module.functions.len();
+            return Ok(());
+        }
+        Err(errors)
+    }
+
+    /// Checks the next fragment of the open statement block. Its `let` bindings stay in scope
+    /// for later fragments, and a later fragment can determine the type of an earlier binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Unsupported`] if `block` is not a block expression, or the type
+    /// errors of the fragment.
+    pub fn statements(&mut self, block: &Expr) -> Result<(), Vec<Diagnostic>> {
+        let ExprKind::Block(stmts, tail) = &block.kind else {
+            return Err(vec![diagnostic(ErrorKind::Unsupported, block.span)]);
+        };
+        let mut candidate = self.clone();
+        let cx = &mut candidate.entry;
+        let result = cx.block_contents(stmts, tail.as_deref(), None).map(|ty| {
+            *cx.type_slot(block.id) = Some(ty);
+        });
+        let mut errors = Vec::new();
+        cx.finish(result, block.span, &mut candidate.checked, &mut errors);
+        if errors.is_empty() {
+            *self = candidate;
+            return Ok(());
+        }
+        Err(errors)
+    }
+}
+
+impl Infer {
+    fn finish(
+        &mut self,
+        body: Result<(), ErrorKind>,
+        span: TextRange,
+        checked: &mut Checked,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        if let Err(kind) = body {
+            errors.push(self.error.take().unwrap_or_else(|| diagnostic(kind, span)));
+        } else if let Some((_, span)) = self
             .integers
             .iter()
-            .find(|(id, _)| matches!(cx.zonk(&Meta(*id)), Meta(_)))
+            .find(|(id, _)| matches!(self.zonk(&Meta(*id)), Meta(_)))
         {
             errors.push(diagnostic(ErrorKind::AmbiguousInteger, *span));
         } else {
-            for id in std::mem::take(&mut cx.recorded) {
-                let ty = cx.types[id.0].take().unwrap();
-                *slot(&mut checked.types, id) = cx.resolved(&ty);
+            for id in std::mem::take(&mut self.recorded) {
+                let ty = self.types[id.0].take().unwrap();
+                if let Some(resolved) = self.resolved(&ty) {
+                    *slot(&mut checked.types, id) = Some(resolved);
+                } else {
+                    // A later statement can determine the type of an earlier binding.
+                    *self.type_slot(id) = Some(ty);
+                }
             }
-            for (id, span, value) in &cx.literals {
+            for (id, span, value) in &self.literals {
                 if let Some(InferredType::Integer(ty)) = checked.type_at(*id) {
                     match integer::Integer::new(*ty, *value) {
                         Some(n) => *slot(&mut checked.literals, *id) = Some(n),
@@ -154,31 +272,18 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
             }
         }
 
-        for (ty, n, span) in std::mem::take(&mut cx.pattern_integers) {
-            if let Integer(t) = cx.zonk(&ty) {
+        for (ty, n, span) in std::mem::take(&mut self.pattern_integers) {
+            if let Integer(t) = self.zonk(&ty) {
                 if !t.bounds().contains(&n) {
                     errors.push(diagnostic(ErrorKind::IntegerOutOfRange, span));
                 }
             }
         }
-        for id in cx.recorded.drain(..) {
-            cx.types[id.0] = None;
-        }
-        cx.literals.clear();
-        cx.env.truncate(start);
-        cx.integers.clear();
-        cx.first_id += cx.solutions.len();
-        cx.constraints.clear();
-        cx.solutions.clear();
+        self.integers.clear();
+        self.literals.clear();
+        checked.paths.extend(self.paths.drain());
+        checked.targets.extend(self.targets.drain());
     }
-
-    if errors.is_empty() {
-        checked.paths = cx.paths;
-        checked.targets = cx.targets;
-        return Ok(checked);
-    }
-
-    Err(errors)
 }
 
 pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {

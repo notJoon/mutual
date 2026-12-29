@@ -2,21 +2,24 @@
 
 ## 시작하기
 
+실행 방법
+
 ```sh
-cargo build -p mutual
 cargo run -p mutual -- run examples/hello.mt
 ```
 
-출력
-```text
-true
-42
-()
+REPL 실행
+
+```sh
+cargo run -p mutual -- repl
 ```
 
-## 코드 검사
+[REPL 사용법](mutual/src/repl/README.md)
+[예제 프로그램](examples/)
+[언어 명세](docs/spec.md)
+[Tree-sitter 문법과 구문 강조](tree-sitter-mutual/README.md)
 
-세 크레이트는 루트 `Cargo.toml`의 Clippy 규칙을 공유합니다. CI와 같은 포맷 검사, 린트, 테스트를 실행하려면 다음 명령을 사용하세요.
+## 개발 환경 검사
 
 ```sh
 cargo +stable fmt --all -- --check

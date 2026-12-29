@@ -11,7 +11,12 @@ pub(crate) fn natural(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
 }
 
-pub(crate) fn lex(src: &str) -> (Vec<Token<'_>>, Vec<Error>) {
+pub(crate) struct Lexed<'a> {
+    pub tokens: Vec<Token<'a>>,
+    pub errors: Vec<Error>,
+}
+
+pub(crate) fn lex(src: &str) -> Lexed<'_> {
     let mut i = 0;
     let mut tokens = Vec::new();
     let mut errors = Vec::new();
@@ -96,5 +101,5 @@ pub(crate) fn lex(src: &str) -> (Vec<Token<'_>>, Vec<Error>) {
         });
         i += len;
     }
-    (tokens, errors)
+    Lexed { tokens, errors }
 }

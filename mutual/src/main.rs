@@ -1,4 +1,6 @@
-use clap::{Parser, ValueEnum};
+mod repl;
+
+use clap::{Parser, Subcommand};
 use mutual::{check, eval, Diagnostic, DiagnosticKind, RuntimeKind};
 use std::{
     fs,
@@ -8,20 +10,24 @@ use std::{
 };
 use syntax::{LineIndex, TextRange};
 
-/// Check or run a mutual program.
+/// Check, run, or interactively evaluate Mutual code.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    #[command(subcommand)]
     mode: Mode,
-    file: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Subcommand)]
 enum Mode {
     /// Parse and type check the file.
-    Check,
+    Check { file: PathBuf },
     /// Type check the file and run its `main`.
-    Run,
+    Run { file: PathBuf },
+    /// Display a Mutual source file with terminal syntax highlighting.
+    Highlight { file: PathBuf },
+    /// Evaluate one line at a time.
+    Repl,
 }
 
 fn location(
@@ -80,9 +86,25 @@ fn render(file: &Path, src: &str, index: &LineIndex, e: &Diagnostic) -> u8 {
     code
 }
 
+fn color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let path = cli.file.as_path();
+    let file = match &cli.mode {
+        Mode::Check { file } | Mode::Run { file } | Mode::Highlight { file } => file,
+        Mode::Repl => {
+            return match repl::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("repl: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    };
+    let path = file.as_path();
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -90,6 +112,19 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if matches!(cli.mode, Mode::Highlight { .. }) {
+        let mut out = io::stdout().lock();
+        let text = if out.is_terminal() && color_enabled() {
+            tree_sitter_mutual::Highlighter::default().highlight(&src)
+        } else {
+            std::borrow::Cow::Borrowed(src.as_str())
+        };
+        if let Err(error) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            eprintln!("{}: error[Io]: {error}", path.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let index = LineIndex::new(&src);
     let checked = match check(&src) {
         Ok(p) => p,
@@ -100,7 +135,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if cli.mode == Mode::Run {
+    if matches!(cli.mode, Mode::Run { .. }) {
         let stdout = io::stdout();
         // Someone watching a terminal must see each line when it is printed; pipes and files
         // take bulk writes. Either way, flush before reporting anything.

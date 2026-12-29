@@ -1,4 +1,4 @@
-use crate::{lexer::Token, Error, MutualLang, Parse, SyntaxKind, TextRange};
+use crate::{lexer::Token, Error, MutualLang, ParseOutput, SyntaxKind, TextRange};
 use rowan::{GreenNodeBuilder, Language};
 
 pub(crate) enum Event {
@@ -15,7 +15,11 @@ pub(crate) enum Event {
 // interning cache costs about 16%. Profile the lexer's classification, flatten events
 // without the forward-parent pass where possible, and measure the cache against a
 // builder without it.
-pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Vec<Error>) -> Parse {
+pub(crate) fn build(
+    mut events: Vec<Event>,
+    tokens: &[Token<'_>],
+    mut errors: Vec<Error>,
+) -> ParseOutput {
     // Postfix and Pratt loops build nested nodes without nesting parser calls.
     // Walk parents first and flatten just the subtree that crosses the limit.
     let mut ancestors = Vec::new();
@@ -74,7 +78,7 @@ pub(crate) fn build(mut events: Vec<Event>, tokens: &[Token<'_>], mut errors: Ve
     debug_assert_eq!(tokens.next().unwrap().kind, SyntaxKind::EOF);
     errors.sort_by_key(|e| e.span.start());
     errors.dedup_by(|a, b| a.span == b.span && a.related == b.related && a.kind == b.kind);
-    Parse {
+    ParseOutput {
         green: builder.finish(),
         errors,
     }

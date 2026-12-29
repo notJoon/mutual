@@ -4,12 +4,14 @@ use std::{
     process::{Command, Output},
 };
 
+fn mutual() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mutual"));
+    command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap());
+    command
+}
+
 fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mutual"))
-        .args(args)
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-        .output()
-        .unwrap()
+    mutual().args(args).output().unwrap()
 }
 
 #[test]
@@ -21,6 +23,13 @@ fn usage_and_check() {
     }
     let o = cli(&["check", "examples/hello.mt"]);
     assert!(o.status.success() && o.stdout.is_empty() && o.stderr.is_empty());
+}
+
+#[test]
+fn highlight_preserves_source_when_piped() {
+    let o = cli(&["highlight", "examples/point.mt"]);
+    assert!(o.status.success() && o.stderr.is_empty());
+    assert_eq!(o.stdout, include_bytes!("../../examples/point.mt"));
 }
 
 #[test]
@@ -57,7 +66,7 @@ fn golden() {
         );
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join(path)
+            .join(&path)
             .with_extension(if code == 0 { "out" } else { "err" });
         let (actual, empty) = if code == 0 {
             (o.stdout, o.stderr)
@@ -65,7 +74,26 @@ fn golden() {
             (o.stderr, o.stdout)
         };
         assert!(empty.is_empty());
-        assert_eq!(actual, fs::read(fixture).unwrap(), "{name}");
+        let expected = fs::read(fixture).unwrap();
+        assert_eq!(actual, expected, "{name}");
+
+        let mut session = format!(":load {path}\n");
+        if code != 1 {
+            session.push_str("main()\n");
+        }
+        let loaded = repl(session.as_bytes());
+        assert!(loaded.status.success(), "{name}");
+        if code == 0 {
+            assert!(
+                loaded.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&loaded.stderr)
+            );
+            assert_eq!(loaded.stdout, expected, "{name}");
+        } else {
+            assert!(loaded.stdout.is_empty(), "{name}");
+            assert_eq!(loaded.stderr, expected, "{name}");
+        }
     }
 }
 
@@ -128,18 +156,12 @@ fn underline_preserves_tabs() {
     );
 }
 
-/// Runs the CLI with its stdout on a pseudo-terminal and returns the first line it shows.
 #[cfg(unix)]
-fn first_terminal_line(src: &str) -> Option<String> {
+fn terminal_pair() -> (fs::File, fs::File) {
     use std::{
         ffi::{c_char, CStr},
         fs::{File, OpenOptions},
-        io::{BufRead, BufReader},
         os::fd::FromRawFd,
-        process::Stdio,
-        sync::mpsc,
-        thread,
-        time::Duration,
     };
     extern "C" {
         fn posix_openpt(flags: i32) -> i32;
@@ -149,8 +171,9 @@ fn first_terminal_line(src: &str) -> Option<String> {
     }
     const O_RDWR: i32 = 2;
 
-    let file = std::env::temp_dir().join(format!("mutual-tty-{}.mt", std::process::id()));
-    fs::write(&file, src).unwrap();
+    // ptsname may return a shared buffer; copy it before another test opens a PTY.
+    static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = OPEN.lock().unwrap();
     // SAFETY: standard POSIX pseudo-terminal setup. `posix_openpt` returns a fresh descriptor
     // that `File` takes ownership of, and `ptsname` points at a NUL-terminated path that is
     // copied before any other call.
@@ -169,6 +192,23 @@ fn first_terminal_line(src: &str) -> Option<String> {
         .write(true)
         .open(path)
         .unwrap();
+    (controller, terminal)
+}
+
+/// Runs the CLI with its stdout on a pseudo-terminal and returns the first line it shows.
+#[cfg(unix)]
+fn first_terminal_line(src: &str) -> Option<String> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let file = std::env::temp_dir().join(format!("mutual-tty-{}.mt", std::process::id()));
+    fs::write(&file, src).unwrap();
+    let (controller, terminal) = terminal_pair();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mutual"))
         .args(["run", file.to_str().unwrap()])
         .stdin(Stdio::null())
@@ -194,4 +234,247 @@ fn first_terminal_line(src: &str) -> Option<String> {
 fn terminal_output_appears_while_the_program_runs() {
     let line = first_terminal_line("fn main() { print(true); loop {} }");
     assert_eq!(line.as_deref().map(str::trim_end), Some("true"));
+}
+
+#[cfg(unix)]
+#[test]
+fn repl_evaluates_code_pasted_after_a_comment() {
+    use std::{
+        io::{Read, Write},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let (mut controller, terminal) = terminal_pair();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mutual"))
+        .arg("repl")
+        .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
+        .stdin(terminal.try_clone().unwrap())
+        .stdout(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        fn read_through(terminal: &mut fs::File, marker: &[u8]) -> std::io::Result<Vec<u8>> {
+            let mut output = Vec::new();
+            let mut byte = [0];
+            while !output.ends_with(marker) {
+                terminal.read_exact(&mut byte)?;
+                output.push(byte[0]);
+            }
+            Ok(output)
+        }
+        read_through(&mut controller, b"mutual> ").unwrap();
+        controller
+            .write_all(b"\x1b[200~// note\nprint(1u8 + 1)\x1b[201~\r")
+            .unwrap();
+        // Rustyline disables bracketed paste on Enter before the REPL evaluates the buffer.
+        read_through(&mut controller, b"\x1b[?2004l").unwrap();
+        let output = read_through(&mut controller, b"mutual> ").unwrap();
+        let _ = tx.send(output);
+    });
+    let transcript = rx.recv_timeout(Duration::from_secs(10));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let transcript = String::from_utf8_lossy(&transcript.unwrap()).into_owned();
+    assert!(transcript.lines().any(|line| line == "2"), "{transcript:?}");
+}
+
+fn repl(input: &[u8]) -> Output {
+    use std::{io::Write, process::Stdio};
+
+    let mut child = mutual()
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn repl_load_preserves_the_meaning_of_earlier_bindings() {
+    let file = std::env::temp_dir().join(format!("mutual-rebind-{}.mt", std::process::id()));
+    fs::write(
+        &file,
+        "enum Color { choose(bool) }\nfn unbox(x: Box<u8>) -> u8 { 99 }",
+    )
+    .unwrap();
+    let input = format!(
+        "fn choose(x: bool) -> bool {{ !x }}\n\
+         fn old() {{ print(choose(true)) }}\n\
+         x = choose(true)\nn = unbox(box(3u8))\n\
+         :load {}\nx\nold()\nn\nchoose(true)\nunbox(box(3u8))\n\
+         :load examples/hello.mt\nx\nn\nchoose(true)\n",
+        file.display()
+    );
+    let output = repl(input.as_bytes());
+    fs::remove_file(file).unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"false\nfalse\n3\nchoose(true)\n99\nfalse\n3\nfalse\n"
+    );
+}
+
+#[test]
+fn repl_preserves_primitive_types_when_a_later_type_shadows_them() {
+    let output = repl(
+        b"struct Flag { value: bool }\nf = Flag { value: true }\n\
+        struct bool { flag: Flag }\nb = bool { flag: f }\nb.flag.value\n",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"true\n");
+}
+
+#[test]
+fn repl_rejects_duplicate_functions_that_shadow_the_prelude() {
+    let output = repl(b"fn box(x: u8) -> u8 { x }\nfn box(x: u8) -> u8 { 99 }\nbox(3)\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DuplicateFunction"));
+    assert_eq!(output.stdout, b"3\n");
+}
+
+#[test]
+fn repl_replaces_the_active_file_only_after_a_successful_load() {
+    let output = repl(
+        b"mut n = 6u32\n:load examples/fib.mt\nmain()\nx = fib(n)\nn := 0\n\
+          :load examples/errors/arity.mt\nx\n\
+          :load examples/hello.mt\nmain()\nn\nx\n\
+          :load examples/hello.mt\ngreet(false)\n",
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"55\n8\ntrue\n42\n()\n6\nfalse\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        errors.contains("examples/errors/arity.mt:2:20: error[ArityMismatch]"),
+        "{errors}"
+    );
+    assert!(errors.contains("error[UnboundVariable]"), "{errors}");
+    assert!(!errors.contains("DuplicateFunction"), "{errors}");
+}
+
+#[test]
+fn repl_load_preserves_session_after_errors() {
+    let output = repl(b"n = 5u32\nprint(n)\n:load examples/missing.mt\n:load examples/errors/arity.mt\n:load examples/fib.mt\nfib(n)\n");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"5\n5\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        errors.contains("examples/missing.mt: error[Io]"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("examples/errors/arity.mt:2:20: error[ArityMismatch]"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn repl_clear_preserves_bindings_and_exit_stops_input() {
+    let output = repl(b"clear = 3u8\n  clear  \nprint(clear)\nexit\nprint(false)\n");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"3\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn repl_renders_errors_at_the_users_input() {
+    let result = repl(
+        b"fn f() -> u8 { 255u8 + 1 }\nx = true\n{\n  1u8 < 2u8 < 3u8\nmissing\nreturn\nf()\nx\n",
+    );
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"true\n");
+    assert!(
+        errors.contains("<repl session>:1:16: runtime error[Overflow]"),
+        "{errors}"
+    );
+    assert!(errors.contains("<repl>:2:13: error[Parse]"), "{errors}");
+    assert!(
+        errors.contains("<repl>:2:7: note: previous operator here"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("help: use parentheses to group the operators"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("<repl>:1:1: error[UnboundVariable]"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("<repl>:1:1: error[ReturnOutsideLambda]"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn repl_retains_bindings_and_recovers_from_errors() {
+    let output = repl(b"mut n = 1u8\nf = x -> x + n\nprint(n)\nn := 2\nf(n)\nmissing\nn := 255u8 + 1\nn\n:quit\nprint(false)\n");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"1\n3\n2\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        errors.contains("UnboundVariable") && errors.contains("Overflow"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn repl_multiline_definitions_and_expressions() {
+    let result = repl(
+        b"struct Point {\n x: i32,\n y: i32\n}\n\
+        impl Point {\n fn sum(self) -> i32 {\n self.x + self.y\n }\n}\n\
+        enum Choice {\n Yes(Point),\n No\n}\n\
+        fn score(c: Choice) -> i32 {\n match c {\n Yes(p) -> p.sum()\n No -> 0\n }\n}\n\
+        p = Point {\n x: 2, // } is in a comment\n y: 4\n}\n\
+        score(\n Yes(p)\n)\n",
+    );
+    assert!(result.status.success());
+    assert!(
+        result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"6\n");
+}
+
+#[test]
+fn repl_rejects_bad_definitions_and_reports_unfinished_input() {
+    let result = repl(
+        b"fn answer() -> i32 {\n 42\n}\nfn answer() -> i32 { 0 }\nanswer()\nfn unfinished() {\n",
+    );
+    assert!(!result.status.success());
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        errors.contains("DuplicateFunction") && errors.contains("incomplete input"),
+        "{errors}"
+    );
+    assert_eq!(result.stdout, b"42\n");
+}
+
+#[test]
+fn repl_cancels_partial_input_and_keeps_session_names_in_scope() {
+    let output = repl(b"n = 3i32\nprint(n)\nfn abandoned(\n:cancel\nfn main(x: i32) -> i32 {\n return x + 1\n}\nmain(n) +\n2\n");
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"3\n6\n");
 }

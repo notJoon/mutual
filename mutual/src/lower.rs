@@ -1,6 +1,7 @@
 use crate::{Diagnostic, DiagnosticKind, LowerKind};
 use infer::hir::*;
 use infer::IntTy;
+use std::collections::HashMap;
 use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -27,96 +28,122 @@ fn name(n: Node) -> Result<String> {
         .ok_or_else(|| unsupported(&n))
 }
 
-fn ty(n: ast::Type) -> Result<Type> {
-    let missing = || unsupported(n.syntax());
-    Ok(match &n {
-        ast::Type::Name(a) => {
-            let token = a.name().ok_or_else(missing)?;
-            Type::Name(token.to_string(), token.text_range())
-        }
-        ast::Type::Other(node) if node.kind() == APPLY => {
-            let head = node.first_child().ok_or_else(missing)?;
-            Type::Apply(
-                name(head.clone())?,
-                head.text_range(),
-                node.children()
-                    .skip(1)
-                    .map(node_ty)
-                    .collect::<Result<_>>()?,
-            )
-        }
-        ast::Type::Unit(_) => Type::Unit,
-        ast::Type::Tuple(t) => Type::Tuple(t.elements().map(ty).collect::<Result<_>>()?),
-        ast::Type::Group(g) => ty(g.ty().ok_or_else(missing)?)?,
-        ast::Type::Arrow(arrow) => {
-            let domain = arrow.domain().ok_or_else(missing)?;
-            let args = match domain {
-                ast::Type::Unit(_) => vec![],
-                ast::Type::Tuple(t) => t.elements().map(ty).collect::<Result<_>>()?,
-                _ => vec![ty(domain)?],
-            };
-            Type::Arrow(args, ty(arrow.codomain().ok_or_else(missing)?)?.into())
-        }
-        ast::Type::Forall(f) => {
-            let names = f.names().map(name).collect::<Result<Vec<_>>>()?;
-            Type::Forall(names, ty(f.body().ok_or_else(missing)?)?.into())
-        }
-        _ => return Err(missing()),
-    })
-}
-
 /// Lowers a parsed file to the inference module and reports unsupported forms.
 // TODO: allocation is about 64% of lowering time. Each typed-AST step allocates and frees a
 // rowan red node, and HIR expressions box every child and own every name as a `String`.
 // Walk the green tree or reuse cursors, and store expressions in an arena with interned
 // names. Name ids overlap with the local ids of the planned CFG IR.
 pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>> {
-    let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
-    let mut functions = Vec::new();
-    let mut errors = Vec::new();
-    let mut cx = Cx::default();
-    for item in file.items() {
-        if let ast::Item::Other(n) = item {
-            if matches!(n.kind(), STRUCT | ENUM) {
-                if let Err(e) = cx.data(&n) {
-                    errors.push(e);
-                }
-            }
-        }
-    }
-    for item in file.items() {
-        match item {
-            ast::Item::Fn(f) => match function(f, &mut cx, None) {
-                Ok(f) => functions.push(f),
-                Err(e) => errors.push(e),
-            },
-            ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {}
-            ast::Item::Other(n) if n.kind() == IMPL => {
-                if let Err(e) = cx.methods(&n, &mut functions) {
-                    errors.push(e);
-                }
-            }
-            ast::Item::Other(n) => errors.push(unsupported(&n)),
-        }
-    }
-    if errors.is_empty() {
-        return Ok(Module {
-            functions,
-            data: cx.data,
-        });
-    }
-    Err(errors)
+    Cx::default().declarations(root)
 }
 
-#[derive(Default)]
-struct Cx {
-    data: Vec<Data>,
-    shapes: std::collections::HashMap<String, Shape>,
+#[derive(Clone, Default)]
+pub(crate) struct Cx {
+    data_params: HashMap<String, Vec<bool>>,
+    shapes: HashMap<String, Shape>,
+    in_repl_body: bool,
     next: usize,
     locals: Vec<String>,
 }
 
 impl Cx {
+    pub(crate) fn declarations(
+        &mut self,
+        root: &Node,
+    ) -> std::result::Result<Module, Vec<Diagnostic>> {
+        self.in_repl_body = false;
+        let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
+        let mut functions = Vec::new();
+        let mut errors = Vec::new();
+        let locals = std::mem::take(&mut self.locals);
+        let mut data = Vec::new();
+        for item in file.items() {
+            if let ast::Item::Other(n) = item {
+                if matches!(n.kind(), STRUCT | ENUM) {
+                    match self.data(&n) {
+                        Ok(d) => data.push(d),
+                        Err(e) => errors.push(e),
+                    }
+                }
+            }
+        }
+        for item in file.items() {
+            match item {
+                ast::Item::Fn(f) => match function(f, self, None) {
+                    Ok(f) => functions.push(f),
+                    Err(e) => errors.push(e),
+                },
+                ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {}
+                ast::Item::Other(n) if n.kind() == IMPL => {
+                    if let Err(e) = self.methods(&n, &mut functions) {
+                        errors.push(e);
+                    }
+                }
+                ast::Item::Other(n) => errors.push(unsupported(&n)),
+            }
+        }
+        self.locals = locals;
+        if errors.is_empty() {
+            return Ok(Module { functions, data });
+        }
+        Err(errors)
+    }
+
+    pub(crate) fn statements(&mut self, node: &Node) -> Result<Expr> {
+        self.in_repl_body = true;
+        let Some(ast::Expr::Block(block)) = ast::Expr::cast(node.clone()) else {
+            return Err(unsupported(node));
+        };
+        let kind = block_contents(&block, self)?;
+        Ok(self.expr(node.text_range(), kind))
+    }
+
+    fn ty(&self, n: ast::Type) -> Result<Type> {
+        let missing = || unsupported(n.syntax());
+        Ok(match &n {
+            ast::Type::Name(a) => {
+                let token = a.name().ok_or_else(missing)?;
+                Type::Name(token.to_string(), token.text_range())
+            }
+            ast::Type::Other(node) if node.kind() == APPLY => {
+                let head = node.first_child().ok_or_else(missing)?;
+                Type::Apply(
+                    name(head.clone())?,
+                    head.text_range(),
+                    node.children()
+                        .skip(1)
+                        .map(|n| self.node_ty(n))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            ast::Type::Unit(_) => Type::Unit,
+            ast::Type::Tuple(t) => {
+                Type::Tuple(t.elements().map(|t| self.ty(t)).collect::<Result<_>>()?)
+            }
+            ast::Type::Group(g) => self.ty(g.ty().ok_or_else(missing)?)?,
+            ast::Type::Arrow(arrow) => {
+                let domain = arrow.domain().ok_or_else(missing)?;
+                let args = match domain {
+                    ast::Type::Unit(_) => vec![],
+                    ast::Type::Tuple(t) => {
+                        t.elements().map(|t| self.ty(t)).collect::<Result<_>>()?
+                    }
+                    _ => vec![self.ty(domain)?],
+                };
+                Type::Arrow(args, self.ty(arrow.codomain().ok_or_else(missing)?)?.into())
+            }
+            ast::Type::Forall(f) => {
+                let names = f.names().map(name).collect::<Result<Vec<_>>>()?;
+                Type::Forall(names, self.ty(f.body().ok_or_else(missing)?)?.into())
+            }
+            _ => return Err(missing()),
+        })
+    }
+
+    fn node_ty(&self, n: Node) -> Result<Type> {
+        self.ty(ast::Type::cast(n.clone()).ok_or_else(|| unsupported(&n))?)
+    }
+
     fn expr(&mut self, span: syntax::TextRange, kind: ExprKind) -> Expr {
         let id = self.next;
         self.next += 1;
@@ -174,12 +201,16 @@ fn function(
             }
             Err(n) => return Err(unsupported(&n)),
         };
-        let t = ty(group.ty().ok_or_else(missing)?)?;
+        let t = cx.ty(group.ty().ok_or_else(missing)?)?;
         for param in group.names() {
             params.push((name(param)?, t.clone()));
         }
     }
-    let result = f.ret_type().map(ty).transpose()?.unwrap_or(Type::Unit);
+    let result = f
+        .ret_type()
+        .map(|t| cx.ty(t))
+        .transpose()?
+        .unwrap_or(Type::Unit);
     if let Some(clause) = f.clauses().next() {
         return Err(unsupported(&clause));
     }
@@ -187,18 +218,27 @@ fn function(
     cx.locals = params.iter().map(|(n, _)| n.clone()).collect();
     Ok(Function {
         name_span: fname.text_range(),
-        name: owner.map_or_else(|| fname.to_string(), |(_, _, n)| format!("{n}::{fname}")),
+        name: match owner {
+            Some((_, _, id)) => format!("{id}::{fname}"),
+            None => fname.to_string(),
+        },
         receiver,
         ord,
         body: expr(ast::Expr::Block(body), cx)?,
         type_params,
         params,
-        result,
+        result: Some(result),
     })
 }
 
 fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     let start = cx.locals.len();
+    let result = block_contents(b, cx);
+    cx.locals.truncate(start);
+    result
+}
+
+fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     let mut stmts = Vec::new();
     let mut tail = None;
     let missing = || unsupported(b.syntax());
@@ -220,7 +260,7 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
             }
             ast::Statement::Declare(s) => Stmt::Declare(
                 name(s.name().ok_or_else(missing)?)?,
-                ty(s.ty().ok_or_else(missing)?)?,
+                cx.ty(s.ty().ok_or_else(missing)?)?,
             ),
             ast::Statement::Store(s) => {
                 let mut target = ungroup(s.place().ok_or_else(missing)?.syntax().clone())?;
@@ -258,7 +298,6 @@ fn block(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
         }
         stmts.push(stmt);
     }
-    cx.locals.truncate(start);
     Ok(ExprKind::Block(stmts, tail))
 }
 
@@ -300,9 +339,9 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                 TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
                 IDENT | SELF_KW => {
                     let n = path(syntax);
-                    match cx.visible_variant(&n) {
+                    match cx.variant(&n) {
                         Some(shape) => E::Make(shape.clone(), Vec::new()),
-                        _ => E::Var(n),
+                        None => E::Var(n),
                     }
                 }
                 _ => return Err(missing()),
@@ -310,7 +349,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         }
         A::Unit(_) => E::Unit,
         A::Group(g) => return expr(g.expr().ok_or_else(missing)?, cx),
-        A::Annotation(a) => E::Ann(operand(a.value(), cx)?, ty(a.ty().ok_or_else(missing)?)?),
+        A::Annotation(a) => E::Ann(operand(a.value(), cx)?, cx.ty(a.ty().ok_or_else(missing)?)?),
         A::Block(b) => block(b, cx)?,
         A::If(i) => E::If(
             operand(i.condition(), cx)?,
@@ -327,6 +366,13 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         A::Loop(l) => E::Loop(operand(l.body(), cx)?),
         A::Break(_) => E::Break,
         A::Continue(_) => E::Continue,
+        A::Return(_) if cx.in_repl_body => {
+            return Err(Diagnostic::new(
+                DiagnosticKind::Entry(crate::EntryKind::ReturnOutsideLambda),
+                syntax.text_range(),
+                "return is only available inside a lambda",
+            ));
+        }
         A::Return(r) => E::Return(optional(r.value(), cx)?),
         A::Binary(b) => {
             let op = match b.op().ok_or_else(missing)? {
@@ -388,7 +434,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                 }
                 E::Method(method.to_string(), args, method.text_range())
             } else if let Some(shape) = (node.kind() == ATOM)
-                .then(|| cx.visible_variant(&path(node)))
+                .then(|| cx.variant(&path(node)))
                 .flatten()
                 .cloned()
             {
@@ -450,12 +496,14 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             for p in l.params() {
                 args.push((
                     name(p.name().ok_or_else(missing)?)?,
-                    p.ty().map(ty).transpose()?,
+                    p.ty().map(|t| cx.ty(t)).transpose()?,
                 ));
             }
             let start = cx.locals.len();
             cx.locals.extend(args.iter().map(|(n, _)| n.clone()));
+            let in_repl_body = std::mem::take(&mut cx.in_repl_body);
             let body = operand(l.body(), cx)?;
+            cx.in_repl_body = in_repl_body;
             cx.locals.truncate(start);
             let captures = free_vars(&cx.locals, &args, &body);
             E::Lam {
@@ -477,10 +525,6 @@ fn last(n: &Node) -> Result<Node> {
     n.last_child().ok_or_else(|| unsupported(n))
 }
 
-fn node_ty(n: Node) -> Result<Type> {
-    ty(ast::Type::cast(n.clone()).ok_or_else(|| unsupported(&n))?)
-}
-
 fn node_expr(n: Node, cx: &mut Cx) -> Result<Expr> {
     expr(
         ast::Expr::cast(n.clone()).ok_or_else(|| unsupported(&n))?,
@@ -500,11 +544,11 @@ fn invalid(kind: infer::ErrorKind, n: &Node, message: &str) -> Diagnostic {
 }
 
 impl Cx {
-    fn data(&mut self, n: &Node) -> Result<()> {
+    fn data(&mut self, n: &Node) -> Result<Data> {
         use infer::ErrorKind::*;
         let head = first(n)?;
         let id = name(head.clone())?;
-        if self.data.iter().any(|d| d.name == id) || id == "Box" {
+        if self.data_params.contains_key(&id) || id == "Box" {
             return Err(invalid(DuplicateConstructor, &head, "duplicate type name"));
         }
         let mut params = Vec::new();
@@ -526,7 +570,7 @@ impl Cx {
                         return Err(invalid(DuplicateField, &field, "duplicate field"));
                     }
                     labels.push(label);
-                    fields.push(node_ty(last(&part)?)?);
+                    fields.push(self.node_ty(last(&part)?)?);
                 }
                 _ => {
                     let head = if part.kind() == APPLY {
@@ -547,7 +591,7 @@ impl Cx {
                         shape,
                         part.children()
                             .skip(1)
-                            .map(node_ty)
+                            .map(|n| self.node_ty(n))
                             .collect::<Result<_>>()?,
                     ));
                 }
@@ -564,18 +608,19 @@ impl Cx {
             }
             constructors.push((shape, fields));
         }
-        self.data.push(Data {
+        self.data_params
+            .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
+        Ok(Data {
             name: id,
             span: head.text_range(),
             params,
             ord,
             constructors,
-        });
-        Ok(())
+        })
     }
 
     fn methods(&mut self, n: &Node, functions: &mut Vec<Function>) -> Result<()> {
-        let owner = node_ty(first(n)?)?;
+        let owner = self.node_ty(first(n)?)?;
         let mut vars = Vec::new();
         let id = match &owner {
             Type::Name(id, _) => id,
@@ -585,9 +630,9 @@ impl Cx {
                         return Err(unsupported(n));
                     };
                     if vars.contains(var)
-                        || self.data.iter().any(|d| &d.name == var)
-                        || IntTy::from_suffix(var).is_some()
-                        || matches!(var.as_str(), "Box" | "bool")
+                        || self.data_params.contains_key(var)
+                        || Type::is_primitive(var)
+                        || var == "Box"
                     {
                         return Err(unsupported(n));
                     }
@@ -597,17 +642,16 @@ impl Cx {
             }
             _ => return Err(unsupported(n)),
         };
-        let Some(d) = self.data.iter().find(|d| &d.name == id) else {
+        let Some(params) = self.data_params.get(id) else {
             return Err(unsupported(n));
         };
-        if d.params.len() != vars.len() || n.children().any(|v| v.kind() == FOR_TYPE) {
+        if params.len() != vars.len() || n.children().any(|v| v.kind() == FOR_TYPE) {
             return Err(unsupported(n));
         }
-        let bounds: Vec<_> = d
-            .params
+        let bounds: Vec<_> = params
             .iter()
             .zip(&vars)
-            .filter(|(p, _)| d.ord.contains(p))
+            .filter(|(ordered, _)| **ordered)
             .map(|(_, v)| v.clone())
             .collect();
         for method in n.children().skip(1) {
@@ -624,7 +668,7 @@ impl Cx {
         Ok(())
     }
 
-    fn visible_variant(&self, name: &str) -> Option<&Shape> {
+    fn variant(&self, name: &str) -> Option<&Shape> {
         self.shapes.get(name).filter(|shape| {
             matches!(shape, Shape::Variant(_)) && !self.locals.iter().any(|local| local == name)
         })

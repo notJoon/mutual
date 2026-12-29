@@ -217,7 +217,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 caller.values.push(value);
                 continue;
             }
-            if !matches!(&main.result, Type::Unit) {
+            if !matches!(&main.result, Some(Type::Unit)) {
                 writeln!(out, "{value}")
                     .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
             }

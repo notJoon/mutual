@@ -6,7 +6,7 @@ mod module;
 use hir::{Arm, Pattern, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
-pub use module::{check_module, Checked, Diagnostic};
+pub use module::{check_module, Checked, Diagnostic, Session};
 use std::collections::HashMap;
 use text_size::TextRange;
 
@@ -159,19 +159,33 @@ enum Constraint {
     Integer,
 }
 
-#[derive(Default)]
-struct Infer {
-    // Tables cover the current body, while binder IDs remain unique across the module.
+#[derive(Clone, Default)]
+struct Bindings {
+    next_parameter: usize,
+    inline_params: HashMap<String, std::collections::HashSet<usize>>,
+    globals: HashMap<String, (Ty, Option<usize>)>,
     data_bounds: HashMap<String, Vec<bool>>,
     constructors: HashMap<String, data::Constructor>,
     methods: HashMap<String, (usize, bool)>,
+    ordered: std::collections::HashSet<usize>,
+}
+
+impl Bindings {
+    fn parameter(&mut self) -> usize {
+        let id = self.next_parameter;
+        self.next_parameter += 1;
+        id
+    }
+}
+
+#[derive(Clone, Default)]
+struct Infer {
+    bindings: Bindings,
     targets: HashMap<ExprId, usize>,
     paths: HashMap<ExprId, Vec<usize>>,
-    ordered: std::collections::HashSet<usize>,
     pattern_integers: Vec<(Ty, i128, TextRange)>,
     first_id: usize,
     solutions: Vec<Option<Ty>>,
-    globals: HashMap<String, Ty>,
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
     constraints: Vec<Option<Constraint>>,
@@ -228,7 +242,7 @@ impl Infer {
                 .into_iter()
                 .map(|i| {
                     let n = self.fresh();
-                    if self.ordered.contains(&i) {
+                    if self.bindings.ordered.contains(&i) {
                         self.constraints[n - self.first_id] = Some(Constraint::Comparable);
                     }
                     let v = if let Some(s) = &mut skolems {
@@ -412,19 +426,29 @@ impl Infer {
             // xxx: a variable in value position always reads, so a non-`Copy` value can be
             // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
             ExprKind::Var(n) if n.contains("::") => {
-                let &(target, _) = self.methods.get(n).ok_or(ErrorKind::UnknownMethod)?;
+                let &(target, _) = self
+                    .bindings
+                    .methods
+                    .get(n)
+                    .ok_or(ErrorKind::UnknownMethod)?;
                 self.targets.insert(e.id, target);
-                self.globals[n].clone()
+                self.bindings.globals[n].0.clone()
             }
-            ExprKind::Var(n) => self
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _, _)| k == n)
-                .map(|(_, ty, _)| ty)
-                .or_else(|| self.globals.get(n))
-                .cloned()
-                .ok_or(ErrorKind::UnboundVariable)?,
+            ExprKind::Var(n) => {
+                if let Some((_, ty, _)) = self.env.iter().rev().find(|(k, _, _)| k == n) {
+                    ty.clone()
+                } else {
+                    let (ty, target) = self
+                        .bindings
+                        .globals
+                        .get(n)
+                        .ok_or(ErrorKind::UnboundVariable)?;
+                    if let Some(index) = target {
+                        self.targets.insert(e.id, *index);
+                    }
+                    ty.clone()
+                }
+            }
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
             ExprKind::Integer { value: None, .. } => return Err(ErrorKind::IntegerOutOfRange),
@@ -451,11 +475,11 @@ impl Infer {
                     Meta(_) => return self.fail(ErrorKind::UnknownReceiver, args[0].span),
                     _ => return self.fail(ErrorKind::UnknownMethod, *span),
                 };
-                let Some(&(target, true)) = self.methods.get(&name) else {
+                let Some(&(target, true)) = self.bindings.methods.get(&name) else {
                     return self.fail(ErrorKind::UnknownMethod, *span);
                 };
                 self.targets.insert(e.id, target);
-                let sig = self.open(self.globals[&name].clone(), None);
+                let sig = self.open(self.bindings.globals[&name].0.clone(), None);
                 let (params, result) = self.parts(sig, args.len())?;
                 self.sub(&receiver, &params[0])?;
                 for (a, t) in args[1..].iter().zip(&params[1..]) {
@@ -698,7 +722,7 @@ impl Infer {
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
             Type::Name(n, span)
-                if self.bound_type(n).is_none() && self.data_bounds.contains_key(n) =>
+                if self.bound_type(n).is_none() && self.bindings.data_bounds.contains_key(n) =>
             {
                 self.nominal(n, *span, &[])?
             }
@@ -743,7 +767,7 @@ impl Infer {
         names
             .iter()
             .map(|n| {
-                let id = self.fresh();
+                let id = self.bindings.parameter();
                 self.vars.push((n.clone(), id));
                 id
             })
@@ -767,7 +791,7 @@ impl Infer {
                 Ok(())
             }
             Rigid(i) | Skolem { binder: i, .. }
-                if constraint == Constraint::Comparable && self.ordered.contains(i) =>
+                if constraint == Constraint::Comparable && self.bindings.ordered.contains(i) =>
             {
                 Ok(())
             }
@@ -860,101 +884,108 @@ impl Infer {
         expected: Option<&Ty>,
     ) -> Result<Ty, ErrorKind> {
         let start = self.env.len();
-        let result = (|| {
-            for stmt in stmts {
-                match stmt {
-                    Stmt::Bind(n, mutable, e) => {
-                        // An explicit annotation can introduce a local type scheme.
-                        let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
-                            let ty = self.resolve(annotation)?;
-                            self.check(value, &ty)?;
-                            *self.type_slot(e.id) = Some(ty.clone());
-                            ty
-                        } else {
-                            self.infer(e)?
-                        };
-                        self.env.push((n.clone(), ty, *mutable));
-                    }
-                    Stmt::Destructure(p, span, v) => {
-                        let ty = self.infer(v)?;
-                        self.pattern(p, &ty, *span)?;
-                        if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
-                            return self.fail(ErrorKind::RefutableBinding, *span);
-                        }
-                    }
-                    Stmt::Declare(n, annotation) => {
-                        // xxx: the binding is treated as initialized, so `mut x: u8; x` type
-                        // checks and fails only at run time. Definite initialization belongs to
-                        // the planned CFG pass.
-                        let ty = self.resolve(annotation)?;
-                        self.env.push((n.clone(), ty, true));
-                    }
-                    Stmt::Store(
-                        Place::Var {
-                            name: n,
-                            span,
-                            fields,
-                            id,
-                        },
-                        value,
-                    ) => {
-                        let index =
-                            self.env
-                                .iter()
-                                .rposition(|(k, _, _)| k == n)
-                                .ok_or_else(|| {
-                                    let kind = if self.globals.contains_key(n) {
-                                        ErrorKind::NotMutable
-                                    } else {
-                                        ErrorKind::UnboundVariable
-                                    };
-                                    self.error = Some(module::diagnostic(kind, *span));
-                                    kind
-                                })?;
-                        let captured = self.captured_bindings.contains(&index);
-                        if captured || !self.env[index].2 {
-                            let mut diagnostic = module::diagnostic(ErrorKind::NotMutable, *span);
-                            if captured {
-                                diagnostic.help =
-                                    Some("closures capture by value; return the new value instead");
-                            }
-                            self.error = Some(diagnostic);
-                            return Err(ErrorKind::NotMutable);
-                        }
-                        let mut ty = self.env[index].1.clone();
-                        let mut path = Vec::new();
-                        for field in fields {
-                            let (i, t) = self.field(&ty, field).inspect_err(|k| {
-                                self.error = Some(module::diagnostic(*k, *span))
-                            })?;
-                            path.push(i);
-                            ty = t;
-                        }
-                        if !path.is_empty() {
-                            self.paths.insert(*id, path);
-                        }
-                        self.check(value, &ty)?;
-                    }
-                    Stmt::Expr(e) => {
-                        self.infer(e)?;
-                    }
-                }
-            }
-            match (tail, expected) {
-                (Some(e), Some(t)) => {
-                    self.check(e, t)?;
-                    Ok(t.clone())
-                }
-                (Some(e), None) => self.infer(e),
-                (None, _) if self.diverges => Ok(self.meta()),
-                (None, Some(t)) => {
-                    self.sub(&Unit, t)?;
-                    Ok(Unit)
-                }
-                (None, None) => Ok(Unit),
-            }
-        })();
+        let result = self.block_contents(stmts, tail, expected);
         self.env.truncate(start);
         result
+    }
+
+    fn block_contents(
+        &mut self,
+        stmts: &[Stmt],
+        tail: Option<&Expr>,
+        expected: Option<&Ty>,
+    ) -> Result<Ty, ErrorKind> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Bind(n, mutable, e) => {
+                    // An explicit annotation can introduce a local type scheme.
+                    let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
+                        let ty = self.resolve(annotation)?;
+                        self.check(value, &ty)?;
+                        *self.type_slot(e.id) = Some(ty.clone());
+                        ty
+                    } else {
+                        self.infer(e)?
+                    };
+                    self.env.push((n.clone(), ty, *mutable));
+                }
+                Stmt::Destructure(p, span, v) => {
+                    let ty = self.infer(v)?;
+                    self.pattern(p, &ty, *span)?;
+                    if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
+                        return self.fail(ErrorKind::RefutableBinding, *span);
+                    }
+                }
+                Stmt::Declare(n, annotation) => {
+                    // xxx: the binding is treated as initialized, so `mut x: u8; x` type
+                    // checks and fails only at run time. Definite initialization belongs to
+                    // the planned CFG pass.
+                    let ty = self.resolve(annotation)?;
+                    self.env.push((n.clone(), ty, true));
+                }
+                Stmt::Store(
+                    Place::Var {
+                        name: n,
+                        span,
+                        fields,
+                        id,
+                    },
+                    value,
+                ) => {
+                    let index = self
+                        .env
+                        .iter()
+                        .rposition(|(k, _, _)| k == n)
+                        .ok_or_else(|| {
+                            let kind = if self.bindings.globals.contains_key(n) {
+                                ErrorKind::NotMutable
+                            } else {
+                                ErrorKind::UnboundVariable
+                            };
+                            self.error = Some(module::diagnostic(kind, *span));
+                            kind
+                        })?;
+                    let captured = self.captured_bindings.contains(&index);
+                    if captured || !self.env[index].2 {
+                        let mut diagnostic = module::diagnostic(ErrorKind::NotMutable, *span);
+                        if captured {
+                            diagnostic.help =
+                                Some("closures capture by value; return the new value instead");
+                        }
+                        self.error = Some(diagnostic);
+                        return Err(ErrorKind::NotMutable);
+                    }
+                    let mut ty = self.env[index].1.clone();
+                    let mut path = Vec::new();
+                    for field in fields {
+                        let (i, t) = self
+                            .field(&ty, field)
+                            .inspect_err(|k| self.error = Some(module::diagnostic(*k, *span)))?;
+                        path.push(i);
+                        ty = t;
+                    }
+                    if !path.is_empty() {
+                        self.paths.insert(*id, path);
+                    }
+                    self.check(value, &ty)?;
+                }
+                Stmt::Expr(e) => {
+                    self.infer(e)?;
+                }
+            }
+        }
+        match (tail, expected) {
+            (Some(e), Some(t)) => {
+                self.check(e, t)?;
+                Ok(t.clone())
+            }
+            (Some(e), None) => self.infer(e),
+            (None, _) if self.diverges => Ok(self.meta()),
+            (None, Some(t)) => {
+                self.sub(&Unit, t)?;
+                Ok(Unit)
+            }
+            (None, None) => Ok(Unit),
+        }
     }
 }

@@ -1,0 +1,299 @@
+use super::*;
+
+impl Parser<'_> {
+    pub(super) fn expr(&mut self) -> Result<bool> {
+        self.expression(false)
+    }
+
+    fn expression(&mut self, before_body: bool) -> Result<bool> {
+        self.nested(|p| p.expression_inner(before_body))
+    }
+
+    fn expression_inner(&mut self, before_body: bool) -> Result<bool> {
+        let checkpoint = self.checkpoint();
+        let parameters = match self.kind() {
+            L_PAREN => {
+                if !matches!(self.next(), IDENT | R_PAREN) {
+                    return self.binary(1, before_body);
+                }
+                self.bump();
+                self.list(R_PAREN, Self::maybe_typed_name).is_ok()
+            }
+            _ if self.kind() == IDENT && self.next() == THIN_ARROW => {
+                self.atom();
+                true
+            }
+            _ => return self.binary(1, before_body),
+        };
+
+        if parameters && self.kind() == THIN_ARROW {
+            self.finish(checkpoint.event, PARAMS);
+            self.bump();
+            self.expression(before_body)?;
+            self.finish(checkpoint.event, LAMBDA);
+            return Ok(false);
+        }
+
+        self.rewind(checkpoint);
+        self.binary(1, before_body)
+    }
+
+    fn operator(&self) -> Option<(SyntaxKind, u8)> {
+        let mut op = self.kind();
+        if matches!(op, LT | GT | AMP) && self.tokens[self.pos.i + 1].kind == op {
+            op = match op {
+                LT => LT_LT,
+                GT => GT_GT,
+                _ => AMP_AMP,
+            };
+        }
+        let prec = match op {
+            DOT_DOT => 1,
+            PIPE_PIPE => 2,
+            AMP_AMP => 3,
+            EQ_EQ | BANG_EQ | LT | GT | LT_EQ | GT_EQ => 4,
+            AMP | PIPE | CARET | LT_LT | GT_GT => 5,
+            PLUS | MINUS | PLUS_PERCENT | MINUS_PERCENT | PLUS_PIPE | MINUS_PIPE => 6,
+            STAR | SLASH | PERCENT | STAR_PERCENT => 7,
+            _ => return None,
+        };
+        Some((op, prec))
+    }
+
+    fn binary(&mut self, min: u8, before_body: bool) -> Result<bool> {
+        let start = self.mark();
+        let mut place = self.prefix(before_body)?;
+        let mut previous = None;
+        while let Some((op, prec)) = self.operator() {
+            if prec < min {
+                break;
+            }
+            let mut span = self.tokens[self.pos.i].span;
+            if matches!(op, LT_LT | GT_GT | AMP_AMP) {
+                self.trivia();
+                self.pos.i += 1;
+                span = span.cover(self.tokens[self.pos.i].span);
+                self.consume(op, Event::Glue(op));
+            } else {
+                self.bump();
+            }
+            if let Some((prev, p, earlier)) = previous {
+                if prec == p {
+                    let kind = match p {
+                        1 | 4 => Some(ErrorKind::NonAssociative { op }),
+                        5 if prev != op => Some(ErrorKind::MixedBitwise {
+                            first: prev,
+                            second: op,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        return Err(Error {
+                            kind,
+                            span,
+                            related: Some(earlier),
+                        });
+                    }
+                }
+            }
+            let open_range = op == DOT_DOT
+                && (matches!(
+                    self.kind(),
+                    EOF | NEWLINE | SEMI | COMMA | R_PAREN | R_BRACK | R_BRACE
+                ) || (before_body && self.kind() == L_BRACE));
+            if !open_range {
+                self.nested(|p| p.binary(prec + 1, before_body))?;
+            }
+            self.finish(start, BINARY);
+            place = false;
+            previous = Some((op, prec, span));
+        }
+        Ok(place)
+    }
+
+    fn prefix(&mut self, before_body: bool) -> Result<bool> {
+        let start = self.mark();
+        if self.eat(AMP) {
+            self.borrow();
+            self.nested(|p| p.prefix(before_body))?;
+            self.finish(start, PREFIX);
+            return Ok(false);
+        }
+        if matches!(self.kind(), STAR | MINUS | BANG) {
+            let op = self.bump();
+            let place = self.nested(|p| p.prefix(before_body))?;
+            self.finish(start, PREFIX);
+            return Ok(place && op == STAR);
+        }
+        let mut place = self.primary(before_body)?;
+        loop {
+            let kind = match self.kind() {
+                DOT => {
+                    self.bump();
+                    self.field()?;
+                    FIELD
+                }
+                QUESTION => {
+                    self.bump();
+                    TRY
+                }
+                L_BRACK => {
+                    self.bump();
+                    self.expr()?;
+                    self.need(R_BRACK)?;
+                    INDEX
+                }
+                L_PAREN => {
+                    self.bump();
+                    self.list(R_PAREN, |p| p.expr().map(drop))?;
+                    CALL
+                }
+                COLON_COLON => {
+                    self.bump();
+                    self.angles(|p| p.ty().map(drop))?;
+                    SPECIALIZE
+                }
+                _ => break,
+            };
+            place &= matches!(kind, FIELD | INDEX);
+            self.finish(start, kind);
+        }
+        Ok(place)
+    }
+
+    fn array(&mut self) -> Result<SyntaxKind> {
+        self.need(L_BRACK)?;
+        if self.eat(R_BRACK) {
+            return Ok(ARRAY);
+        }
+        self.expr()?;
+        if self.eat(SEMI) {
+            self.expr()?;
+            self.need(R_BRACK)?;
+            return Ok(REPEAT);
+        }
+        if self.eat(COMMA) {
+            self.list(R_BRACK, |p| p.expr().map(drop))?;
+            return Ok(ARRAY);
+        }
+        self.need(R_BRACK)?;
+        Ok(ARRAY)
+    }
+
+    fn primary(&mut self, before_body: bool) -> Result<bool> {
+        let start = self.mark();
+        let kind = match self.kind() {
+            s if self.literal() || s == SELF_KW => {
+                self.atom();
+                return Ok(s == SELF_KW);
+            }
+            _ if self.kind() == IDENT => {
+                let place = self.path()?;
+                if before_body || !self.eat(L_BRACE) {
+                    return Ok(place);
+                }
+                self.list(R_BRACE, |p| {
+                    let field = p.mark();
+                    p.name_atom()?;
+                    p.need(COLON)?;
+                    p.expr()?;
+                    p.finish(field, CONSTRAINT);
+                    Ok(())
+                })?;
+                RECORD
+            }
+            L_PAREN => return self.tuple(true, Self::expr),
+            L_BRACK => self.array()?,
+            L_BRACE => {
+                self.block()?;
+                return Ok(false);
+            }
+            IF_KW => {
+                self.bump();
+                self.expression(true)?;
+                self.block()?;
+                if self.eat(ELSE_KW) {
+                    if self.kind() == IF_KW {
+                        self.nested(|p| p.primary(before_body))?;
+                    } else {
+                        self.block()?;
+                    }
+                }
+                IF
+            }
+            MATCH_KW => {
+                self.match_expr()?;
+                MATCH
+            }
+            FOR_KW => {
+                self.bump();
+                self.name_atom()?;
+                self.need(IN_KW)?;
+                self.expression(true)?;
+                self.block()?;
+                FOR
+            }
+            WHILE_KW => {
+                self.bump();
+                self.expression(true)?;
+                self.block()?;
+                WHILE
+            }
+            LOOP_KW | UNSAFE_KW => {
+                let kind = if self.bump() == LOOP_KW { LOOP } else { UNSAFE };
+                self.block()?;
+                kind
+            }
+            _ => return self.expected(Expected::Expression),
+        };
+        self.finish(start, kind);
+        Ok(false)
+    }
+
+    fn match_expr(&mut self) -> Result {
+        self.bump();
+        self.expression(true)?;
+        self.need(L_BRACE)?;
+        while !self.eat(R_BRACE) {
+            if self.item_boundary() {
+                return self.expected(R_BRACE);
+            }
+            let checkpoint = self.checkpoint();
+            if let Err(e) = self.arm() {
+                self.recover(checkpoint, e, COMMA);
+                continue;
+            }
+            if !self.eat(COMMA)
+                && !self.eat(NEWLINE)
+                && self.kind() != R_BRACE
+                && !self.implicit_close(R_BRACE)
+            {
+                let start = self.mark();
+                self.events
+                    .push(Event::Error(self.error(ErrorKind::Unexpected {
+                        expected: vec![Expected::Token(COMMA), Expected::Token(NEWLINE)],
+                        found: self.kind(),
+                    })));
+                if self.eat(SEMI) {
+                    self.finish(start, ERROR);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn arm(&mut self) -> Result {
+        let arm = self.mark();
+        self.pattern()?;
+        if self.kind() == IF_KW {
+            let guard = self.mark();
+            self.bump();
+            self.nested(|p| p.binary(1, false))?;
+            self.finish(guard, GUARD);
+        }
+        self.need(THIN_ARROW)?;
+        self.expr()?;
+        self.finish(arm, ARM);
+        Ok(())
+    }
+}
