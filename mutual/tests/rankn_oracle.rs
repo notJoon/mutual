@@ -419,7 +419,8 @@ fn compare(bin: &Path, t: &Term) -> Verdict {
         OracleVerdict::Error
     };
     let source = program(t);
-    let diagnostics = mutual::check(&source).err().unwrap_or_default();
+    let mut diagnostics = mutual::check(&source).err().unwrap_or_default();
+    diagnostics.retain(|d| d.kind != mutual::DiagnosticKind::Ownership);
     assert!(
         diagnostics
             .iter()

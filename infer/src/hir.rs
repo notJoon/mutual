@@ -2,7 +2,7 @@
 use crate::IntTy;
 use text_size::TextRange;
 
-/// Identifies an expression or store target across all fragments of one [`crate::Session`].
+/// Identifies a binding, expression, or store target across all fragments of one [`crate::Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExprId(
     /// The index assigned by the caller.
@@ -241,6 +241,8 @@ pub struct Data {
     pub name: String,
     /// Source location of the name.
     pub span: TextRange,
+    /// Whether this declaration can be copied when its arguments can.
+    pub copy: bool,
     /// Formal type parameters.
     pub params: Vec<String>,
     /// Comparable type parameters.
@@ -249,11 +251,25 @@ pub struct Data {
     pub constructors: Vec<(Shape, Vec<Type>)>,
 }
 
+/// Pairs a binding or parameter list with its first [`ExprId`].
+#[derive(Debug, Clone)]
+pub struct Bound<T>(pub ExprId, pub T);
+
+/// Parameter names and annotations paired with parameter zero's [`ExprId`].
+pub type Params<T> = Bound<Vec<(String, T)>>;
+
+impl<T> std::ops::Deref for Bound<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.1
+    }
+}
+
 /// A pattern whose expected type comes from the value being matched.
 #[derive(Debug, Clone)]
 pub enum Pattern {
     /// Matches any value, optionally binding it.
-    Any(Option<String>),
+    Any(Option<Bound<String>>),
     /// Matches a tuple or enum variant.
     Product(Shape, Vec<Pattern>),
     /// Matches a Boolean.
@@ -307,7 +323,7 @@ pub struct Function {
     /// Whether this method takes a value receiver.
     pub receiver: bool,
     /// Parameter names and declared types.
-    pub params: Vec<(String, Type)>,
+    pub params: Params<Type>,
     /// The declared return type, absent for the inferred REPL entry.
     pub result: Option<Type>,
     /// The function body.
@@ -354,7 +370,7 @@ pub enum ExprKind {
     /// A lambda with optionally annotated parameters.
     Lam {
         /// Parameter names and optional annotations.
-        params: Vec<(String, Option<Type>)>,
+        params: Params<Option<Type>>,
         /// Free local names, in order of first use.
         captures: Vec<String>,
         /// The expression evaluated on a call.
@@ -385,11 +401,11 @@ pub enum ExprKind {
 pub enum Stmt {
     /// Binds a name to an initializer. A true flag shares one instantiation across uses of the
     /// mutable local. An immutable local preserves the initializer's declared quantifiers.
-    Bind(String, bool, Expr),
+    Bind(Bound<String>, bool, Expr),
     /// Destructures an irrefutable pattern.
     Destructure(Pattern, TextRange, Expr),
     /// Declares a mutable local whose assignments must satisfy the full type, including any `forall`.
-    Declare(String, Type),
+    Declare(Bound<String>, Type),
     /// Writes a value to a place.
     Store(Place, Expr),
     /// Evaluates an expression for its effects.

@@ -123,23 +123,22 @@ fn register_reads_keep_evaluation_order() {
 #[test]
 fn uninitialized_read_through_annotation_reports_the_local() {
     let src = "fn main() -> i32 { mut u: i32; 1 + (u : i32) }";
-    let err = eval(&check(src).unwrap(), &mut Vec::new()).unwrap_err();
+    let err = check(src).unwrap_err().remove(0);
+    assert_eq!(err.message, "read of an uninitialized local");
     assert_eq!(
         (err.kind, &src[err.span.unwrap()]),
-        (mutual::DiagnosticKind::Runtime(Uninitialized), "u")
+        (mutual::DiagnosticKind::Ownership, "u")
     );
 }
 
 #[test]
 fn uninitialized_field_read_reports_the_annotated_base() {
     let src = "fn main() -> i32 { mut u: (i32, i32); (u : (i32, i32)).0 }";
-    let err = eval(&check(src).unwrap(), &mut Vec::new()).unwrap_err();
+    let err = check(src).unwrap_err().remove(0);
+    assert_eq!(err.message, "read of an uninitialized local");
     assert_eq!(
         (err.kind, &src[err.span.unwrap()]),
-        (
-            mutual::DiagnosticKind::Runtime(Uninitialized),
-            "(u : (i32, i32))"
-        )
+        (mutual::DiagnosticKind::Ownership, "(u : (i32, i32))")
     );
 }
 
@@ -204,9 +203,9 @@ fn break_preserves_a_nested_field_store() {
 #[test]
 fn failed_guard_binds_the_original_field_in_the_next_arm() {
     let src = "fn main() -> i32 {
-                   mut pair = ((3i32, 4i32), false)
+                   pair = ((3i32, 4i32), false)
                    match pair.0 {
-                       (x, _) if { pair.0.0 := 9; x == 9 } -> 0,
+                       (x, _) if x == pair.0.1 -> 0,
                        (x, y) -> x + y
                    }
                }";

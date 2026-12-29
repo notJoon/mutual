@@ -25,7 +25,7 @@ use hir::{Arm, Pattern, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Place, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic, Session};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use text_size::TextRange;
 
 use Ty::*;
@@ -35,6 +35,11 @@ use Ty::*;
 pub enum ErrorKind {
     /// The required and supplied types are incompatible.
     Mismatch,
+    /// A field or variant payload of a `copy` declaration fails the structural Copy check
+    /// even with the declaration's own type parameters assumed Copy.
+    NonCopyField,
+    /// A closure captures a value that cannot be copied.
+    NonCopyCapture,
     /// Unification would construct an infinite type.
     OccursCheck,
     /// A quantified variable escapes its scope.
@@ -115,6 +120,18 @@ pub enum InferredType {
 }
 
 impl Infer {
+    fn copy_grade(&mut self, ty: &Ty, capture: Option<TextRange>) -> bool {
+        let ok = self.zonk(ty).is_copy(&self.bindings.copy, &[], &mut |id| {
+            let c = &mut self.constraints[id - self.first_id].1;
+            *c = c.or(capture);
+            c.is_some()
+        });
+        if let (false, Some(s)) = (ok, capture) {
+            self.capture_error.get_or_insert(s);
+        }
+        ok
+    }
+
     fn resolved(&self, ty: &Ty) -> Option<InferredType> {
         use InferredType as T;
         Some(match ty {
@@ -177,6 +194,18 @@ impl Ty {
         })
     }
 
+    fn is_copy(&self, c: &HashSet<String>, p: &[usize], m: &mut impl FnMut(usize) -> bool) -> bool {
+        match self {
+            Integer(_) | Bool | Unit | Arr(..) => true,
+            Tuple(ts) => ts.iter().all(|t| t.is_copy(c, p, m)),
+            Named(n, ts) => c.contains(n) && ts.iter().all(|t| t.is_copy(c, p, m)),
+            All(_, t) => t.is_copy(c, p, m),
+            Rigid(i) => p.contains(i),
+            Skolem { .. } => false,
+            Meta(i) => m(*i),
+        }
+    }
+
     fn contains_forall(&self) -> bool {
         self.any(&mut |t| matches!(t, All(..)))
     }
@@ -192,8 +221,10 @@ impl Ty {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Constraint {
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Numeric {
+    #[default]
+    None,
     Comparable,
     Integer,
 }
@@ -201,6 +232,7 @@ enum Constraint {
 #[derive(Clone, Default)]
 struct Bindings {
     next_parameter: usize,
+    copy: HashSet<String>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,
@@ -228,7 +260,8 @@ struct Infer {
     solutions: Vec<Option<Ty>>,
     env: Vec<(String, Ty, bool)>,
     vars: Vec<(String, usize)>,
-    constraints: Vec<Option<Constraint>>,
+    constraints: Vec<(Numeric, Option<TextRange>)>,
+    capture_error: Option<TextRange>,
     integers: Vec<(usize, TextRange)>,
     types: Vec<Option<Ty>>,
     recorded: Vec<ExprId>,
@@ -250,11 +283,16 @@ impl Infer {
         slot
     }
 
+    fn bind(&mut self, hir::Bound(id, name): &hir::Bound<String>, ty: Ty, mutable: bool) {
+        *self.type_slot(*id) = Some(ty.clone());
+        self.env.push((name.clone(), ty, mutable));
+    }
+
     // Consecutive IDs give each variable the same offset in the solution and constraint vectors.
     fn fresh(&mut self) -> usize {
         let id = self.first_id + self.solutions.len();
         self.solutions.push(None);
-        self.constraints.push(None);
+        self.constraints.push((Numeric::None, None));
         id
     }
 
@@ -284,7 +322,7 @@ impl Infer {
                 .map(|i| {
                     let n = self.fresh();
                     if self.bindings.ordered.contains(&i) {
-                        self.constraints[n - self.first_id] = Some(Constraint::Comparable);
+                        self.constraints[n - self.first_id].0 = Numeric::Comparable;
                     }
                     let v = if let Some(s) = &mut skolems {
                         s.push(n);
@@ -326,9 +364,7 @@ impl Infer {
                 if t.any(&mut |x| *x == Meta(i)) {
                     return Err(ErrorKind::OccursCheck);
                 }
-                if let Some(constraint) = self.constraints[i - self.first_id].take() {
-                    self.constrain(&t, constraint)?;
-                }
+                self.constrain(&t, self.constraints[i - self.first_id])?;
                 self.solutions[i - self.first_id] = Some(t);
                 Ok(())
             }
@@ -448,24 +484,9 @@ impl Infer {
             ExprKind::Make(shape, args) => {
                 self.product(shape, args, Some(&target))?;
             }
-            ExprKind::Lam {
-                params,
-                captures,
-                body,
-            } => {
+            ExprKind::Lam { params, .. } => {
                 let (args, res) = self.parts(target, params.len())?;
-                let mut bindings = Vec::new();
-                for ((name, ann), arg) in params.iter().zip(args) {
-                    let ty = if let Some(ann) = ann {
-                        let annotated = self.resolve(ann)?;
-                        self.sub(&arg, &annotated)?;
-                        annotated
-                    } else {
-                        arg
-                    };
-                    bindings.push((name.clone(), ty, false));
-                }
-                self.lambda(captures, bindings, body, Some(res))?;
+                self.lambda(e, Some((args, res)))?;
             }
             ExprKind::Block(stmts, tail) => {
                 self.block(stmts, tail.as_deref(), Some(&target))?;
@@ -488,8 +509,6 @@ impl Infer {
 
     fn infer_inner(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         let t = match &e.kind {
-            // xxx: a variable in value position always reads, so a non-`Copy` value can be
-            // moved twice (`consume(x, x)`). Move tracking belongs to the planned CFG pass.
             ExprKind::Var(n) if n.contains("::") => {
                 let &(target, _) = self
                     .bindings
@@ -565,24 +584,7 @@ impl Infer {
                 }
                 res
             }
-            ExprKind::Lam {
-                params,
-                captures,
-                body,
-            } => {
-                let mut args = Vec::new();
-                let mut bindings = Vec::new();
-                for (name, annotation) in params {
-                    let arg = annotation
-                        .as_ref()
-                        .map(|a| self.resolve(a))
-                        .transpose()?
-                        .unwrap_or_else(|| self.meta());
-                    args.push(arg.clone());
-                    bindings.push((name.clone(), arg, false));
-                }
-                arrow(args, self.lambda(captures, bindings, body, None)?)
-            }
+            ExprKind::Lam { .. } => self.lambda(e, None)?,
             ExprKind::Block(stmts, tail) => self.block(stmts, tail.as_deref(), None)?,
             ExprKind::If(cond, yes, no) => {
                 self.check(cond, &Bool)?;
@@ -647,7 +649,7 @@ impl Infer {
                 let ty = match op {
                     BinOp::Cmp(_) => {
                         let ty = self.meta();
-                        self.constrain(&ty, Constraint::Comparable)?;
+                        self.constrain(&ty, (Numeric::Comparable, None))?;
                         ty
                     }
                     BinOp::Logic(_) => Bool,
@@ -844,28 +846,32 @@ impl Infer {
     // An integer metavariable needs a concrete width and signedness by the end of checking.
     fn integer(&mut self, span: TextRange) -> Ty {
         let id = self.fresh();
-        self.constraints[id - self.first_id] = Some(Constraint::Integer);
+        self.constraints[id - self.first_id].0 = Numeric::Integer;
         self.integers.push((id, span));
         Meta(id)
     }
 
-    // Mutual adds constraints for operators. Integer implies Comparable, so the narrower bound wins.
-    fn constrain(&mut self, ty: &Ty, constraint: Constraint) -> Result<(), ErrorKind> {
-        match ty {
-            Meta(id) => {
-                let entry = self.constraints[*id - self.first_id].get_or_insert(constraint);
-                if constraint == Constraint::Integer {
-                    *entry = constraint;
-                }
-                Ok(())
-            }
-            Rigid(i) | Skolem { binder: i, .. }
-                if constraint == Constraint::Comparable && self.bindings.ordered.contains(i) =>
+    fn constrain(
+        &mut self,
+        t: &Ty,
+        (n, cap): (Numeric, Option<TextRange>),
+    ) -> Result<(), ErrorKind> {
+        if let Meta(id) = t {
+            let (cur, c) = &mut self.constraints[*id - self.first_id];
+            *cur = (*cur).max(n);
+            *c = c.or(cap);
+            return Ok(());
+        }
+        if cap.is_some() {
+            self.copy_grade(t, cap);
+        }
+        match (n, t) {
+            (Numeric::None, _) | (_, Integer(_)) | (Numeric::Comparable, Bool | Unit) => Ok(()),
+            (Numeric::Comparable, Rigid(i) | Skolem { binder: i, .. })
+                if self.bindings.ordered.contains(i) =>
             {
                 Ok(())
             }
-            Integer(_) => Ok(()),
-            Bool | Unit if constraint == Constraint::Comparable => Ok(()),
             _ => Err(ErrorKind::Mismatch),
         }
     }
@@ -911,7 +917,7 @@ impl Infer {
     ) -> Result<Ty, ErrorKind> {
         branches.retain(|(t, diverges, _)| {
             !(*diverges
-                && matches!(self.zonk(t), Meta(i) if self.constraints[i - self.first_id].is_none()))
+                && matches!(self.zonk(t), Meta(i) if self.constraints[i - self.first_id].0 == Numeric::None))
         });
         let poly = branches.iter().all(|(t, _, _)| matches!(t, All(..)));
         let mut branches = branches.into_iter();
@@ -934,18 +940,21 @@ impl Infer {
             .get_or_insert_with(|| module::diagnostic(kind, span));
     }
 
-    fn lambda(
-        &mut self,
-        captures: &[String],
-        bindings: Vec<(String, Ty, bool)>,
-        body: &Expr,
-        expected: Option<Ty>,
-    ) -> Result<Ty, ErrorKind> {
+    fn lambda(&mut self, e: &Expr, expected: Option<(Vec<Ty>, Ty)>) -> Result<Ty, ErrorKind> {
+        let ExprKind::Lam {
+            params,
+            captures,
+            body,
+        } = &e.kind
+        else {
+            unreachable!()
+        };
+        let start = self.env.len();
+        let (args, expected) = expected.unzip();
         let res = expected.clone().unwrap_or_else(|| self.meta());
         self.return_types.push(res.clone());
         let loops = std::mem::take(&mut self.loops);
         let returned = std::mem::take(&mut self.returned);
-        let start = self.env.len();
         let diverges = std::mem::take(&mut self.diverges);
         let captured_bindings = std::mem::replace(
             &mut self.captured_bindings,
@@ -954,10 +963,25 @@ impl Infer {
                 .filter_map(|n| self.env.iter().rposition(|(k, _, _)| k == n))
                 .collect(),
         );
-
-        self.env.extend(bindings);
         let result = (|| {
             let cx = &mut *self;
+            let mut args = args.unwrap_or_default().into_iter();
+            for (i, (n, ann)) in params.iter().enumerate() {
+                let ty = match (
+                    args.next(),
+                    ann.as_ref().map(|a| cx.resolve(a)).transpose()?,
+                ) {
+                    (Some(arg), Some(ann)) => {
+                        cx.sub(&arg, &ann)?;
+                        ann
+                    }
+                    (arg, ann) => ann.or(arg).unwrap_or_else(|| cx.meta()),
+                };
+                cx.bind(&hir::Bound(ExprId(params.0 .0 + i), n.clone()), ty, false);
+            }
+            for i in cx.captured_bindings.clone() {
+                cx.copy_grade(&cx.env[i].1.clone(), Some(e.span));
+            }
             if let Some(expected) = expected {
                 cx.check(body, &expected)?;
                 Ok(expected)
@@ -973,13 +997,13 @@ impl Infer {
                 }
             }
         })();
-        self.env.truncate(start);
+        let param_tys = self.env.drain(start..).map(|(_, t, _)| t).collect();
         self.captured_bindings = captured_bindings;
         self.diverges = diverges;
         self.returned = returned;
         self.return_types.pop();
         self.loops = loops;
-        result
+        result.map(|r| arrow(param_tys, r))
     }
 
     fn block(
@@ -1011,7 +1035,7 @@ impl Infer {
                     } else {
                         self.infer_sigma(e)?
                     };
-                    self.env.push((n.clone(), ty, *mutable));
+                    self.bind(n, ty, *mutable);
                 }
                 Stmt::Destructure(p, span, v) => {
                     let ty = self.infer(v)?;
@@ -1021,11 +1045,8 @@ impl Infer {
                     }
                 }
                 Stmt::Declare(n, annotation) => {
-                    // xxx: the binding is treated as initialized, so `mut x: u8; x` type
-                    // checks and fails only at run time. Definite initialization belongs to
-                    // the planned CFG pass.
                     let ty = self.resolve(annotation)?;
-                    self.env.push((n.clone(), ty, true));
+                    self.bind(n, ty, true);
                 }
                 Stmt::Store(
                     Place::Var {

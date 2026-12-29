@@ -280,6 +280,7 @@ struct Lambda {
 // A visible name in the saved REPL frame.
 #[derive(Clone)]
 struct Local {
+    type_id: infer::hir::ExprId,
     name: Rc<str>,
     reg: Reg,
     unset: bool,
@@ -308,16 +309,19 @@ impl Compiler<'_> {
     fn put(&mut self, dst: Reg, operand: &Operand, span: TextRange) {
         let Operand(input, source) = operand;
         let op = match input {
-            Input::Read(p) => {
+            Input::Read(p) | Input::Move(p) => {
                 let mut from = p.0;
                 for &field in &p.1 {
                     self.emit(Op::Field(dst, from, field), [span, *source, *source]);
                     from = dst;
                 }
-                if !p.1.is_empty() {
-                    return;
+                if p.1.is_empty() {
+                    self.emit(Op::Move(dst, from), [span, *source, *source]);
+                    if matches!(input, Input::Move(_)) && dst != from {
+                        self.emit(Op::Clear(from), [span; 3]);
+                    }
                 }
-                Op::Move(dst, from)
+                return;
             }
             Input::Int(n) => Op::Int(dst, *n),
             Input::Unit => Op::Unit(dst),
@@ -331,7 +335,7 @@ impl Compiler<'_> {
     fn stage(&mut self, v: &Operand, g: &Graph) -> Reg {
         let r = self.slot();
         self.put(r, v, v.1);
-        if matches!(&v.0, Input::Read(p) if g.locals[p.0 as usize].closure) {
+        if matches!(&v.0, Input::Read(p) | Input::Move(p) if g.locals[p.0 as usize].closure) {
             self.release.push(r);
         }
         r
@@ -425,6 +429,7 @@ impl Compiler<'_> {
             match step {
                 #[cfg(debug_assertions)]
                 Action::Live(_) | Action::Scope(_) => {}
+                Action::GuardViolation => {}
                 Action::Drop(id) => {
                     if g.locals[*id as usize].closure {
                         self.emit(Op::Unit(*id), [*span; 3]);
@@ -457,7 +462,7 @@ impl Compiler<'_> {
                                     }
                                 }
                             }
-                            Input::Read(_) => {}
+                            Input::Read(_) | Input::Move(_) => {}
                             _ if *dead == p.0 => continue,
                             _ => {}
                         }
@@ -623,6 +628,7 @@ pub(crate) struct Vm {
     functions: Rc<Vec<Rc<Code>>>,
     lambdas: Rc<Vec<Lambda>>,
     scope: Vec<Local>,
+    ownership: crate::ownership::State,
     // Saved registers that may hold closures, for capture tracking in later chunks.
     closure_regs: BTreeSet<Reg>,
     stack: Vec<Value>,
@@ -663,9 +669,6 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
 
 impl Vm {
     pub(crate) fn compile(&mut self, functions: &[Function], types: &infer::Checked) {
-        if functions.is_empty() {
-            return;
-        }
         for f in functions {
             let graph = cfg::function(types, f);
             Rc::make_mut(&mut self.functions).push(Rc::new(generate(&graph, &mut self.lambdas)));
@@ -699,19 +702,17 @@ impl Vm {
     ) -> Result<bool, Diagnostic> {
         let mut locals: Vec<_> = (0..self.stack.len())
             .map(|i| cfg::Local {
-                name: None,
-                unset: false,
                 saved: true,
                 closure: self.closure_regs.contains(&(i as Reg)),
+                ..cfg::Local::default()
             })
             .collect();
         for l in &self.scope {
-            let local = &mut locals[l.reg as usize];
-            local.name = Some(l.name.to_string());
-            local.unset = l.unset;
+            locals[l.reg as usize] = cfg::local(types, Some(&l.name), l.type_id, l.unset, true);
         }
         let first = locals.len();
         let graph = cfg::chunk(types, block, locals);
+        let ownership = crate::ownership::check(&graph, self.ownership.clone())?;
         for (i, l) in graph
             .locals
             .iter()
@@ -720,6 +721,7 @@ impl Vm {
             .filter(|(_, l)| l.saved)
         {
             self.scope.push(Local {
+                type_id: l.type_id.expect("saved binding"),
                 name: l.name.as_deref().unwrap().into(),
                 reg: i as Reg,
                 unset: l.unset,
@@ -744,6 +746,7 @@ impl Vm {
         if echo {
             writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, block.span))?;
         }
+        self.ownership = ownership;
         self.closure_regs = closure_regs;
         self.release_unreachable();
         Ok(echo)
@@ -765,6 +768,7 @@ impl Vm {
         for local in &self.scope {
             live[local.reg as usize] = true;
         }
+        self.ownership.retain(|p, _| live[p.0 as usize]);
         self.closure_regs.retain(|&r| live[r as usize]);
         for (value, live) in self.stack.iter_mut().zip(live) {
             if !live {
@@ -1128,6 +1132,51 @@ mod tests {
     }
 
     #[test]
+    fn repl_commits_moves_only_after_success() {
+        let mut session = crate::ReplSession::default();
+        let mut out = Vec::new();
+        let parse = |s| syntax::parse_submission(s).into_result().unwrap();
+        for src in [
+            "mut p: (Box<u8>, Box<u8>)",
+            "p := (box(1), box(2))",
+            "x = p.0",
+        ] {
+            session.submit(parse(src), &mut out).unwrap();
+        }
+        let err = session
+            .submit(parse("y = p.1; print(p)"), &mut out)
+            .unwrap_err();
+        let diag = &err.diagnostics[0];
+        assert_eq!(diag.kind, DiagnosticKind::Ownership);
+        assert_eq!(&err.source[diag.span.unwrap()], "p");
+        let (site, label) = diag.related.unwrap();
+        assert_eq!(usize::from(site.start()), err.source.find("p.0").unwrap());
+        assert_eq!(label, "value moved here");
+        let err = session
+            .submit(parse("y = p.1; 255u8 + 1"), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err.diagnostics[0].kind,
+            DiagnosticKind::Runtime(RuntimeKind::Overflow)
+        );
+        session
+            .submit(parse("print(p.1); p.0 := x; q = p"), &mut out)
+            .unwrap();
+        let p = session.vm.scope.iter().find(|l| &*l.name == "p").unwrap();
+        assert!(matches!(session.vm.stack[p.reg as usize], Value::Uninit));
+        assert_eq!(
+            session
+                .submit(parse("p"), &mut out)
+                .unwrap_err()
+                .diagnostics[0]
+                .kind,
+            DiagnosticKind::Ownership
+        );
+        session.submit(parse("print(q)"), &mut out).unwrap();
+        assert_eq!(out, b"2\n(1, 2)\n");
+    }
+
+    #[test]
     fn repl_releases_values_no_name_can_reach() {
         let parse = |s| syntax::parse_submission(s).into_result().unwrap();
         let mut session = crate::ReplSession::default();
@@ -1196,13 +1245,10 @@ mod tests {
     fn returning_releases_a_capture_declared_before_assignment() {
         let vm = compiled(
             "fn main() -> i32 {
-            mut ready = false
             mut f: () -> i32
-            loop {
-                if ready { g = () -> f(); return g() }
-                x = 42i32; f := () -> x; ready := true
-            }
-            0
+            { x = 42i32; f := () -> x }
+            g = () -> f()
+            return g()
         }",
         );
         let mut stack = Vec::new();

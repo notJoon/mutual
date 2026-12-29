@@ -4,6 +4,7 @@ mod cfg;
 /// Evaluates checked Mutual modules.
 pub mod eval;
 mod lower;
+mod ownership;
 pub use eval::{eval, RuntimeKind};
 use infer::{
     hir::{ExprId, Module},
@@ -38,6 +39,9 @@ pub enum DiagnosticKind {
     Syntax(syntax::ErrorKind),
     /// Reports a type checking error.
     Type(infer::ErrorKind),
+    /// Reports a move, initialization, capture or match guard violation in otherwise well-typed code.
+    /// Examples include `use of a possibly moved value` and `closure capture requires a Copy value`.
+    Ownership,
     /// Reports a lowering error.
     Lower(LowerKind),
     /// Reports an invalid entry point.
@@ -81,7 +85,11 @@ impl Diagnostic {
 impl From<infer::Diagnostic> for Diagnostic {
     fn from(e: infer::Diagnostic) -> Self {
         Self {
-            kind: DiagnosticKind::Type(e.kind),
+            kind: if e.kind == infer::ErrorKind::NonCopyCapture {
+                DiagnosticKind::Ownership
+            } else {
+                DiagnosticKind::Type(e.kind)
+            },
             span: Some(e.span),
             related: e.related,
             help: e.help,
@@ -141,7 +149,13 @@ impl Program {
     }
 }
 
-/// Parses and type-checks a source file.
+/// Returns a checked program without executing the source file.
+///
+/// # Errors
+///
+/// Returns syntax, lowering or type diagnostics if the source cannot be checked.
+/// [`DiagnosticKind::Ownership`] reports invalid moves, reads before initialization,
+/// non-Copy captures and forbidden operations in match guards.
 pub fn check(src: &str) -> Result<Program, Vec<Diagnostic>> {
     let tree = parse_tree(src)?;
     check_module(lower::lower(&tree)?)
@@ -155,7 +169,15 @@ fn parse_tree(src: &str) -> Result<syntax::SyntaxNode, Vec<Diagnostic>> {
 
 fn check_module(module: Module) -> Result<Program, Vec<Diagnostic>> {
     let types = infer::check_module(&module).map_err(type_errors)?;
+    check_ownership(&module, &types)?;
     Ok(Program { module, types })
+}
+
+fn check_ownership(m: &Module, t: &infer::Checked) -> Result<(), Vec<Diagnostic>> {
+    m.functions
+        .iter()
+        .try_for_each(|f| ownership::check(&cfg::function(t, f), Default::default()).map(|_| ()))
+        .map_err(|e| vec![e])
 }
 
 /// A rejected submission and the source its diagnostics refer to.
@@ -289,8 +311,11 @@ impl ReplSession {
     ) -> Result<bool, Vec<Diagnostic>> {
         if tree.kind() == syntax::SyntaxKind::FILE {
             let module = self.lower.declarations(&tree)?;
-            self.infer.declarations(&module).map_err(type_errors)?;
-            self.vm.compile(&module.functions, self.infer.checked());
+            let mut infer = self.infer.clone();
+            infer.declarations(&module).map_err(type_errors)?;
+            check_ownership(&module, infer.checked())?;
+            self.vm.compile(&module.functions, infer.checked());
+            self.infer = infer;
             return Ok(false);
         }
         let body = self.lower.statements(&tree).map_err(|e| vec![e])?;
@@ -316,8 +341,9 @@ impl ReplSession {
     /// # Errors
     ///
     /// Returns the session source with the input appended and the diagnostics, whose spans
-    /// index that source. Errors can come from lowering, type checking or execution. The
-    /// receiver is unchanged.
+    /// index that source. Errors can come from lowering, type checking, ownership checking
+    /// ([`DiagnosticKind::Ownership`]), entry validation or execution. A rejected input
+    /// leaves the session values and their ownership state as they were before submission.
     ///
     /// # Output
     ///

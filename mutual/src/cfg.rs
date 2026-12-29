@@ -1,7 +1,8 @@
 //! Lowers checked expressions to basic blocks with explicit storage lifetimes.
 use crate::RuntimeKind;
 use infer::hir::{
-    self, Arm, BinOp, Builtin, Expr, ExprKind as E, LogicOp, Pattern, Place::Var, Stmt, Type,
+    self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern,
+    Place::Var, Stmt,
 };
 use infer::{integer::Integer, Checked, InferredType as T};
 use syntax::TextRange;
@@ -9,6 +10,7 @@ use {Action::*, Exit::*, Input::*, Rhs::*};
 
 pub(crate) type Id = u32;
 type BlockId = usize;
+type Binding = Bound<String>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Local {
@@ -16,29 +18,42 @@ pub(crate) struct Local {
     pub name: Option<String>,
     /// May hold a non-scalar value, so dropping the local must clear its register.
     pub closure: bool,
+    /// Copy grade after inference.
+    pub copy: bool,
+    /// Key for the type in Checked, also retained by saved REPL bindings.
+    pub type_id: Option<ExprId>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
     pub unset: bool,
     /// Persists across REPL submissions and receives neither `Live` nor `Drop`.
     pub saved: bool,
 }
 
-fn local(name: Option<&str>, closure: bool, unset: bool, saved: bool) -> Local {
+pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved: bool) -> Local {
     Local {
-        name: name.map(Into::into),
-        closure,
+        name: n.map(Into::into),
+        closure: closure(t.type_at(s)),
+        copy: t.is_copy(s),
+        type_id: Some(s),
         unset,
         saved,
     }
 }
 
 /// A local followed by a path of field indices.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place(pub Id, pub Vec<usize>);
 
-/// The value an operand reads, without its source range.
+impl Place {
+    pub fn contains(&self, other: &Self) -> bool {
+        self.0 == other.0 && other.1.starts_with(&self.1)
+    }
+}
+
+/// A place input either reads its value or moves it, making that path unavailable.
 #[derive(Debug, Clone)]
 pub(crate) enum Input {
     Read(Place),
+    Move(Place),
     Int(Integer),
     Bool(bool),
     Unit,
@@ -87,6 +102,7 @@ pub(crate) enum Action {
     Assign(Place, Rhs),
     /// Ends a local's lifetime. An uninitialized local has no value to release.
     Drop(Id),
+    GuardViolation,
 }
 
 #[derive(Debug)]
@@ -113,17 +129,17 @@ pub(crate) struct Block {
 pub(crate) struct Graph {
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
-    result: Id,
+    pub result: Id,
 }
 
 struct Builder<'a> {
     types: &'a Checked,
-    type_params: &'a [String],
     saved: bool,
     graph: Graph,
     current: Option<BlockId>,
     live: Vec<Id>,
-    names: Vec<(String, Place)>,
+    names: Vec<(Binding, Place)>,
+    guards: Vec<Place>,
     loops: Vec<(usize, BlockId, BlockId)>,
 }
 
@@ -138,21 +154,16 @@ fn closure(ty: Option<&T>) -> bool {
     !matches!(ty, Some(T::Integer(_) | T::Bool | T::Unit))
 }
 
-fn declared_closure(ty: &Type, params: &[String]) -> bool {
-    !matches!(ty, Type::Unit)
-        && !matches!(ty, Type::Name(n, _) if !params.contains(n) && Type::is_primitive(n))
-}
-
 /// Builds a graph. Debug builds verify it and panic on a violation.
-fn build(types: &Checked, tp: &[String], locals: Vec<Local>, body: &Expr, saved: bool) -> Graph {
+fn build(types: &Checked, locals: Vec<Local>, body: &Expr, saved: bool) -> Graph {
     let mut b = Builder {
         types,
-        type_params: tp,
         saved,
         current: Some(0),
         graph: Graph::default(),
         live: vec![],
         names: vec![],
+        guards: vec![],
         loops: vec![],
     };
     b.block();
@@ -160,7 +171,8 @@ fn build(types: &Checked, tp: &[String], locals: Vec<Local>, body: &Expr, saved:
     for l in locals {
         b.alloc(l);
     }
-    b.graph.locals.push(local(None, true, false, false));
+    let res = local(types, None, body.id, false, false);
+    b.graph.locals.push(res);
     b.ret(Some(body), strip(body).span);
     #[cfg(debug_assertions)]
     b.graph.verify();
@@ -197,19 +209,19 @@ impl Builder<'_> {
             self.step(Live(id), TextRange::default());
             self.live.push(id);
         }
-        if let Some(n) = &l.name {
-            self.names.push((n.clone(), Place(id, vec![])));
+        if let (Some(n), Some(ty)) = (&l.name, l.type_id) {
+            self.names.push((Bound(ty, n.clone()), Place(id, vec![])));
         }
         self.graph.locals.push(l);
         id
     }
 
-    fn slot(&mut self, is_closure: bool) -> Id {
-        self.alloc(local(None, is_closure, false, false))
+    fn slot(&mut self, source: ExprId) -> Id {
+        self.alloc(local(self.types, None, source, false, false))
     }
 
     fn temp(&mut self, e: &Expr) -> Id {
-        let id = self.slot(closure(self.types.type_at(e.id)));
+        let id = self.slot(e.id);
         self.expr(e, Some(id));
         id
     }
@@ -227,11 +239,8 @@ impl Builder<'_> {
         self.step(Scope(self.live.last().map_or(0, |&id| id + 1)), span);
     }
 
-    fn resolve(&self, name: &str) -> Option<Place> {
-        self.names
-            .iter()
-            .rev()
-            .find_map(|(n, p)| (n == name).then(|| p.clone()))
+    fn resolve(&self, name: &str) -> Option<&(Binding, Place)> {
+        self.names.iter().rev().find(|(n, _)| **n == name)
     }
 
     fn atomic(&self, e: &Expr) -> Option<Operand> {
@@ -245,13 +254,15 @@ impl Builder<'_> {
             }
             E::Var(n) => self
                 .resolve(n)
-                .map(Read)
+                .map(|(_, p)| Read(p.clone()))
                 .or(Builtin::named(n).map(Builtin))?,
             E::Field(x, _) => {
-                if let Operand(Read(mut p), mut s) = self.atomic(x)? {
-                    if let E::Var(_) = strip(x).kind {
-                        s = x.span;
-                    }
+                if let Operand(Read(mut p), base) = self.atomic(x)? {
+                    let s = match (self.graph.locals[p.0 as usize].unset, &strip(x).kind) {
+                        (false, _) => inner.span,
+                        (true, E::Var(_)) => x.span,
+                        _ => base,
+                    };
                     p.1.extend(self.types.path(inner.id));
                     return Some(Operand(Read(p), s));
                 }
@@ -262,14 +273,36 @@ impl Builder<'_> {
         Some(Operand(v, inner.span))
     }
 
-    fn operand(&mut self, e: &Expr, snapshot: bool) -> Operand {
-        match self.atomic(e) {
-            Some(v) if !snapshot || !matches!(v.0, Read(_)) => v,
-            _ => read_id(self.temp(e), strip(e).span),
+    fn value(&mut self, mut op: Operand, src: ExprId) -> Operand {
+        if let Read(p) = &op.0 {
+            if !(p.1.is_empty() && self.graph.locals[p.0 as usize].copy
+                || !p.1.is_empty() && self.types.is_copy(src))
+            {
+                if self.guards.iter().any(|g| g.contains(p) || p.contains(g)) {
+                    self.step(GuardViolation, op.1);
+                }
+                op.0 = Move(p.clone());
+            }
         }
+        op
     }
 
-    fn operands<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>) -> Vec<Operand> {
+    fn operand(&mut self, e: &Expr, snapshot: bool, take: bool) -> Operand {
+        let Some(mut op) = self.atomic(e) else {
+            return read_id(self.temp(e), strip(e).span);
+        };
+        if take {
+            op = self.value(op, strip(e).id);
+        }
+        if snapshot && matches!(op.0, Read(_) | Move(_)) {
+            let id = self.slot(e.id);
+            self.assign(id, Use(op), e.span);
+            return read_id(id, e.span);
+        }
+        op
+    }
+
+    fn operands<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>, take: bool) -> Vec<Operand> {
         let xs: Vec<_> = xs.into_iter().collect();
         let last = xs.iter().rposition(|a| {
             !self
@@ -278,7 +311,7 @@ impl Builder<'_> {
         });
         xs.into_iter()
             .enumerate()
-            .map(|(i, a)| self.operand(a, last.is_some_and(|l| i < l)))
+            .map(|(i, a)| self.operand(a, last.is_some_and(|l| i < l), take))
             .collect()
     }
 
@@ -292,7 +325,7 @@ impl Builder<'_> {
         }
         let e = strip(e);
         let (span, mark) = (e.span, self.live.len());
-        let dst = dest.unwrap_or_else(|| self.slot(closure(self.types.type_at(e.id))));
+        let dst = dest.unwrap_or_else(|| self.slot(e.id));
         let rhs = match &e.kind {
             E::Block(stmts, tail) => {
                 let (names, saved) = (self.names.len(), std::mem::take(&mut self.saved));
@@ -305,7 +338,7 @@ impl Builder<'_> {
             }
             E::If(c, y, n) => {
                 let [no, end] = [self.block(), self.block()];
-                self.branch_on(no, span, |b| b.operand(c, false));
+                self.branch_on(no, span, |b| b.operand(c, false, false));
                 self.expr(y, Some(dst));
                 self.next(Goto(end), span, no);
                 self.optional(n.as_deref(), dst, span);
@@ -348,27 +381,31 @@ impl Builder<'_> {
                 None
             }
             E::Binary(op, x, y) => {
-                let mut ops = self.operands([&**x, &**y]);
+                let mut ops = self.operands([&**x, &**y], !matches!(op, BinOp::Cmp(_)));
                 Some(Binary(*op, ops.remove(0), ops.remove(0)))
             }
-            E::Unary(op, x) => Some(Unary(*op, self.operand(x, false))),
+            E::Unary(op, x) => Some(Unary(*op, self.operand(x, false, true))),
             E::Field(x, _) if self.atomic(e).is_none() => {
                 let p = Place(self.temp(x), self.types.path(e.id).to_vec());
                 Some(Use(Operand(Read(p), x.span)))
             }
             E::Make(shape, args) => {
-                let mut fields = vec![Operand(Unit, span); args.len()];
-                for ((f, _), op) in args.iter().zip(self.operands(args.iter().map(|(_, a)| a))) {
-                    fields[*f] = op;
+                let mut fs = vec![Operand(Unit, span); args.len()];
+                if args.iter().enumerate().any(|(i, (f, _))| i != *f) {
+                    args.iter()
+                        .for_each(|(f, a)| fs[*f] = self.operand(a, true, true));
+                } else {
+                    fs = self.operands(args.iter().map(|(_, a)| a), true);
                 }
-                Some(Make(shape.clone(), fields))
+                Some(Make(shape.clone(), fs))
             }
             E::Method(_, args, _) => {
                 let f = Function(self.types.target(e.id).unwrap() as Id);
-                Some(Call(Operand(f, span), self.operands(args)))
+                Some(Call(Operand(f, span), self.operands(args, true)))
             }
             E::App(f, args) => {
-                let mut ops = self.operands(std::iter::once(&**f).chain(args));
+                let take = !matches!(self.atomic(f), Some(Operand(Builtin(Builtin::Print), _)));
+                let mut ops = self.operands(std::iter::once(&**f).chain(args), take);
                 Some(Call(ops.remove(0), ops))
             }
             E::Lam {
@@ -380,10 +417,11 @@ impl Builder<'_> {
                 self.match_arms(x, arms, dst, span);
                 None
             }
-            _ => self.atomic(e).map(Use).or_else(|| {
+            _ if self.atomic(e).is_some() => Some(Use(self.value(self.atomic(e).unwrap(), e.id))),
+            _ => {
                 self.end(Fail(RuntimeKind::InvalidValue), span);
                 None
-            }),
+            }
         };
         if let Some(rhs) = rhs {
             self.assign(dst, rhs, span);
@@ -391,38 +429,25 @@ impl Builder<'_> {
         self.leave(mark, span);
     }
 
-    fn lambda(&mut self, e: &Expr, ps: &[(String, Option<Type>)], cs: &[String], b: &Expr) -> Rhs {
-        let mut ty = self.types.type_at(e.id);
-        while let Some(T::All(_, t)) = ty {
-            ty = Some(t);
-        }
-        let args = match ty {
-            Some(T::Arr(a, _)) => &a[..],
-            _ => &[],
-        };
-        let mut locals: Vec<_> = ps
-            .iter()
-            .enumerate()
-            .map(|(i, (n, _))| local(Some(n), closure(args.get(i)), false, false))
-            .collect();
+    fn lambda(&mut self, e: &Expr, ps: &Params<Option<hir::Type>>, cs: &[String], b: &Expr) -> Rhs {
+        let mut locals = param_locals(self.types, ps);
         let ids = cs
             .iter()
             .map(|n| {
-                let p = self.resolve(n).expect("checked capture");
+                let &(Bound(source, _), ref p) = self.resolve(n).expect("checked capture");
                 let id = if p.1.is_empty() {
                     p.0
                 } else {
-                    let id = self.slot(true);
+                    let (p, id) = (p.clone(), self.slot(source));
                     self.assign(id, Use(Operand(Read(p), e.span)), e.span);
                     id
                 };
-                let l = &self.graph.locals[id as usize];
-                locals.push(local(Some(n), l.closure, l.unset, false));
+                let unset = self.graph.locals[id as usize].unset;
+                locals.push(local(self.types, Some(n), source, unset, false));
                 id
             })
             .collect();
-        let g = build(self.types, self.type_params, locals, b, false);
-        Closure(Box::new(g), ids)
+        Closure(Box::new(build(self.types, locals, b, false)), ids)
     }
 
     fn optional(&mut self, e: Option<&Expr>, dst: Id, span: TextRange) {
@@ -463,23 +488,15 @@ impl Builder<'_> {
             self.expr(x, None);
             return self.end(Fail(RuntimeKind::InvalidValue), span);
         }
-        // TODO: 3단계에서 가드의 뿌리 저장을 거부하는 규칙으로 대체.
-        let clean = |id: Id| {
-            let root = self.graph.locals[id as usize].name.as_slice();
-            !arms.iter().any(|Arm(_, g, _)| {
-                g.as_ref()
-                    .is_some_and(|g| !hir::free_vars(root, &[], g).is_empty())
-            })
-        };
         let (src, source) = match self.atomic(x) {
-            Some(Operand(Read(p), s)) if clean(p.0) => (p, s),
+            Some(Operand(Read(p), s)) => (p, s),
             _ => (Place(self.temp(x), vec![]), strip(x).span),
         };
         let (input, end) = (Operand(Read(src.clone()), source), self.block());
         for Arm(p, guard, body) in arms {
             let (names, miss) = (self.names.len(), self.block());
             self.branch_on(miss, span, |b| {
-                let flag = b.slot(false);
+                let flag = b.alloc(Local::default());
                 b.assign(flag, Matches(input.clone(), p.clone()), span);
                 read_id(flag, span)
             });
@@ -487,14 +504,13 @@ impl Builder<'_> {
             projections(p, &src, &mut bindings);
             if let Some(g) = guard {
                 self.names.extend(bindings.iter().cloned());
-                self.branch_on(miss, g.span, |b| b.operand(g, false));
+                self.guards.push(src.clone());
+                self.branch_on(miss, g.span, |b| b.operand(g, false, false));
+                self.guards.pop();
                 self.names.truncate(names);
             }
             let arm_mark = self.live.len();
-            for (n, p) in bindings {
-                let id = self.alloc(local(Some(&n), true, false, false));
-                self.assign(id, Use(Operand(Read(p), span)), span);
-            }
+            self.bind_pat(bindings, source, span, false);
             self.expr(body, Some(dst));
             self.leave(arm_mark, span);
             self.names.truncate(names);
@@ -503,28 +519,31 @@ impl Builder<'_> {
         self.next(Fail(RuntimeKind::InvalidValue), span, end);
     }
 
+    fn bind_pat(&mut self, bs: Vec<(Binding, Place)>, src: TextRange, s: TextRange, sv: bool) {
+        for (n, p) in bs {
+            let id = self.alloc(local(self.types, Some(&n), n.0, false, sv));
+            let op = self.value(Operand(Read(p), src), n.0);
+            self.assign(id, Use(op), s);
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt, saved: bool) {
         match s {
             Stmt::Bind(n, _, e) => {
-                let c = closure(self.types.type_at(e.id));
-                let id = self.alloc(local(None, c, false, saved));
+                let id = self.alloc(local(self.types, None, n.0, false, saved));
                 self.expr(e, Some(id));
-                self.graph.locals[id as usize].name = Some(n.clone());
+                self.graph.locals[id as usize].name = Some(n.1.clone());
                 self.names.push((n.clone(), Place(id, vec![])));
             }
-            Stmt::Declare(n, ty) => {
-                let c = declared_closure(ty, self.type_params);
-                let id = self.alloc(local(Some(n), c, true, saved));
+            Stmt::Declare(n, _) => {
+                let id = self.alloc(local(self.types, Some(n), n.0, true, saved));
                 self.assign(id, Uninit, TextRange::default());
             }
             Stmt::Destructure(p, span, e) => {
                 let (pos, src) = (self.live.len(), self.temp(e));
                 let mut bindings = vec![];
                 projections(p, &Place(src, vec![]), &mut bindings);
-                for (n, field) in bindings {
-                    let id = self.alloc(local(Some(&n), true, false, saved));
-                    self.assign(id, Use(Operand(Read(field), *span)), *span);
-                }
+                self.bind_pat(bindings, *span, *span, saved);
                 self.step(Drop(src), *span);
                 self.live.remove(pos);
             }
@@ -535,10 +554,13 @@ impl Builder<'_> {
                     id,
                     fields,
                 } = v;
-                let (mark, input) = (self.live.len(), self.operand(e, false));
-                let mut p = self.resolve(name).expect("checked assignment");
+                let (mark, input) = (self.live.len(), self.operand(e, false, true));
+                let mut p = self.resolve(name).expect("checked assignment").1.clone();
                 if !fields.is_empty() {
                     p.1.extend(self.types.path(*id));
+                }
+                if self.guards.iter().any(|g| g.0 == p.0) {
+                    self.step(GuardViolation, *span);
                 }
                 self.step(Assign(p, Use(input)), *span);
                 self.leave(mark, *span);
@@ -548,7 +570,7 @@ impl Builder<'_> {
     }
 }
 
-fn projections(p: &Pattern, src: &Place, out: &mut Vec<(String, Place)>) {
+fn projections(p: &Pattern, src: &Place, out: &mut Vec<(Binding, Place)>) {
     match p {
         Pattern::Any(Some(n)) => out.push((n.clone(), src.clone())),
         Pattern::Product(_, ps) => {
@@ -562,21 +584,23 @@ fn projections(p: &Pattern, src: &Place, out: &mut Vec<(String, Place)>) {
     }
 }
 
+fn param_locals<T>(types: &Checked, ps: &Params<T>) -> Vec<Local> {
+    ps.iter()
+        .enumerate()
+        .map(|(i, (n, _))| local(types, Some(n), ExprId(ps.0 .0 + i), false, false))
+        .collect()
+}
+
 /// Lowers one checked function with its parameters in calling-convention order.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn function(types: &Checked, f: &hir::Function) -> Graph {
-    let locals = f
-        .params
-        .iter()
-        .map(|(n, ty)| local(Some(n), declared_closure(ty, &f.type_params), false, false))
-        .collect();
-    build(types, &f.type_params, locals, &f.body, false)
+    build(types, param_locals(types, &f.params), &f.body, false)
 }
 
 /// Lowers a submission with its persistent locals kept across calls.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn chunk(types: &Checked, e: &Expr, locals: Vec<Local>) -> Graph {
-    build(types, &[], locals, e, true)
+    build(types, locals, e, true)
 }
 
 #[cfg(debug_assertions)]
@@ -586,6 +610,7 @@ impl Graph {
     /// - Each local may have at most one `Live`; saved locals and the result have none.
     /// - Reads, writes and captures require a live local, a saved local or the result.
     /// - Only live locals may be dropped, and all live IDs must be below each scope bound.
+    /// - Dropping a moved local releases nothing.
     /// - A return requires an empty live set.
     fn verify(&self) {
         use std::collections::BTreeSet;
@@ -612,12 +637,13 @@ impl Graph {
                 );
             };
             let read = |v: &Operand, live: &BTreeSet<Id>| {
-                if let Read(p) = &v.0 {
+                if let Read(p) | Move(p) = &v.0 {
                     check(p.0, live);
                 }
             };
             for (step, _) in &b.steps {
                 match step {
+                    GuardViolation => {}
                     Scope(first) => assert!(
                         live.last().is_none_or(|&id| id < *first),
                         "local IDs must be below {first} after Scope in block {i}: {live:?}"
@@ -710,4 +736,36 @@ fn nested_field_reads_keep_the_parameter_as_their_root() {
     };
     assert!(matches!(&args[0].0, Read(p) if p.0 == a.0 && p.1.is_empty()));
     assert!(matches!(&args[1].0, Read(p) if p.0 == 0 && p.1 == [0, 1]));
+}
+
+#[cfg(test)]
+#[test]
+fn local_grades_follow_bindings_through_destructuring_and_shadowing() {
+    let p = crate::check(
+        "copy enum E<a> { V(a) }
+        fn f(p: (E<bool>, Box<bool>)) { (x, y) = p; mut x: bool; id = z -> z }",
+    )
+    .unwrap();
+    let g = function(&p.types, &p.module.functions[0]);
+    let named: Vec<_> = g
+        .locals
+        .iter()
+        .filter_map(|l| {
+            Some((
+                l.name.as_deref()?,
+                l.copy,
+                p.types.type_at(l.type_id?).is_some(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("p", false, true),
+            ("x", true, true),
+            ("y", false, true),
+            ("x", true, true),
+            ("id", true, false),
+        ]
+    );
 }

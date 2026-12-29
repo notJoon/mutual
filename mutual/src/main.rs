@@ -60,6 +60,7 @@ fn render(file: &Path, src: &str, index: &LineIndex, e: &Diagnostic) -> u8 {
     let (kind, code) = match &e.kind {
         DiagnosticKind::Syntax(_) => ("Parse".to_owned(), 1),
         DiagnosticKind::Lower(k) => (format!("{k:?}"), 1),
+        DiagnosticKind::Ownership => ("Ownership".into(), 1),
         DiagnosticKind::Type(k) => (format!("{k:?}"), 1),
         DiagnosticKind::Entry(k) => (format!("{k:?}"), 1),
         DiagnosticKind::Runtime(k) => (format!("{k:?}"), 3),

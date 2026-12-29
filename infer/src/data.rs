@@ -136,6 +136,9 @@ struct Inhabitance {
 impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
         for d in data {
+            if d.copy {
+                self.bindings.copy.insert(d.name.clone());
+            }
             self.bindings.data_bounds.insert(
                 d.name.clone(),
                 d.params.iter().map(|p| d.ord.contains(p)).collect(),
@@ -149,7 +152,7 @@ impl Infer {
                 }
             }
             for (shape, fields) in &d.constructors {
-                let fields = fields
+                let fields: Vec<_> = fields
                     .iter()
                     .map(|t| self.resolve(t))
                     .collect::<Result<_, _>>()
@@ -158,6 +161,10 @@ impl Infer {
                             .take()
                             .unwrap_or_else(|| module::diagnostic(k, d.span))
                     })?;
+                let copy = &self.bindings.copy;
+                if d.copy && !fields.iter().all(|t| t.is_copy(copy, &ids, &mut |_| false)) {
+                    return Err(module::diagnostic(ErrorKind::NonCopyField, d.span));
+                }
                 let (Shape::Record(n, _) | Shape::Variant(n)) = shape else {
                     unreachable!()
                 };
@@ -201,7 +208,7 @@ impl Infer {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
             if self.bindings.data_bounds[n][i] {
-                self.constrain(&t, Constraint::Comparable)?;
+                self.constrain(&t, (Numeric::Comparable, None))?;
             }
             types.push(t);
         }
@@ -216,7 +223,7 @@ impl Infer {
             .map(|p| {
                 let id = self.fresh();
                 if self.bindings.ordered.contains(p) {
-                    self.constraints[id - self.first_id] = Some(Constraint::Comparable);
+                    self.constraints[id - self.first_id].0 = Numeric::Comparable;
                 }
                 Meta(id)
             })
@@ -293,7 +300,7 @@ impl Infer {
         match p {
             Pattern::Any(n) => {
                 if let Some(n) = n {
-                    self.env.push((n.clone(), t.clone(), false));
+                    self.bind(n, t.clone(), false);
                 }
             }
             Pattern::Unit => self.unify(t, &Unit)?,

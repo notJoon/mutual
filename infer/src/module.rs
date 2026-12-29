@@ -6,6 +6,7 @@ pub struct Checked {
     targets: HashMap<ExprId, usize>,
     paths: HashMap<ExprId, Vec<usize>>,
     types: Vec<Option<InferredType>>,
+    copy: Vec<Option<bool>>,
     literals: Vec<Option<integer::Integer>>,
     signatures: HashMap<String, String>,
 }
@@ -27,7 +28,17 @@ impl Checked {
         &self.paths[&id]
     }
 
-    /// Returns the expression type when fully determined.
+    /// Returns the recorded Copy grade of an expression or binding, or `false` for an unknown ID.
+    ///
+    /// Integers, booleans, unit and functions are Copy. Tuples require Copy components,
+    /// and instances of `copy` declarations require Copy arguments. A `forall` binding
+    /// uses the grade of its body with rigid variables. A field use takes its instantiated grade.
+    /// An unresolved type variable counts as Copy only if capture imposed a Copy constraint.
+    pub fn is_copy(&self, id: ExprId) -> bool {
+        self.copy.get(id.0).copied().flatten().unwrap_or(false)
+    }
+
+    /// Returns the expression or binding type when fully determined.
     pub fn type_at(&self, id: ExprId) -> Option<&InferredType> {
         self.types.get(id.0)?.as_ref()
     }
@@ -59,7 +70,7 @@ pub struct Diagnostic {
 }
 
 /// Checks a module in a fresh [`Session`] and returns its expression types and function signatures.
-/// Each expression and store target must have its own [`ExprId`].
+/// Each binding, expression, and store target must have its own [`ExprId`].
 ///
 /// # Errors
 ///
@@ -198,7 +209,9 @@ impl Session {
             let start = cx.env.len();
             cx.diverges = false;
             cx.vars = vars;
-            cx.env.extend(params);
+            for (i, (n, ty, _)) in params.into_iter().enumerate() {
+                cx.bind(&hir::Bound(ExprId(f.params.0 .0 + i), n), ty, false);
+            }
             cx.return_types.extend(result.clone());
             let body = match result {
                 Some(ty) => cx.check(&f.body, &ty),
@@ -215,13 +228,11 @@ impl Session {
             cx.solutions.clear();
         }
 
-        if errors.is_empty() {
-            self.checked = checked;
-            self.entry.bindings = cx.bindings;
-            self.functions += module.functions.len();
-            return Ok(());
-        }
-        Err(errors)
+        cx.take_errors(errors)?;
+        self.checked = checked;
+        self.entry.bindings = cx.bindings;
+        self.functions += module.functions.len();
+        Ok(())
     }
 
     /// Checks the next fragment of the open statement block and returns the session that
@@ -245,14 +256,19 @@ impl Session {
         });
         let mut errors = Vec::new();
         cx.finish(result, block.span, &mut candidate.checked, &mut errors);
-        if errors.is_empty() {
-            return Ok(candidate);
-        }
-        Err(errors)
+        candidate.entry.take_errors(errors)?;
+        Ok(candidate)
     }
 }
 
 impl Infer {
+    fn take_errors(&mut self, mut errors: Vec<Diagnostic>) -> Result<(), Vec<Diagnostic>> {
+        if let (true, Some(s)) = (errors.is_empty(), self.capture_error.take()) {
+            errors.push(diagnostic(ErrorKind::NonCopyCapture, s));
+        }
+        errors.is_empty().then_some(()).ok_or(errors)
+    }
+
     fn finish(
         &mut self,
         body: Result<(), ErrorKind>,
@@ -271,6 +287,7 @@ impl Infer {
         } else {
             for id in std::mem::take(&mut self.recorded) {
                 let ty = self.types[id.0].take().unwrap();
+                *slot(&mut checked.copy, id) = Some(self.copy_grade(&ty, None));
                 if let Some(resolved) = self.resolved(&ty) {
                     *slot(&mut checked.types, id) = Some(resolved);
                 } else {
@@ -307,6 +324,8 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
         related: None,
         help: None,
         message: match kind {
+            ErrorKind::NonCopyCapture => "closure capture requires a Copy value",
+            ErrorKind::NonCopyField => "copy declaration requires Copy fields and variant payloads",
             ErrorKind::NonExhaustive => "match does not cover all values",
             ErrorKind::MissingField => "missing field",
             ErrorKind::DuplicateField => "duplicate field",

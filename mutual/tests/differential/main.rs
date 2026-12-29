@@ -19,6 +19,11 @@ struct Outcome {
 fn observe(src: &str, run: impl FnOnce(&mut Vec<u8>) -> Result<(), Diagnostic>) -> Outcome {
     let mut out = Vec::new();
     let error = run(&mut out).err().map(|e| {
+        assert_ne!(
+            e.kind,
+            mutual::DiagnosticKind::Runtime(mutual::RuntimeKind::Uninitialized),
+            "{src}"
+        );
         // Compare the offsets as well as the text: two reads of `u` have the same text.
         let text = e.span.map(|s| &src[s]);
         format!("{:?} at {:?} {text:?}: {}", e.kind, e.span, e.message)
@@ -38,9 +43,20 @@ fn vm_matches_reference_evaluator() {
     let cases = env("MUTUAL_DIFF_CASES", 2000);
     let first = env("MUTUAL_DIFF_SEED", 0);
     let (mut checked, mut failed_at_runtime) = (0, 0);
+    let mut ownership_errors = 0;
     for seed in first..first + cases {
         let src = generate::Gen::new(seed).program();
-        let Ok(program) = check(&src) else { continue };
+        let program = match check(&src) {
+            Ok(program) => program,
+            Err(errors) => {
+                ownership_errors += usize::from(
+                    errors
+                        .iter()
+                        .any(|e| e.kind == mutual::DiagnosticKind::Ownership),
+                );
+                continue;
+            }
+        };
         checked += 1;
         let expected = observe(&src, |out| reference::eval(&program, out));
         let actual = observe(&src, |out| eval(&program, out));
@@ -50,6 +66,7 @@ fn vm_matches_reference_evaluator() {
             "seed {seed} (replay with MUTUAL_DIFF_SEED={seed} MUTUAL_DIFF_CASES=1):\n{src}"
         );
     }
+    eprintln!("{checked} executed, {failed_at_runtime} runtime errors, {ownership_errors} rejected by ownership");
     // Guard against the generator drifting into programs that never type check or never fail.
     if cases >= 500 {
         assert!(
@@ -150,7 +167,7 @@ fn data_examples_agree_with_goldens() {
 #[test]
 fn generic_methods_preserve_copies_and_constructor_evaluation_order() {
     assert_execution(
-        "struct Pair<a> { x: a, y: a }
+        "copy struct Pair<a> { x: a, y: a }
          impl Pair<t> {
            fn new(x,y: t) -> Pair<t> { Pair { x: x, y: y } }
            fn first(self) -> t { self.x }

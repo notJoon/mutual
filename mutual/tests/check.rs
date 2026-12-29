@@ -38,7 +38,6 @@ accepts! {
     min: "fn f() -> i8 { -128i8 }" => ["f": "() -> i8"],
     tuple_arg: "fn f(g: ((i32, i32)) -> bool, p: (i32, i32)) -> bool { g(p) }" => ["f": "(((i32, i32)) -> bool, (i32, i32)) -> bool"],
     builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
-    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }",
     int_id: "fn f() -> i32 { (x -> x : i32 -> i32)(1) }",
     pass_id: "fn g(f: forall a. a -> a) -> i32 { f(1) }
               fn test() -> i32 { g(x -> x) }",
@@ -90,6 +89,7 @@ macro_rules! rejects {
 }
 
 rejects! {
+    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }" => mutual::DiagnosticKind::Ownership, "y -> x",
     nested_match: "enum E { A, B(bool) }\nfn f(x: E) { match x { A -> (), B(true) -> () } }" => Type(NonExhaustive), "match x { A -> (), B(true) -> () }",
     missing_field: "struct P { x: bool }\nfn f() -> P { P {} }" => Type(MissingField), "P {}",
     repeated_field: "struct P { x: bool }\nfn f() -> P { P { x: true, x: false } }" => Type(DuplicateField), "x",

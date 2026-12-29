@@ -144,11 +144,21 @@ impl Cx {
         self.ty(ast::Type::cast(n.clone()).ok_or_else(|| unsupported(&n))?)
     }
 
-    fn expr(&mut self, span: syntax::TextRange, kind: ExprKind) -> Expr {
+    fn id(&mut self) -> ExprId {
         let id = self.next;
         self.next += 1;
+        ExprId(id)
+    }
+
+    fn parameters<T>(&mut self, ps: Vec<(String, T)>) -> Params<T> {
+        let first = ExprId(self.next);
+        self.next += ps.len();
+        Bound(first, ps)
+    }
+
+    fn expr(&mut self, span: syntax::TextRange, kind: ExprKind) -> Expr {
         Expr {
-            id: ExprId(id),
+            id: self.id(),
             span,
             kind,
         }
@@ -226,7 +236,7 @@ fn function(
         ord,
         body: expr(ast::Expr::Block(body), cx)?,
         type_params,
-        params,
+        params: cx.parameters(params),
         result: Some(result),
     })
 }
@@ -259,7 +269,7 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 }
             }
             ast::Statement::Declare(s) => Stmt::Declare(
-                name(s.name().ok_or_else(missing)?)?,
+                Bound(cx.id(), name(s.name().ok_or_else(missing)?)?),
                 cx.ty(s.ty().ok_or_else(missing)?)?,
             ),
             ast::Statement::Store(s) => {
@@ -272,8 +282,7 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 fields.reverse();
                 let span = target.text_range();
                 let name = name(target)?;
-                let id = ExprId(cx.next);
-                cx.next += 1;
+                let id = cx.id();
                 Stmt::Store(
                     Place::Var {
                         name,
@@ -294,7 +303,7 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
             }
         };
         if let Stmt::Bind(n, ..) | Stmt::Declare(n, _) = &stmt {
-            cx.locals.push(n.clone());
+            cx.locals.push(n.1.clone());
         }
         stmts.push(stmt);
     }
@@ -507,7 +516,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             cx.locals.truncate(start);
             let captures = free_vars(&cx.locals, &args, &body);
             E::Lam {
-                params: args,
+                params: cx.parameters(args),
                 captures,
                 body,
             }
@@ -546,7 +555,11 @@ fn invalid(kind: infer::ErrorKind, n: &Node, message: &str) -> Diagnostic {
 impl Cx {
     fn data(&mut self, n: &Node) -> Result<Data> {
         use infer::ErrorKind::*;
-        let head = first(n)?;
+        let mut parts = n.children().peekable();
+        let copy = parts
+            .next_if(|p| p.first_token().is_some_and(|t| t.kind() == COPY_KW))
+            .is_some();
+        let head = parts.next().ok_or_else(|| unsupported(n))?;
         let id = name(head.clone())?;
         if self.data_params.contains_key(&id) || id == "Box" {
             return Err(invalid(DuplicateConstructor, &head, "duplicate type name"));
@@ -556,7 +569,7 @@ impl Cx {
         let mut constructors = Vec::new();
         let mut labels = Vec::new();
         let mut fields = Vec::new();
-        for part in n.children().skip(1) {
+        for part in parts {
             match part.kind() {
                 GENERICS => {
                     for param in part.children() {
@@ -611,6 +624,7 @@ impl Cx {
         self.data_params
             .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
         Ok(Data {
+            copy,
             name: id,
             span: head.text_range(),
             params,
@@ -674,24 +688,24 @@ impl Cx {
         })
     }
 
-    fn pattern(&self, n: &Node) -> Result<Pattern> {
-        let product = |shape, skip| {
+    fn pattern(&mut self, n: &Node) -> Result<Pattern> {
+        let product = |cx: &mut Self, shape, skip| {
             Ok(Pattern::Product(
                 shape,
                 n.children()
                     .skip(skip)
-                    .map(|p| self.pattern(&p))
+                    .map(|p| cx.pattern(&p))
                     .collect::<Result<_>>()?,
             ))
         };
         match n.kind() {
             GROUP => self.pattern(&first(n)?),
             UNIT => Ok(Pattern::Unit),
-            TUPLE => product(Shape::Tuple, 0),
+            TUPLE => product(self, Shape::Tuple, 0),
             APPLY => {
                 let id = name(first(n)?)?;
-                match self.shapes.get(&id) {
-                    Some(shape @ Shape::Variant(_)) => product(shape.clone(), 1),
+                match self.shapes.get(&id).cloned() {
+                    Some(shape @ Shape::Variant(_)) => product(self, shape, 1),
                     _ => Err(invalid(
                         infer::ErrorKind::UnboundVariable,
                         n,
@@ -725,8 +739,8 @@ impl Cx {
                     _ => {
                         let id = name(n.clone())?;
                         match self.shapes.get(&id) {
-                            Some(shape @ Shape::Variant(_)) => product(shape.clone(), 0),
-                            _ => Ok(Pattern::Any(Some(id))),
+                            Some(shape @ Shape::Variant(_)) => product(self, shape.clone(), 0),
+                            _ => Ok(Pattern::Any(Some(Bound(self.id(), id)))),
                         }
                     }
                 }
