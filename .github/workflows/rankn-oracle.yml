@@ -1,0 +1,22 @@
+name: Rank-n oracle
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14.1'
+      - name: Build the paper prototype
+        run: |
+          oracle=$(tools/rankn-oracle/setup.sh)
+          echo "MUTUAL_RANKN_ORACLE=$oracle" >> "$GITHUB_ENV"
+      - run: cargo test -p mutual --test rankn_oracle -- --ignored

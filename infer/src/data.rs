@@ -12,18 +12,13 @@ pub(super) struct Constructor {
 
 impl Constructor {
     fn fields(&self, args: &[Ty]) -> Vec<Ty> {
-        self.fields
+        let replacements = self
+            .params
             .iter()
-            .map(|t| {
-                t.map(&mut |v| {
-                    let Rigid(id) = v else { return None };
-                    self.params
-                        .iter()
-                        .position(|i| i == id)
-                        .map(|i| args[i].clone())
-                })
-            })
-            .collect()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect();
+        self.fields.iter().map(|t| t.subst(&replacements)).collect()
     }
 }
 
@@ -200,6 +195,9 @@ impl Infer {
         let mut types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let t = self.resolve(arg)?;
+            if t.contains_forall() {
+                return self.fail(ErrorKind::PolymorphicTypeArgument, s);
+            }
             if self.bindings.data_bounds[n][i] {
                 self.constrain(&t, Constraint::Comparable)?;
             }
@@ -232,8 +230,15 @@ impl Infer {
     ) -> Result<Ty, ErrorKind> {
         let (fields, result) = match shape {
             Shape::Tuple => {
+                let Some(expected) = expected else {
+                    return args
+                        .iter()
+                        .map(|(_, e)| self.infer(e))
+                        .collect::<Result<_, _>>()
+                        .map(Tuple);
+                };
                 let fields = match expected {
-                    Some(Tuple(fields)) => fields.clone(),
+                    Tuple(fields) => fields.clone(),
                     _ => args.iter().map(|_| self.meta()).collect(),
                 };
                 (fields.clone(), Tuple(fields))
@@ -295,15 +300,15 @@ impl Infer {
                 self.pattern_integers.push((ty, *n, span));
             }
             Pattern::Product(shape, ps) => {
-                let (fields, result) = match shape {
-                    Shape::Variant(n) => self.constructor(n),
-                    Shape::Tuple => {
-                        let ts = ps.iter().map(|_| self.meta()).collect::<Vec<_>>();
-                        (ts.clone(), Tuple(ts))
+                let fields = match shape {
+                    Shape::Variant(n) => {
+                        let (fields, result) = self.constructor(n);
+                        self.unify(t, &result)?;
+                        fields
                     }
+                    Shape::Tuple => self.tuple_parts(self.zonk(t), ps.len())?,
                     _ => unreachable!(),
                 };
-                self.unify(t, &result)?;
                 if ps.len() != fields.len() {
                     return Err(ErrorKind::ArityMismatch);
                 }
@@ -320,8 +325,8 @@ impl Infer {
         x: &Expr,
         arms: &[Arm],
         span: TextRange,
-        result: &Ty,
-    ) -> Result<(), ErrorKind> {
+        mut result: Option<Ty>,
+    ) -> Result<Ty, ErrorKind> {
         let ty = self.infer(x)?;
         let before = self.diverges;
         let mut diverges = true;
@@ -335,7 +340,11 @@ impl Infer {
             } else {
                 rows.push(vec![p.clone()]);
             }
-            self.check(b, result)?;
+            if let Some(ty) = &result {
+                self.check(b, ty)?;
+            } else {
+                result = Some(self.infer_sigma(b)?);
+            }
             diverges &= self.diverges;
             self.env.truncate(scope);
         }
@@ -346,7 +355,7 @@ impl Infer {
             self.error = Some(d);
             return Err(ErrorKind::NonExhaustive);
         }
-        Ok(())
+        Ok(result.unwrap_or_else(|| self.meta()))
     }
 
     // Value existence depends only on whether each type argument has an inhabitant.

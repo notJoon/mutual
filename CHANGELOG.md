@@ -37,6 +37,21 @@
 
 - `tree-sitter-mutual`은 편집기와 REPL이 공유하는 문법과 구문 강조 쿼리를 제공합니다.
 - `formal/`의 Lean 4 모델은 뷰의 접근 모드를 반영하고, 접근 범위(footprint) 요약을 이용한 호출 판정의 건전성을 증명합니다.
+- `tools/rankn-oracle/`의 차등 테스트는 생성한 항을 논문 프로토타입([출처](tools/rankn-oracle/CITATION.md))과 mutual에 함께 넣어 타입 판정을 비교합니다.
 - [언어 명세](docs/spec.md), [잠정 문법](docs/grammar.md), [REPL 사용법](mutual/src/repl/README.md), [예제 프로그램](examples/)을 제공합니다.
+
+### Changed
+
+- 불변 바인딩은 선언된 `forall` 타입을 그대로 보존하고, 변수를 사용할 때 인스턴스화합니다. 블록의 꼬리 식과 `if`·`match` 분기를 거쳐도 보존됩니다.
+- `mut` 바인딩은 첫 값의 타입을 단형으로 고정합니다. 다형 칸이 필요하면 `mut x: forall a. a -> a`처럼 선언합니다.
+- 타입 변수는 단형 타입으로만 인스턴스화합니다. 다형 타입으로 채우는 impredicative 인스턴스화는 하지 않습니다.
+- 명목 타입의 타입 인자에는 `forall`을 쓸 수 없습니다. 생성자의 필드와 페이로드에는 계속 쓸 수 있습니다.
+
+### Fixed
+
+- 안쪽 `forall`이 묶은 타입 변수까지 치환해, 잘못된 타입의 값이 검사를 통과하던 문제를 고쳤습니다.
+- 튜플을 거쳐 타입 변수가 다형 타입으로 채워지고, 판정이 인자 순서에 따라 달라지던 문제를 고쳤습니다.
+- `forall` 주석이 붙은 블록 안의 `return`으로 타입 변수가 범위를 벗어나던 문제를 고쳤습니다.
+- 추론 위치의 튜플에 고계 함수를 담으면 거부되던 문제를 고쳤습니다.
 
 [Unreleased]: https://github.com/notJoon/mutual/commits/main

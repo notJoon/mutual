@@ -186,11 +186,12 @@ impl Session {
             cx.diverges = false;
             cx.vars = vars;
             cx.env.extend(params);
-            cx.result = result.clone();
+            cx.return_types.extend(result.clone());
             let body = match result {
                 Some(ty) => cx.check(&f.body, &ty),
                 None => cx.infer(&f.body).map(|_| ()),
             };
+            cx.return_types.clear();
             cx.finish(body, f.body.span, &mut checked, &mut errors);
             for id in cx.recorded.drain(..) {
                 cx.types[id.0] = None;
@@ -304,6 +305,7 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
             ErrorKind::DuplicateFunction => "duplicate function definition",
             ErrorKind::ArityMismatch => "wrong number of arguments",
             ErrorKind::IntegerOutOfRange => "integer literal out of range",
+            ErrorKind::PolymorphicTypeArgument => "type constructor arguments must be monotypes",
             ErrorKind::UnknownType => "unknown type",
             ErrorKind::Mismatch => "incompatible types",
             ErrorKind::AmbiguousInteger => "integer type is ambiguous",

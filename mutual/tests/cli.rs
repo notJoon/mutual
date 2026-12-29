@@ -44,14 +44,16 @@ fn golden() {
         "gcd",
         "sum",
         "higher_rank",
+        "poly_data",
         "parity",
         "errors/overflow",
+        "errors/poly_overflow",
         "errors/ambiguous",
         "errors/arity",
     ] {
         let path = format!("examples/{name}.mt");
         let o = cli(&["run", &path]);
-        let code = if name == "errors/overflow" {
+        let code = if name.ends_with("overflow") {
             3
         } else if name.starts_with("errors/") {
             1

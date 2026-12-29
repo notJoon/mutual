@@ -1,0 +1,3 @@
+examples/errors/poly_overflow.mt:3:19: runtime error[Overflow]: integer overflow
+fn main() -> u8 { id(255u8) + 1 }
+                  ^^^^^^^^^^^^^

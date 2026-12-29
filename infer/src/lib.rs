@@ -23,6 +23,8 @@ pub enum ErrorKind {
     SkolemEscape,
     /// A name is out of scope.
     UnboundVariable,
+    /// A nominal type argument contains a quantifier.
+    PolymorphicTypeArgument,
     /// A type name is out of scope.
     UnknownType,
     /// An integer type could not be determined.
@@ -142,6 +144,24 @@ impl Ty {
         }
     }
 
+    fn subst(&self, replacements: &HashMap<usize, Ty>) -> Ty {
+        self.map(&mut |t| match t {
+            Rigid(id) => replacements.get(id).cloned(),
+            All(ids, body) if ids.iter().any(|id| replacements.contains_key(id)) => {
+                let mut visible = replacements.clone();
+                for id in ids {
+                    visible.remove(id);
+                }
+                Some(All(ids.clone(), body.subst(&visible).into()))
+            }
+            _ => None,
+        })
+    }
+
+    fn contains_forall(&self) -> bool {
+        self.any(&mut |t| matches!(t, All(..)))
+    }
+
     fn any(&self, p: &mut impl FnMut(&Ty) -> bool) -> bool {
         p(self)
             || match self {
@@ -194,7 +214,7 @@ struct Infer {
     recorded: Vec<ExprId>,
     literals: Vec<(ExprId, TextRange, i128)>,
     error: Option<Diagnostic>,
-    result: Option<Ty>,
+    return_types: Vec<Ty>,
     loops: Vec<bool>,
     diverges: bool,
     captured_bindings: Vec<usize>,
@@ -257,13 +277,7 @@ impl Infer {
                     (i, v)
                 })
                 .collect();
-            t = b.map(&mut |x| {
-                if let Rigid(i) = x {
-                    replacements.get(i).cloned()
-                } else {
-                    None
-                }
-            });
+            t = b.subst(&replacements);
         }
         t
     }
@@ -276,9 +290,12 @@ impl Infer {
         }
     }
 
-    // Both arguments are free of forall after zonking.
+    // Only monotypes may participate in unification.
     fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let (a, b) = (self.zonk(a), self.zonk(b));
+        if a.contains_forall() || b.contains_forall() {
+            return Err(ErrorKind::Mismatch);
+        }
         if a == b {
             return Ok(());
         }
@@ -332,6 +349,18 @@ impl Infer {
         Ok((args, result))
     }
 
+    fn tuple_parts(&mut self, t: Ty, count: usize) -> Result<Vec<Ty>, ErrorKind> {
+        if let Tuple(fields) = t {
+            if fields.len() != count {
+                return Err(ErrorKind::Mismatch);
+            }
+            return Ok(fields);
+        }
+        let fields: Vec<_> = (0..count).map(|_| self.meta()).collect();
+        self.unify(&t, &Tuple(fields.clone()))?;
+        Ok(fields)
+    }
+
     fn escape(&self, sk: &[usize], roots: &[&Ty]) -> Result<(), ErrorKind> {
         if sk.is_empty() {
             return Ok(());
@@ -341,6 +370,7 @@ impl Infer {
             .env
             .iter()
             .map(|(_, t, _)| t)
+            .chain(&self.return_types)
             .chain(roots.iter().copied())
             .any(|t| {
                 self.zonk(t)
@@ -363,6 +393,13 @@ impl Infer {
                 self.relate_list(ys, xs, Self::sub)?;
                 self.sub(x, y)?;
             }
+            (meta @ Meta(_), tuple @ Tuple(fields)) | (tuple @ Tuple(fields), meta @ Meta(_)) => {
+                if tuple.any(&mut |t| t == meta) {
+                    return Err(ErrorKind::OccursCheck);
+                }
+                self.tuple_parts(meta.clone(), fields.len())?;
+                self.sub(&source, &target)?;
+            }
             (meta @ Meta(_), arr @ Arr(args, _)) | (arr @ Arr(args, _), meta @ Meta(_)) => {
                 if arr.any(&mut |t| t == meta) {
                     return Err(ErrorKind::OccursCheck);
@@ -379,7 +416,9 @@ impl Infer {
         let mut sk = Vec::new();
         let target = self.deep(self.zonk(t), &mut sk);
         match &e.kind {
-            ExprKind::Match(x, arms) => self.match_expr(x, arms, e.span, &target)?,
+            ExprKind::Match(x, arms) => {
+                self.match_expr(x, arms, e.span, Some(target))?;
+            }
             ExprKind::Make(shape, args) => {
                 self.product(shape, args, Some(&target))?;
             }
@@ -487,11 +526,7 @@ impl Infer {
                 }
                 result
             }
-            ExprKind::Match(x, arms) => {
-                let result = self.meta();
-                self.match_expr(x, arms, e.span, &result)?;
-                result
-            }
+            ExprKind::Match(x, arms) => self.match_expr(x, arms, e.span, None)?,
             ExprKind::App(f, xs) => {
                 let t = self.infer(f)?;
                 let (args, res) = self.parts(t, xs.len()).inspect_err(|error| {
@@ -527,7 +562,7 @@ impl Infer {
                 self.check(cond, &Bool)?;
                 let before = self.diverges;
                 if let Some(no) = no {
-                    let ty = self.infer(yes)?;
+                    let ty = self.infer_sigma(yes)?;
                     let left = std::mem::replace(&mut self.diverges, before);
                     self.check(no, &ty)?;
                     self.diverges &= left;
@@ -558,7 +593,11 @@ impl Infer {
             }
             ExprKind::Return(value) => {
                 self.returned = true;
-                let result = self.result.clone().ok_or(ErrorKind::Unsupported)?;
+                let result = self
+                    .return_types
+                    .last()
+                    .cloned()
+                    .ok_or(ErrorKind::Unsupported)?;
                 if let Some(value) = value {
                     self.check(value, &result)?;
                 } else {
@@ -599,7 +638,7 @@ impl Infer {
                 }
             }
         };
-        Ok(self.open(self.zonk(&t), None))
+        Ok(self.zonk(&t))
     }
 }
 
@@ -813,6 +852,14 @@ impl Infer {
     }
 
     fn infer(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
+        let ty = self.infer_sigma(e)?;
+        let ty = self.open(ty, None);
+        *self.type_slot(e.id) = Some(ty.clone());
+        Ok(ty)
+    }
+
+    // Preserve the result scheme until its caller requests an instantiation.
+    fn infer_sigma(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         self.infer_inner(e)
             .inspect(|ty| {
                 *self.type_slot(e.id) = Some(ty.clone());
@@ -837,7 +884,7 @@ impl Infer {
         expected: Option<Ty>,
     ) -> Result<Ty, ErrorKind> {
         let res = expected.clone().unwrap_or_else(|| self.meta());
-        let outer = self.result.replace(res.clone());
+        self.return_types.push(res.clone());
         let loops = std::mem::take(&mut self.loops);
         let returned = std::mem::take(&mut self.returned);
         let start = self.env.len();
@@ -872,7 +919,7 @@ impl Infer {
         self.captured_bindings = captured_bindings;
         self.diverges = diverges;
         self.returned = returned;
-        self.result = outer;
+        self.return_types.pop();
         self.loops = loops;
         result
     }
@@ -898,14 +945,10 @@ impl Infer {
         for stmt in stmts {
             match stmt {
                 Stmt::Bind(n, mutable, e) => {
-                    // An explicit annotation can introduce a local type scheme.
-                    let ty = if let ExprKind::Ann(value, annotation) = &e.kind {
-                        let ty = self.resolve(annotation)?;
-                        self.check(value, &ty)?;
-                        *self.type_slot(e.id) = Some(ty.clone());
-                        ty
-                    } else {
+                    let ty = if *mutable {
                         self.infer(e)?
+                    } else {
+                        self.infer_sigma(e)?
                     };
                     self.env.push((n.clone(), ty, *mutable));
                 }
@@ -979,7 +1022,7 @@ impl Infer {
                 self.check(e, t)?;
                 Ok(t.clone())
             }
-            (Some(e), None) => self.infer(e),
+            (Some(e), None) => self.infer_sigma(e),
             (None, _) if self.diverges => Ok(self.meta()),
             (None, Some(t)) => {
                 self.sub(&Unit, t)?;
