@@ -109,11 +109,33 @@ inductive Arg where
   | place (p : Path) | view (v : Nat)
   deriving DecidableEq, Repr
 
+inductive ViewId
+  | caller (id : Nat)
+  | component (index : Nat)
+  deriving DecidableEq, Repr
+
 inductive Stmt
   | access (p : Path) (m : Mode)
   | borrow (v : Nat) (p : Path) (m : Mode)
-  | move (p : Path) | use (v : Nat)
+  | move (p : Path) | use (v : ViewId) (path : Path := [])
   deriving DecidableEq, Repr
+
+def Stmt.readResult (i : Nat) (path : Path) := Stmt.use (.component i) path
+
+/-- Terminal shared-view expressions. A choice has either origin at runtime.
+    Forming a view does not contribute an access to the footprint. -/
+inductive ReturnView
+  | slot (s : Nat)
+  | field (view : ReturnView) (field : Nat)
+  | choice (left right : ReturnView)
+  deriving Repr
+
+def ReturnView.origins : ReturnView → List (Nat × Path)
+  | .slot s => [(s, [])]
+  | .field v i => v.origins.map fun (s,p) => (s, p ++ [i])
+  | .choice l r => l.origins ++ r.origins
+
+def summarizeRet (returns : List ReturnView) := returns.map fun v => v.origins.eraseDups
 
 structure Prog where
   pre : List Stmt
@@ -121,12 +143,13 @@ structure Prog where
   args : List Arg
   post : List Stmt
   moved : List Path := []  -- possibly moved after pre, before argument evaluation
+  returns : List ReturnView := []
   deriving Repr
 
 def Prog.effects (pg : Prog) : List Acc := pg.body.map BodyAcc.effect
 
 inductive Tag
-  | user (v : Nat)
+  | user (v : ViewId) (parent : Option Nat := none)
   | tmp (s : Nat) (parent : Option Nat)
   deriving DecidableEq, Repr
 
@@ -138,14 +161,14 @@ inductive Ev
 
 /-- A reborrow acts through its parent, but only its own slot owns the temporary. -/
 def actsFor (via : Option Tag) : Tag → Bool
-  | .user v => match via with
-    | some (.tmp _ parent) => parent == some v
-    | some (.user w) => w == v
+  | t@(.user v _) => via == some t || match via with
+    | some (.tmp _ parent) | some (.user _ parent) => parent.map ViewId.caller == some v
     | none => false
   | t@(.tmp ..) => via == some t
 
 def Ev.isUseOf (t : Tag) : Ev → Bool
   | .acc via _ _ => actsFor via t
+  | .create (.user _ (some v)) _ _ => t == .user (.caller v)
   | .touch t' => t' == t
   | _ => false
 
@@ -153,7 +176,7 @@ def Ev.isUseOf (t : Tag) : Ev → Bool
     Temporary tags identify slots, which can have several independent footprint loans. -/
 def authorized (via : Option Tag) (t : Tag) (access loan : Mode) : Bool :=
   actsFor via t && match t with
-    | .user _ => access.le loan
+    | .user .. => access.le loan
     | .tmp .. => true
 
 def Ev.hits (t : Tag) (p : Path) (m : Mode) : Ev → Bool
@@ -172,13 +195,16 @@ def violates : List Ev → Bool
      | .create t p m => loanBroken t p m rest
      | _ => false) || violates rest
 
-def declaredAfter : List Nat → List Stmt → Option (List Nat)
+def declaredAfter (checkCaller : Bool) (components : Nat) : List Nat → List Stmt → Option (List Nat)
   | seen, [] => some seen
   | seen, .borrow v _ _ :: rest =>
-    if v ∈ seen then none else declaredAfter (v :: seen) rest
-  | seen, .use v :: rest =>
-    if v ∈ seen then declaredAfter seen rest else none
-  | seen, .access _ _ :: rest | seen, .move _ :: rest => declaredAfter seen rest
+    if checkCaller && seen.contains v then none else declaredAfter checkCaller components (v :: seen) rest
+  | seen, .use v _ :: rest =>
+    let bound := match v with
+      | .caller w => !checkCaller || seen.contains w
+      | .component i => decide (i < components)
+    if bound then declaredAfter checkCaller components seen rest else none
+  | seen, _ :: rest => declaredAfter checkCaller components seen rest
 
 variable (pg : Prog)
 
@@ -189,12 +215,6 @@ def originOf (v : Nat) : Path × Mode :=
     | .borrow w p m => if w = v then some (p, m) else none
     | _ => none).getD ([], .R)
 
-def stmtEv : Stmt → Ev
-  | .access p m => .acc none p m
-  | .borrow v p m => .create (.user v) p m
-  | .move p => .acc none p .W
-  | .use v => .acc (some (.user v)) (originOf pg v).1 (originOf pg v).2
-
 def parent (s : Nat) : Option Nat :=
   match pg.args[s]? with
   | some (.view v) => some v
@@ -203,7 +223,7 @@ def parent (s : Nat) : Option Nat :=
 def slotTag (s : Nat) := Tag.tmp s (parent pg s)
 
 def viaOf (viaTmp : Bool) (s : Nat) : Option Tag :=
-  if viaTmp then some (slotTag pg s) else (parent pg s).map Tag.user
+  if viaTmp then some (slotTag pg s) else (parent pg s).map fun v => Tag.user (.caller v)
 
 def base (s : Nat) : Path :=
   match pg.args[s]? with
@@ -211,19 +231,51 @@ def base (s : Nat) : Path :=
   | some (.view v) => (originOf pg v).1
   | none => []
 
+abbrev ResultPlace := Option Nat × Path
+
+def location (a : SlotAccess α) : Path := base pg a.slot ++ a.path
+
+def retPlace (origin : Nat × Path) : ResultPlace :=
+  (parent pg origin.1, location pg (⟨origin.1, origin.2, .R⟩ : Acc))
+
+def resultPlaces := (summarizeRet pg.returns).map fun xs => (xs.map (retPlace pg)).eraseDups
+
+structure ViewBinding where
+  origins : List ResultPlace
+  mode : Mode
+
+def viewBinding (places : List (List ResultPlace)) : ViewId → ViewBinding
+  | .caller v =>
+    let (p,m) := originOf pg v
+    ⟨[(none,p)], m⟩
+  | .component i => ⟨places[i]?.getD [], .R⟩
+
+def viewLoans (v : ViewId) (binding : ViewBinding) :=
+  binding.origins.map fun (parent,p) => Ev.create (.user v parent) p binding.mode
+
+def stmtEvs (places : List (List ResultPlace)) : Stmt → List Ev
+  | .access p m => [.acc none p m]
+  | .borrow v p m => viewLoans (.caller v) ⟨[(none,p)], m⟩
+  | .move p => [.acc none p .W]
+  | .use v path =>
+    let binding := viewBinding pg places v
+    binding.origins.map fun (parent,p) => .acc (some (.user v parent)) (p ++ path) binding.mode
+
 /-- Verify the definition once on formal parameter roots. The call's
     footprint loans justify treating different formal slots as disjoint. -/
 def bodyOk :=
-  pg.body.all (validSlot pg ·.slot) && checkRefills (fun s => [[s]]) true true {} pg.body
+  (pg.returns.all fun v => v.origins.all (validSlot pg ·.1)) && pg.body.all (validSlot pg ·.slot) &&
+    checkRefills (fun s => [[s]]) true true {} pg.body
 
-def wellFormed : Bool :=
-  match declaredAfter [] pg.pre with
+/-- Caller declarations are checked by wellFormed. Both verdicts check component scope. -/
+def scopeOk (checkCaller : Bool) : Bool :=
+  match declaredAfter checkCaller 0 [] pg.pre with
   | none => false
   | some seen =>
-    (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
-    bodyOk pg && (declaredAfter seen pg.post).isSome
+    (!checkCaller || pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
+    (declaredAfter checkCaller pg.returns.length seen pg.post).isSome
 
-def location (a : SlotAccess α) : Path := base pg a.slot ++ a.path
+def wellFormed := scopeOk pg true && bodyOk pg
 
 def accEv (viaTmp : Bool) (a : Acc) := Ev.acc (viaOf pg viaTmp a.slot) (location pg a) a.mode
 
@@ -235,22 +287,40 @@ def touchTmps : List Ev :=
   (List.range pg.args.length).map fun s => .touch (slotTag pg s)
 
 def touchViews : List Ev :=
-  pg.args.filterMap fun | .view v => some (.touch (.user v)) | _ => none
+  pg.args.filterMap fun | .view v => some (.touch (.user (.caller v))) | _ => none
 
-def wrap (mid : List Ev) : List Ev :=
-  pg.pre.map (stmtEv pg) ++ mid ++ pg.post.map (stmtEv pg)
+def resultLoans (places : List (List ResultPlace)) :=
+  (places.mapIdx fun i origins =>
+    viewLoans (.component i) ⟨origins, .R⟩).flatten
+
+def continuation (loans : List (List ResultPlace)) (reads := loans) :=
+  resultLoans loans ++ pg.post.flatMap (stmtEvs pg reads)
+
+def wrapAt (loans reads : List (List ResultPlace)) (mid : List Ev) : List Ev :=
+  pg.pre.flatMap (stmtEvs pg []) ++ mid ++ continuation pg loans reads
+
+def wrap := wrapAt pg (resultPlaces pg) (resultPlaces pg)
 
 def inlineEvs (a : Acc) : List Ev :=
-  accEv pg false a :: ((parent pg a.slot).map fun v => Ev.touch (.user v)).toList
+  accEv pg false a :: ((parent pg a.slot).map fun v => Ev.touch (.user (.caller v))).toList
 
-def inlineTrace : List Ev := wrap pg (pg.effects.flatMap (inlineEvs pg))
+def inlineTrace : List Ev :=
+  wrap pg (pg.effects.flatMap (inlineEvs pg))
 
 def runtimeMid (as : List Acc) :=
   createEvs pg as ++ as.map (accEv pg true) ++ touchTmps pg
 
 def sumMid (as : List Acc) := runtimeMid pg as ++ touchViews pg
 
-def runtimeTrace := wrap pg (runtimeMid pg pg.effects)
+/-- Each component keeps its chosen origin through the continuation. -/
+def runtimeTrace (pick : List ResultPlace) :=
+  let chosen := pick.map ([·])
+  wrapAt pg chosen chosen (runtimeMid pg pg.effects)
+
+def OriginChoice (pick : List ResultPlace) : Prop :=
+  pick.length = pg.returns.length ∧ ∀ i (h : i < pick.length),
+    pick[i] ∈ (resultPlaces pg)[i]?.getD []
+
 def summaryTrace (sum : List Acc) := wrap pg (sumMid pg sum)
 
 /-- Preserve first-path order while choosing the strongest mode at each path. -/
@@ -291,40 +361,48 @@ def evaluated : List ArgStep → Prog
 
 def entryOk (sum : List Acc) := sum.all fun a => clearAt pg.moved (location pg a)
 
-def Stmt.storage (st : Stmt) : BodyAcc :=
-  let p := match st with
-    | .access p _ | .borrow _ p _ | .move p => p
-    | .use v => (originOf pg v).1
-  ⟨0, p, match st with | .access _ .W => .W | .move _ => .move | _ => .R⟩
+def Stmt.storage (places : List (List ResultPlace)) : Stmt → List BodyAcc
+  | .access p m => [⟨0,p,if m == .W then .W else .R⟩]
+  | .move p => [⟨0,p,.move⟩]
+  | .borrow _ p _ => [⟨0,p,.R⟩]
+  | .use v path => (viewBinding pg places v).origins.map fun (_,p) => ⟨0,p ++ path,.R⟩
 
-def checkStorage (moved : List Path) (stmts : List Stmt) :=
-  walkStorage true (fun _ => []) moved (stmts.map (Stmt.storage pg))
+def checkStorage (places : List (List ResultPlace)) (moved : List Path) (stmts : List Stmt) :=
+  walkStorage true (fun _ => []) moved (stmts.flatMap (Stmt.storage pg places))
+
+def continuationStorage (places : List (List ResultPlace)) :=
+  (places.flatten.map fun (_,p) => (⟨0,p,.R⟩ : BodyAcc)) ++ pg.post.flatMap (Stmt.storage pg places)
 
 /-- Execute the extracted block and its continuation with the same storage rules. -/
 def region (strict : Bool) (pg : Prog) (dead : List Path) :=
   (walkStorage strict (base pg) dead pg.body).bind fun after =>
-    walkStorage strict (fun _ => []) after (pg.post.map (Stmt.storage pg))
+    walkStorage strict (fun _ => []) after (continuationStorage pg (resultPlaces pg))
+
+def readsUninitAt (run : Prog) (args : List BodyAcc) (dead : List Path) :=
+  ((execBody (fun _ => []) dead args).bind (region false run)).isNone
 
 def executionReadsUninit (dead : List Path) (steps : List ArgStep := []) :=
-  ((execBody (fun _ => []) dead ((argStorage steps).map (Stmt.storage pg))).bind
-    (region false (evaluated pg steps))).isNone
+  readsUninitAt (evaluated pg steps) ((argStorage steps).flatMap (Stmt.storage pg [])) dead
 
 def noStoreMoved := pg.body.all fun a =>
   !a.mode.store || clearAt pg.moved (location pg a)
 
 def inlineOk :=
-  bodyOk pg && (region true pg pg.moved).isSome && !violates (inlineTrace pg)
+  (scopeOk pg false && bodyOk pg) && (region true pg pg.moved).isSome && !violates (inlineTrace pg)
 
-def runtimeOk (steps : List ArgStep := []) :=
-  !violates (runtimeTrace (evaluated pg steps))
+def runtimeOk (pick : List ResultPlace) (steps : List ArgStep := []) :=
+  !violates (runtimeTrace (evaluated pg steps) pick)
 
 def checkedCall :=
-  bodyOk pg && entryOk pg (summarize pg.body) && (checkStorage pg pg.moved pg.post).isSome &&
+  (scopeOk pg false && bodyOk pg) && entryOk pg (summarize pg.body) &&
+    (walkStorage true (fun _ => []) pg.moved (continuationStorage pg (resultPlaces pg))).isSome &&
     !violates (summaryTrace pg (summarize pg.body))
 
+def stagedVerdict (run : Prog) (wf : Bool) (after : Option (List Path)) :=
+  wf && after.any fun moved => checkedCall {run with moved}
+
 def callOk (steps : List ArgStep := []) :=
-  mutArgsWf pg steps && (checkStorage pg pg.moved (argStorage steps)).any fun moved =>
-    checkedCall { evaluated pg steps with moved }
+  stagedVerdict (evaluated pg steps) (mutArgsWf pg steps) (checkStorage pg [] pg.moved (argStorage steps))
 
 def moveAsRead (a : BodyAcc) : Acc :=
   if a.mode == .move then ⟨a.slot, a.path, .R⟩ else a.effect
@@ -335,12 +413,10 @@ def moveAtRoot (a : BodyAcc) : Acc :=
 def callWithEffect (effect : BodyAcc → Acc) : Bool :=
   !violates (summaryTrace pg (compact (pg.body.map effect)))
 
-def mentions (v : Nat) : Stmt → Bool
-  | .use w => w == v
-  | _ => false
-
 def viewArgsLiveOut : Bool :=
-  pg.args.all fun | .view v => pg.post.any (mentions v) | _ => true
+  pg.args.all fun
+    | .view v => (pg.post.flatMap (stmtEvs pg (resultPlaces pg))).any (·.isUseOf (.user (.caller v)))
+    | _ => true
 
 def slotsDisjoint : Bool :=
   pg.effects.all fun a => pg.effects.all fun b =>

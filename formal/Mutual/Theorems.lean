@@ -20,27 +20,27 @@ theorem overlap_mono₂ {b₁ x₁ r₁ b₂ x₂ r₂ : Path} (h : overlap (b�
   exact overlap_mono this h₁
 
 @[simp] theorem viaOf_user (pg : Prog) (b : Bool) (s v : Nat) :
-    actsFor (viaOf pg b s) (.user v) = (parent pg s == some v) := by
-  cases b <;> cases hp : parent pg s <;> simp [viaOf, slotTag, actsFor, hp]
+    actsFor (viaOf pg b s) (.user (.caller v)) = (parent pg s == some v) := by
+  cases b <;> cases hp : parent pg s <;> simp [viaOf, slotTag, actsFor, hp] <;> grind
 
 private theorem caller_hit {pg : Prog} {a b : Acc} {v p m src} (dst : Bool)
     (slot : b.slot = a.slot) (path : b.path <+: a.path) (mode : a.mode.le b.mode)
-    (h : (accEv pg src a).hits (.user v) p m) : (accEv pg dst b).hits (.user v) p m := by
+    (h : (accEv pg src a).hits (.user (.caller v)) p m) : (accEv pg dst b).hits (.user (.caller v)) p m := by
   simp only [accEv,location,Ev.hits,authorized,viaOf_user,slot,Bool.and_eq_true,
     Bool.not_eq_true',Bool.and_eq_false_iff] at h ⊢
   exact ⟨⟨h.1.1.imp_right (by grind [Mode.le_trans]),overlap_mono h.1.2 path⟩,
     Mode.clash_mono h.2 mode⟩
 
-theorem isUseOf_user_accEv {pg : Prog} {b a v} (h : (accEv pg b a).isUseOf (.user v) = true) :
+theorem isUseOf_user_accEv {pg : Prog} {b a v} (h : (accEv pg b a).isUseOf (.user (.caller v)) = true) :
     Arg.view v ∈ pg.args := by
-  have h' : actsFor (viaOf pg b a.slot) (.user v) = true := h
+  have h' : actsFor (viaOf pg b a.slot) (.user (.caller v)) = true := h
   rw [viaOf_user, beq_iff_eq] at h'
   unfold parent at h'
   split at h' <;> simp_all
   exact mem_of_getElem? (by assumption)
 
 private theorem mem_touchViews {pg : Prog} {e} :
-    e ∈ touchViews pg ↔ ∃ v, Arg.view v ∈ pg.args ∧ e = .touch (.user v) := by
+    e ∈ touchViews pg ↔ ∃ v, Arg.view v ∈ pg.args ∧ e = .touch (.user (.caller v)) := by
   constructor
   · intro h
     obtain ⟨x,hx,eq⟩ := mem_filterMap.mp h
@@ -61,25 +61,31 @@ theorem mem_createEvs {pg : Prog} {l e} :
   simp only [createEvs, mem_map, mem_filter]
   grind
 
-theorem Q_tmp_use {pg : Prog} {u s} (h : u ∈ pg.post.map (stmtEv pg)) :
+theorem Q_tmp_use {pg : Prog} {u s} (h : u ∈ continuation pg (resultPlaces pg)) :
     u.isUseOf (slotTag pg s) = false := by
-  obtain ⟨st, _, rfl⟩ := mem_map.1 h
-  cases st <;> simp [stmtEv, Ev.isUseOf, slotTag, actsFor]
+  rcases mem_append.mp h with created | post
+  · obtain ⟨_,h,hm⟩ := mem_flatten.mp created
+    obtain ⟨i, hi, rfl⟩ := mem_iff_getElem.mp h
+    rw [getElem_mapIdx] at hm
+    obtain ⟨⟨parent,_⟩,_,rfl⟩ := mem_map.mp hm
+    cases parent <;> rfl
+  · obtain ⟨st,_,h⟩ := mem_flatMap.mp post
+    cases st <;> simp_all [stmtEvs, viewLoans, Ev.isUseOf, slotTag, actsFor] <;> grind [Ev.isUseOf, actsFor]
 
 theorem mem_inline {pg : Prog} {e} :
     e ∈ pg.effects.flatMap (inlineEvs pg) ↔
       ∃ a ∈ pg.effects, e = accEv pg false a ∨
-        ∃ v, parent pg a.slot = some v ∧ e = .touch (.user v) := by
+        ∃ v, parent pg a.slot = some v ∧ e = .touch (.user (.caller v)) := by
   simp [inlineEvs]
   simp [eq_comm]
 
 theorem inline_use_view {pg : Prog} {u v} (hu : u ∈ pg.effects.flatMap (inlineEvs pg))
-    (huse : u.isUseOf (.user v) = true) : Arg.view v ∈ pg.args := by
+    (huse : u.isUseOf (.user (.caller v)) = true) : Arg.view v ∈ pg.args := by
   obtain ⟨a, _, rfl | ⟨w, hp, rfl⟩⟩ := mem_inline.1 hu
   · exact isUseOf_user_accEv huse
-  · simp only [Ev.isUseOf, beq_iff_eq, Tag.user.injEq] at huse
+  · simp [Ev.isUseOf] at huse
     apply isUseOf_user_accEv (b := false) (a := a)
-    change actsFor (viaOf pg false a.slot) (.user v) = true
+    change actsFor (viaOf pg false a.slot) (.user (.caller v)) = true
     simp [hp, huse]
 
 theorem inline_no_create {pg : Prog} {t p m} :
@@ -104,11 +110,11 @@ theorem call_no_looser (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
 
 /-- Middle of the summary trace followed by the caller suffix. -/
 abbrev sumTail (pg : Prog) (sum : List Acc) : List Ev :=
-  sumMid pg sum ++ pg.post.map (stmtEv pg)
+  sumMid pg sum ++ continuation pg (resultPlaces pg)
 
 theorem tail_ca {pg : Prog} {sum : List Acc} {x y z : Ev} (hx : x ∈ createEvs pg sum)
     (hy : y ∈ sum.map (accEv pg true)) (hz : z ∈ touchTmps pg) : [x, y, z] <+ sumTail pg sum := by
-  have hz' : z ∈ touchTmps pg ++ (touchViews pg ++ pg.post.map (stmtEv pg)) := mem_append_left _ hz
+  have hz' : z ∈ touchTmps pg ++ (touchViews pg ++ continuation pg (resultPlaces pg)) := mem_append_left _ hz
   have := (pair_sublist_of_mem hx hy).append (singleton_sublist.2 hz')
   simpa only [sumTail, sumMid, runtimeMid, append_assoc, cons_append, nil_append] using this
 
@@ -121,13 +127,13 @@ private theorem runtime_cases {pg as e} (h : e ∈ runtimeMid pg as) :
 private theorem mid_cases {pg as e} (h : e ∈ sumMid pg as) :
     (∃ a ∈ as, validSlot pg a.slot ∧ e = createOf pg a) ∨
     (∃ a ∈ as, e = accEv pg true a) ∨ (∃ s, e = .touch (slotTag pg s)) ∨
-    ∃ v, Arg.view v ∈ pg.args ∧ e = .touch (.user v) := by
+    ∃ v, Arg.view v ∈ pg.args ∧ e = .touch (.user (.caller v)) := by
   rcases mem_append.mp h with hr | hv
   · grind [runtime_cases]
   · exact Or.inr (Or.inr (Or.inr (mem_touchViews.mp hv)))
 
 private theorem sumMid_use_view {pg as u v} (hu : u ∈ sumMid pg as)
-    (h : u.isUseOf (.user v)) : Arg.view v ∈ pg.args := by
+    (h : u.isUseOf (.user (.caller v))) : Arg.view v ∈ pg.args := by
   rcases mid_cases hu with ⟨_,_,_,rfl⟩ | ⟨a,_,rfl⟩ | ⟨_,rfl⟩ | ⟨_,_,rfl⟩
   all_goals first | exact isUseOf_user_accEv h | simp_all [Ev.isUseOf,slotTag,createOf]
 
@@ -164,8 +170,8 @@ private theorem covered_conflict {pg : Prog} {sum : List Acc} {a b : Acc}
     by simp [Ev.isUseOf],tail_ca (mem_createEvs.mpr ⟨sa,hsa,valid',rfl⟩)
       (mem_map_of_mem hsb) (touchTmps_mem valid')⟩
 
-theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
-    Viol (runtimeTrace pg) → Viol (summaryTrace pg sum) := by
+theorem summary_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
+    Viol (wrap pg (runtimeMid pg pg.effects)) → Viol (summaryTrace pg sum) := by
   let mid := runtimeMid pg pg.effects
   have extend {e : Ev} (h : e ∈ mid) : e ∈ sumMid pg pg.effects := mem_append_left _ h
   apply caller_transfer pg mid _ (touchViews pg)
@@ -189,10 +195,9 @@ theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum) :
     exact Q_tmp_use hu
 
 theorem liveOut_use {pg : Prog} {v} (h : viewArgsLiveOut pg = true) (hv : Arg.view v ∈ pg.args) :
-    ∃ u ∈ pg.post.map (stmtEv pg), u.isUseOf (.user v) = true := by
-  obtain ⟨st,hst,hm⟩ := any_eq_true.mp (all_eq_true.mp h _ hv)
-  cases st <;> simp [mentions] at hm
-  exact ⟨_,mem_map_of_mem hst,by simp [stmtEv, Ev.isUseOf, actsFor, hm]⟩
+    ∃ u ∈ continuation pg (resultPlaces pg), u.isUseOf (.user (.caller v)) = true := by
+  obtain ⟨u,hu,use⟩ := any_eq_true.mp (all_eq_true.mp h _ hv)
+  exact ⟨u,mem_append_right _ hu,use⟩
 
 theorem inline_no_looser (pg : Prog) (sum : List Acc) (hx : Exact pg.body sum)
     (hlive : viewArgsLiveOut pg = true) (hdisj : slotsDisjoint pg = true) :
@@ -223,19 +228,50 @@ private theorem guard_mono {xs ys : List Ev} (h : Viol xs → Viol ys) :
     (!violates ys) = true → (!violates xs) = true := by
   simpa only [Bool.not_eq_true', ← Bool.not_eq_true, violates_iff] using mt h
 
-theorem callOk_runtimeOk (pg : Prog) (steps : List ArgStep := []) :
-    callOk pg steps = true → runtimeOk pg steps = true := by
+theorem call_sound (pg : Prog) (sum : List Acc) (hc : Covers pg.body sum)
+    (pick : List ResultPlace) (choice : OriginChoice pg pick) :
+    Viol (runtimeTrace pg pick) → Viol (summaryTrace pg sum) := by
+  let chosen := pick.map ([·])
+  let possible := resultPlaces pg
+  have len : pick.length = possible.length := by simpa [possible, resultPlaces, summarizeRet] using choice.1
+  have component (i : Nat) : chosen[i]?.getD [] <+ possible[i]?.getD [] := by
+    by_cases h : i < pick.length
+    · simpa [chosen, getElem?_eq_getElem h] using singleton_sublist.mpr (choice.2 i h)
+    · simp [chosen, getElem?_eq_none (by omega : pick.length ≤ i)]
+  have loans : resultLoans chosen <+ resultLoans possible := by
+    apply flatten_sublist_iff.mpr
+    refine ⟨_, rfl, fun i hi => ?_⟩
+    have h : i < pick.length := by simpa [chosen] using hi
+    have hp : i < possible.length := len ▸ h
+    have member : pick[i] ∈ possible[i]?.getD [] := choice.2 i h
+    simpa [chosen, viewLoans, getElem?_eq_getElem hp] using member
+  have post : pg.post.flatMap (stmtEvs pg chosen) <+ pg.post.flatMap (stmtEvs pg possible) := by
+    apply flatten_sublist_iff.mpr
+    refine ⟨pg.post.map (stmtEvs pg possible), rfl, fun i hi => ?_⟩
+    have h : i < pg.post.length := by simpa using hi
+    simp only [getElem_map, getElem?_map, getElem?_eq_getElem h, Option.map_some, Option.getD_some]
+    cases pg.post[i] <;> try exact Sublist.refl _
+    case use v path => cases v <;> first | exact Sublist.refl _ | exact (component _).map _
+  have sub : runtimeTrace pg pick <+ wrap pg (runtimeMid pg pg.effects) :=
+    (Sublist.refl _).append (loans.append post)
+  rintro ⟨t,p,m,e,u,hit,use,trace⟩
+  exact summary_sound pg sum hc ⟨t,p,m,e,u,hit,use,trace.trans sub⟩
+
+theorem callOk_runtimeOk (pg : Prog) (pick : List ResultPlace) (steps : List ArgStep := [])
+    (choice : OriginChoice (evaluated pg steps) pick) :
+    callOk pg steps = true → runtimeOk pg pick steps = true := by
   intro accepted
   obtain ⟨moved,_,ok⟩ := (Option.any_eq_true _ _).mp (Bool.and_eq_true_iff.mp accepted).2
   let atCall := {evaluated pg steps with moved}
   have checked : checkedCall atCall = true := ok
-  exact guard_mono (call_sound atCall _ (summarize_covers atCall.body))
+  exact guard_mono (call_sound atCall _ (summarize_covers atCall.body) pick choice)
     (Bool.and_eq_true_iff.mp checked).2
 
 /-- Includes linear refills and stores to ancestors of the moved field. -/
-theorem refilled_moveAsRead_sound (pg : Prog) (body : bodyOk pg = true) :
-    callWithEffect pg moveAsRead = true → runtimeOk pg = true := by
-  exact guard_mono (call_sound pg _ (refilled_moveAsRead_covers (Bool.and_eq_true_iff.mp body).2))
+theorem refilled_moveAsRead_sound (pg : Prog) (body : bodyOk pg = true)
+    (pick : List ResultPlace) (choice : OriginChoice pg pick) :
+    callWithEffect pg moveAsRead = true → runtimeOk pg pick = true := by
+  exact guard_mono (call_sound pg _ (refilled_moveAsRead_covers (Bool.and_eq_true_iff.mp body).2) pick choice)
 
 /-! ## Concrete uninitialized storage and view-relative holes -/
 
@@ -328,8 +364,8 @@ private theorem slots_apart_at_move {pg : Prog} {a b : BodyAcc}
     (mem_map_of_mem hb) (mem_map_of_mem ha) valid (Ne.symm different) hit clash
   have bad : Viol (summaryTrace pg (summarize pg.body)) :=
     ⟨t,p,m,e,u,he,hu,by
-      simpa only [summaryTrace, wrap, sumTail, append_assoc] using
-        sub.trans (sublist_append_right (pg.pre.map (stmtEv pg)) _)⟩
+      simpa only [summaryTrace, wrap, wrapAt, sumTail, append_assoc] using
+        sub.trans (sublist_append_right (pg.pre.flatMap (stmtEvs pg [])) _)⟩
   exact Bool.noConfusion (safe.symm.trans (violates_iff.mpr bad))
 
 private theorem absent_mono {xs ys : List α} {f : α → Bool} (sub : xs ⊆ ys)
@@ -364,7 +400,8 @@ private theorem checkedBody_safe (pg : Prog) (strict : Bool) {dead : List Path}
     ∃ out, walkStorage strict (base pg) dead pg.body = some out ∧ out ⊆ pg.moved := by
   simp only [checkedCall, Bool.and_eq_true, Bool.not_eq_true'] at ok
   obtain ⟨⟨⟨body,entry⟩,_⟩,trace⟩ := ok
-  obtain ⟨valid,refills⟩ := Bool.and_eq_true_iff.mp body
+  obtain ⟨valid,refills⟩ := Bool.and_eq_true_iff.mp body.2
+  have slots := all_eq_true.1 (Bool.and_eq_true_iff.mp valid).2
   let taken := fun (h : Hole) => ∃ b ∈ pg.body, b.mode = .move ∧ h = b.key
   obtain ⟨out,run,tracked⟩ := exec_refills strict (taken := taken) pg.body {} dead refills
     ((entryOk_iff pg).1 entry) (fun b hb hm => ⟨b,hb,hm,rfl⟩) (fun a ha h ⟨b,hb,hm,he⟩ hit => by
@@ -372,7 +409,7 @@ private theorem checkedBody_safe (pg : Prog) (strict : Bool) {dead : List Path}
       by_cases same : a.slot = b.slot
       · exact sameSlot_alias same hit
       · rw [overlap_comm] at hit
-        exact False.elim (slots_apart_at_move trace ha hb hm (all_eq_true.1 valid _ hb)
+        exact False.elim (slots_apart_at_move trace ha hb hm (slots _ hb)
           (Ne.symm same) hit))
     (by simp) (fun _ hp => Or.inl (hd hp))
   exact ⟨out,run,tracked rfl⟩
@@ -394,7 +431,7 @@ theorem callOk_no_uninit (pg : Prog) (steps : List ArgStep) {dead : List Path}
   obtain ⟨out,run,tracked⟩ := walk_mono _ _ false h hd
   let atCall := {evaluated pg steps with moved}
   have safe := region_safe false atCall tracked checked
-  simpa [executionReadsUninit, execBody, run, atCall, region] using safe
+  simpa [executionReadsUninit, readsUninitAt, execBody, run, atCall, region] using safe
 
 private theorem inline_keeps_entry (pg : Prog) (body : List BodyAcc) {old may out : List Path}
     (incoming : old ⊆ may)
@@ -444,13 +481,13 @@ theorem verdict_eq (pg : Prog) (hlive : viewArgsLiveOut pg = true) (hdisj : slot
 /-- Compare extraction in the storage state left by argument evaluation. -/
 theorem verdict_eq_noReserve (pg : Prog) (steps : List ArgStep) {moved : List Path}
     (wf : mutArgsWf pg steps = true)
-    (state : checkStorage pg pg.moved (argStorage steps) = some moved)
+    (state : checkStorage pg [] pg.moved (argStorage steps) = some moved)
     (live : viewArgsLiveOut (evaluated pg steps) = true)
     (disjoint : slotsDisjoint (evaluated pg steps) = true)
     (stores : noStoreMoved {evaluated pg steps with moved} = true) :
     callOk pg steps = inlineOk {evaluated pg steps with moved} := by
   have eq := verdict_eq {evaluated pg steps with moved} live disjoint stores
-  simpa [callOk, wf, state] using
+  simpa [callOk, stagedVerdict, wf, state] using
     (show checkedCall {evaluated pg steps with moved} = _ from eq)
 
 theorem inlineOk_no_uninit (pg : Prog) {dead : List Path} (hd : dead ⊆ pg.moved)

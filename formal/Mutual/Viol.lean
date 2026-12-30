@@ -24,11 +24,10 @@ theorem violates_iff {l : List Ev} : violates l = true ↔ Viol l := by
   | cons x xs ih =>
     cases x <;> simp [violates,ih,loanBroken_iff,Viol,sublist_cons_iff] <;> grind
 
-theorem P_create {pg : Prog} {t p m} (h : Ev.create t p m ∈ pg.pre.map (stmtEv pg)) :
-    ∃ v, t = .user v := by
-  obtain ⟨st, _, hst⟩ := mem_map.1 h
-  cases st <;> simp [stmtEv] at hst
-  exact ⟨_, hst.1.symm⟩
+theorem P_create {pg : Prog} {t p m} (h : Ev.create t p m ∈ pg.pre.flatMap (stmtEvs pg [])) :
+    ∃ v, t = .user (.caller v) := by
+  obtain ⟨st, _, hst⟩ := mem_flatMap.mp h
+  cases st <;> simp_all [stmtEvs, viewLoans]
 
 private theorem split_pair {a b : α} {xs ys : List α} :
     [a,b] <+ xs ++ ys ↔ [a,b] <+ xs ∨ (a ∈ xs ∧ b ∈ ys) ∨ [a,b] <+ ys := by
@@ -40,16 +39,16 @@ private theorem split_triple {a b c : α} {xs ys : List α} :
   induction xs <;> simp_all [sublist_cons_iff] <;> grind only [split_pair, singleton_sublist]
 
 theorem caller_transfer (pg : Prog) (mid hits uses : List Ev)
-    (hit : ∀ v p m e, e ∈ mid → e.hits (.user v) p m →
-      ∃ x ∈ hits, x.hits (.user v) p m)
-    (use : ∀ v u, u ∈ mid → u.isUseOf (.user v) →
-      ∃ y ∈ uses ++ pg.post.map (stmtEv pg), y.isUseOf (.user v))
+    (hit : ∀ v p m e, e ∈ mid → e.hits (.user (.caller v)) p m →
+      ∃ x ∈ hits, x.hits (.user (.caller v)) p m)
+    (use : ∀ v u, u ∈ mid → u.isUseOf (.user (.caller v)) →
+      ∃ y ∈ uses ++ continuation pg (resultPlaces pg), y.isUseOf (.user (.caller v)))
     (internal : ∀ t p m e, Ev.create t p m ∈ mid → e ∈ mid → e.hits t p m →
-      Viol ((hits ++ uses) ++ pg.post.map (stmtEv pg)))
-    (after : ∀ t p m u, Ev.create t p m ∈ mid → u ∈ pg.post.map (stmtEv pg) → u.isUseOf t = false) :
+      Viol ((hits ++ uses) ++ continuation pg (resultPlaces pg)))
+    (after : ∀ t p m u, Ev.create t p m ∈ mid → u ∈ continuation pg (resultPlaces pg) → u.isUseOf t = false) :
     Viol (wrap pg mid) → Viol (wrap pg (hits ++ uses)) := by
   rintro ⟨t,p,m,e,u,he,hu,hs⟩
-  simp only [wrap, Viol, append_assoc, split_triple, split_pair, mem_append] at *
+  simp only [wrap, wrapAt, Viol, append_assoc, split_triple, split_pair, mem_append] at *
   have pairFirst {a b : Ev} {xs : List Ev} (h : [a,b] <+ xs) : a ∈ xs := h.subset (by simp)
   have pairLast {a b : Ev} {xs : List Ev} (h : [a,b] <+ xs) : b ∈ xs := h.subset (by simp)
   have tripleFirst {a b c : Ev} {xs : List Ev} (h : [a,b,c] <+ xs) : a ∈ xs := h.subset (by simp)

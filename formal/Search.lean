@@ -13,6 +13,14 @@ def upTo (xs : List α) : Nat → List (List α)
   | 0 => [[]]
   | n + 1 => [] :: (xs.flatMap fun x => (upTo xs n).map (x :: ·))
 
+def product (xs : List (List α)) : List (List α) :=
+  xs.foldr (fun choices rest => choices.flatMap fun x => rest.map (x :: ·)) [[]]
+
+def subsets (xs : List α) : List (List α) :=
+  xs.foldr (fun x rest => rest ++ rest.map (x :: ·)) [[]]
+
+def fail (message : String) : IO α := throw (IO.userError message)
+
 /-- Choose each view ID at most once and return the IDs in scope at the call. -/
 def prefixes : List Nat → List (List Stmt × List Nat)
   | [] => [([], [])]
@@ -32,124 +40,170 @@ def calls (seen : List Nat) : List (List BodyAcc × List Arg) :=
       |>.flatMap fun args =>
       (upTo (accs n) 2).map fun body => (body, args)
 
-structure Check where
-  name : String
+def ops := (List.range 2).flatMap fun s => rels.flatMap fun p =>
+  [BodyOp.R, .move, .W, .linearStore].map fun op => (⟨s,p,op⟩ : BodyAcc)
+
+def searchRefills : IO Unit := do
+  let mut executions := 0
+  let mut accepted := 0
+  let mut death := 0
+  let origins := fun (s : Nat) => if s == 0 then [[0],[1]] else [[0]]
+  for body in upTo ops 3 do
+    for normal in [true, false] do
+      let ok := checkRefills origins normal true {} body
+      for choice in origins 0 do
+        executions := executions + 1
+        let bad := readsUninit (fun s => if s == 0 then choice else [0]) [] body
+        if ok then accepted := accepted + 1
+        if ok && bad then fail s!"refill: {repr (body,normal,choice)}"
+        if bad && checkRefills origins normal false {} body then death := death + 1
+  IO.println s!"refill executions {executions}, accepted {accepted}, unsafe without death check {death}"
+  if death == 0 then fail "missing death-check witness"
+
+def searchAliases : IO Unit := do
+  let aliases := upTo (ops.filter (·.path.isEmpty)) 3
+  for body in aliases do
+    let pg : Prog := {pre := [], args := [.place [0],.place [0]], post := [], body}
+    if inlineOk pg && executionReadsUninit pg [] then fail s!"aliased inline: {repr pg}"
+  IO.println s!"aliased inline bodies {aliases.length}"
+
+structure Witness where
   count : Nat := 0
   first : Option Prog := none
   deriving Inhabited
 
-def Check.record (c : Check) (pg : Prog) : Check :=
-  { c with count := c.count + 1, first := c.first <|> some pg }
+def Witness.record (w : Witness) (hit : Bool) (pg : Prog) : Witness :=
+  if hit then ⟨w.count + 1, w.first <|> some pg⟩ else w
 
-def searchRules : IO Unit := do
-  let mut holes := 0
-  let mut accepted := 0
-  let mut death := 0
-  let mut calls := 0
-  let mut executions := 0
-  let mut splits := 0
-  let ops := (List.range 2).flatMap fun s => rels.flatMap fun p =>
-    [BodyOp.R, .move, .W, .linearStore].map fun op => (⟨s,p,op⟩ : BodyAcc)
-  for body in upTo ops 3 do
-    for normal in [true, false] do
-      let origins := fun (s : Nat) => if s == 0 then [[0],[1]] else [[0]]
-      let ok := checkRefills origins normal true {} body
-      for choice in origins 0 do
-        holes := holes + 1
-        let bad := readsUninit (fun s => if s == 0 then choice else [0]) [] body
-        if ok then accepted := accepted + 1
-        if ok && bad then throw (IO.userError s!"refill: {repr (body,normal,choice)}")
-        if bad && checkRefills origins normal false {} body then death := death + 1
-  let aliases := upTo (ops.filter (·.path.isEmpty)) 3
-  for body in aliases do
-    let pg : Prog := {pre := [], args := [.place [0],.place [0]], post := [], body}
-    if inlineOk pg && executionReadsUninit pg [] then
-      throw (IO.userError s!"inline uninitialized read: {repr pg}")
-  let steps := upTo [ArgStep.mutArg 0, .mutArg 1, .owner [0,0] .R, .owner [0,0] .W, .move [0,0], .move [0,1]] 2
+structure Counts where
+  programs : Nat := 0
+  withMoves : Nat := 0
+  formed : Nat := 0
+  returned : Nat := 0
+  acceptedReturns : Nat := 0
+  comparedReturns : Nat := 0
+  returnChoices : Nat := 0
+  executions : Nat := 0
+  splits : Nat := 0
+  withoutLive : Witness := {}
+  withoutDisjoint : Witness := {}
+  inlineOnly : Witness := {}
+  moveRoot : Witness := {}
+  moveRead : Witness := {}
+  deriving Inhabited
+
+/-- Run every staged property on the same argument evaluation and entry state. -/
+def checkStaged (pg : Prog) (steps : List ArgStep) (counts : Counts) : IO Counts := do
+  let run := evaluated pg steps
+  let stmts := argStorage steps
+  let after := checkStorage pg [] pg.moved stmts
+  let wf := mutArgsWf pg steps
+  let ok := stagedVerdict run wf after
+  let returned := !pg.returns.isEmpty
+  let hasMove := pg.body.any (·.mode == .move)
+  let formed := wellFormed pg
+  unless formed == bodyOk pg do fail s!"ill-scoped search input: {repr pg}"
+  let choices := product (resultPlaces run)
+  let allSafe := choices.all fun pick => runtimeOk run pick
+  let readWitness := hasMove && !allSafe && callWithEffect run moveAsRead
+  let concrete := subsets pg.moved
+  let mut c := {counts with
+    programs := counts.programs + 1
+    formed := counts.formed + formed.toNat
+    withMoves := counts.withMoves + hasMove.toNat
+    returned := counts.returned + returned.toNat
+    acceptedReturns := counts.acceptedReturns + (returned && ok).toNat
+    returnChoices := counts.returnChoices + (if returned then choices.length else 0)
+    executions := counts.executions + concrete.length
+    moveRead := counts.moveRead.record (!formed && readWitness) run}
+  if ok && !allSafe then fail s!"callOk_runtimeOk: {repr (pg,steps)}"
+  if bodyOk run && readWitness then fail s!"need_moveW (refilled): {repr run}"
+  if ok then
+    let argOps := stmts.flatMap (Stmt.storage pg [])
+    for dead in concrete do
+      if readsUninitAt run argOps dead then fail s!"callOk_no_uninit: {repr (pg,steps,dead)}"
+  if let some moved := after then
+    let atCall := {run with moved}
+    let direct := inlineOk atCall
+    let live := viewArgsLiveOut atCall
+    let disjoint := slotsDisjoint atCall
+    let stores := noStoreMoved atCall
+    let compare := wf && live && disjoint && stores
+    let required := [
+      ("callOk_inlineOk", ok && !direct),
+      ("verdict_eq_noReserve", compare && ok != direct),
+      ("inlineOk_no_uninit", direct && readsUninitAt atCall [] moved)]
+    for (name,bad) in required do
+      if bad then fail s!"{name}: {repr (pg,steps)}"
+    c := {c with
+      comparedReturns := c.comparedReturns + (returned && compare).toNat
+      splits := c.splits + (wf && live && disjoint && !stores && direct && !ok).toNat
+      withoutLive := c.withoutLive.record (formed && wf && disjoint && stores && direct != ok) atCall
+      withoutDisjoint := c.withoutDisjoint.record (formed && wf && live && stores && direct != ok) atCall
+      inlineOnly := c.inlineOnly.record (formed && wf && direct && !ok) atCall
+      moveRoot := c.moveRoot.record (formed && hasMove && wf && live && disjoint && direct &&
+        !callWithEffect atCall moveAtRoot) atCall}
+  return c
+
+def report (label : String) (c : Counts) : IO Unit := do
+  IO.println s!"{label}: {c.programs}, with moves {c.withMoves}, well-formed {c.formed}, executions {c.executions}"
+  IO.println s!"returned {c.returned}, accepted {c.acceptedReturns}, comparisons {c.comparedReturns}, choices {c.returnChoices}"
+  IO.println s!"partial-move splits {c.splits}"
+  for (name,w) in [("without viewArgsLiveOut", c.withoutLive), ("without slotsDisjoint", c.withoutDisjoint),
+      ("inline accepts, call rejects", c.inlineOnly), ("need_movePath (refilled)", c.moveRoot),
+      ("need_moveW (bodyOk false)", c.moveRead)] do
+    IO.println s!"{name}: {w.count}"
+    if let some pg := w.first then IO.println s!"  e.g. {repr pg}"
+
+def returnOptions : List (List ReturnView) := [[], [.field (.field (.slot 0) 0) 1],
+  [.choice (.field (.slot 0) 0) (.slot 1), .slot 1]]
+
+def postUses (seen : List Nat) (returns : List ReturnView) :=
+  seen.map (fun v => Stmt.use (.caller v)) ++ (List.range returns.length).map fun i =>
+    Stmt.readResult i (if i == 0 then [] else [1])
+
+def searchStaged : IO Unit := do
   let contexts : List (List Stmt × List Arg) := [
     ([], [.place [0], .place [0,0]]), ([], [.place [0], .place [1]]),
     ([.borrow 0 [0] .W], [.view 0, .place [1]]),
     ([.borrow 0 [0] .R], [.view 0, .place [0]])]
+  let fullSteps := upTo [ArgStep.mutArg 0, .mutArg 1, .owner [0,0] .R, .owner [0,0] .W,
+    .move [0,0], .move [0,1]] 2
+  let refilled := rels.map fun p => [⟨0,p,BodyOp.move⟩, ⟨0,p,.W⟩]
+  let aliasBodies : List (List BodyAcc) := [[⟨0,[],.R⟩, ⟨1,[],.W⟩], [⟨1,[],.R⟩, ⟨1,[],.W⟩]]
+  let mut counts := {}
   for (pre,args) in contexts do
-    for post in [[], [.access [0] .R], [.access [0,0] .W, .access [0] .R]] do
-      for body in upTo ops 2 do
-        for moved in [[], [[0,0]], [[0]], [[0,0],[0,1]]] do
-          let pg : Prog := {pre, post, body, args, moved}
-          if bodyOk pg && callWithEffect pg moveAsRead && !runtimeOk pg then
-            throw (IO.userError s!"restoring store missing from summary: {repr pg}")
-          let direct := inlineOk pg
-          let call := callOk pg
-          let side := slotsDisjoint pg && viewArgsLiveOut pg
-          if direct && executionReadsUninit pg moved then
-            throw (IO.userError s!"inline uninitialized read: {repr pg}")
-          if call && !direct || side && noStoreMoved pg && call != direct then
-            throw (IO.userError s!"partial move: {repr pg}")
-          for ev in steps do
-            calls := calls + 1
-            let run := runtimeOk pg ev
-            let ok := callOk pg ev
-            if ok && !run then throw (IO.userError s!"loan: {repr (pg,ev)}")
-            if let some after := checkStorage pg pg.moved (argStorage ev) then
-              let atCall := {evaluated pg ev with moved := after}
-              if mutArgsWf pg ev && viewArgsLiveOut atCall && slotsDisjoint atCall then
-                let inlined := inlineOk atCall
-                if noStoreMoved atCall && ok != inlined then
-                  throw (IO.userError s!"staged verdict: {repr (pg,ev)}")
-                if !noStoreMoved atCall && inlined && !ok then splits := splits + 1
-            for dead in moved.foldr (fun p sets => sets ++ sets.map (p :: ·)) [[]] do
-              executions := executions + 1
-              if ok && executionReadsUninit pg dead ev then
-                throw (IO.userError s!"uninitialized: {repr (pg,ev,dead)}")
-  IO.println s!"refill executions {holes}, accepted {accepted}, unsafe without death check {death}"
-  IO.println s!"aliased inline bodies {aliases.length}"
-  IO.println <| s!"staged calls {calls}, concrete executions {executions}, " ++
-    s!"partial-move splits {splits}"
-  if death == 0 || splits == 0 then
-    throw (IO.userError "missing rule witness")
+    let seen := pre.filterMap fun | .borrow v .. => some v | _ => none
+    for returns in returnOptions do
+      let posts : List (List Stmt) := if returns.isEmpty then
+        [[], [.access [0] .R], [.access [0,0] .W, .access [0] .R]]
+        else upTo (postUses seen returns ++ [.access [0,0] .W, .access [0,1] .W, .move [0,0]]) 2
+      let bodies := if returns.isEmpty then upTo ops 2 else upTo (accs 2) 1 ++ refilled ++ aliasBodies
+      let stages := if returns.isEmpty then fullSteps else [[], [.mutArg 0, .move [0,1]]]
+      for post in posts do
+        for body in bodies do
+          for moved in [[], [[0,0]], [[0]], [[0,0],[0,1]]] do
+            let pg : Prog := {pre, args, post, body, moved, returns}
+            for steps in stages do counts ← checkStaged pg steps counts
+  report "staged calls" counts
+  if counts.splits == 0 then fail "missing partial-move witness"
 
 def main (args : List String) : IO Unit := do
-  searchRules
+  searchRefills
+  searchAliases
+  searchStaged
   if args == ["rules"] then return
-  let mut checks : Array Check := #[
-    {name := "callOk_runtimeOk violations"}, {name := "callOk_inlineOk violations"},
-    {name := "verdict_eq violations"}, {name := "without viewArgsLiveOut"},
-    {name := "without slotsDisjoint"}, {name := "inline accepts, call rejects"},
-    {name := "need_moveW witnesses (refilled)"}, {name := "need_movePath witnesses (refilled)"},
-    {name := "need_moveW witnesses (bodyOk false)"}]
-  let mut total := 0
-  let mut complete := 0
-  let mut moved := 0
+  let mut counts := {}
   let pres := prefixes [0, 1]
   for seen in (pres.map Prod.snd).eraseDups do
     let scopedCalls := calls seen
     for (pre, scope) in pres do
       if scope != seen then continue
-      for post in upTo (seen.map Stmt.use) 2 do
-        for (body, args) in scopedCalls do
-          let pg : Prog := { pre, body, args, post }
-          total := total + 1
-          let formed := wellFormed pg
-          unless formed == bodyOk pg do
-            throw (IO.userError s!"ill-scoped search input: {repr pg}")
-          if formed then complete := complete + 1
-          let hasMove := body.any (·.mode == .move)
-          if hasMove then moved := moved + 1
-          let call := callOk pg
-          let run := runtimeOk pg
-          let inlined := inlineOk pg
-          let live := viewArgsLiveOut pg
-          let disj := slotsDisjoint pg
-          let readWitness := hasMove && !run && callWithEffect pg moveAsRead
-          let rootWitness := hasMove && formed && live && disj && inlined &&
-            !callWithEffect pg moveAtRoot
-          let hits := #[call && !run, call && !inlined, live && disj && call != inlined,
-            formed && disj && call != inlined, formed && live && call != inlined,
-            formed && inlined && !call, formed && readWitness, rootWitness, !formed && readWitness]
-          for i in [:checks.size] do
-            if hits[i]! then checks := checks.modify i (·.record pg)
-  IO.println s!"programs: {total}, with moves: {moved}, well-formed: {complete}"
-  for c in checks do
-    IO.println s!"{c.name}: {c.count}"
-    if let some pg := c.first then IO.println s!"  e.g. {repr pg}"
-  if checks[6]!.count != 0 || (checks.toList.take 3).any (·.count != 0) then
-    throw (IO.userError "verdict counterexample")
+      for returns in (if pre.length ≤ 1 then returnOptions else [[]]) do
+        let inputs := if returns.isEmpty then scopedCalls else
+          scopedCalls.filter fun (body,actuals) => actuals.length == 2 && body.length ≤ 1
+        for post in upTo (postUses seen returns) 2 do
+          for (body, actuals) in inputs do
+            let pg : Prog := {pre, body, args := actuals, post, returns}
+            counts ← checkStaged pg [] counts
+  report "programs" counts

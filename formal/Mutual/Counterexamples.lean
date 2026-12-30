@@ -22,17 +22,20 @@ theorem need_viewArgsLiveOut :
 /-- At the move, a live shared loan is hit. If the body also stores the value
     back, that store alone suffices to reject the read-only move summary. -/
 theorem need_moveW :
-    let pg : Prog := ⟨[.borrow 0 [0, 0] .R], [⟨0, [0], .move⟩], [.place [0]], [.use 0], []⟩
+    let pg : Prog := {
+      pre := [.borrow 0 [0,0] .R], body := [⟨0,[0],.move⟩],
+      args := [.place [0]], post := [.use (.caller 0)]}
     let restored := { pg with body := pg.body ++ [⟨0, [0], .W⟩] }
     wellFormed pg = false ∧ summarize pg.body = [⟨0, [0], .W⟩] ∧
-      callWithEffect pg moveAsRead = true ∧ runtimeOk pg = false ∧
+      callWithEffect pg moveAsRead = true ∧ runtimeOk pg [] = false ∧
       callOk pg = false ∧ wellFormed restored ∧ callWithEffect restored moveAsRead = false := by
   decide
 
 /-- A loan on p.b stays live while p.a is moved and restored through slot 0. -/
 theorem need_movePath :
-    let pg : Prog := ⟨[.borrow 0 [0, 1] .R], [⟨0, [0], .move⟩, ⟨0, [0], .W⟩],
-      [.place [0]], [.use 0], []⟩
+    let pg : Prog := {
+      pre := [.borrow 0 [0,1] .R], body := [⟨0,[0],.move⟩, ⟨0,[0],.W⟩],
+      args := [.place [0]], post := [.use (.caller 0)]}
     wellFormed pg = true ∧ viewArgsLiveOut pg = true ∧ slotsDisjoint pg = true ∧
       summarize pg.body = [⟨0, [0], .W⟩] ∧ inlineOk pg = true ∧ callOk pg = true ∧
       callWithEffect pg moveAtRoot = false := by
@@ -64,6 +67,42 @@ theorem linear_refill_definite :
     checkRefills (fun _ => [[0]]) true true (moved.join {}) store = false ∧
     checkRefills (fun _ => [[0]]) true true (moved.join moved) store = true := by decide
 
+private def title (write : Path) : Prog :=
+  { pre := [], args := [.place [0]], body := [], returns := [.field (.field (.slot 0) 0) 0],
+    post := [.access write .W, .readResult 0 []] }
+
+/-- Widen only the result loan; reads through the view still go to the title. -/
+private def opaqueResultOk (pg : Prog) :=
+  let roots := (summarizeRet pg.returns).map fun origins => origins.map fun (s,_) => retPlace pg (s,[])
+  !violates (wrapAt pg roots (resultPlaces pg) (sumMid pg (summarize pg.body)))
+
+theorem need_retPrecise :
+    let sibling := title [0,1]
+    let same := title [0,0,0]
+    summarizeRet sibling.returns = [[(0,[0,0])]] ∧
+      opaqueResultOk sibling = false ∧ callOk sibling ∧ inlineOk sibling ∧
+      callOk same = false ∧ inlineOk same = false ∧ opaqueResultOk same = false ∧
+      callOk {same with post := same.post.reverse} := by decide
+
+/-- The first component may point to either field. Using only the second
+    component leaves both fields available after the call. -/
+theorem ret_components :
+    let field := fun i => ReturnView.field (.slot 0) i
+    let pg := {title [0,1] with returns := [.choice (field 0) (field 1), field 2]}
+    callOk pg = false ∧ callOk {pg with post := [.access [0,0] .W, .readResult 0 []]} = false ∧
+      callOk {pg with post := [.access [0,1] .W, .readResult 1 []]} ∧
+      callOk {pg with post := [.readResult 2 []]} = false ∧
+      callOk {pg with returns := [.slot 1], post := []} = false := by decide
+
+/-- Slots 0 and 2 resolve to the same parent. Creating its loan twice would
+    keep the parent live across the intervening loan through the owner. -/
+theorem need_resultPlaces_eraseDups :
+    let pg : Prog := {
+      pre := [.borrow 0 [0] .W], args := [.view 0, .place [0], .view 0],
+      body := [], post := [], returns := [.choice (.slot 0) (.choice (.slot 1) (.slot 2))]}
+    let raw := (summarizeRet pg.returns).map (List.map (retPlace pg))
+    callOk pg ∧ violates (wrapAt pg raw (resultPlaces pg) (sumMid pg [])) := by decide
+
 private def setter : Prog :=
   { pre := [], body := [⟨0,[0],.W⟩], args := [.place [0]], post := [] }
 
@@ -88,7 +127,7 @@ theorem need_lateFormation_view :
 theorem argMove_entry :
     let moved := [ArgStep.mutArg 0, .move [0,0]]
     let atCall := {evaluated setter moved with moved := [[0,0]]}
-    checkStorage setter [] (argStorage moved) = some [[0,0]] ∧
+    checkStorage setter [] [] (argStorage moved) = some [[0,0]] ∧
       noStoreMoved atCall = false ∧ inlineOk atCall = true ∧ callOk setter moved = false ∧
       callOk setter [.mutArg 0, .move [0,1]] = true := by decide
 
