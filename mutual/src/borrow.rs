@@ -413,6 +413,26 @@ impl State {
             .filter(|slot| access != Access::Drop || slot.0 != layout.graph.result)
             .flat_map(|slot| self.reachable(self.origins.get(slot).into_iter().flatten()))
             .collect();
+        // A moved view keeps pointing where its reborrows point, so the two would alias.
+        if access == Access::Move {
+            let moved: BTreeSet<&Site> = self
+                .origins
+                .iter()
+                .filter(|(slot, _)| p.contains(slot))
+                .flat_map(|(_, held)| held.iter().map(|loan| &loan.site))
+                .collect();
+            if let Some(loan) = loans
+                .iter()
+                .find(|loan| loan.ancestors.iter().any(|site| moved.contains(site)))
+            {
+                let mut d = error(
+                    sp,
+                    format!("cannot move `{}` while it is reborrowed", layout.name(p)),
+                );
+                d.related = Some((loan.span(), "reborrow created here"));
+                return Err(d);
+            }
+        }
         let mut invalid = Slots::new();
         for ((target, via), through_prefix) in accesses {
             if access != Access::Read && via.is_some_and(|l| !l.exclusive) {
