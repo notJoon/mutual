@@ -48,6 +48,7 @@ fn golden() {
         "church",
         "poly_return",
         "poly_data",
+        "dlist",
         "parity",
         "errors/overflow",
         "errors/poly_overflow",
