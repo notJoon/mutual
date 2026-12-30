@@ -3,7 +3,7 @@
 //! Every local lives in a fixed register of its frame, so reads need no name lookup. Frames
 //! share one value stack: a callee's registers start right after its callee slot, where the
 //! caller placed the arguments, and the result replaces the callee slot.
-use crate::cfg::{self, Action, Exit, Graph, Input, Operand, Rhs};
+use crate::cfg::{self, Action, Exit, Graph, Input, Operand, Place, Projection, Rhs};
 use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
     hir::{ArithOp, BinOp, Builtin, CmpOp, Expr, Function, Pattern, Shape, Type, UnOp},
@@ -22,6 +22,10 @@ pub enum RuntimeKind {
     Overflow,
     /// The divisor is zero.
     DivisionByZero,
+    /// An array index lies outside its fixed extent.
+    IndexOutOfBounds,
+    /// The VM cannot allocate the requested array.
+    ArrayTooLarge,
     /// The shift count exceeds its permitted range.
     InvalidShift,
     /// Guest calls exceed [`MAX_CALL_DEPTH`].
@@ -39,6 +43,8 @@ impl fmt::Display for RuntimeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Overflow => "integer overflow",
+            Self::IndexOutOfBounds => "array index out of bounds",
+            Self::ArrayTooLarge => "array exceeds allocation capacity",
             Self::DivisionByZero => "division by zero",
             Self::InvalidShift => "shift amount is outside the integer width",
             Self::StackOverflow => "call depth limit exceeded",
@@ -109,6 +115,7 @@ impl Drop for Closure {
 struct Product {
     shape: Rc<Shape>,
     fields: Vec<Value>,
+    cursor: usize,
 }
 
 impl Drop for Product {
@@ -138,7 +145,6 @@ fn drop_values(mut pending: Vec<Value>) {
 
 #[derive(Clone)]
 enum Value {
-    Product(Rc<Product>),
     Integer(Integer),
     Bool(bool),
     Unit,
@@ -146,24 +152,181 @@ enum Value {
     /// A declared local that has not been assigned yet.
     Uninit,
     Function(u32),
-    Closure(Rc<Closure>),
     Builtin(Builtin),
+    Product(Rc<Product>),
+    Closure(Rc<Closure>),
+    RootView(usize),
+    FieldView {
+        slot: u32,
+        index: u32,
+    },
+    ViewPath(Rc<FieldPath>),
 }
 const _: () = assert!(std::mem::size_of::<Value>() <= 16);
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+struct FieldPath {
+    slot: usize,
+    fields: Box<[usize]>,
+}
+
+impl Value {
+    fn view_slot(&self) -> Option<usize> {
         match self {
-            Self::Integer(n) => n.value().fmt(f),
-            Self::Bool(b) => b.fmt(f),
-            Self::Product(p) => p.shape.display(&p.fields, f, |v| match v {
-                Value::Product(p) => Some((&p.shape, &p.fields)),
-                _ => None,
-            }),
-            Self::Unit => f.write_str("()"),
-            _ => f.write_str("<fn>"),
+            Self::RootView(slot) => Some(*slot),
+            Self::FieldView { slot, .. } => Some(*slot as usize),
+            Self::ViewPath(path) => Some(path.slot),
+            _ => None,
         }
     }
+
+    fn view_fields(&self) -> impl Iterator<Item = usize> + '_ {
+        let (one, rest): (_, &[usize]) = match self {
+            Self::FieldView { index, .. } => (Some(*index as usize), &[]),
+            Self::ViewPath(path) => (None, &path.fields),
+            _ => (None, &[]),
+        };
+        one.into_iter().chain(rest.iter().copied())
+    }
+
+    fn referent<'a>(&self, stack: &'a [Value]) -> Option<&'a Value> {
+        fields_at(stack.get(self.view_slot()?)?, self.view_fields())
+    }
+}
+
+struct Resolved<'a> {
+    slot: usize,
+    parent: Option<&'a Value>,
+}
+
+impl Resolved<'_> {
+    fn borrow(&self, suffix: &[usize]) -> Value {
+        if suffix.is_empty() {
+            return self.parent.cloned().unwrap_or(Value::RootView(self.slot));
+        }
+        if let (None | Some(Value::RootView(_)), [index]) = (self.parent, suffix) {
+            if let (Ok(slot), Ok(index)) = (u32::try_from(self.slot), u32::try_from(*index)) {
+                return Value::FieldView { slot, index };
+            }
+        }
+        let prefix = self.parent.into_iter().flat_map(Value::view_fields);
+        Value::ViewPath(Rc::new(FieldPath {
+            slot: self.slot,
+            fields: prefix.chain(suffix.iter().copied()).collect(),
+        }))
+    }
+}
+
+fn fields_at(mut value: &Value, fields: impl Iterator<Item = usize>) -> Option<&Value> {
+    for index in fields {
+        let Value::Product(product) = value else {
+            return None;
+        };
+        value = product.fields.get(index)?;
+    }
+    Some(value)
+}
+
+// A dereference starts a new suffix on an existing address. The VM reuses the suffix buffer.
+fn resolve<'a>(
+    base: usize,
+    root: Reg,
+    path: &[Projection],
+    stack: &'a [Value],
+    suffix: &mut Vec<usize>,
+) -> Option<Resolved<'a>> {
+    let mut place = Resolved {
+        slot: base + root as usize,
+        parent: None,
+    };
+    suffix.clear();
+    for projection in path {
+        match projection {
+            Projection::Index { register } => {
+                let Value::Integer(n) = stack.get(base + *register as usize)? else {
+                    return None;
+                };
+                suffix.push(n.bits() as usize);
+            }
+            Projection::Field(i) => suffix.push(*i),
+            Projection::Deref => {
+                let fields = place
+                    .parent
+                    .into_iter()
+                    .flat_map(Value::view_fields)
+                    .chain(suffix.iter().copied());
+                let view = fields_at(stack.get(place.slot)?, fields)?;
+                place = Resolved {
+                    slot: view.view_slot()?,
+                    parent: Some(view),
+                };
+                suffix.clear();
+            }
+        }
+    }
+    Some(place)
+}
+
+fn place_mut<'a>(
+    base: usize,
+    root: Reg,
+    path: &[Projection],
+    stack: &'a mut [Value],
+    suffix: &mut Vec<usize>,
+) -> Result<&'a mut Value, RuntimeKind> {
+    let place = resolve(base, root, path, stack, suffix).ok_or(RuntimeKind::InvalidValue)?;
+    let root = place.slot;
+    let parent = place.parent.cloned();
+    let fields = parent
+        .iter()
+        .flat_map(Value::view_fields)
+        .chain(suffix.iter().copied());
+    field_mut(
+        stack.get_mut(root).ok_or(RuntimeKind::InvalidValue)?,
+        fields,
+    )
+}
+
+struct DisplayValue<'a>(&'a Value, &'a [Value]);
+
+impl<'a> fmt::Display for DisplayValue<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let resolve = |v: &'a Value| match v.view_slot() {
+            Some(_) => v.referent(self.1),
+            None => Some(v),
+        };
+        let product = |v| match resolve(v)? {
+            Value::Product(p) => Some((&*p.shape, p.fields.as_slice())),
+            _ => None,
+        };
+        let leaf = |v, f: &mut fmt::Formatter<'_>| match resolve(v) {
+            Some(Value::Integer(n)) => n.value().fmt(f),
+            Some(Value::Bool(b)) => b.fmt(f),
+            Some(Value::Unit) => f.write_str("()"),
+            Some(Value::Function(_) | Value::Closure(_) | Value::Builtin(_)) => f.write_str("<fn>"),
+            _ => Err(fmt::Error),
+        };
+        match product(self.0) {
+            Some((shape, fields)) => shape.display_with(fields, f, product, leaf),
+            None => leaf(self.0, f),
+        }
+    }
+}
+
+#[inline(always)]
+fn field_mut(
+    mut slot: &mut Value,
+    path: impl Iterator<Item = usize>,
+) -> Result<&mut Value, RuntimeKind> {
+    for i in path {
+        if matches!(slot, Value::Uninit) {
+            return Err(RuntimeKind::Uninitialized);
+        }
+        let Value::Product(p) = slot else {
+            return Err(RuntimeKind::InvalidValue);
+        };
+        slot = &mut Rc::make_mut(p).fields[i];
+    }
+    Ok(slot)
 }
 
 fn order(a: &Value, b: &Value) -> Option<Ordering> {
@@ -182,7 +345,19 @@ type Reg = u32;
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Make(Reg, Reg, u32, u32),
+    CheckedIndex(Reg, Reg, usize),
+    Index(Reg, Reg, Reg),
+    Repeat {
+        dst: Reg,
+        element: Reg,
+        len: usize,
+        shape: u32,
+    },
+    Len(Reg, Reg),
     Field(Reg, Reg, usize),
+    Deref(Reg, Reg),
+    Borrow(Reg, Reg, u32),
+    StoreView(Reg, Reg, u32),
     Matches(Reg, Reg, u32),
     StorePath(Reg, Reg, u32),
     Int(Reg, Integer),
@@ -212,15 +387,25 @@ enum Op {
     Call(Reg, u32),
     /// Calls a top-level function, leaving its result where the callee would be.
     CallFunction(Reg, u32),
-    /// Prints the register after the result register.
-    CallPrint(Reg),
+    Print(Reg, Reg),
     Ret(Reg),
+    TakeField(Reg, Reg, u32),
+    TakePlace(Reg, Reg, u32),
+    Next {
+        state: Reg,
+        item: Reg,
+        exhausted: u32,
+    },
 }
 
 impl Op {
     fn target(&mut self) -> Option<&mut u32> {
         match self {
-            Op::Jump(t) | Op::JumpIf(.., t) | Op::JumpCmp(.., t) | Op::JumpCmpImm(.., t) => Some(t),
+            Op::Next { exhausted: t, .. }
+            | Op::Jump(t)
+            | Op::JumpIf(.., t)
+            | Op::JumpCmp(.., t)
+            | Op::JumpCmpImm(.., t) => Some(t),
             _ => None,
         }
     }
@@ -240,9 +425,22 @@ impl Op {
             | Op::JumpCmpImm(_, d, ..)
             | Op::Call(d, _)
             | Op::CallFunction(d, _)
-            | Op::CallPrint(d)
             | Op::Ret(d) => [Some(d), None, None],
-            Op::Field(d, s, _)
+            Op::Next {
+                item: d, state: s, ..
+            }
+            | Op::Print(d, s)
+            | Op::TakePlace(d, s, _)
+            | Op::TakeField(d, s, _)
+            | Op::Borrow(d, s, _)
+            | Op::StoreView(d, s, _)
+            | Op::Deref(d, s)
+            | Op::CheckedIndex(d, s, _)
+            | Op::Len(d, s)
+            | Op::Repeat {
+                dst: d, element: s, ..
+            }
+            | Op::Field(d, s, _)
             | Op::Matches(d, s, _)
             | Op::StorePath(d, s, _)
             | Op::Make(d, s, ..)
@@ -251,7 +449,9 @@ impl Op {
             | Op::ArithImm(_, d, s, _)
             | Op::CmpImm(_, d, s, _)
             | Op::JumpCmp(_, d, s, ..) => [Some(d), Some(s), None],
-            Op::Arith(_, d, a, b) | Op::Cmp(_, d, a, b) => [Some(d), Some(a), Some(b)],
+            Op::Index(d, a, b) | Op::Arith(_, d, a, b) | Op::Cmp(_, d, a, b) => {
+                [Some(d), Some(a), Some(b)]
+            }
             Op::Fail(_) | Op::Jump(_) => [None; 3],
         };
         registers.into_iter().flatten()
@@ -266,6 +466,7 @@ struct Code {
     shapes: Vec<Rc<Shape>>,
     patterns: Vec<Pattern>,
     paths: Vec<Box<[usize]>>,
+    view_paths: Vec<Box<[Projection]>>,
     ops: Vec<Op>,
     spans: Vec<Spans>,
     registers: u32,
@@ -310,10 +511,16 @@ impl Compiler<'_> {
     fn put(&mut self, dst: Reg, operand: &Operand, span: TextRange) {
         let Operand(input, source) = operand;
         let op = match input {
+            Input::Move(p) if !p.1.is_empty() => Op::TakePlace(dst, p.0, self.view_path(p)),
             Input::Read(p) | Input::Move(p) => {
                 let mut from = p.0;
                 for &field in &p.1 {
-                    self.emit(Op::Field(dst, from, field), [span, *source, *source]);
+                    let op = match field {
+                        Projection::Index { register } => Op::Index(dst, from, register),
+                        Projection::Field(i) => Op::Field(dst, from, i),
+                        Projection::Deref => Op::Deref(dst, from),
+                    };
+                    self.emit(op, [span, *source, *source]);
                     from = dst;
                 }
                 if p.1.is_empty() {
@@ -333,46 +540,75 @@ impl Compiler<'_> {
         self.emit(op, [span, *source, *source]);
     }
 
-    fn stage(&mut self, v: &Operand, g: &Graph) -> Reg {
+    // Scalar operator inputs need no scratch-register release, even when projected from a product.
+    fn stage(&mut self, v: &Operand, owner: Option<&Graph>) -> Reg {
         let r = self.slot();
         self.put(r, v, v.1);
-        if matches!(&v.0, Input::Read(p) | Input::Move(p) if g.locals[p.0 as usize].closure) {
+        if matches!(&v.0, Input::Read(p) | Input::Move(p) if owner.is_some_and(|g|g.locals[p.0 as usize].closure))
+        {
             self.release.push(r);
         }
         r
     }
 
-    fn read(&mut self, v: &Operand, g: &Graph) -> Reg {
+    fn read(&mut self, v: &Operand, owner: Option<&Graph>) -> Reg {
         match &v.0 {
             Input::Read(p) if p.1.is_empty() => p.0,
-            _ => self.stage(v, g),
+            _ => self.stage(v, owner),
         }
     }
 
     fn window(&mut self, args: &[Operand], g: &Graph) {
         for arg in args {
-            self.stage(arg, g);
+            self.stage(arg, Some(g));
         }
+    }
+
+    fn view_path(&mut self, p: &Place) -> u32 {
+        let i = self.code.view_paths.len();
+        self.code.view_paths.push(p.1.as_slice().into());
+        i as u32
+    }
+
+    fn shape(&mut self, shape: &Shape) -> u32 {
+        let id = self.code.shapes.len() as u32;
+        self.code.shapes.push(Rc::new(shape.clone()));
+        id
     }
 
     fn assign(&mut self, dst: Reg, rhs: &Rhs, span: TextRange, g: &Graph) {
         let (op, spans) = match rhs {
-            Rhs::Use(v) => return self.put(dst, v, span),
+            Rhs::Use(v) | Rhs::IntoIter(v) => return self.put(dst, v, span),
+            Rhs::Borrow(_mode, p) => (Op::Borrow(dst, p.0, self.view_path(p)), [span; 3]),
+            Rhs::CheckedIndex { index, len } => (
+                Op::CheckedIndex(dst, self.read(index, None), *len),
+                [span; 3],
+            ),
+            Rhs::Repeat { element, len } => (
+                Op::Repeat {
+                    dst,
+                    element: self.read(element, None),
+                    len: *len,
+                    shape: self.shape(&Shape::Array),
+                },
+                [span; 3],
+            ),
+            Rhs::Len(v) => (Op::Len(dst, self.read(v, None)), [span; 3]),
             Rhs::Uninit => (Op::Clear(dst), [span; 3]),
-            Rhs::Unary(op, v) => (Op::Unary(*op, dst, self.read(v, g)), [span, v.1, v.1]),
+            Rhs::Unary(op, v) => (Op::Unary(*op, dst, self.read(v, None)), [span, v.1, v.1]),
             Rhs::Binary(op, a, b) => {
-                let left = self.read(a, g);
+                let left = self.read(a, None);
                 let op = match (op, &b.0) {
                     (BinOp::Arith(op), Input::Int(n)) => Op::ArithImm(*op, dst, left, *n),
                     (BinOp::Cmp(op), Input::Int(n)) => Op::CmpImm(*op, dst, left, *n),
-                    (BinOp::Arith(op), _) => Op::Arith(*op, dst, left, self.read(b, g)),
-                    (BinOp::Cmp(op), _) => Op::Cmp(*op, dst, left, self.read(b, g)),
+                    (BinOp::Arith(op), _) => Op::Arith(*op, dst, left, self.read(b, None)),
+                    (BinOp::Cmp(op), _) => Op::Cmp(*op, dst, left, self.read(b, None)),
                     _ => unreachable!(),
                 };
                 (op, [span, a.1, b.1])
             }
             Rhs::Matches(v, p) => {
-                let r = self.read(v, g);
+                let r = self.read(v, Some(g));
                 let index = self.code.patterns.len() as u32;
                 self.code.patterns.push(p.clone());
                 (Op::Matches(dst, r, index), [span, v.1, v.1])
@@ -389,16 +625,18 @@ impl Compiler<'_> {
             Rhs::Make(shape, args) => {
                 let start = self.scratch;
                 self.window(args, g);
-                let id = self.code.shapes.len() as u32;
-                self.code.shapes.push(Rc::new(shape.clone()));
+                let id = self.shape(shape);
                 let base = if args.is_empty() { dst } else { start };
                 (Op::Make(dst, base, args.len() as u32, id), [span; 3])
             }
+            Rhs::Print(arg) => (
+                Op::Print(dst, self.read(arg, Some(g))),
+                [span, arg.1, arg.1],
+            ),
             Rhs::Call(callee, args) => {
                 let slot = self.slot();
                 let call = match callee.0 {
                     Input::Function(f) => Op::CallFunction(slot, f),
-                    Input::Builtin(Builtin::Print) => Op::CallPrint(slot),
                     _ => {
                         self.put(slot, callee, callee.1);
                         Op::Call(slot, args.len() as u32)
@@ -430,13 +668,22 @@ impl Compiler<'_> {
             match step {
                 #[cfg(debug_assertions)]
                 Action::Live(_) | Action::Scope(_) => {}
-                Action::GuardViolation | Action::CheckDrop(_) => {}
+                Action::DiscardLinear(_) | Action::CheckDrop(_) => {}
+                Action::Unpack { root, fields } => {
+                    for field in fields {
+                        let path = self.code.paths.len() as u32;
+                        self.code.paths.push(field.path.as_slice().into());
+                        self.emit(Op::TakeField(field.binding, *root, path), [*span; 3]);
+                    }
+                    self.emit(Op::Clear(*root), [*span; 3]);
+                }
+                Action::DropRest(id) => self.emit(Op::Clear(*id), [*span; 3]),
                 Action::Drop(id) => {
                     if g.locals[*id as usize].closure {
                         self.emit(Op::Unit(*id), [*span; 3]);
                     }
                 }
-                Action::Assign(p, rhs) if p.1.is_empty() => {
+                Action::Assign { dst: p, rhs, .. } if p.1.is_empty() => {
                     if let (Rhs::Use(v), Some((Action::Drop(dead), _))) =
                         (rhs, b.steps.get(index + 1))
                     {
@@ -470,28 +717,64 @@ impl Compiler<'_> {
                     }
                     self.assign(p.0, rhs, *span, g);
                 }
-                Action::Assign(p, Rhs::Use(v)) => {
-                    let src = self.read(v, g);
-                    let index = self.code.paths.len() as u32;
-                    self.code.paths.push(p.1.as_slice().into());
-                    self.emit(Op::StorePath(p.0, src, index), [*span, v.1, v.1]);
+                Action::Assign {
+                    dst: p,
+                    rhs: Rhs::Use(v),
+                    ..
+                } => {
+                    let src = self.read(v, Some(g));
+                    let fields =
+                        p.1.iter()
+                            .map(|p| match p {
+                                Projection::Field(i) => Some(*i),
+                                _ => None,
+                            })
+                            .collect::<Option<Box<[_]>>>();
+                    let op = match fields {
+                        Some(path) => {
+                            let index = self.code.paths.len() as u32;
+                            self.code.paths.push(path);
+                            Op::StorePath(p.0, src, index)
+                        }
+                        None => Op::StoreView(p.0, src, self.view_path(p)),
+                    };
+                    self.emit(op, [*span, v.1, v.1]);
                 }
-                Action::Assign(..) => unreachable!("projected assignment takes an operand"),
+                Action::Assign { .. } => unreachable!("projected assignment takes an operand"),
             }
             self.clear(*span);
         }
         self.scratch = base;
         let (exit, span) = b.exit.as_ref().expect("terminated block");
         match exit {
+            Exit::Next {
+                state,
+                item,
+                body,
+                exhausted,
+                ..
+            } => {
+                self.emit(
+                    Op::Next {
+                        state: *state,
+                        item: *item,
+                        exhausted: *exhausted as u32,
+                    },
+                    [*span; 3],
+                );
+                if *body != i + 1 {
+                    self.emit(Op::Jump(*body as u32), [*span; 3]);
+                }
+            }
             Exit::Goto(to) if *to == i + 1 => {}
             Exit::Goto(to) => self.emit(Op::Jump(*to as u32), [*span; 3]),
             Exit::Fail(kind) => self.emit(Op::Fail(*kind), [*span; 3]),
             Exit::Return(v) => {
-                let r = self.read(v, g);
+                let r = self.read(v, Some(g));
                 self.emit(Op::Ret(r), [*span, v.1, v.1]);
             }
             Exit::If(v, y, n) => {
-                let r = self.read(v, g);
+                let r = self.read(v, Some(g));
                 // A successful branch reads a Boolean, even through a pattern projection.
                 self.release.clear();
                 let (when, target, other) = if *n == i + 1 {
@@ -680,7 +963,8 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
     vm.compile(functions, &program.types);
     let value = vm.functions[entry].run(&vm.functions, &vm.lambdas, &mut vm.stack, out)?;
     if !matches!(main.result, Some(Type::Unit)) {
-        writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
+        writeln!(out, "{}", DisplayValue(&value, &vm.stack))
+            .map_err(|_| runtime(RuntimeKind::Output, main.body.span))?;
     }
     Ok(())
 }
@@ -730,7 +1014,7 @@ impl Vm {
         }
         let first = locals.len();
         let graph = cfg::chunk(types, block, locals);
-        let ownership = crate::ownership::check(&graph, self.ownership.clone())?;
+        let ownership = crate::ownership::check(types, &graph, self.ownership.clone())?;
         for (i, l) in graph
             .locals
             .iter()
@@ -762,17 +1046,28 @@ impl Vm {
         self.stack.truncate(keep);
         let echo = !matches!(value, Value::Unit);
         if echo {
-            writeln!(out, "{value}").map_err(|_| runtime(RuntimeKind::Output, block.span))?;
+            writeln!(out, "{}", DisplayValue(&value, &self.stack))
+                .map_err(|_| runtime(RuntimeKind::Output, block.span))?;
+        }
+        // A stale view must no longer keep its former owner reachable.
+        for slot in &ownership.invalid {
+            let fields = slot.1.iter().map(|p| match p {
+                Projection::Field(i) => *i,
+                _ => unreachable!("saved views occupy locals or tuple fields"),
+            });
+            if let Ok(v) = field_mut(&mut self.stack[slot.0 as usize], fields) {
+                *v = Value::Uninit;
+            }
         }
         self.ownership = ownership;
         self.closure_regs = closure_regs;
-        self.release_unreachable();
+        self.release_unreachable(types);
         Ok(echo)
     }
 
     /// Drops values no name can reach, such as shadowed bindings and destructured temporaries.
     /// Closures keep their own copies of captured values.
-    fn release_unreachable(&mut self) {
+    fn release_unreachable(&mut self, types: &infer::Checked) {
         let mut names = std::collections::HashSet::new();
         let visible: Vec<_> = self
             .scope
@@ -783,11 +1078,39 @@ impl Vm {
         let mut visible = visible.into_iter().rev();
         self.scope.retain(|_| visible.next().unwrap());
         let mut live = vec![false; self.stack.len()];
+        let mut pending = Vec::new();
         for local in &self.scope {
+            debug_assert!(
+                (local.reg as usize) < live.len(),
+                "saved register outside stack"
+            );
             live[local.reg as usize] = true;
+            if !types.referents(local.type_id).is_empty() {
+                pending.push(&self.stack[local.reg as usize]);
+            }
         }
-        self.ownership.retain(|id| live[id as usize]);
-        self.closure_regs.retain(|&r| live[r as usize]);
+        while let Some(v) = pending.pop() {
+            if let Some(slot) = v.view_slot() {
+                debug_assert!(slot < live.len(), "saved view owner outside stack");
+                if !live.get(slot).copied().unwrap_or(true) {
+                    live[slot] = true;
+                    pending.push(&self.stack[slot]);
+                }
+            } else if let Value::Product(p) = v {
+                if *p.shape == Shape::Tuple {
+                    pending.extend(&p.fields);
+                }
+            }
+        }
+        let retained = |id: Reg| {
+            debug_assert!(
+                (id as usize) < live.len(),
+                "retained register outside stack"
+            );
+            live[id as usize]
+        };
+        self.ownership.retain(retained);
+        self.closure_regs.retain(|&r| retained(r));
         for (value, live) in self.stack.iter_mut().zip(live) {
             if !live {
                 *value = Value::Unit;
@@ -805,6 +1128,7 @@ impl Code {
         out: &mut dyn Write,
     ) -> Result<Value, Diagnostic> {
         let mut frames = Vec::new();
+        let mut suffix = Vec::new();
         let mut code = self;
         let mut ops = code.ops.as_slice();
         let mut pc = 0;
@@ -885,13 +1209,121 @@ impl Code {
             let op = *unsafe { ops.get_unchecked(pc) };
             pc += 1;
             match op {
+                Op::TakeField(dst, root, path) => {
+                    let slot = field_mut(
+                        &mut regs[root as usize],
+                        code.paths[path as usize].iter().copied(),
+                    )
+                    .map_err(|k| runtime(k, code.spans[pc - 1][0]))?;
+                    let value = std::mem::replace(slot, Value::Uninit);
+                    set!(dst, value);
+                }
+                Op::TakePlace(dst, root, path) => {
+                    let slot = place_mut(
+                        base,
+                        root,
+                        &code.view_paths[path as usize],
+                        stack,
+                        &mut suffix,
+                    )
+                    .map_err(|k| runtime(k, code.spans[pc - 1][0]))?;
+                    let value = std::mem::replace(slot, Value::Uninit);
+                    regs = &mut stack[base..];
+                    set!(dst, value);
+                }
+                Op::Next {
+                    state,
+                    item,
+                    exhausted,
+                } => {
+                    let Value::Product(p) = &mut regs[state as usize] else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    let p = Rc::make_mut(p);
+                    if let Some(slot) = p.fields.get_mut(p.cursor) {
+                        p.cursor += 1;
+                        set!(item, std::mem::replace(slot, Value::Uninit));
+                    } else {
+                        pc = exhausted as usize;
+                    }
+                }
                 Op::Make(d, start, count, i) => {
                     let values = regs[start as usize..start as usize + count as usize].to_vec();
                     set!(
                         d,
                         Value::Product(Rc::new(Product {
+                            cursor: 0,
                             shape: code.shapes[i as usize].clone(),
                             fields: values
+                        }))
+                    );
+                }
+                Op::Borrow(d, r, i) => {
+                    let Some(parent) =
+                        resolve(base, r, &code.view_paths[i as usize], stack, &mut suffix)
+                    else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    debug_assert!(
+                        parent.slot < base + code.registers as usize,
+                        "borrow owner outside frame"
+                    );
+                    let view = parent.borrow(&suffix);
+                    regs = &mut stack[base..];
+                    set!(d, view);
+                }
+                Op::Deref(d, r) => {
+                    read!(r, 1);
+                    let Some(v) = stack[base + r as usize].referent(stack).cloned() else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    regs = &mut stack[base..];
+                    set!(d, v);
+                }
+                Op::CheckedIndex(d, r, len) => {
+                    let Value::Integer(n) = read!(r, 1) else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    if n.value() < 0 || n.value() >= len as i128 {
+                        fail!(RuntimeKind::IndexOutOfBounds, 0);
+                    }
+                    set!(d, Value::Integer(*n));
+                }
+                Op::Index(d, r, i) => {
+                    let (Value::Product(p), Value::Integer(n)) = (read!(r, 1), read!(i, 2)) else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    set!(d, p.fields[n.bits() as usize].clone());
+                }
+                Op::Len(d, r) => {
+                    let Value::Product(p) = read!(r, 1) else {
+                        fail!(RuntimeKind::InvalidValue, 0)
+                    };
+                    set!(
+                        d,
+                        Value::Integer(Integer::from_bits(
+                            infer::IntTy::Usize,
+                            p.fields.len() as u64
+                        ))
+                    );
+                }
+                Op::Repeat {
+                    dst: d,
+                    element: r,
+                    len,
+                    shape,
+                } => {
+                    let mut fields = Vec::new();
+                    if fields.try_reserve_exact(len).is_err() {
+                        fail!(RuntimeKind::ArrayTooLarge, 0);
+                    }
+                    fields.resize(len, read!(r, 1).clone());
+                    set!(
+                        d,
+                        Value::Product(Rc::new(Product {
+                            cursor: 0,
+                            shape: code.shapes[shape as usize].clone(),
+                            fields
                         }))
                     );
                 }
@@ -905,19 +1337,21 @@ impl Code {
                     d,
                     Value::Bool(matches_pattern(read!(r, 1), &code.patterns[i as usize]))
                 ),
-                Op::StorePath(r, s, path) => {
+                Op::StoreView(r, s, path) => {
                     let value = read!(s, 1).clone();
-                    let mut slot = &mut regs[r as usize];
-                    for &i in &code.paths[path as usize] {
-                        if matches!(slot, Value::Uninit) {
-                            fail!(RuntimeKind::Uninitialized, 0);
-                        }
-                        let Value::Product(p) = slot else {
-                            fail!(RuntimeKind::InvalidValue, 0)
-                        };
-                        slot = &mut Rc::make_mut(p).fields[i];
+                    *place_mut(base, r, &code.view_paths[path as usize], stack, &mut suffix)
+                        .map_err(|k| runtime(k, code.spans[pc - 1][0]))? = value;
+                    regs = &mut stack[base..];
+                }
+                Op::StorePath(root, src, path) => {
+                    let value = read!(src, 1).clone();
+                    let fields = &code.paths[path as usize];
+                    let target = match **fields {
+                        [i] => field_mut(&mut regs[root as usize], std::iter::once(i)),
+                        _ => field_mut(&mut regs[root as usize], fields.iter().copied()),
                     }
-                    *slot = value;
+                    .map_err(|k| runtime(k, code.spans[pc - 1][0]))?;
+                    *target = value;
                 }
                 Op::Int(d, n) => set!(d, Value::Integer(n)),
                 Op::Bool(d, v) => set!(d, Value::Bool(v)),
@@ -991,11 +1425,12 @@ impl Code {
                     let closure = Closure::new(index, captures);
                     set!(d, Value::Closure(Rc::new(closure)));
                 }
-                Op::CallPrint(r) => {
-                    let r = r as usize;
-                    writeln!(out, "{}", regs[r + 1])
+                Op::Print(dst, arg) => {
+                    read!(arg, 1);
+                    writeln!(out, "{}", DisplayValue(&stack[base + arg as usize], stack))
                         .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
-                    regs[r] = Value::Unit;
+                    regs = &mut stack[base..];
+                    set!(dst, Value::Unit);
                 }
                 Op::CallFunction(r, f) => {
                     set!(r, Value::Unit);
@@ -1009,6 +1444,7 @@ impl Code {
                             set!(
                                 r,
                                 Value::Product(Rc::new(Product {
+                                    cursor: 0,
                                     shape: Rc::new(Shape::Box),
                                     fields: vec![value]
                                 }))
@@ -1024,8 +1460,9 @@ impl Code {
                         }
                         Value::Builtin(Builtin::Print) => {
                             let r = r as usize;
-                            writeln!(out, "{}", regs[r + 1])
+                            writeln!(out, "{}", DisplayValue(&stack[base + r + 1], stack))
                                 .map_err(|_| runtime(RuntimeKind::Output, code.spans[pc - 1][0]))?;
+                            regs = &mut stack[base..];
                             regs[r] = Value::Unit;
                             continue;
                         }
@@ -1133,20 +1570,46 @@ mod tests {
         let mut vm = Vm::default();
         vm.compile(first, &program.types);
         assert_eq!(
-            vm.functions[0]
-                .run(&vm.functions, &vm.lambdas, &mut vec![], &mut Vec::new())
-                .unwrap()
-                .to_string(),
+            DisplayValue(
+                &vm.functions[0]
+                    .run(&vm.functions, &vm.lambdas, &mut vm.stack, &mut Vec::new())
+                    .unwrap(),
+                &vm.stack
+            )
+            .to_string(),
             "17"
         );
         vm.compile(second, &program.types);
         assert_eq!(
-            vm.functions[1]
-                .run(&vm.functions, &vm.lambdas, &mut vec![], &mut Vec::new())
-                .unwrap()
-                .to_string(),
+            DisplayValue(
+                &vm.functions[1]
+                    .run(&vm.functions, &vm.lambdas, &mut vm.stack, &mut Vec::new())
+                    .unwrap(),
+                &vm.stack
+            )
+            .to_string(),
             "42"
         );
+    }
+
+    #[test]
+    fn repl_retains_shadowed_view_owners_and_rolls_back_writes() {
+        let mut session = crate::ReplSession::default();
+        let mut out = Vec::new();
+        let mut submit =
+            |s| session.submit(syntax::parse_submission(s).into_result().unwrap(), &mut out);
+        for s in ["mut n = 3u8", "t = (&mut n,)"] {
+            submit(s).unwrap();
+        }
+        let err = submit("n := 9; print(t)").unwrap_err();
+        let d = &err.diagnostics[0];
+        assert_eq!(d.kind, crate::DiagnosticKind::Ownership);
+        assert_eq!(&err.source[d.related.unwrap().0], "&mut n");
+        assert!(submit("n := 9; 255u8 + 1").is_err());
+        submit("n = false").unwrap();
+        assert!(submit("*(t.0) := 7; 255u8 + 1").is_err());
+        submit("print(t); *(t.0) := 5; print(t)").unwrap();
+        assert_eq!(out, b"(3,)\n(5,)\n");
     }
 
     #[test]
@@ -1273,7 +1736,7 @@ mod tests {
         let value = vm.functions[0]
             .run(&vm.functions, &vm.lambdas, &mut stack, &mut Vec::new())
             .unwrap();
-        assert_eq!(value.to_string(), "42");
+        assert_eq!(DisplayValue(&value, &stack).to_string(), "42");
         assert!(!stack.iter().any(|v| matches!(v, Value::Closure(_))));
     }
 

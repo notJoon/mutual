@@ -116,6 +116,17 @@ impl Cx {
                         .collect::<Result<_>>()?,
                 )
             }
+            ast::Type::Other(node) if node.kind() == PREFIX => Type::Ref(
+                borrow_mode(node)?,
+                self.node_ty(first(node)?)?.into(),
+                node.text_range(),
+            ),
+            ast::Type::Other(node) if node.kind() == ARRAY_TYPE && node.children().count() == 2 => {
+                Type::Array {
+                    element: self.node_ty(first(node)?)?.into(),
+                    len: array_len(&last(node)?)?,
+                }
+            }
             ast::Type::Unit(_) => Type::Unit,
             ast::Type::Tuple(t) => {
                 Type::Tuple(t.elements().map(|t| self.ty(t)).collect::<Result<_>>()?)
@@ -182,6 +193,14 @@ fn generic(n: &Node, type_params: &mut Vec<String>, ord: &mut Vec<String>) -> Re
     Ok(())
 }
 
+fn borrow_mode(n: &Node) -> Result<Mode> {
+    let has = |kind| n.children_with_tokens().any(|x| x.kind() == kind);
+    if !has(AMP) || has(OUT_KW) {
+        return Err(unsupported(n));
+    }
+    Ok(if has(MUT_KW) { Mode::Mut } else { Mode::Shared })
+}
+
 fn function(
     f: ast::FnDef,
     cx: &mut Cx,
@@ -194,19 +213,28 @@ fn function(
     for n in f.generics() {
         generic(&n, &mut type_params, &mut ord)?;
     }
-    let mut receiver = false;
+    let mut receiver = None;
     let mut params = Vec::new();
     for group in f.params() {
         let group = match group {
             Ok(g) => g,
             Err(n)
-                if n.kind() == ATOM
-                    && n.text() == "self"
+                if (n.kind() == ATOM && n.text() == "self" || n.kind() == PREFIX)
                     && params.is_empty()
                     && owner.is_some() =>
             {
-                params.push(("self".into(), owner.unwrap().0.clone()));
-                receiver = true;
+                let ty = owner.unwrap().0.clone();
+                let (kind, ty) = if n.kind() == PREFIX {
+                    let mode = borrow_mode(&n)?;
+                    (
+                        Receiver::View(mode),
+                        Type::Ref(mode, ty.into(), n.text_range()),
+                    )
+                } else {
+                    (Receiver::Value, ty)
+                };
+                params.push(("self".into(), ty));
+                receiver = Some(kind);
                 continue;
             }
             Err(n) => return Err(unsupported(&n)),
@@ -261,9 +289,7 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 match cx.pattern(&n)? {
                     Pattern::Any(Some(name)) => Stmt::Bind(name, s.is_mutable(), value),
                     p => {
-                        let mut names = Vec::new();
-                        p.bindings(&mut names);
-                        cx.locals.extend(names.into_iter().map(str::to_owned));
+                        cx.declare(&p);
                         Stmt::Destructure(p, n.text_range(), value)
                     }
                 }
@@ -272,27 +298,10 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 Bound(cx.id(), name(s.name().ok_or_else(missing)?)?),
                 cx.ty(s.ty().ok_or_else(missing)?)?,
             ),
-            ast::Statement::Store(s) => {
-                let mut target = ungroup(s.place().ok_or_else(missing)?.syntax().clone())?;
-                let mut fields = Vec::new();
-                while target.kind() == FIELD {
-                    fields.push(last(&target)?.text().to_string());
-                    target = ungroup(first(&target)?)?;
-                }
-                fields.reverse();
-                let span = target.text_range();
-                let name = name(target)?;
-                let id = cx.id();
-                Stmt::Store(
-                    Place::Var {
-                        name,
-                        span,
-                        fields,
-                        id,
-                    },
-                    expr(s.value().ok_or_else(missing)?, cx)?,
-                )
-            }
+            ast::Statement::Store(s) => Stmt::Store(
+                expr(s.place().ok_or_else(missing)?, cx)?,
+                expr(s.value().ok_or_else(missing)?, cx)?,
+            ),
             ast::Statement::Expr(n) => {
                 let value = expr(n, cx)?;
                 if statements.peek().is_none() && !b.has_trailing_semicolon() {
@@ -332,6 +341,70 @@ fn integer(token: &syntax::SyntaxToken, negative: bool) -> Result<ExprKind> {
     Ok(ExprKind::Integer { value, suffix: ty })
 }
 
+fn array_len(node: &Node) -> Result<usize> {
+    node.text().to_string().parse::<usize>().map_err(|err| {
+        let kind = match err.kind() {
+            std::num::IntErrorKind::PosOverflow => infer::ErrorKind::IntegerOutOfRange,
+            _ => infer::ErrorKind::Mismatch,
+        };
+        invalid(
+            kind,
+            node,
+            "array length must be a natural number fitting usize",
+        )
+    })
+}
+
+fn for_loop(n: &Node, cx: &mut Cx) -> Result<ExprKind> {
+    let pat = cx.pattern(&first(n)?)?;
+    let head = ungroup(n.children().nth(1).ok_or_else(|| unsupported(n))?)?;
+    let (source, end) = match ast::Expr::cast(head.clone()) {
+        Some(ast::Expr::Binary(b)) if b.op() == Some(DOT_DOT) => {
+            let start = b.lhs().ok_or_else(|| unsupported(&head))?;
+            let end = b.rhs().ok_or_else(|| unsupported(&head))?;
+            (expr(start, cx)?, Some(Box::new(expr(end, cx)?)))
+        }
+        _ => (node_expr(head, cx)?, None),
+    };
+    let mark = cx.locals.len();
+    cx.declare(&pat);
+    let body = node_expr(last(n)?, cx)?;
+    cx.locals.truncate(mark);
+    Ok(ExprKind::For(Box::new(ForLoop {
+        pat,
+        element: cx.id(),
+        source: source.into(),
+        end,
+        body: body.into(),
+    })))
+}
+
+fn sequence(n: &Node, cx: &mut Cx) -> Result<ExprKind> {
+    use ExprKind as E;
+    Ok(match n.kind() {
+        INDEX => E::Index {
+            base: node_expr(first(n)?, cx)?.into(),
+            index: node_expr(last(n)?, cx)?.into(),
+        },
+        REPEAT => E::Repeat {
+            element: node_expr(first(n)?, cx)?.into(),
+            len: array_len(&last(n)?)?,
+        },
+        ARRAY | TUPLE => E::Make(
+            if n.kind() == ARRAY {
+                Shape::Array
+            } else {
+                Shape::Tuple
+            },
+            n.children()
+                .enumerate()
+                .map(|(i, n)| Ok((i, node_expr(n, cx)?)))
+                .collect::<Result<_>>()?,
+        ),
+        _ => unreachable!(),
+    })
+}
+
 fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
     use ast::Expr as A;
     use ExprKind as E;
@@ -358,7 +431,11 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         }
         A::Unit(_) => E::Unit,
         A::Group(g) => return expr(g.expr().ok_or_else(missing)?, cx),
-        A::Annotation(a) => E::Ann(operand(a.value(), cx)?, cx.ty(a.ty().ok_or_else(missing)?)?),
+        A::Annotation(a) => {
+            let value = operand(a.value(), cx)?;
+            let ty = cx.ty(a.ty().ok_or_else(missing)?)?;
+            return Ok(cx.expr(value.span, E::Ann(value, ty)));
+        }
         A::Block(b) => block(b, cx)?,
         A::If(i) => E::If(
             operand(i.condition(), cx)?,
@@ -412,6 +489,10 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             };
             E::Binary(op, operand(b.lhs(), cx)?, operand(b.rhs(), cx)?)
         }
+        A::Prefix(p) if p.op() == Some(AMP) => {
+            E::Borrow(borrow_mode(syntax)?, operand(p.operand(), cx)?)
+        }
+        A::Prefix(p) if p.op() == Some(STAR) => E::Deref(operand(p.operand(), cx)?),
         A::Prefix(p) => {
             let op = match p.op().ok_or_else(missing)? {
                 BANG => UnOp::Not,
@@ -473,22 +554,23 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             node_expr(first(n)?, cx)?.into(),
             last(n)?.text().to_string(),
         ),
-        A::Other(n) if n.kind() == TUPLE => E::Make(
-            Shape::Tuple,
-            n.children()
-                .enumerate()
-                .map(|(i, n)| Ok((i, node_expr(n, cx)?)))
-                .collect::<Result<_>>()?,
-        ),
+        A::Other(n) if matches!(n.kind(), ARRAY | REPEAT | INDEX | TUPLE) => sequence(n, cx)?,
+        A::Other(n) if n.kind() == FOR => for_loop(n, cx)?,
         A::Other(n) if n.kind() == MATCH => {
             let subject = node_expr(first(n)?, cx)?;
             let mut arms = Vec::new();
             for arm in n.children().skip(1) {
-                let pat = cx.pattern(&first(&arm)?)?;
+                let node = first(&arm)?;
+                if node.descendants().any(|n| n.kind() == ARRAY) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::Lower(LowerKind::Unsupported),
+                        node.text_range(),
+                        "array patterns are unsupported in match arms",
+                    ));
+                }
+                let pat = cx.pattern(&node)?;
                 let start = cx.locals.len();
-                let mut names = Vec::new();
-                pat.bindings(&mut names);
-                cx.locals.extend(names.into_iter().map(str::to_owned));
+                cx.declare(&pat);
                 let guard = arm
                     .children()
                     .find(|n| n.kind() == GUARD)
@@ -553,6 +635,13 @@ fn invalid(kind: infer::ErrorKind, n: &Node, message: &str) -> Diagnostic {
 }
 
 impl Cx {
+    /// Brings every name bound by `pat` into scope.
+    fn declare(&mut self, pat: &Pattern) {
+        let mut names = Vec::new();
+        pat.bindings(&mut names);
+        self.locals.extend(names.into_iter().map(str::to_owned));
+    }
+
     fn data(&mut self, n: &Node) -> Result<Data> {
         use infer::ErrorKind::*;
         let mut parts = n.children().peekable();
@@ -703,6 +792,7 @@ impl Cx {
         match n.kind() {
             GROUP => self.pattern(&first(n)?),
             UNIT => Ok(Pattern::Unit),
+            ARRAY => product(self, Shape::Array, 0),
             TUPLE => product(self, Shape::Tuple, 0),
             RECORD => {
                 let (shape, fields) = self.record_fields(n)?;

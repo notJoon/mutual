@@ -107,6 +107,8 @@ impl CmpOp {
 #[derive(Debug, Clone)]
 /// A type annotation in the source program.
 pub enum Type {
+    /// A shared or exclusive view.
+    Ref(Mode, Box<Type>, TextRange),
     /// The empty tuple type.
     Unit,
     /// A type name and its source location.
@@ -115,6 +117,13 @@ pub enum Type {
     Apply(String, TextRange, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
+    /// A fixed-length array.
+    Array {
+        /// Type of each element.
+        element: Box<Type>,
+        /// Number of elements.
+        len: usize,
+    },
     /// The parameters of a single call and its result. A tuple parameter counts as one argument.
     Arrow(Vec<Type>, Box<Type>),
     /// Type variables bound over a body.
@@ -156,6 +165,8 @@ impl Builtin {
 pub enum Shape {
     /// Tuple elements use numeric projections.
     Tuple,
+    /// A fixed-length array in index order.
+    Array,
     /// A named record with ordered field labels.
     Record(String, Vec<String>),
     /// A tagged enum payload.
@@ -177,6 +188,17 @@ impl Shape {
         f: &mut std::fmt::Formatter<'_>,
         product: impl Fn(&'a T) -> Option<(&'a Shape, &'a [T])>,
     ) -> std::fmt::Result {
+        self.display_with(values, f, product, std::fmt::Display::fmt)
+    }
+
+    /// Formats nested products iteratively, delegating leaf values to the caller.
+    pub fn display_with<'a, T>(
+        &'a self,
+        values: &'a [T],
+        f: &mut std::fmt::Formatter<'_>,
+        product: impl Fn(&'a T) -> Option<(&'a Shape, &'a [T])>,
+        leaf: impl Fn(&'a T, &mut std::fmt::Formatter<'_>) -> std::fmt::Result,
+    ) -> std::fmt::Result {
         enum Part<'a, T> {
             Text(&'a str),
             Value(&'a T),
@@ -188,7 +210,7 @@ impl Shape {
                 Part::Text(s) => f.write_str(s)?,
                 Part::Value(v) => match product(v) {
                     Some((shape, fields)) => pending.push(Part::Product(shape, fields)),
-                    None => v.fmt(f)?,
+                    None => leaf(v, f)?,
                 },
                 Part::Product(shape, values) => {
                     match shape {
@@ -201,7 +223,7 @@ impl Shape {
                             continue;
                         }
                         Shape::Record(n, _) | Shape::Variant(n) => f.write_str(n)?,
-                        Shape::Tuple => {}
+                        Shape::Tuple | Shape::Array => {}
                     }
                     if matches!(shape, Shape::Record(..)) {
                         if values.is_empty() {
@@ -210,6 +232,9 @@ impl Shape {
                         }
                         f.write_str(" { ")?;
                         pending.push(Part::Text(" }"));
+                    } else if *shape == Shape::Array {
+                        f.write_str("[")?;
+                        pending.push(Part::Text("]"));
                     } else {
                         f.write_str("(")?;
                         pending.push(Part::Text(")"));
@@ -264,6 +289,21 @@ impl<T> std::ops::Deref for Bound<T> {
     fn deref(&self) -> &T {
         &self.1
     }
+}
+
+/// The source and binding of a for loop, with an optional range endpoint.
+#[derive(Debug, Clone)]
+pub struct ForLoop {
+    /// Irrefutable per-iteration binding.
+    pub pat: Pattern,
+    /// Type slot for the yielded value.
+    pub element: ExprId,
+    /// Array, view, or lower bound.
+    pub source: Box<Expr>,
+    /// Exclusive upper bound for range iteration.
+    pub end: Option<Box<Expr>>,
+    /// Loop body.
+    pub body: Box<Expr>,
 }
 
 /// A pattern whose expected type comes from the value being matched.
@@ -325,8 +365,8 @@ pub struct Function {
     pub type_params: Vec<String>,
     /// Parameters constrained to comparable values.
     pub ord: Vec<String>,
-    /// Whether this method takes a value receiver.
-    pub receiver: bool,
+    /// Calling convention of the receiver, if present.
+    pub receiver: Option<Receiver>,
     /// Parameter names and declared types.
     pub params: Params<Type>,
     /// The declared return type, absent for the inferred REPL entry.
@@ -346,9 +386,123 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
+impl Expr {
+    /// The expression inside any enclosing type annotations.
+    pub fn unannotated(&self) -> &Expr {
+        let mut e = self;
+        while let ExprKind::Ann(inner, _) = &e.kind {
+            e = inner;
+        }
+        e
+    }
+}
+
+// Both passes visit the same children, through mutable or shared references respectively.
+macro_rules! visit_children {
+    ($e:ident, $visit:ident $(, $borrow:ident)?) => {{
+        use ExprKind as E;
+        match &$($borrow)? $e.kind {
+            E::Borrow(_, x) | E::Deref(x) | E::Field(x, _) | E::Repeat { element: x, .. }
+            | E::Loop(x) | E::Unary(_, x) | E::Lam { body: x, .. } | E::Ann(x, _) => $visit(x),
+            E::Binary(_, x, y) | E::Index { base: x, index: y } => {
+                $visit(x);
+                $visit(y);
+            }
+            E::Make(_, fields) => {
+                for (_, x) in fields {
+                    $visit(x);
+                }
+            }
+            E::App(f, args) => {
+                $visit(f);
+                for x in args {
+                    $visit(x);
+                }
+            }
+            E::Method(_, args, _) => {
+                for x in args {
+                    $visit(x);
+                }
+            }
+            E::Match(x, arms) => {
+                $visit(x);
+                for Arm(_, guard, body) in arms {
+                    if let Some(g) = guard {
+                        $visit(g);
+                    }
+                    $visit(body);
+                }
+            }
+            E::Block(stmts, tail) => {
+                for stmt in stmts {
+                    match stmt {
+                        Stmt::Bind(_, _, x) | Stmt::Destructure(_, _, x) | Stmt::Expr(x) => $visit(x),
+                        Stmt::Store(place, value) => {
+                            $visit(place);
+                            $visit(value);
+                        }
+                        Stmt::Declare(..) => {}
+                    }
+                }
+                if let Some(x) = tail {
+                    $visit(x);
+                }
+            }
+            E::If(c, y, n) => {
+                $visit(c);
+                $visit(y);
+                if let Some(x) = n {
+                    $visit(x);
+                }
+            }
+            E::For(loop_) => {
+                let ForLoop { source, end, body, .. } = &$($borrow)? **loop_;
+                $visit(source);
+                if let Some(x) = end {
+                    $visit(x);
+                }
+                $visit(body);
+            }
+            E::Return(Some(x)) => $visit(x),
+            E::Var(_) | E::Integer { .. } | E::Bool(_) | E::Unit | E::Break | E::Continue | E::Return(None) => {}
+        }
+    }};
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn visit_children(e: &Expr, mut visit: impl FnMut(&Expr)) {
+    visit_children!(e, visit);
+}
+
+/// Erases checked annotations, retaining the inner expression's id and source range.
+pub fn strip_annotations(e: &mut Expr) {
+    while matches!(e.kind, ExprKind::Ann(..)) {
+        let ExprKind::Ann(inner, _) = std::mem::replace(&mut e.kind, ExprKind::Unit) else {
+            unreachable!()
+        };
+        *e = *inner;
+    }
+    visit_children!(e, strip_annotations, mut);
+}
+
+/// Whether this body still contains a type annotation.
+pub fn has_annotations(e: &Expr) -> bool {
+    if matches!(e.kind, ExprKind::Ann(..)) {
+        return true;
+    }
+    let mut found = false;
+    let mut visit = |child: &Expr| found |= has_annotations(child);
+    visit_children!(e, visit);
+    found
+}
+
 #[derive(Debug, Clone)]
 /// The operation performed by an expression.
 pub enum ExprKind {
+    /// Borrows a place.
+    Borrow(Mode, Box<Expr>),
+    /// Selects the place addressed by a view.
+    Deref(Box<Expr>),
     /// A decimal integer literal.
     Integer {
         /// Signed value, or None when it exceeds i128.
@@ -366,6 +520,20 @@ pub enum ExprKind {
     Make(Shape, Vec<(usize, Expr)>),
     /// Projects a named or numeric field.
     Field(Box<Expr>, String),
+    /// An indexed place.
+    Index {
+        /// Array or array view being indexed.
+        base: Box<Expr>,
+        /// Integer position of the element.
+        index: Box<Expr>,
+    },
+    /// Evaluates the element once and copies it into each slot.
+    Repeat {
+        /// Expression evaluated once to supply the repeated element.
+        element: Box<Expr>,
+        /// Number of elements.
+        len: usize,
+    },
     /// Calls the named method with the receiver as its first argument. The range spans the method name.
     Method(String, Vec<Expr>, TextRange),
     /// Selects the first matching guarded arm.
@@ -389,6 +557,8 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// An unconditional loop.
     Loop(Box<Expr>),
+    /// Iterates an array, array view, or half-open integer range.
+    For(Box<ForLoop>),
     /// Exits the enclosing loop.
     Break,
     /// Starts the next loop iteration.
@@ -411,27 +581,28 @@ pub enum Stmt {
     Destructure(Pattern, TextRange, Expr),
     /// Declares a mutable local whose assignments must satisfy the full type, including any `forall`.
     Declare(Bound<String>, Type),
-    /// Writes a value to a place. When `Place::Var::fields` is non-empty, [`Place::Var::id`]
-    /// records both the resolved projection path and the target field's [`crate::Grade`].
-    Store(Place, Expr),
+    /// Writes to a local or projected place.
+    Store(Expr, Expr),
     /// Evaluates an expression for its effects.
     Expr(Expr),
 }
 
-/// A storage location.
-#[derive(Debug, Clone)]
-pub enum Place {
-    /// A local variable.
-    Var {
-        /// The variable name.
-        name: String,
-        /// Identifier for the checked projection path.
-        id: ExprId,
-        /// Field selectors in projection order.
-        fields: Vec<String>,
-        /// Location of the variable name.
-        span: TextRange,
-    },
+/// Access granted by a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Read-only access.
+    Shared,
+    /// Exclusive read/write access.
+    Mut,
+}
+
+/// Method receiver convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receiver {
+    /// Takes ownership of the receiver.
+    Value,
+    /// Borrows the receiver with the given access mode.
+    View(Mode),
 }
 
 /// Returns names from `outer` that the lambda captures, once each in order of first use.
@@ -464,8 +635,8 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                             p.bindings(bound);
                         }
                         Stmt::Declare(n, _) => bound.push(n),
-                        Stmt::Store(Place::Var { name, .. }, value) => {
-                            record(name, bound, names);
+                        Stmt::Store(place, value) => {
+                            visit(place, bound, names, outer);
                             visit(value, bound, names, outer);
                         }
                         Stmt::Expr(value) => visit(value, bound, names, outer),
@@ -493,7 +664,24 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                     visit(a, bound, names, outer);
                 }
             }
-            E::Field(x, _) => visit(x, bound, names, outer),
+            E::Borrow(_, x) | E::Deref(x) | E::Field(x, _) => visit(x, bound, names, outer),
+            E::For(loop_) => {
+                let ForLoop {
+                    pat,
+                    source,
+                    end,
+                    body,
+                    ..
+                } = &**loop_;
+                visit(source, bound, names, outer);
+                if let Some(end) = end {
+                    visit(end, bound, names, outer);
+                }
+                let start = bound.len();
+                pat.bindings(bound);
+                visit(body, bound, names, outer);
+                bound.truncate(start);
+            }
             E::Match(x, arms) => {
                 visit(x, bound, names, outer);
                 for Arm(p, g, b) in arms {
@@ -512,13 +700,15 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                     visit(arg, bound, names, outer);
                 }
             }
-            E::Binary(_, a, b) => {
+            E::Binary(_, a, b) | E::Index { base: a, index: b } => {
                 visit(a, bound, names, outer);
                 visit(b, bound, names, outer);
             }
-            E::Loop(x) | E::Return(Some(x)) | E::Ann(x, _) | E::Unary(_, x) => {
-                visit(x, bound, names, outer)
-            }
+            E::Repeat { element: x, .. }
+            | E::Loop(x)
+            | E::Return(Some(x))
+            | E::Ann(x, _)
+            | E::Unary(_, x) => visit(x, bound, names, outer),
             E::Unit | E::Integer { .. } | E::Bool(_) | E::Return(None) | E::Break | E::Continue => {
             }
         }

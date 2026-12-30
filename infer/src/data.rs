@@ -6,7 +6,7 @@ use std::collections::HashSet;
 pub(super) struct Constructor {
     shape: Shape,
     params: Vec<usize>,
-    fields: Vec<Ty>,
+    pub(super) fields: Vec<Ty>,
     owner: String,
 }
 
@@ -49,6 +49,11 @@ fn inline_names<'a>(
                 }
             }
         }
+        Type::Array { element, len } => {
+            if *len != 0 {
+                inline_names(element, used, scope, names);
+            }
+        }
         Type::Tuple(ts) => {
             for t in ts {
                 inline_names(t, used, scope, names);
@@ -60,7 +65,7 @@ fn inline_names<'a>(
             inline_names(body, used, scope, names);
             scope.truncate(start);
         }
-        Type::Unit | Type::Arrow(..) => {}
+        Type::Ref(..) | Type::Unit | Type::Arrow(..) => {}
     }
 }
 
@@ -142,7 +147,7 @@ impl Infer {
         for d in data {
             let ids = self.bind_types(&d.params);
             for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].1) {
-                let mut c = [Constraint::ANY, Constraint::COMPARABLE][usize::from(ord)];
+                let mut c = [Constraint::VIEW_FREE, Constraint::COMPARABLE][usize::from(ord)];
                 if d.grade == Grade::Copy {
                     c.usage = Grade::Copy;
                 }
@@ -158,6 +163,9 @@ impl Infer {
                             .take()
                             .unwrap_or_else(|| module::diagnostic(k, d.span))
                     })?;
+                if fields.iter().any(|t| t.any(&mut |p| matches!(p, Ref(..)))) {
+                    return Err(module::diagnostic(ErrorKind::InvalidView, d.span));
+                }
                 if d.grade == Grade::Copy && fields.iter().any(|t| self.grade(t) != Grade::Copy) {
                     return Err(module::diagnostic(ErrorKind::NonCopyField, d.span));
                 }
@@ -225,6 +233,7 @@ impl Infer {
         let mut types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             let t = self.resolve(arg)?;
+            self.constrain(&t, Constraint::VIEW_FREE)?;
             if t.contains_forall() {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
@@ -243,6 +252,7 @@ impl Infer {
             .iter()
             .map(|p| {
                 let id = self.fresh();
+                self.constraints[id - self.first_id] = Constraint::VIEW_FREE;
                 if self.bindings.parameters[*p].numeric == Numeric::Comparable {
                     self.constraints[id - self.first_id] = Constraint::COMPARABLE;
                 }
@@ -258,6 +268,7 @@ impl Infer {
         shape: &Shape,
         args: &[(usize, Expr)],
         expected: Option<&Ty>,
+        span: TextRange,
     ) -> Result<Ty, ErrorKind> {
         let (fields, result) = match shape {
             // Rules tup1 and tup2 (§7.4) allow an expected tuple to supply polymorphic field types.
@@ -275,6 +286,17 @@ impl Infer {
                 };
                 (fields.clone(), Tuple(fields))
             }
+            Shape::Array => {
+                let t = self.meta();
+                self.constrain(&t, Constraint::VIEW_FREE)?;
+                (
+                    vec![t.clone(); args.len()],
+                    Array {
+                        element: t.into(),
+                        len: args.len(),
+                    },
+                )
+            }
             Shape::Box => {
                 let field = self.meta();
                 (vec![field.clone()], Named("Box".into(), vec![field]))
@@ -285,7 +307,7 @@ impl Infer {
             return Err(ErrorKind::ArityMismatch);
         }
         if let Some(expected) = expected.filter(|ty| **ty != result) {
-            self.sub(&result, expected)?;
+            self.sub_at(&result, expected, span)?;
         }
         for (i, a) in args {
             self.check(a, &fields[*i])?;
@@ -339,7 +361,26 @@ impl Infer {
                         self.unify(t, &result)?;
                         fields
                     }
-                    Shape::Tuple => self.tuple_parts(self.zonk(t), ps.len())?,
+                    Shape::Tuple => {
+                        self.tuple_parts(self.zonk(t), ps.len())
+                            .inspect_err(|kind| {
+                                self.blame_mismatch(*kind, span, t, |cx| {
+                                    Tuple(ps.iter().map(|_| cx.meta()).collect())
+                                });
+                            })?
+                    }
+                    Shape::Array => {
+                        let element = self.meta();
+                        self.constrain(&element, Constraint::VIEW_FREE)?;
+                        self.unify(
+                            t,
+                            &Array {
+                                element: Box::new(element.clone()),
+                                len: ps.len(),
+                            },
+                        )?;
+                        vec![element; ps.len()]
+                    }
                     Shape::Box => unreachable!(),
                 };
                 if ps.len() != fields.len() {
@@ -443,6 +484,7 @@ impl Infer {
                 self.inhabited(body, &vars, search)
             }
             Rigid(id) => vars.iter().find(|(i, _)| i == id).is_none_or(|(_, v)| *v),
+            Array { element, len } => *len == 0 || self.inhabited(element, vars, search),
             Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, search)),
             _ => true,
         }
@@ -471,6 +513,13 @@ impl Infer {
         match self.zonk(ty) {
             Bool => heads.extend([false, true].map(|b| (Pattern::Bool(b), vec![]))),
             Unit => heads.push((Pattern::Unit, vec![])),
+            Array { element, len }
+                if rows
+                    .iter()
+                    .any(|row| matches!(&row[0], Pattern::Product(Shape::Array, _))) =>
+            {
+                heads.push((Pattern::Product(Shape::Array, vec![]), vec![*element; len]))
+            }
             Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![]), ts)),
             Named(n, args) if n != "Box" => {
                 let mut cs = self
@@ -561,6 +610,7 @@ impl Infer {
                     parts.join(", "),
                     if count == 1 { "," } else { "" }
                 ),
+                Pattern::Product(Shape::Array, _) => format!("[{}]", parts.join(", ")),
                 Pattern::Product(Shape::Box, _) => unreachable!(),
                 Pattern::Product(Shape::Record(n, ls), _) => {
                     let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));

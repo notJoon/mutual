@@ -96,3 +96,142 @@ fn repl_keeps_a_linear_binding_until_consumed() {
     submit("print(id)").unwrap();
     assert_eq!(out, b"8\n");
 }
+
+#[test]
+fn repl_rejects_shadowing_a_linear_value_within_a_pattern() {
+    let mut repl = mutual::ReplSession::default();
+    let mut out = Vec::new();
+    let mut submit = |src| {
+        repl.submit(
+            syntax::parse_submission(src).into_result().unwrap(),
+            &mut out,
+        )
+    };
+    submit("linear struct Tx { id: u32 }").unwrap();
+    submit("a = [Tx { id: 1 }, Tx { id: 2 }]").unwrap();
+    for src in ["[x, x] = a", "(x, x) = (a, true)"] {
+        let err = submit(src).unwrap_err();
+        assert_eq!(err.diagnostics[0].kind, DiagnosticKind::Ownership);
+    }
+    submit("[Tx { id: first }, Tx { id: second }] = a").unwrap();
+    submit("print(first); print(second)").unwrap();
+    assert_eq!(out, b"1\n2\n");
+}
+
+fn session() -> (mutual::ReplSession, Vec<u8>) {
+    (mutual::ReplSession::default(), Vec::new())
+}
+
+fn submit(repl: &mut mutual::ReplSession, out: &mut Vec<u8>, src: &str) -> bool {
+    repl.submit(syntax::parse_submission(src).into_result().unwrap(), out)
+        .is_ok()
+}
+
+#[test]
+fn repl_owner_access_invalidates_a_saved_exclusive_view() {
+    let (mut repl, mut out) = session();
+    assert!(submit(&mut repl, &mut out, "mut n = 1u8"));
+    assert!(submit(&mut repl, &mut out, "r = &mut n"));
+    assert!(submit(&mut repl, &mut out, "print(n)"));
+    assert!(!submit(&mut repl, &mut out, "print(*r)"));
+    assert!(submit(&mut repl, &mut out, "n := 2"));
+    assert!(submit(&mut repl, &mut out, "print(n)"));
+    assert_eq!(out, b"1\n2\n");
+}
+
+#[test]
+fn repl_saved_view_still_conflicts_within_one_submission() {
+    let (mut repl, mut out) = session();
+    assert!(submit(&mut repl, &mut out, "mut n = 1u8"));
+    assert!(!submit(
+        &mut repl,
+        &mut out,
+        "r = &mut n\nprint(n)\n*r := 2"
+    ));
+    assert!(submit(&mut repl, &mut out, "r = &mut n\n*r := 2\nprint(n)"));
+    assert_eq!(out, b"2\n");
+}
+
+#[test]
+fn repl_reading_through_a_shared_view_keeps_it() {
+    let (mut repl, mut out) = session();
+    assert!(submit(&mut repl, &mut out, "mut n = 1u8"));
+    assert!(submit(&mut repl, &mut out, "s = &n"));
+    assert!(submit(&mut repl, &mut out, "print(n)"));
+    assert!(submit(&mut repl, &mut out, "print(*s)"));
+    assert!(submit(&mut repl, &mut out, "n := 2"));
+    assert!(!submit(&mut repl, &mut out, "print(*s)"));
+    assert_eq!(out, b"1\n1\n");
+}
+
+#[test]
+fn repl_resolves_a_loop_source_within_one_submission() {
+    let mut repl = mutual::ReplSession::default();
+    let mut out = Vec::new();
+    let mut submit = |src| {
+        repl.submit(
+            syntax::parse_submission(src).into_result().unwrap(),
+            &mut out,
+        )
+    };
+    let err = submit("f = a -> { for x in a { print(x) } }").unwrap_err();
+    assert_eq!(
+        err.diagnostics[0].kind,
+        DiagnosticKind::Type(infer::ErrorKind::NotIterable)
+    );
+    submit("g = a -> { for x in a { print(x) } }; g([1u8, 2])").unwrap();
+    assert_eq!(out, b"1\n2\n");
+}
+
+#[test]
+fn repl_unsolved_types_cannot_acquire_views() {
+    for (definition, call) in [
+        (
+            "escape = f -> { x = (1u8, 2u8); f(&x) }",
+            "dangling = escape(r -> r); print((*dangling).0 + 1u8)",
+        ),
+        (
+            "f = (i, s, v) -> { mut l = i; *s := v; _ = if true { s } else { &mut l } }",
+            "a = 1u8; mut dst = (&a,); f((&a,), &mut dst, (&a,))",
+        ),
+    ] {
+        let (mut repl, mut out) = session();
+        repl.submit(
+            syntax::parse_submission(definition).into_result().unwrap(),
+            &mut out,
+        )
+        .unwrap();
+        let err = repl
+            .submit(
+                syntax::parse_submission(call).into_result().unwrap(),
+                &mut out,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.diagnostics[0].kind,
+            DiagnosticKind::Type(infer::ErrorKind::InvalidView)
+        );
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn repl_shadowed_saved_slots_cannot_retain_local_views() {
+    let (mut repl, mut out) = session();
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "a = 1u8; mut t = ((&a,), (&a,)); u = &t.0"
+    ));
+    let src = "{ y = 2u8; t.1 := (&y,) }; t = true";
+    let err = repl
+        .submit(
+            syntax::parse_submission(src).into_result().unwrap(),
+            &mut out,
+        )
+        .unwrap_err();
+    assert_eq!(err.diagnostics[0].kind, DiagnosticKind::Ownership);
+    assert_eq!(err.diagnostics[0].message, "returns a view of a local");
+    assert!(submit(&mut repl, &mut out, "print(u)"));
+    assert_eq!(out, b"(1,)\n");
+}

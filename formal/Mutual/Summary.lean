@@ -5,9 +5,9 @@ import Mutual.Model
 namespace Mutual
 open List
 
-/-- Every body access is covered by a summary entry on an ancestor path with a mode at least as strong. -/
+/-- Each body access has an ancestor in the summary with sufficient permission. -/
 def Covers (body : List BodyAcc) (sum : List Acc) : Prop :=
-  ∀ a ∈ body.map BodyAcc.effect, ∃ e ∈ sum, e.slot = a.slot ∧ e.path <+: a.path ∧ a.mode.le e.mode = true
+  ∀ a ∈ body.map BodyAcc.effect, ∃ e ∈ sum, e.slot = a.slot ∧ e.path <+: a.path ∧ a.mode.le e.mode
 
 /-- Every summary entry is the loan effect of an actual body operation. -/
 def Exact (body : List BodyAcc) (sum : List Acc) : Prop := ∀ e ∈ sum, e ∈ body.map BodyAcc.effect
@@ -17,134 +17,100 @@ theorem Mode.le_refl (m : Mode) : m.le m = true := by cases m <;> rfl
 theorem Mode.le_trans {a b c : Mode} : a.le b = true → b.le c = true → a.le c = true := by
   cases a <;> cases b <;> cases c <;> simp [Mode.le]
 
-theorem Mode.le_max_left (a b : Mode) : a.le (a.max b) = true := by
-  cases a <;> cases b <;> rfl
-
-theorem Mode.le_max_right (a b : Mode) : b.le (a.max b) = true := by
-  cases a <;> cases b <;> rfl
-
-theorem Mode.max_cases (a b : Mode) : a.max b = a ∨ a.max b = b := by
-  cases a <;> cases b <;> simp [Mode.max]
-
-/-- Entries of the join come from the accumulator or the processed accesses. -/
-theorem mem_joinInto {acc : List Acc} {a e : Acc} (h : e ∈ joinInto acc a) : e ∈ acc ∨ e = a := by
-  unfold joinInto at h
-  split at h
-  · obtain ⟨x, hx, rfl⟩ := mem_map.1 h
-    split
-    · rename_i hxa
-      simp only [Bool.and_eq_true, beq_iff_eq] at hxa
-      rcases Mode.max_cases x.mode a.mode with hm | hm
-      · left; rw [hm]; exact hx
-      · right; cases x; cases a; simp_all
-    · exact Or.inl hx
-  · simpa using h
-
-/-- Joining never loses a slot and path, and modes only grow. -/
-theorem joinInto_keeps {acc : List Acc} {a e : Acc} (he : e ∈ acc) :
-    ∃ e' ∈ joinInto acc a, e'.slot = e.slot ∧ e'.path = e.path ∧ e.mode.le e'.mode = true := by
-  unfold joinInto
-  split
-  · refine ⟨if e.slot == a.slot && e.path == a.path then { e with mode := e.mode.max a.mode } else e,
-      mem_map.2 ⟨e, he, rfl⟩, ?_⟩
-    split <;> simp [Mode.le_refl, Mode.le_max_left]
-  · exact ⟨e, mem_append_left _ he, rfl, rfl, Mode.le_refl _⟩
-
-theorem joinInto_new (acc : List Acc) (a : Acc) :
-    ∃ e' ∈ joinInto acc a, e'.slot = a.slot ∧ e'.path = a.path ∧ a.mode.le e'.mode = true := by
-  unfold joinInto
-  split
-  · rename_i hany
-    obtain ⟨x, hx, hxa⟩ := any_eq_true.1 hany
-    refine ⟨{ x with mode := x.mode.max a.mode }, mem_map.2 ⟨x, hx, by simp [hxa]⟩, ?_⟩
-    simp only [Bool.and_eq_true, beq_iff_eq] at hxa
-    exact ⟨hxa.1, hxa.2, Mode.le_max_right _ _⟩
-  · exact ⟨a, mem_append_right _ (mem_singleton_self a), rfl, rfl, Mode.le_refl _⟩
-
-theorem foldl_join_sub {body acc : List Acc} :
-    ∀ e ∈ body.foldl joinInto acc, e ∈ acc ∨ e ∈ body := by
-  induction body generalizing acc with
-  | nil => simp
-  | cons a rest ih =>
-    intro e he
-    rcases ih e he with h | h
-    · rcases mem_joinInto h with h' | rfl
-      · exact Or.inl h'
-      · exact Or.inr (mem_cons_self ..)
-    · exact Or.inr (mem_cons_of_mem _ h)
-
-theorem foldl_join_keeps {body acc : List Acc} :
-    ∀ e ∈ acc, ∃ e' ∈ body.foldl joinInto acc,
-      e'.slot = e.slot ∧ e'.path = e.path ∧ e.mode.le e'.mode = true := by
-  induction body generalizing acc with
-  | nil => intro e he; exact ⟨e, he, rfl, rfl, Mode.le_refl _⟩
-  | cons a rest ih =>
-    intro e he
-    obtain ⟨e₁, h₁, hs₁, hp₁, hm₁⟩ := joinInto_keeps (a := a) he
-    obtain ⟨e₂, h₂, hs₂, hp₂, hm₂⟩ := ih e₁ h₁
-    exact ⟨e₂, h₂, hs₂.trans hs₁, hp₂.trans hp₁, Mode.le_trans hm₁ hm₂⟩
-
-theorem foldl_join_covers {body acc : List Acc} :
-    ∀ a ∈ body, ∃ e ∈ body.foldl joinInto acc,
-      e.slot = a.slot ∧ e.path = a.path ∧ a.mode.le e.mode = true := by
-  induction body generalizing acc with
-  | nil => simp
-  | cons a rest ih =>
-    intro x hx
-    rcases mem_cons.1 hx with rfl | hx
-    · obtain ⟨e₁, h₁, hs₁, hp₁, hm₁⟩ := joinInto_new acc x
-      obtain ⟨e₂, h₂, hs₂, hp₂, hm₂⟩ := foldl_join_keeps (body := rest) e₁ h₁
-      exact ⟨e₂, h₂, hs₂.trans hs₁, hp₂.trans hp₁, Mode.le_trans hm₁ hm₂⟩
-    · exact ih x hx
-
 theorem summarize_exact (body : List BodyAcc) : Exact body (summarize body) := by
   intro e he
-  simp only [summarize, compact, mem_filter] at he
-  simpa using foldl_join_sub e he.1
+  obtain ⟨a, ha, h⟩ := mem_map.mp (mem_eraseDups.mp (mem_filter.mp he).1)
+  dsimp only at h
+  split at h <;> subst e <;> assumption
 
-/-- An entry dropped by the filter has a kept ancestor that covers it. -/
-theorem filter_covers (j : List Acc) :
-    ∀ n, ∀ e ∈ j, e.path.length ≤ n →
-      ∃ e' ∈ j.filter (fun e => !j.any fun a =>
-          a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode),
-        e'.slot = e.slot ∧ e'.path <+: e.path ∧ e.mode.le e'.mode = true := by
-  intro n
-  induction n with
-  | zero =>
-    intro e he hlen
-    refine ⟨e, mem_filter.2 ⟨he, ?_⟩, rfl, prefix_refl _, Mode.le_refl _⟩
-    simp only [Bool.not_eq_true', any_eq_false, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq,
-      isPrefixOf_iff_prefix, not_and]
-    intro a _ h _
-    obtain ⟨⟨_, hne⟩, hpre⟩ := h
-    have : e.path = [] := length_eq_zero_iff.1 (Nat.le_zero.1 hlen)
-    rw [this] at hpre hne
-    exact hne (prefix_nil.1 hpre)
-  | succ n ih =>
-    intro e he hlen
-    by_cases hkeep : (j.any fun a =>
-        a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode) = true
-    · obtain ⟨a, ha, hcond⟩ := any_eq_true.1 hkeep
-      simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq, isPrefixOf_iff_prefix] at hcond
-      obtain ⟨⟨⟨hs, hne⟩, hpre⟩, hm⟩ := hcond
-      have hlt : a.path.length < e.path.length := by
-        have := hpre.length_le
-        rcases Nat.lt_or_eq_of_le this with h | h
-        · exact h
-        · exact absurd (hpre.eq_of_length h) hne
-      obtain ⟨e', h', hs', hp', hm'⟩ := ih a ha (by omega)
-      exact ⟨e', h', hs'.trans hs, hp'.trans hpre, Mode.le_trans hm hm'⟩
-    · exact ⟨e, mem_filter.2 ⟨he, by simpa using hkeep⟩, rfl, prefix_refl _, Mode.le_refl _⟩
+private theorem kept_ancestor (j : List Acc) (a : Acc) (ha : a ∈ j) :
+    ∃ e ∈ j.filter (fun e => !j.any (properCover · e)), e.slot = a.slot ∧
+      e.path <+: a.path ∧ a.mode.le e.mode := by
+  by_cases hit : (j.any (properCover · a)) = true
+  · obtain ⟨b,hb,cover⟩ := any_eq_true.mp hit
+    simp only [properCover,Bool.and_eq_true,beq_iff_eq,bne_iff_ne,isPrefixOf_iff_prefix] at cover
+    obtain ⟨⟨⟨slot,ne⟩,path⟩,mode⟩ := cover
+    obtain ⟨e,he,slot',path',mode'⟩ := kept_ancestor j b hb
+    exact ⟨e,he,slot'.trans slot,path'.trans path,Mode.le_trans mode mode'⟩
+  · exact ⟨a,mem_filter.mpr ⟨ha,by simpa using hit⟩,rfl,prefix_refl _,Mode.le_refl _⟩
+termination_by a.path.length
+decreasing_by
+  exact Nat.lt_of_le_of_ne path.length_le (fun h => ne (path.eq_of_length h))
 
-theorem compact_covers (effects : List Acc) :
-    ∀ a ∈ effects, ∃ e ∈ compact effects, e.slot = a.slot ∧ e.path <+: a.path ∧
-      a.mode.le e.mode = true := by
-  intro a ha
-  obtain ⟨e, he, hs, hp, hm⟩ := foldl_join_covers (acc := []) a ha
-  obtain ⟨e', he', hs', hp', hm'⟩ := filter_covers _ _ e he (Nat.le_refl _)
-  exact ⟨e', he', hs'.trans hs, hp ▸ hp', Mode.le_trans hm hm'⟩
-
+theorem compact_covers (xs : List Acc) (a : Acc) (ha : a ∈ xs) :
+    ∃ e ∈ compact xs, e.slot = a.slot ∧ e.path <+: a.path ∧ a.mode.le e.mode = true := by
+  let b := if {a with mode := Mode.W} ∈ xs then {a with mode := Mode.W} else a
+  have hb : b ∈ joined xs := mem_eraseDups.mpr (mem_map.mpr ⟨a,ha,rfl⟩)
+  obtain ⟨e,he,slot,path,mode⟩ := kept_ancestor _ b hb
+  refine ⟨e,he,?_,?_,?_⟩
+  all_goals by_cases w : {a with mode := Mode.W} ∈ xs <;> simp_all [b]
+  cases ha : a.mode <;> cases he : e.mode <;> simp_all [Mode.le]
 theorem summarize_covers (body : List BodyAcc) : Covers body (summarize body) :=
   compact_covers (body.map BodyAcc.effect)
+
+theorem overlap_comm (p q : Path) : overlap p q = overlap q p := by
+  simp [overlap, Bool.or_comm]
+
+theorem overlap_mono {p b x r : Path} (h : overlap p (b ++ x) = true) (hr : r <+: x) :
+    overlap p (b ++ r) = true := by
+  simp only [overlap, Bool.or_eq_true, isPrefixOf_iff_prefix] at h ⊢
+  have hbr : b ++ r <+: b ++ x := (prefix_append_right_inj b).2 hr
+  rcases h with h | h
+  · rcases Nat.le_total p.length (b ++ r).length with hl | hl
+    · exact Or.inl (prefix_of_prefix_length_le h hbr hl)
+    · exact Or.inr (prefix_of_prefix_length_le hbr h hl)
+  · exact Or.inr (hbr.trans h)
+
+/-- Checking the compact footprint at entry is equivalent to checking every
+    body access against the same incoming set, without simulating its stores. -/
+theorem entryOk_iff (pg : Prog) : entryOk pg (summarize pg.body) = true ↔
+    ∀ a ∈ pg.body, clearAt pg.moved (base pg a.slot ++ a.path) = true := by
+  constructor
+  · intro ok a ha
+    obtain ⟨e,he,hs,hp,_⟩ := summarize_covers pg.body a.effect (mem_map_of_mem ha)
+    have clean := all_eq_true.1 ok e he
+    unfold location at clean
+    simp only [clearAt, Bool.not_eq_true', any_eq_false] at clean ⊢
+    intro q hq
+    intro hov
+    rw [overlap_comm] at hov
+    have hit := overlap_mono hov hp
+    change e.slot = a.slot at hs
+    rw [← hs, overlap_comm] at hit
+    exact clean q hq hit
+  · intro h
+    apply all_eq_true.2
+    intro e he
+    obtain ⟨a,ha,rfl⟩ := mem_map.1 (summarize_exact pg.body e he)
+    exact h a ha
+
+/-- Each incoming or newly moved hole has a covering store before normal return. -/
+private theorem covering_store {origins hs body} (ok : checkRefills origins true true hs body)
+    (h : Hole) (hole : h ∈ hs.may ∨ ∃ a ∈ body, a.mode = .move ∧ a.key = h) :
+    ∃ b ∈ body, b.mode.store ∧ fills b.key h := by
+  induction body generalizing hs with
+  | nil => simp_all [checkRefills]
+  | cons a rest ih =>
+    by_cases fill : a.mode.store ∧ fills a.key h
+    · exact ⟨a,mem_cons_self ..,fill⟩
+    · obtain ⟨b,hb,store⟩ := ih (Bool.and_eq_true_iff.mp ok).2 (by
+        cases hm : a.mode <;> simp_all [Holes.step, BodyOp.update, BodyOp.store] <;> grind)
+      exact ⟨b,mem_cons_of_mem _ hb,store⟩
+
+theorem refilled_moveAsRead_covers {origins hs body}
+    (ok : checkRefills origins true true hs body = true) :
+    Covers body (compact (body.map moveAsRead)) := by
+  intro e he
+  obtain ⟨a,ha,rfl⟩ := mem_map.1 he
+  by_cases hm : a.mode = .move
+  · obtain ⟨b,hb,store,fill⟩ := covering_store ok a.key (Or.inr ⟨a,ha,hm,rfl⟩)
+    obtain ⟨c,hc,slot,path,mode⟩ := compact_covers _ (moveAsRead b) (mem_map_of_mem hb)
+    have nm : b.mode ≠ .move := fun h => by simp [h, BodyOp.store] at store
+    simp only [moveAsRead, beq_iff_eq, nm, ↓reduceIte, BodyAcc.effect] at slot path mode
+    obtain ⟨hs,hp⟩ := Bool.and_eq_true_iff.mp fill
+    refine ⟨c,hc,slot.trans (beq_iff_eq.mp hs),path.trans (isPrefixOf_iff_prefix.mp hp),?_⟩
+    cases m : b.mode <;> simp_all [BodyOp.store, BodyAcc.effect]
+  · have same : moveAsRead a = a.effect := by simp [moveAsRead, hm]
+    exact compact_covers _ a.effect (same ▸ mem_map_of_mem (f := moveAsRead) ha)
 
 end Mutual

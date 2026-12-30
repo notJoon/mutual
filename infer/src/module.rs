@@ -4,14 +4,93 @@ use super::*;
 /// The resolved expression types, literals, and function signatures of a module.
 pub struct Checked {
     targets: HashMap<ExprId, usize>,
-    paths: HashMap<ExprId, Vec<usize>>,
+    adjustments: HashMap<ExprId, Adjustment>,
+    array_lengths: HashMap<ExprId, usize>,
+    fields: HashMap<ExprId, usize>,
+    print_by_value: HashMap<ExprId, bool>,
     types: Vec<Option<InferredType>>,
     grades: Vec<Option<Grade>>,
+    referents: HashMap<ExprId, Vec<Referent>>,
     literals: Vec<Option<integer::Integer>>,
     signatures: HashMap<String, String>,
 }
 
+/// A view slot, including slots reached through another view.
+#[derive(Clone, Debug)]
+pub struct Referent {
+    /// Tuple field numbers; a dereference is represented by `None`.
+    pub path: Vec<Option<usize>>,
+    /// Access permission of the view.
+    pub mode: Mode,
+    /// Ownership grade of the value the view points to.
+    pub grade: Grade,
+}
+
+impl Infer {
+    fn collect_referents(&self, ty: &Ty, path: &mut Vec<Option<usize>>, out: &mut Vec<Referent>) {
+        match ty {
+            Ref(mode, inner) => {
+                out.push(Referent {
+                    path: path.clone(),
+                    mode: *mode,
+                    grade: self.grade(inner),
+                });
+                path.push(None);
+                self.collect_referents(inner, path, out);
+                path.pop();
+            }
+            Tuple(fields) => {
+                for (i, field) in fields.iter().enumerate() {
+                    path.push(Some(i));
+                    self.collect_referents(field, path, out);
+                    path.pop();
+                }
+            }
+            All(_, body) => self.collect_referents(body, path, out),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
 impl Checked {
+    /// Verifies the lookup tables used to lower a checked expression.
+    #[doc(hidden)]
+    pub fn verify_cfg_inputs(&self, e: &Expr) {
+        use ExprKind as E;
+        match &e.kind {
+            E::Field(..) => debug_assert!(
+                self.fields.contains_key(&e.id),
+                "missing checked field index"
+            ),
+            E::Method(..) => {
+                debug_assert!(self.target(e.id).is_some(), "missing checked method target")
+            }
+            E::Index { .. } => debug_assert!(
+                self.array_len(e.id).is_some(),
+                "missing checked index extent"
+            ),
+            E::For(f) if f.end.is_none() => {
+                debug_assert!(self.array_len(e.id).is_some(), "missing checked for extent")
+            }
+            E::App(f, _)
+                if matches!(&f.kind, E::Var(n) if n == "len")
+                    && self.grades.get(f.id.0).copied().flatten().is_none() =>
+            {
+                debug_assert!(self.array_len(e.id).is_some(), "missing checked len extent");
+            }
+            _ => {}
+        }
+        hir::visit_children(e, |child| self.verify_cfg_inputs(child));
+    }
+}
+
+impl Checked {
+    /// Implicit place conversion selected for this occurrence.
+    pub fn adjustment(&self, id: ExprId) -> Option<Adjustment> {
+        self.adjustments.get(&id).copied()
+    }
+
     /// Returns the index of the function a variable or method call refers to. Functions are
     /// numbered in declaration order across every group checked by the same [`Session`].
     /// Returns `None` for local variables, prelude functions, and other expressions.
@@ -19,13 +98,23 @@ impl Checked {
         self.targets.get(&id).copied()
     }
 
-    /// Returns field indices from the base value to the selected field.
+    /// For a known prelude print call, whether its callee annotation requires passing by value.
+    pub fn print_by_value(&self, id: ExprId) -> Option<bool> {
+        self.print_by_value.get(&id).copied()
+    }
+
+    /// Fixed extent for a checked index or intrinsic length call.
+    pub fn array_len(&self, id: ExprId) -> Option<usize> {
+        self.array_lengths.get(&id).copied()
+    }
+
+    /// Returns the field index selected by this projection.
     ///
     /// # Panics
     ///
-    /// Panics unless `id` identifies a checked field read or a store with at least one selector.
-    pub fn path(&self, id: ExprId) -> &[usize] {
-        &self.paths[&id]
+    /// Panics unless `id` identifies a checked field projection.
+    pub fn field_index(&self, id: ExprId) -> usize {
+        self.fields[&id]
     }
 
     /// Returns the ownership grade of an expression, binding, or [`Pattern::Discard`] wildcard.
@@ -48,6 +137,11 @@ impl Checked {
     /// Returns the expression or binding type when fully determined.
     pub fn type_at(&self, id: ExprId) -> Option<&InferredType> {
         self.types.get(id.0)?.as_ref()
+    }
+
+    /// View targets and their grades, including nested tuple projections and dereferences.
+    pub fn referents(&self, id: ExprId) -> &[Referent] {
+        self.referents.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the checked value of an integer literal.
@@ -115,8 +209,8 @@ impl Default for Session {
             b.globals.insert(name.into(), (sig, None));
         };
         def("print", Constraint::UNRESTRICTED, |a, _| (a, Unit));
-        def("box", Constraint::ANY, |a, b| (a, b));
-        def("unbox", Constraint::ANY, |a, b| (b, a));
+        def("box", Constraint::VIEW_FREE, |a, b| (a, b));
+        def("unbox", Constraint::VIEW_FREE, |a, b| (b, a));
         Self {
             entry,
             checked: Checked::default(),
@@ -146,6 +240,8 @@ impl Session {
     pub fn declarations(&mut self, module: &hir::Module) -> Result<(), Vec<Diagnostic>> {
         let mut cx = Infer {
             bindings: self.entry.bindings.clone(),
+            #[cfg(debug_assertions)]
+            fragment_start: self.checked.grades.len(),
             ..Infer::default()
         };
         let mut checked = self.checked.clone();
@@ -184,10 +280,7 @@ impl Session {
                 if !ids.is_empty() {
                     ty = All(ids, ty.into());
                 }
-                checked.signatures.insert(
-                    f.name.clone(),
-                    render(&ty, 0, &mut HashMap::new(), &cx.bindings.parameters),
-                );
+                checked.signatures.insert(f.name.clone(), cx.type_text(&ty));
                 if f.name.contains("::") {
                     cx.bindings
                         .methods
@@ -222,6 +315,10 @@ impl Session {
                 Some(ty) => cx.check(&f.body, &ty),
                 None => cx.infer(&f.body).map(|_| ()),
             };
+            debug_assert!(
+                cx.loops.is_empty() && cx.return_types.len() == usize::from(f.result.is_some()),
+                "function body leaked inference state"
+            );
             cx.return_types.clear();
             cx.finish(body, f.body.span, &mut checked, &mut errors);
             for id in cx.recorded.drain(..) {
@@ -234,6 +331,17 @@ impl Session {
         }
 
         cx.take_errors(errors)?;
+        debug_assert!(
+            cx.bindings
+                .globals
+                .values()
+                .all(|(ty, _)| !ty.any(&mut |t| matches!(t, Meta(_))))
+                && cx.bindings.constructors.values().all(|c| c
+                    .fields
+                    .iter()
+                    .all(|ty| !ty.any(&mut |t| matches!(t, Meta(_))))),
+            "declaration group retained a meta"
+        );
         self.checked = checked;
         self.entry.bindings = cx.bindings;
         self.functions += module.functions.len();
@@ -243,9 +351,8 @@ impl Session {
     /// Checks the next fragment of the open statement block and returns the session that
     /// accepts it, so the caller can commit only after execution succeeds. Its `let` bindings
     /// stay in scope for later fragments, and a later fragment can determine the type of an
-    /// earlier binding as long as that type is unrestricted (`<= Grade::Affine`): unsolved
-    /// metavariables from an accepted fragment are clamped against [`Grade::Linear`] because
-    /// earlier code was already compiled without linear drop checks. The receiver is unchanged.
+    /// earlier binding. Unsolved metavariables may only become view-free types of at most
+    /// affine grade, matching the borrow and drop checks compiled for the earlier fragment.
     ///
     /// # Errors
     ///
@@ -258,6 +365,10 @@ impl Session {
         };
         let mut candidate = self.clone();
         let cx = &mut candidate.entry;
+        #[cfg(debug_assertions)]
+        {
+            cx.fragment_start = self.checked.grades.len();
+        }
         let result = cx.block_contents(stmts, tail.as_deref(), None).map(|ty| {
             *cx.type_slot(block.id) = Some(ty);
         });
@@ -267,6 +378,7 @@ impl Session {
         for (solution, bound) in cx.solutions.iter().zip(&mut cx.constraints) {
             if solution.is_none() {
                 bound.usage = bound.usage.min(Grade::Affine);
+                bound.view_free = true;
             }
         }
         candidate.entry.take_errors(errors)?;
@@ -289,7 +401,59 @@ impl Infer {
         checked: &mut Checked,
         errors: &mut Vec<Diagnostic>,
     ) {
+        let index_defaults = std::mem::take(&mut self.index_defaults);
+        let body = body.and_then(|()| {
+            loop {
+                let remaining = self.pending.len() + self.reborrows.len();
+                for p in std::mem::take(&mut self.pending) {
+                    self.resolve_obligation(p)?;
+                }
+                self.propagate_reborrows()?;
+                if remaining == self.pending.len() + self.reborrows.len() {
+                    if self.reborrows.is_empty() {
+                        break;
+                    }
+                    // Default a shared requirement before equating two unknown modes.
+                    let i = self
+                        .reborrows
+                        .iter()
+                        .position(|arg| matches!(self.zonk(&arg.param), Ref(Mode::Shared, _)))
+                        .unwrap_or(0);
+                    let arg = self.reborrows.remove(i);
+                    self.reborrow(arg, false)?;
+                }
+            }
+            // Each unresolved access has an earlier obligation that diagnoses its base.
+            for p in std::mem::take(&mut self.pending) {
+                if let Obligation::Type {
+                    operation,
+                    source,
+                    subject,
+                    span,
+                    ..
+                } = p
+                {
+                    return self
+                        .operation_type(operation, self.zonk(&source), &subject, span)
+                        .map(|_| ());
+                }
+            }
+            for id in index_defaults {
+                let index = self.zonk(&Meta(id));
+                if matches!(index, Meta(_)) {
+                    self.unify(&index, &Integer(IntTy::Isize))?;
+                }
+            }
+            Ok(())
+        });
+        for (id, ty) in std::mem::take(&mut self.reborrow_types) {
+            if let Ref(mode, _) = self.zonk(&ty) {
+                self.adjustments.insert(id, Adjustment::Reborrow(mode));
+            }
+        }
         if let Err(kind) = body {
+            self.pending.clear();
+            self.reborrows.clear();
             errors.push(self.error.take().unwrap_or_else(|| diagnostic(kind, span)));
         } else if let Some((_, span)) = self
             .integers
@@ -301,11 +465,18 @@ impl Infer {
             for id in std::mem::take(&mut self.recorded) {
                 let ty = self.types[id.0].take().unwrap();
                 *slot(&mut checked.grades, id) = Some(self.grade(&ty));
-                if let Some(resolved) = self.resolved(&ty) {
+                let zonked = self.zonk(&ty);
+                if zonked.holds_view() {
+                    let referents = checked.referents.entry(id).or_default();
+                    referents.clear();
+                    self.collect_referents(&zonked, &mut Vec::new(), referents);
+                }
+                if let Some(resolved) = self.resolved(&zonked) {
                     *slot(&mut checked.types, id) = Some(resolved);
                 } else {
                     // A later statement can determine the type of an earlier binding.
-                    *self.type_slot(id) = Some(ty);
+                    self.types[id.0] = Some(ty);
+                    self.recorded.push(id);
                 }
             }
             for (id, span, value) in &self.literals {
@@ -327,7 +498,10 @@ impl Infer {
         }
         self.integers.clear();
         self.literals.clear();
-        checked.paths.extend(self.paths.drain());
+        checked.adjustments.extend(self.adjustments.drain());
+        checked.array_lengths.extend(self.array_lengths.drain());
+        checked.fields.extend(self.fields.drain());
+        checked.print_by_value.extend(self.print_by_value.drain());
         checked.targets.extend(self.targets.drain());
     }
 }
@@ -337,7 +511,8 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
         related: None,
         help: None,
         message: match kind {
-            ErrorKind::NonCopyCapture => "closure capture requires a Copy value",
+            ErrorKind::InvalidView => "view is not permitted in this type",
+            ErrorKind::NonCopyCapture => "closure capture requires a Copy value free of views",
             ErrorKind::LinearField => {
                 "a field containing a linear type requires a linear declaration"
             }
@@ -359,8 +534,13 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
             ErrorKind::LinearTypeArgument => {
                 "a linear value cannot instantiate a function type parameter"
             }
+            ErrorKind::NotIterable => "loop source is not iterable",
             ErrorKind::Mismatch => "incompatible types",
             ErrorKind::AmbiguousInteger => "integer type is ambiguous",
+            ErrorKind::SharedReborrow => "cannot reborrow a shared view as exclusive",
+            ErrorKind::BorrowedTemporary => {
+                "cannot borrow a temporary value. Bind it to a local first"
+            }
             ErrorKind::NotMutable => "assignment requires a mutable local",
             ErrorKind::BreakOutsideLoop => "break and continue require an enclosing loop",
             ErrorKind::UnboundVariable => "name is not in scope",

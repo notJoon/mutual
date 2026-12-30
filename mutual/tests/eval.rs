@@ -1,6 +1,14 @@
 use mutual::{check, eval, eval::RuntimeKind::*};
 
 #[test]
+fn grouped_range_in_for_head() {
+    let program = check("fn main() { for i in (0..2) { print(i) } }").unwrap();
+    let mut out = Vec::new();
+    eval(&program, &mut out).unwrap();
+    assert_eq!(out, b"0\n1\n");
+}
+
+#[test]
 fn arithmetic_traps() {
     for (expr, kind) in [
         ("127i8 + 1", Overflow),
@@ -75,6 +83,18 @@ fn builtin_print_runs_in_the_last_guest_frame() {
 }
 
 #[test]
+fn return_from_a_for_source_exits_before_iteration() {
+    let src = "fn f(stop: bool) {
+                   for x in if stop { return } else { [box(7u8)] } { print(unbox(x)) }
+                   print(9u8)
+               }
+               fn main() { f(true); f(false) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"7\n9\n");
+}
+
+#[test]
 fn while_condition_handles_its_own_loop_control() {
     for src in [
         "fn main() -> bool { loop { while { break } {}; return true }; false }",
@@ -132,13 +152,42 @@ fn uninitialized_read_through_annotation_reports_the_local() {
 }
 
 #[test]
-fn uninitialized_field_read_reports_the_annotated_base() {
+fn argument_annotation_can_determine_the_reborrowed_view_type() {
+    let src = "fn read(r: &i32) { print(*r) }
+        fn main() {
+            f = r -> { read((r : &mut i32)); read(r) }
+            mut n = 1i32
+            f(&mut n)
+        }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"1\n1\n");
+}
+
+#[test]
+fn annotated_polymorphic_fields_and_iterators_use_the_instantiated_grade() {
+    let src = "copy struct M<a> { flag: bool }
+        struct H { x: forall a. M<a> }
+        fn take(x: M<bool>) { print(x.flag) }
+        fn f(h: H, xs: forall a. [M<a>; 1]) {
+            take((h.x : forall a. M<a>))
+            take(h.x)
+            for x in (xs : forall a. [M<a>; 1]) { take(x) }
+        }
+        fn main() { f(H { x: M { flag: true } }, [M { flag: false }]) }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"true\ntrue\nfalse\n");
+}
+
+#[test]
+fn uninitialized_field_read_points_at_the_base_variable() {
     let src = "fn main() -> i32 { mut u: (i32, i32); (u : (i32, i32)).0 }";
     let err = check(src).unwrap_err().remove(0);
     assert_eq!(err.message, "read of an uninitialized local");
     assert_eq!(
         (err.kind, &src[err.span.unwrap()]),
-        (mutual::DiagnosticKind::Ownership, "(u : (i32, i32))")
+        (mutual::DiagnosticKind::Ownership, "u")
     );
 }
 
@@ -201,6 +250,20 @@ fn break_preserves_a_nested_field_store() {
 }
 
 #[test]
+fn annotated_index_remains_a_place_in_match() {
+    let src = "fn main() {
+                   a = [(box(7u8), true)]
+                   match (a[0] : (Box<u8>, bool)) { (_, flag) -> print(flag) }
+                   match (a[0] : (Box<u8>, bool)).0 { _ -> () }
+                   [(b, _)] = a
+                   print(unbox(b))
+               }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"true\n7\n");
+}
+
+#[test]
 fn failed_guard_binds_the_original_field_in_the_next_arm() {
     let src = "fn main() -> i32 {
                    pair = ((3i32, 4i32), false)
@@ -212,4 +275,103 @@ fn failed_guard_binds_the_original_field_in_the_next_arm() {
     let mut out = Vec::new();
     eval(&check(src).unwrap(), &mut out).unwrap();
     assert_eq!(out, b"7\n");
+}
+
+#[test]
+fn array_bounds_traps_at_the_index() {
+    for (stmt, index) in [
+        ("print(a[2])", "2"),
+        ("a[1 + 2] := 0", "1 + 2"),
+        ("r = &mut a[-1i32]", "-1i32"),
+        ("r = &a[2]", "2"),
+        ("print(a[-1])", "-1"),
+    ] {
+        let src = format!("fn main() {{ mut a = [0u8; 2]; {stmt} }}");
+        let err = eval(&check(&src).unwrap(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            (err.kind, &src[err.span.unwrap()]),
+            (mutual::DiagnosticKind::Runtime(IndexOutOfBounds), index)
+        );
+    }
+}
+
+#[test]
+fn reborrow_and_refill_a_nested_index() {
+    let src = "fn main() {
+        mut p = (([box(3u8), box(4u8)], 0u8), false)
+        r = &mut p.0.0[1]
+        s = &mut *r
+        v = *s
+        *s := box(unbox(v) + 1)
+        print(p)
+    }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"(([3, 5], 0), false)\n");
+}
+
+#[test]
+fn shadowed_len_and_print_call_the_resolved_function() {
+    let src = "fn len(n: u8) -> u8 { n + 2 }
+        fn main() {
+            emit = print
+            print = (n: u8) -> n + 1
+            emit(print(len(1u8)))
+        }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"4\n");
+}
+
+#[test]
+fn loops_over_borrowed_arrays_with_inferred_extent() {
+    for body in [
+        "for x in &a { print(*x) }",
+        "mut b = a; for x in &mut b { *x := *x + 1u8 }; print(b[0] - 1); print(b[1] - 1)",
+    ] {
+        for call in [
+            format!("f = a -> {{ {body} }}; f([1u8, 2])"),
+            format!("apply = (f, a) -> f(a); apply(a -> {{ {body} }}, [1u8, 2])"),
+            format!("apply = (a, f) -> f(a); apply([1u8, 2], a -> {{ {body} }})"),
+        ] {
+            let src = format!("fn main() {{ {call} }}");
+            let mut out = Vec::new();
+            eval(&check(&src).unwrap(), &mut out).unwrap();
+            assert_eq!(out, b"1\n2\n");
+        }
+    }
+}
+
+#[test]
+fn shared_reborrows_preserve_the_inferred_receiver_and_caller_modes() {
+    let src = "struct P { n: u8 }
+        impl P { fn get(&self) -> u8 { self.n } }
+        fn read(p: &P) { print(p.n) }
+        fn main() {
+            g = p -> { read(p); print(p.get()); print(p.n) }
+            mut x = P { n: 1 }
+            g(&mut x)
+            g(&x)
+            set = p -> { read(p); *p := P { n: 2 } }
+            set(&mut x)
+            print(x.n)
+        }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"1\n1\n1\n1\n1\n1\n1\n2\n");
+}
+
+#[test]
+fn unknown_argument_and_parameter_keep_their_own_reborrow_modes() {
+    let src = "fn read(p: &u8) { print(*p) }
+        fn inc(p: &mut u8) { *p := *p + 1 }
+        fn main() {
+            f = (r, k) -> { k(r); inc(r) }
+            mut n = 1u8
+            f(&mut n, read)
+            print(n)
+        }";
+    let mut out = Vec::new();
+    eval(&check(src).unwrap(), &mut out).unwrap();
+    assert_eq!(out, b"1\n2\n");
 }

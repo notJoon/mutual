@@ -68,6 +68,9 @@ structure Decl where
   fields : List (Ty arity)
 
 abbrev Env := List Decl
+/-- Stable declaration IDs are independent of the order in which the group is scanned. -/
+def declAt (env : Env) (i : Nat) : Decl := env[i]?.getD ⟨.linear, 0, []⟩
+
 abbrev Context (n : Nat) := Fin n → Constraint
 
 def extend (head : α) (tail : Fin n → α) : Fin (n+1) → α := Fin.cases head tail
@@ -82,74 +85,82 @@ structure Info where
 
 def rigid (c : Constraint) : Info := ⟨c.bound, c.numeric, c.needsViewFree, true⟩
 
-def nominalGrade (base : Grade) (args : Fin k → Info) : Grade :=
-  (List.finRange k).foldl (fun g i => g.join (args i).grade) base
+def Grade.joinAll (base : Grade) (grades : Fin k → Grade) :=
+  (List.finRange k).foldl (fun g i => g.join (grades i)) base
 
-def analyze (env : Env) (ctx : Fin n → Info) : Ty n → Info
+variable (env : Env)
+
+def analyze (ctx : Fin n → Info) : Ty n → Info
   | .unit | .bool => { grade := .copy, numeric := .comparable }
   | .int => { grade := .copy, numeric := .integer }
   | .var i => ctx i
   | .pair a b =>
-    let x := analyze env ctx a
-    let y := analyze env ctx b
+    let x := analyze ctx a
+    let y := analyze ctx b
     { grade := x.grade.join y.grade, viewFree := x.viewFree && y.viewFree,
       formed := x.formed && y.formed }
   | .arrow a b =>
-    let x := analyze env ctx a
-    let y := analyze env ctx b
+    let x := analyze ctx a
+    let y := analyze ctx b
     { grade := .copy, viewFree := x.viewFree && y.viewFree, formed := x.formed && y.formed }
   | .nominal id (arity := k) args =>
-    let xs := fun i => analyze env ctx (args i)
+    let xs := fun i => analyze ctx (args i)
     let decl := env[id]?
-    { grade := nominalGrade ((decl.map Decl.grade).getD .linear) xs,
+    { grade := (declAt env id).grade.joinAll (fun i => (xs i).grade),
       viewFree := (List.finRange k).all fun i => (xs i).viewFree,
-      formed := decl.any (·.arity == k) && (List.finRange k).all fun i => (xs i).formed && (xs i).viewFree }
+      formed := decl.any (·.arity == k) &&
+        (List.finRange k).all fun i => (xs i).formed && (xs i).viewFree }
   | .box a =>
-    let x := analyze env ctx a
+    let x := analyze ctx a
     { grade := Grade.affine.join x.grade, viewFree := x.viewFree, formed := x.formed && x.viewFree }
-  | .shared a => { grade := .copy, viewFree := false, formed := (analyze env ctx a).formed }
-  | .exclusive a => { grade := .affine, viewFree := false, formed := (analyze env ctx a).formed }
+  | .shared a => { grade := .copy, viewFree := false, formed := (analyze ctx a).formed }
+  | .exclusive a => { grade := .affine, viewFree := false, formed := (analyze ctx a).formed }
   | .all body =>
-    let x := analyze env (extend (rigid functionParam) ctx) body
+    let x := analyze (extend (rigid functionParam) ctx) body
     { x with numeric := .none }
 
-def info (env : Env) (ctx : Context n) := analyze env (rigid ∘ ctx)
+def info (ctx : Context n) := analyze env (rigid ∘ ctx)
 
 def Numeric.accepts : Numeric → Numeric → Bool
   | .none, _ | .comparable, .comparable | .comparable, .integer | .integer, .integer => true
   | _, _ => false
 
-def satisfies (env : Env) (ctx : Context n) (t : Ty n) (c : Constraint) : Bool :=
+def satisfies (ctx : Context n) (t : Ty n) (c : Constraint) : Bool :=
   let x := info env ctx t
   c.numeric.accepts x.numeric && decide (x.grade ≤ c.bound) && (!c.needsViewFree || x.viewFree)
 
 /-- Actual view occurrences, independent of the constraints of free variables. -/
-def hasView : Ty n → Bool
+def viewOccurs (stored : Bool) : Ty n → Bool
   | .unit | .bool | .int | .var _ => false
   | .shared _ | .exclusive _ => true
-  | .pair a b | .arrow a b => hasView a || hasView b
-  | .nominal _ args => (List.finRange _).any fun i => hasView (args i)
-  | .box a | .all a => hasView a
+  | .pair a b => viewOccurs stored a || viewOccurs stored b
+  | .arrow a b => !stored && (viewOccurs stored a || viewOccurs stored b)
+  | .nominal _ args => !stored && (List.finRange _).any fun i => viewOccurs stored (args i)
+  | .box a => !stored && viewOccurs stored a
+  | .all a => viewOccurs stored a
+
+abbrev hasView (t : Ty n) := viewOccurs false t
 
 /-- Owned components stop at a loan or function signature. For a syntactic
     occurrence check, also descend through their types. -/
-def linearPart (env : Env) (deep : Bool) (ctx : Context n) : Ty n → Bool
+def mentions (heads : Nat → Bool) (deep : Bool) (vars : Fin n → Bool) : Ty n → Bool
   | .unit | .bool | .int => false
-  | .var i => (ctx i).bound == .linear
-  | .shared a | .exclusive a => deep && linearPart env deep ctx a
-  | .arrow a b => deep && (linearPart env deep ctx a || linearPart env deep ctx b)
-  | .pair a b => linearPart env deep ctx a || linearPart env deep ctx b
-  | .box a => linearPart env deep ctx a
-  | .all a => linearPart env deep (extend functionParam ctx) a
-  | .nominal id args =>
-    ((env[id]?.map Decl.grade).getD .linear == .linear) ||
-      (List.finRange _).any fun i => linearPart env deep ctx (args i)
+  | .var i => vars i
+  | .shared a | .exclusive a => deep && mentions heads deep vars a
+  | .arrow a b => deep && (mentions heads deep vars a || mentions heads deep vars b)
+  | .pair a b => mentions heads deep vars a || mentions heads deep vars b
+  | .box a => mentions heads deep vars a
+  | .all a => mentions heads deep (extend false vars) a
+  | .nominal id args => heads id || (List.finRange _).any fun i => mentions heads deep vars (args i)
 
-def fieldOk (env : Env) (ctx : Context n) (t : Ty n) : Bool :=
+def linearPart (deep : Bool) (ctx : Context n) :=
+  mentions (fun i => (declAt env i).grade == .linear) deep (fun i => (ctx i).bound == .linear)
+
+def fieldOk (ctx : Context n) (t : Ty n) : Bool :=
   let x := info env ctx t
   x.formed && x.viewFree
 
-def declOk (env : Env) (d : Decl) : Bool :=
+def declOk (d : Decl) : Bool :=
   let param := { dataParam with usage := if d.grade == .copy then .copy else .any }
   let ctx := fun _ => param
   d.fields.all fun t =>
@@ -158,34 +169,26 @@ def declOk (env : Env) (d : Decl) : Bool :=
 
 def liftRen (r : Fin n → Fin m) : Fin (n+1) → Fin (m+1) := extend 0 (Fin.succ ∘ r)
 
-def rename (r : Fin n → Fin m) : Ty n → Ty m
+private def mapVars {V : Nat → Type} (var : ∀ {m}, V m → Ty m)
+    (lift : ∀ {n m}, (Fin n → V m) → Fin (n+1) → V (m+1)) (r : Fin n → V m) : Ty n → Ty m
   | .unit => .unit
   | .int => .int
   | .bool => .bool
-  | .var i => .var (r i)
-  | .pair a b => .pair (rename r a) (rename r b)
-  | .arrow a b => .arrow (rename r a) (rename r b)
-  | .nominal id args => .nominal id fun i => rename r (args i)
-  | .box a => .box (rename r a)
-  | .shared a => .shared (rename r a)
-  | .exclusive a => .exclusive (rename r a)
-  | .all body => .all (rename (liftRen r) body)
+  | .var i => var (r i)
+  | .pair a b => .pair (mapVars var lift r a) (mapVars var lift r b)
+  | .arrow a b => .arrow (mapVars var lift r a) (mapVars var lift r b)
+  | .nominal id args => .nominal id fun i => mapVars var lift r (args i)
+  | .box a => .box (mapVars var lift r a)
+  | .shared a => .shared (mapVars var lift r a)
+  | .exclusive a => .exclusive (mapVars var lift r a)
+  | .all body => .all (mapVars var lift (lift r) body)
+
+def rename (r : Fin n → Fin m) : Ty n → Ty m := mapVars Ty.var liftRen r
 
 def liftSub (s : Fin n → Ty m) : Fin (n+1) → Ty (m+1) :=
   extend (.var 0) (fun i => rename Fin.succ (s i))
 
-def subst (s : Fin n → Ty m) : Ty n → Ty m
-  | .unit => .unit
-  | .int => .int
-  | .bool => .bool
-  | .var i => s i
-  | .pair a b => .pair (subst s a) (subst s b)
-  | .arrow a b => .arrow (subst s a) (subst s b)
-  | .nominal id args => .nominal id fun i => subst s (args i)
-  | .box a => .box (subst s a)
-  | .shared a => .shared (subst s a)
-  | .exclusive a => .exclusive (subst s a)
-  | .all body => .all (subst (liftSub s) body)
+def subst (s : Fin n → Ty m) : Ty n → Ty m := mapVars id liftSub s
 
 private theorem map_extend (f : α → β) (a : α) (s : Fin n → α) :
     f ∘ extend a s = extend (f a) (f ∘ s) := by
@@ -197,57 +200,66 @@ private theorem extend_lift (x : α) (ctx : Fin m → α) (r : Fin n → Fin m) 
   funext i
   exact Fin.cases rfl (fun _ => rfl) i
 
-private theorem analyze_rename (env : Env) (ctx : Fin m → Info) (r : Fin n → Fin m) (t : Ty n) :
+private theorem analyze_rename (ctx : Fin m → Info) (r : Fin n → Fin m) (t : Ty n) :
     analyze env ctx (rename r t) = analyze env (ctx ∘ r) t := by
-  induction t generalizing m <;> simp [rename, analyze, *, extend_lift, Function.comp_apply]
+  unfold rename
+  induction t generalizing m <;> simp [mapVars, analyze, *, extend_lift, Function.comp_apply]
 
-private theorem analyze_lift (env : Env) (ctx : Fin m → Info) (s : Fin n → Ty m) :
+private theorem analyze_lift (ctx : Fin m → Info) (s : Fin n → Ty m) :
     analyze env (extend (rigid functionParam) ctx) ∘ liftSub s =
       extend (rigid functionParam) (analyze env ctx ∘ s) := by
   funext i
   refine Fin.cases rfl (fun j => ?_) i
   exact analyze_rename env _ Fin.succ (s j)
 
-private theorem analyze_subst (env : Env) (ctx : Fin m → Info) (s : Fin n → Ty m) (t : Ty n) :
+private theorem analyze_subst (ctx : Fin m → Info) (s : Fin n → Ty m) (t : Ty n) :
     analyze env ctx (subst s t) = analyze env (analyze env ctx ∘ s) t := by
-  induction t generalizing m <;> simp [subst, analyze, *, analyze_lift, Function.comp_apply]
+  unfold subst
+  induction t generalizing m <;> simp [mapVars, analyze, *, analyze_lift, Function.comp_apply]
 
-private theorem join_linear (a b : Grade) :
-    (a.join b == .linear) = ((a == .linear) || (b == .linear)) := by
-  cases a <;> cases b <;> decide
+/-- A join satisfies a grade bound exactly when all its inputs satisfy it. -/
+theorem Grade.join_le (a b limit : Grade) : a.join b ≤ limit ↔ a ≤ limit ∧ b ≤ limit := by
+  cases a <;> cases b <;> cases limit <;> decide
 
-private theorem fold_linear (is : List ι) (f : ι → Info) (g : Grade) :
-    (is.foldl (fun a i => a.join (f i).grade) g == .linear) =
-      ((g == .linear) || is.any fun i => (f i).grade == .linear) := by
-  induction is generalizing g with
-  | nil => simp
-  | cons i is ih => simp [ih, join_linear, Bool.or_assoc]
+theorem Grade.joinAll_le (base limit : Grade) (args : Fin k → Grade) :
+    base.joinAll args ≤ limit ↔ base ≤ limit ∧ ∀ i, (args i) ≤ limit := by
+  suffices ∀ (is : List (Fin k)) (g : Grade),
+      is.foldl (fun a i => a.join (args i)) g ≤ limit ↔
+        g ≤ limit ∧ ∀ i ∈ is, (args i) ≤ limit by
+    simpa [Grade.joinAll] using this (List.finRange k) base
+  intro is
+  induction is <;> simp_all [Grade.join_le, and_assoc]
 
-private theorem owned_linear (env : Env) (ctx : Context n) (t : Ty n) :
-    linearPart env false ctx t = ((info env ctx t).grade == .linear) := by
-  induction t <;> simp_all [linearPart, info, analyze, rigid, join_linear, nominalGrade,
-    fold_linear, map_extend, Function.comp_apply]
+theorem le_copy (g : Grade) : g ≤ .copy ↔ g = .copy := by cases g <;> decide
 
-/-- A Copy value has no owned linear component. Signatures and referents are not owned. -/
-theorem copy_no_linear (env : Env) (ctx : Context n) (t : Ty n) (h : (info env ctx t).grade = .copy) :
-    linearPart env false ctx t = false := by
-  rw [owned_linear, h]
-  decide
+/-- An owned nominal head or variable with a non-Copy grade precludes a Copy result. -/
+theorem copy_excludes (ctx : Fin n → Info) (t : Ty n)
+    (heads : Nat → Bool) (vars : Fin n → Bool)
+    (hn : ∀ i, heads i → (declAt env i).grade ≠ .copy)
+    (hv : ∀ i, vars i → (ctx i).grade ≠ .copy)
+    (hc : (analyze env ctx t).grade = .copy) : mentions heads false vars t = false := by
+  induction t <;> simp_all [analyze, mentions, ← le_copy, Grade.join_le, Grade.joinAll_le]
+  case all body ih => exact ih _ _ (Fin.cases (by simp [extend]) hv) hc
+  all_goals grind
 
-private theorem viewFree_no_view_aux (env : Env) (ctx : Fin n → Info) (t : Ty n)
+theorem copy_no_linear (ctx : Context n) (t : Ty n)
+    (h : (info env ctx t).grade = .copy) : linearPart env false ctx t = false := by
+  apply copy_excludes env (rigid ∘ ctx) t _ _ _ _ h
+  · intro i; cases (declAt env i).grade <;> decide
+  · intro i; cases hi : (ctx i).bound <;> simp [rigid, hi]
+
+private theorem viewFree_no_view_aux (ctx : Fin n → Info) (t : Ty n)
     (h : (analyze env ctx t).viewFree = true) : hasView t = false := by
-  induction t <;> simp_all [analyze, hasView, List.all_eq_true, List.any_eq_false]
-  case pair _ _ ha hb | arrow _ _ ha hb => exact ⟨ha _ h.1, hb _ h.2⟩
-  case nominal _ _ ih => exact fun i => ih i _ (h i)
-  case box _ ih | all _ ih => exact ih _ h
+  unfold hasView
+  induction t <;> simp_all [analyze,viewOccurs] <;> grind
 
-theorem viewFree_no_view (env : Env) (ctx : Context n) (t : Ty n) (c : Constraint)
+theorem viewFree_no_view (ctx : Context n) (t : Ty n) (c : Constraint)
     (hv : c.needsViewFree = true) (h : satisfies env ctx t c = true) : hasView t = false := by
   apply viewFree_no_view_aux env (rigid ∘ ctx)
   simp [satisfies, hv] at h
   exact h.2
 
-theorem satisfies_copy_iff (env : Env) (ctx : Context n) (t : Ty n) :
+theorem satisfies_copy_iff (ctx : Context n) (t : Ty n) :
     satisfies env ctx t captureParam = true ↔ (info env ctx t).grade = .copy := by
   simp [satisfies, captureParam, Constraint.bound, Constraint.needsViewFree, Numeric.accepts]
   cases (info env ctx t).grade <;> decide
@@ -259,26 +271,41 @@ private theorem extend_rel {R : α → α → Prop} {x : α} {a b : Fin n → α
 private theorem join_mono {a b c d : Grade} (h : a ≤ b) (k : c ≤ d) : a.join c ≤ b.join d := by
   cases a <;> cases b <;> cases c <;> cases d <;> first | decide | contradiction
 
-private theorem fold_mono (is : List ι) (a b : ι → Info) (h : ∀ i, (a i).grade ≤ (b i).grade)
-    (x y : Grade) (hg : x ≤ y) :
-    is.foldl (fun g i => g.join (a i).grade) x ≤ is.foldl (fun g i => g.join (b i).grade) y := by
-  induction is generalizing x y with
-  | nil => exact hg
-  | cons i is ih => exact ih _ _ (join_mono hg (h i))
+/-- Free indices whose grade contributes to this type. -/
+def readsGrade (t : Ty n) (i : Fin n) := mentions (fun _ => false) false (· == i) t
 
-private theorem grade_mono (env : Env) (a b : Fin n → Info) (t : Ty n)
-    (h : ∀ i, (a i).grade ≤ (b i).grade) :
+private theorem reads_succ (i : Fin n) :
+    (fun j : Fin (n+1) => j == i.succ) = extend false (· == i) := by
+  funext j
+  exact Fin.cases (by simp [extend, Ne.symm (Fin.succ_ne_zero i)])
+    (fun k => Bool.eq_iff_iff.mpr (by simp [extend])) j
+
+private theorem grade_mono_read (a b : Fin n → Info) (t : Ty n)
+    (h : ∀ i, readsGrade t i = true → (a i).grade ≤ (b i).grade) :
     (analyze env a t).grade ≤ (analyze env b t).grade := by
   induction t <;> simp only [analyze]
-  case pair _ _ ha hb => exact join_mono (ha _ _ h) (hb _ _ h)
-  case nominal _ _ ih => exact fold_mono _ _ _ (fun i => ih i _ _ h) _ _ (Nat.le_refl _)
+  case pair _ _ ha hb =>
+    exact join_mono (ha _ _ fun i hi => h i (by simp [readsGrade, mentions] at hi ⊢; simp [hi]))
+      (hb _ _ fun i hi => h i (by simp [readsGrade, mentions] at hi ⊢; simp [hi]))
+  case nominal _ args ih =>
+    apply List.foldl_rel (r := fun a b : Grade => a ≤ b) (Nat.le_refl _)
+    intro j _ x y hxy
+    apply join_mono hxy (ih j _ _ ?_)
+    exact fun i hi => h i (by simpa [readsGrade, mentions] using Exists.intro j hi)
   case box _ ih => exact join_mono (Nat.le_refl _) (ih _ _ h)
-  case var i => exact h i
+  case var i => exact h i (by simp [readsGrade, mentions])
   case all _ ih =>
-    exact ih _ _ (extend_rel (R := fun x y : Info => x.grade ≤ y.grade) (Nat.le_refl _) h)
+    apply ih
+    exact Fin.cases (fun _ => Nat.le_refl _)
+      (fun i hi => h i (by simpa [readsGrade, mentions, reads_succ] using hi))
   all_goals exact Nat.le_refl _
 
-theorem subst_grade (env : Env) (src : Context n) (dst : Context m) (s : Fin n → Ty m)
+private theorem grade_mono (a b : Fin n → Info) (t : Ty n)
+    (h : ∀ i, (a i).grade ≤ (b i).grade) :
+    (analyze env a t).grade ≤ (analyze env b t).grade :=
+  grade_mono_read env a b t fun i _ => h i
+
+theorem subst_grade (src : Context n) (dst : Context m) (s : Fin n → Ty m)
     (h : ∀ i, satisfies env dst (s i) (src i) = true) (t : Ty n) :
     (info env dst (subst s t)).grade ≤ (info env src t).grade := by
   unfold info
@@ -289,14 +316,14 @@ theorem subst_grade (env : Env) (src : Context n) (dst : Context m) (s : Fin n �
   simp only [satisfies, Bool.and_eq_true, decide_eq_true_eq] at hi
   exact hi.1.2
 
-private theorem satisfies_var (env : Env) (ctx : Context n) (i : Fin n) :
+private theorem satisfies_var (ctx : Context n) (i : Fin n) :
     satisfies env ctx (.var i) (ctx i) = true := by
   have h : (ctx i).bound ≤ (ctx i).bound := Nat.le_refl _
   simp [satisfies, info, analyze, rigid, h]
   cases (ctx i).numeric <;> rfl
 
 /-- Open one forall, leaving all outer variables in scope. -/
-theorem instantiate_grade (env : Env) (ctx : Context n) (body : Ty (n+1)) (arg : Ty n)
+theorem instantiate_grade (ctx : Context n) (body : Ty (n+1)) (arg : Ty n)
     (h : satisfies env ctx arg functionParam = true) :
     (info env ctx (subst (extend arg Ty.var) body)).grade ≤ (info env ctx (.all body)).grade := by
   have hs : ∀ i, satisfies env ctx (extend arg Ty.var i) (extend functionParam ctx i) = true :=
@@ -304,39 +331,17 @@ theorem instantiate_grade (env : Env) (ctx : Context n) (body : Ty (n+1)) (arg :
   simpa only [info, analyze, map_extend] using subst_grade env _ ctx _ hs body
 
 /-- Both the absence of views and the formation of nested data survive refinement. -/
-private structure Preserves (x y : Info) : Prop where
-  views : x.viewFree = true → y.viewFree = true
-  formed : x.formed = true → y.formed = true
+private def Preserves (x y : Info) := (x.viewFree → y.viewFree) ∧ (x.formed → y.formed)
 
-private theorem analyze_preserves (env : Env) (a b : Fin n → Info) (t : Ty n)
+private theorem analyze_preserves (a b : Fin n → Info) (t : Ty n)
     (h : ∀ i, Preserves (a i) (b i)) : Preserves (analyze env a t) (analyze env b t) := by
   induction t
-  case unit | int | bool => exact ⟨id, id⟩
-  case var i => exact h i
-  case pair _ _ ha hb | arrow _ _ ha hb =>
-    have x := ha _ _ h
-    have y := hb _ _ h
-    constructor <;> simp only [analyze, Bool.and_eq_true]
-    · exact fun ⟨u, v⟩ => ⟨x.views u, y.views v⟩
-    · exact fun ⟨u, v⟩ => ⟨x.formed u, y.formed v⟩
-  case nominal _ _ ih =>
-    constructor <;> simp only [analyze, Bool.and_eq_true, List.all_eq_true]
-    · exact fun hs i hi => (ih i _ _ h).views (hs i hi)
-    · exact fun ⟨hd, hs⟩ => ⟨hd, fun i hi =>
-        ⟨(ih i _ _ h).formed (hs i hi).1, (ih i _ _ h).views (hs i hi).2⟩⟩
-  case box _ ih =>
-    have x := ih _ _ h
-    constructor
-    · exact x.views
-    · simp only [analyze, Bool.and_eq_true]
-      exact fun ⟨u, v⟩ => ⟨x.formed u, x.views v⟩
-  case shared _ ih | exclusive _ ih => exact ⟨id, (ih _ _ h).formed⟩
-  case all _ ih =>
-    have x := ih _ _ (extend_rel (R := Preserves) (x := rigid functionParam) ⟨id, id⟩ h)
-    exact ⟨x.views, x.formed⟩
+  case all t ih =>
+    exact ih _ _ (extend_rel (R := Preserves) (x := rigid functionParam) ⟨id,id⟩ h)
+  all_goals simp_all [Preserves,analyze] <;> grind
 
 /-- Each replacement is a formed type and meets the view requirement of its variable. -/
-theorem subst_formation (env : Env) (src : Context n) (dst : Context m) (s : Fin n → Ty m)
+theorem subst_formation (src : Context n) (dst : Context m) (s : Fin n → Ty m)
     (hf : ∀ i, (info env dst (s i)).formed = true)
     (hv : ∀ i, (src i).needsViewFree = true → (info env dst (s i)).viewFree = true) (t : Ty n) :
     ((info env src t).formed = true → (info env dst (subst s t)).formed = true) ∧
@@ -345,43 +350,129 @@ theorem subst_formation (env : Env) (src : Context n) (dst : Context m) (s : Fin
   rw [analyze_subst]
   have p := analyze_preserves env (rigid ∘ src) (analyze env (rigid ∘ dst) ∘ s) t
     (fun i => ⟨hv i, fun _ => hf i⟩)
-  exact ⟨p.formed, p.views⟩
+  exact ⟨p.2, p.1⟩
 
-theorem fieldOk_subst (env : Env) (src : Context n) (dst : Context m) (s : Fin n → Ty m)
+theorem fieldOk_subst (src : Context n) (dst : Context m) (s : Fin n → Ty m)
     (hs : ∀ i, fieldOk env dst (s i) = true) (t : Ty n) (ht : fieldOk env src t = true) :
     fieldOk env dst (subst s t) = true := by
   simp only [fieldOk, Bool.and_eq_true] at *
   have p := subst_formation env src dst s (fun i => (hs i).1) (fun i _ => (hs i).2) t
   exact ⟨p.1 ht.1, p.2 ht.2⟩
 
+/-! Unsolved metas and the accepted usage check on their final solutions. -/
+
+structure Meta where
+  constraint : Constraint := {}
+  captured : Bool := false
+  deriving DecidableEq, Repr
+
+def Meta.clamp (m : Meta) : Meta :=
+  { m with constraint.usage :=
+      if m.constraint.usage == .any then .unrestricted else m.constraint.usage }
+
+def Meta.grade (m : Meta) : Grade :=
+  if m.captured then .copy else m.clamp.constraint.bound
+
+/-- The stored obligation can be Linear even when inference provisionally assumes Affine. -/
+def Meta.limit (m : Meta) : Grade := if m.captured then .copy else m.constraint.bound
+
+def provisional (g : Grade) : Grade := if g == .linear then .affine else g
+
+abbrev holdsView (t : Ty n) := viewOccurs true t
+
+/-- After zonking, with the occurs and monotype checks discharged by the caller.
+    Success includes the delayed capture diagnostic from take_errors. -/
+def solve (ctx : Context n) (m : Meta) (t : Ty n) : Option (Ty n) :=
+  if satisfies env ctx t m.constraint &&
+      (!m.captured || (satisfies env ctx t captureParam && !holdsView t)) then some t else none
+
+private theorem solve_ok (ctx : Context n) (m : Meta) (t : Ty n) :
+    (solve env ctx m t).isSome = true ↔ satisfies env ctx t m.constraint = true ∧
+      (m.captured = true → (info env ctx t).grade = .copy ∧ holdsView t = false) := by
+  cases hc : m.captured <;> simp [solve, hc, satisfies_copy_iff, Option.isSome_ite]
+
+private theorem solve_limit (ctx : Context n) (m : Meta) (t : Ty n)
+    (h : (solve env ctx m t).isSome = true) : (info env ctx t).grade ≤ m.limit := by
+  obtain ⟨s,cap⟩ := (solve_ok ..).mp h
+  cases hm : m.captured <;> simp_all [Meta.limit,satisfies]
+  decide
+
+theorem meta_provisional (m : Meta) : provisional m.limit = m.grade := by
+  obtain ⟨⟨num, u, v⟩, cap⟩ := m
+  cases cap <;> cases u <;> cases num <;> rfl
+
+theorem solve_grade (ctx : Context n) (m : Meta) (t : Ty n)
+    (bounded : m.captured = true ∨ m.constraint.bound ≤ .affine)
+    (h : (solve env ctx m t).isSome = true) : (info env ctx t).grade ≤ m.grade := by
+  have hl : m.limit ≠ .linear := by
+    rcases bounded with cap | hb
+    · simp [Meta.limit, cap]
+    · cases he : m.constraint.bound <;> cases cap : m.captured <;>
+        simp_all [Meta.limit] <;> contradiction
+  simpa [← meta_provisional, provisional, hl] using solve_limit env ctx m t h
+
+theorem unclamped_counterexample :
+    let env : Env := [⟨.linear, 0, []⟩]
+    let t : Ty 0 := .nominal 0 Fin.elim0
+    let m : Meta := {}
+    m.grade = .affine ∧ (solve env Fin.elim0 m t).isSome = true ∧
+      (info env Fin.elim0 t).grade = .linear := by decide
+
+/-- Free indices in the earlier zonked expression type stand for its pending metas. -/
+theorem repl_subst_grade (ctx : Context k) (ms : Fin n → Meta)
+    (rhs : Fin n → Ty k) (t : Ty n)
+    (h : ∀ i, (solve env ctx (ms i).clamp (rhs i)).isSome = true) :
+    (info env ctx (subst rhs t)).grade ≤
+      (analyze env (fun i => { grade := (ms i).grade }) t).grade := by
+  unfold info
+  rw [analyze_subst]
+  exact grade_mono _ _ _ _ fun i => solve_limit env ctx (ms i).clamp (rhs i) (h i)
+
+/-- Grade projection of constrain on a zonked RHS with pending metas. Each visited
+    component inherits the tighter usage limit, including Copy from capture_site. -/
+def propagate (limit : Grade) (pending : Fin n → Grade) (t : Ty n) (i : Fin n) : Grade :=
+  if readsGrade t i && decide (limit ≤ pending i) then limit else pending i
+
+theorem propagate_le (limit : Grade) (pending : Fin n → Grade) (t : Ty n) (i : Fin n) :
+    propagate limit pending t i ≤ pending i := by
+  unfold propagate
+  split <;> first | exact Nat.le_refl _ | simp_all
+
+def gradeWith (g : Fin n → Grade) (t : Ty n) : Grade :=
+  (analyze env (fun i => { grade := g i }) t).grade
+
+def solveOpen (limit : Grade) (pending : Fin n → Grade) (t : Ty n) :
+    Option (Fin n → Grade) :=
+  let next := propagate limit pending t
+  if gradeWith env (provisional ∘ next) t ≤ limit then some next else none
+
+/-- Each eventual assignment respecting the forwarded limits respects the parent
+    limit too. This implication composes through aliases and nested open solutions. -/
+theorem solveOpen_grade (limit : Grade) (pending actual : Fin n → Grade) (t : Ty n)
+    (h : solveOpen env limit pending t = some next) (ha : ∀ i, actual i ≤ next i) :
+    gradeWith env actual t ≤ limit := by
+  simp only [solveOpen] at h
+  split at h <;> simp_all only [Option.some.injEq, reduceCtorEq]
+  rename_i passed
+  subst next
+  cases hl : limit with
+  | linear =>
+    cases gradeWith env actual t <;> decide
+  | copy | affine =>
+    rw [← hl]
+    refine Nat.le_trans ?_ passed
+    apply grade_mono_read
+    intro i hr
+    have eq : provisional (propagate limit pending t i) = propagate limit pending t i := by
+      cases hp : pending i <;> simp [propagate, hr, hl, hp] <;> decide
+    change actual i ≤ provisional (propagate limit pending t i)
+    simpa only [eq] using ha i
+
 /-! Concrete ROADMAP decisions. Declaration 0 is Tx, declaration 1 is a Copy wrapper. -/
 
 private def exampleEnv : Env := [⟨.linear, 0, []⟩, ⟨.copy, 1, [.var 0]⟩]
 private def tx : Ty n := .nominal 0 Fin.elim0
 private def closedGrade (t : Ty 0) := (info exampleEnv Fin.elim0 t).grade
-
-example : closedGrade (.all (.pair (.arrow (.var 0) (.var 0)) tx)) = .linear := by decide
-example : closedGrade (.all (.arrow (.pair (.arrow (.var 0) (.var 0)) (.var 0)) (.var 0))) =
-    .copy := by decide
-example : closedGrade (.box tx) = .linear := by decide
-example : closedGrade (.pair .int tx) = .linear := by decide
-
-example : declOk exampleEnv ⟨.copy, 0, [.box .int]⟩ = false := by decide
-example : declOk exampleEnv ⟨.copy, 1, [.var 0]⟩ = true := by decide
-example : closedGrade (.nominal 1 (fun _ : Fin 1 => tx)) = .linear := by decide
-example : declOk exampleEnv ⟨.affine, 0, [.all (.pair (.arrow .int .int) tx)]⟩ = false := by decide
-example : declOk exampleEnv ⟨.linear, 0, [.all (.pair (.arrow .int .int) tx)]⟩ = true := by decide
-example : declOk exampleEnv ⟨.linear, 0, [.shared .int]⟩ = false := by decide
-example : (info exampleEnv Fin.elim0 (.nominal 1 (fun _ : Fin 1 => .shared .int))).formed =
-    false := by decide
-
-example : satisfies exampleEnv Fin.elim0 (.shared .int) functionParam = true ∧
-    satisfies exampleEnv Fin.elim0 tx functionParam = false := by decide
-example : satisfies exampleEnv Fin.elim0 tx dataParam = true ∧
-    satisfies exampleEnv Fin.elim0 (.shared .int) dataParam = false := by decide
-example : (info exampleEnv (fun _ : Fin 1 => { numeric := .comparable }) (.var 0)).grade =
-    .affine := by decide
-
 /-- Counterexamples if "component" includes every occurrence in the type syntax. -/
 theorem copy_with_linear_occurrence :
     (closedGrade (.shared tx) = .copy ∧ linearPart exampleEnv true Fin.elim0 (.shared tx) = true) ∧

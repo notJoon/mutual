@@ -1,38 +1,15 @@
-/-!
-# Core model for the `use` footprint thesis
-
-A caller runs straight-line code around a single call to a private helper.
-Places are field paths. Two places overlap when one is a prefix of the other.
-
-Three event traces are compared:
-* `inlineTrace`: the helper body pasted into the caller (the code before extraction).
-* `runtimeTrace`: the call as it runs. Each argument becomes a temporary view
-  that protects the locations the body accesses until the call returns.
-* `summaryTrace`: what the call checker sees. It uses only the footprint summary,
-  never the body.
-
-Acceptance requires that no loan be hit
-by a foreign conflicting event before a later use of its owner (`violates = false`).
--/
+/-! Call footprints, view-relative refill obligations, and concrete loan and storage traces. -/
 
 namespace Mutual
 
-inductive Mode
-  | R
-  | W
+inductive Mode where
+  | R | W
   deriving DecidableEq, Repr
 
-/-- `a ≤ b` in `R < W`. -/
 def Mode.le : Mode → Mode → Bool
-  | .R, _ => true
-  | .W, .W => true
   | .W, .R => false
+  | _, _ => true
 
-def Mode.max : Mode → Mode → Mode
-  | .R, m => m
-  | .W, _ => .W
-
-/-- Two accesses conflict when at least one writes. -/
 def Mode.clash : Mode → Mode → Bool
   | .R, .R => false
   | _, _ => true
@@ -41,7 +18,6 @@ abbrev Path := List Nat
 
 def overlap (p q : Path) : Bool := p.isPrefixOf q || q.isPrefixOf p
 
-/-- A body operation or footprint entry, relative to a parameter slot. -/
 structure SlotAccess (α : Type) where
   slot : Nat
   path : Path
@@ -51,36 +27,92 @@ structure SlotAccess (α : Type) where
 abbrev Acc := SlotAccess Mode
 
 inductive BodyOp
-  | R | W | move
+  | R | W | move | linearStore
   deriving DecidableEq, Repr
 
 abbrev BodyAcc := SlotAccess BodyOp
 
-/-- A move takes the value out. Its loan effect is a write at that very path. -/
 def BodyAcc.effect (a : BodyAcc) : Acc :=
-  ⟨a.slot, a.path, match a.mode with | .R => .R | .W | .move => .W⟩
+  ⟨a.slot, a.path, match a.mode with | .R => .R | .W | .move | .linearStore => .W⟩
 
-/-- Until the exact slot and path are stored again, overlapping parts of that
-    slot are uninitialized. Disjoint fields remain available. -/
-def restoresMoves : List BodyAcc → Bool
-  | [] => true
+/-! Moves and stores through a stable view binding. The checker names holes
+    relative to that binding. The machine names uninitialized storage absolutely. -/
+
+abbrev Hole := Nat × Path
+
+def BodyAcc.key (a : BodyAcc) : Hole := (a.slot, a.path)
+
+def BodyOp.store : BodyOp → Bool
+  | .W | .linearStore => true
+  | _ => false
+
+def address (resolve : Nat → Path) (h : Hole) := resolve h.1 ++ h.2
+
+def fills (dst h : Hole) := dst.1 == h.1 && dst.2.isPrefixOf h.2
+
+def mayAlias (origins : Nat → List Path) (a h : Hole) :=
+  if a.1 == h.1 then overlap a.2 h.2 else
+    (origins a.1).any fun p => (origins h.1).any fun q => overlap (p ++ a.2) (q ++ h.2)
+
+structure Holes where
+  may : List Hole := []
+  definite : List Hole := []
+  deriving Repr
+
+def Holes.join (l r : Holes) : Holes :=
+  ⟨l.may ++ r.may, l.definite.filter r.definite.contains⟩
+
+/-- Relative holes and absolute storage have the same move and refill transfer. -/
+def BodyOp.update (op : BodyOp) (key : α) (fill : α → Bool) (xs : List α) :=
+  if op == .move then key :: xs else if op.store then xs.filter (!fill ·) else xs
+
+def Holes.step (hs : Holes) (a : BodyAcc) : Holes :=
+  let update := a.mode.update a.key (fills a.key)
+  ⟨update hs.may, update hs.definite⟩
+
+/-- At each instruction the exclusive loan protects its possible origins until
+    last use. A normal return checks every hole, even in the weakened checker. -/
+def checkRefills (origins : Nat → List Path) (normal checkDeath : Bool) (hs : Holes) :
+    List BodyAcc → Bool
+  | [] => !(normal || checkDeath) || hs.may.isEmpty
   | a :: rest =>
-    (a.mode != .move ||
-      rest.find? (fun b => b.slot == a.slot && overlap a.path b.path) ==
-        some ⟨a.slot, a.path, .W⟩) && restoresMoves rest
+    let live := fun (h : Hole) => (a :: rest).any (fun b => b.slot == h.1)
+    hs.may.all (fun h => (!checkDeath || live h) &&
+      (!(live h && mayAlias origins a.key h) || (a.mode.store && fills a.key h))) &&
+    (a.mode != .linearStore || hs.definite.contains a.key) &&
+    checkRefills origins normal checkDeath (hs.step a) rest
 
-inductive Arg
-  /-- A caller place borrowed at the argument position. -/
-  | place (p : Path)
-  /-- A caller view variable reborrowed for this slot. -/
-  | view (v : Nat)
+def clearAt (moved : List Path) (p : Path) := !moved.any (overlap p)
+def storeOk (moved : List Path) (p : Path) :=
+  !moved.any (fun q => q != p && q.isPrefixOf p)
+
+def storageGuard (strict : Bool) (op : BodyOp) (dead : List Path) (dst : Path) :=
+  if op.store then !strict || storeOk dead dst else clearAt dead dst
+
+/-- On concrete storage a read or move can fault. The inline initialization
+    analysis runs the same transfers on may-moves and also checks projections
+    on a store: a field store cannot revive a wholly moved parent. -/
+def walkStorage (checkStore : Bool) (resolve : Nat → Path) (dead : List Path) :
+    List BodyAcc → Option (List Path)
+  | [] => some dead
+  | a :: rest =>
+    let dst := address resolve a.key
+    if storageGuard checkStore a.mode dead dst then
+       walkStorage checkStore resolve (a.mode.update dst dst.isPrefixOf dead) rest else none
+
+def execBody := walkStorage false
+
+def readsUninit (resolve : Nat → Path) (dead : List Path) (body : List BodyAcc) :=
+  (execBody resolve dead body).isNone
+
+inductive Arg where
+  | place (p : Path) | view (v : Nat)
   deriving DecidableEq, Repr
 
-/-- Caller statements other than the call. -/
 inductive Stmt
   | access (p : Path) (m : Mode)
   | borrow (v : Nat) (p : Path) (m : Mode)
-  | use (v : Nat)
+  | reserveView (v : Nat) | use (v : Nat)
   deriving DecidableEq, Repr
 
 structure Prog where
@@ -88,6 +120,7 @@ structure Prog where
   body : List BodyAcc
   args : List Arg
   post : List Stmt
+  moved : List Path := []  -- possibly moved after pre, before argument evaluation
   deriving Repr
 
 def Prog.effects (pg : Prog) : List Acc := pg.body.map BodyAcc.effect
@@ -123,13 +156,11 @@ def authorized (via : Option Tag) (t : Tag) (access loan : Mode) : Bool :=
     | .user _ => access.le loan
     | .tmp .. => true
 
-/-- The event is a foreign access that conflicts with loan `(p, m)` owned by `t`. -/
 def Ev.hits (t : Tag) (p : Path) (m : Mode) : Ev → Bool
   | .create t' q m' => !authorized (some t') t m' m && overlap p q && m.clash m'
   | .acc via q m' => !authorized via t m' m && overlap p q && m.clash m'
   | .touch _ => false
 
-/-- The loan is hit and its owner is used afterwards. -/
 def loanBroken (t : Tag) (p : Path) (m : Mode) : List Ev → Bool
   | [] => false
   | e :: rest => (e.hits t p m && rest.any (·.isUseOf t)) || loanBroken t p m rest
@@ -141,108 +172,186 @@ def violates : List Ev → Bool
      | .create t p m => loanBroken t p m rest
      | _ => false) || violates rest
 
-/-! ## Traces -/
-
-/-- Check declarations in order, carrying the declared view IDs across the call. -/
 def declaredAfter : List Nat → List Stmt → Option (List Nat)
   | seen, [] => some seen
   | seen, .borrow v _ _ :: rest =>
     if v ∈ seen then none else declaredAfter (v :: seen) rest
-  | seen, .use v :: rest => if v ∈ seen then declaredAfter seen rest else none
+  | seen, .use v :: rest | seen, .reserveView v :: rest =>
+    if v ∈ seen then declaredAfter seen rest else none
   | seen, .access _ _ :: rest => declaredAfter seen rest
 
-def validSlot (pg : Prog) (s : Nat) : Bool := s < pg.args.length
+variable (pg : Prog)
 
-def wellFormed (pg : Prog) : Bool :=
-  match declaredAfter [] pg.pre with
-  | none => false
-  | some seen =>
-    (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
-    pg.body.all (validSlot pg ·.slot) && restoresMoves pg.body && (declaredAfter seen pg.post).isSome
+def validSlot (s : Nat) : Bool := s < pg.args.length
 
-/-- Origin and mode of a caller view: its unique declaration in a well-formed program. -/
-def originOf (pg : Prog) (v : Nat) : Path × Mode :=
-  match (pg.pre ++ pg.post).findSome? (fun
-      | .borrow w p m => if w = v then some (p, m) else none
-      | _ => none) with
-  | some pm => pm
-  | none => ([], .R)
+def originOf (v : Nat) : Path × Mode :=
+  ((pg.pre ++ pg.post).findSome? fun
+    | .borrow w p m => if w = v then some (p, m) else none
+    | _ => none).getD ([], .R)
 
-def stmtEv (pg : Prog) : Stmt → Ev
+def stmtEv : Stmt → Ev
   | .access p m => .acc none p m
   | .borrow v p m => .create (.user v) p m
+  | .reserveView v => .acc (some (.user v)) (originOf pg v).1 .R
   | .use v => .acc (some (.user v)) (originOf pg v).1 (originOf pg v).2
 
-def parent (pg : Prog) (s : Nat) : Option Nat :=
+def parent (s : Nat) : Option Nat :=
   match pg.args[s]? with
   | some (.view v) => some v
   | _ => none
 
-def slotTag (pg : Prog) (s : Nat) := Tag.tmp s (parent pg s)
+def slotTag (s : Nat) := Tag.tmp s (parent pg s)
 
-def viaOf (pg : Prog) (viaTmp : Bool) (s : Nat) : Option Tag :=
+def viaOf (viaTmp : Bool) (s : Nat) : Option Tag :=
   if viaTmp then some (slotTag pg s) else (parent pg s).map Tag.user
 
-def base (pg : Prog) (s : Nat) : Path :=
+def base (s : Nat) : Path :=
   match pg.args[s]? with
   | some (.place q) => q
   | some (.view v) => (originOf pg v).1
   | none => []
 
-def target (pg : Prog) (viaTmp : Bool) (a : Acc) : Option Tag × Path :=
-  (viaOf pg viaTmp a.slot, base pg a.slot ++ a.path)
+/-- Verify the definition once on formal parameter roots. The call's
+    footprint loans justify treating different formal slots as disjoint. -/
+def bodyOk :=
+  pg.body.all (validSlot pg ·.slot) && checkRefills (fun s => [[s]]) true true {} pg.body
 
-def accEv (pg : Prog) (viaTmp : Bool) (a : Acc) : Ev :=
-  .acc (target pg viaTmp a).1 (target pg viaTmp a).2 a.mode
+def wellFormed : Bool :=
+  match declaredAfter [] pg.pre with
+  | none => false
+  | some seen =>
+    (pg.args.all fun | .view v => seen.contains v | .place _ => true) &&
+    bodyOk pg && (declaredAfter seen pg.post).isSome
 
-/-- Loans that protect an argument slot for the whole call. -/
-def createEvs (pg : Prog) (as : List Acc) : List Ev :=
-  (as.filter (validSlot pg ·.slot)).map fun a => .create (slotTag pg a.slot) (target pg true a).2 a.mode
+def location (a : SlotAccess α) : Path := base pg a.slot ++ a.path
 
-def touchTmps (pg : Prog) : List Ev :=
+def accEv (viaTmp : Bool) (a : Acc) := Ev.acc (viaOf pg viaTmp a.slot) (location pg a) a.mode
+
+def createOf (a : Acc) := Ev.create (slotTag pg a.slot) (location pg a) a.mode
+
+def createEvs (as : List Acc) := (as.filter (validSlot pg ·.slot)).map (createOf pg)
+
+def touchTmps : List Ev :=
   (List.range pg.args.length).map fun s => .touch (slotTag pg s)
 
-def touchViews (pg : Prog) : List Ev :=
+def touchViews : List Ev :=
   pg.args.filterMap fun | .view v => some (.touch (.user v)) | _ => none
 
-def wrap (pg : Prog) (mid : List Ev) : List Ev :=
+def wrap (mid : List Ev) : List Ev :=
   pg.pre.map (stmtEv pg) ++ mid ++ pg.post.map (stmtEv pg)
 
-/-- The view must be live through the access itself, even at its last use. -/
-def inlineEvs (pg : Prog) (a : Acc) : List Ev :=
+def inlineEvs (a : Acc) : List Ev :=
   accEv pg false a :: ((parent pg a.slot).map fun v => Ev.touch (.user v)).toList
 
-def inlineTrace (pg : Prog) : List Ev :=
-  wrap pg (pg.effects.flatMap (inlineEvs pg))
+def inlineTrace : List Ev := wrap pg (pg.effects.flatMap (inlineEvs pg))
 
-def runtimeTrace (pg : Prog) : List Ev :=
-  wrap pg (createEvs pg pg.effects ++ pg.effects.map (accEv pg true) ++ touchTmps pg)
+def runtimeMid (as : List Acc) :=
+  createEvs pg as ++ as.map (accEv pg true) ++ touchTmps pg
 
-/-- The call checker: entry loans from the summary, view arguments live through the call. -/
-def summaryTrace (pg : Prog) (sum : List Acc) : List Ev :=
-  wrap pg (createEvs pg sum ++ sum.map (accEv pg true) ++ touchTmps pg ++ touchViews pg)
+def sumMid (as : List Acc) := runtimeMid pg as ++ touchViews pg
 
-/-! ## Summary -/
+def runtimeTrace := wrap pg (runtimeMid pg pg.effects)
+def summaryTrace (sum : List Acc) := wrap pg (sumMid pg sum)
 
-def joinInto (acc : List Acc) (a : Acc) : List Acc :=
-  if acc.any (fun e => e.slot == a.slot && e.path == a.path) then
-    acc.map fun e => if e.slot == a.slot && e.path == a.path then { e with mode := e.mode.max a.mode } else e
-  else acc ++ [a]
+/-- Preserve first-path order while choosing the strongest mode at each path. -/
+def joined (xs : List Acc) := (xs.map fun a =>
+  let write := {a with mode := Mode.W}
+  if write ∈ xs then write else a).eraseDups
 
-/-- Join modes per path, then drop entries an ancestor already covers. -/
-def compact (body : List Acc) : List Acc :=
-  let j := body.foldl joinInto []
-  j.filter fun e => !j.any fun a =>
-    a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode
+def properCover (a e : Acc) :=
+  a.slot == e.slot && a.path != e.path && a.path.isPrefixOf e.path && e.mode.le a.mode
+
+def compact (xs : List Acc) :=
+  let j := joined xs
+  j.filter fun e => !j.any (properCover · e)
 
 def summarize (body : List BodyAcc) : List Acc := compact (body.map BodyAcc.effect)
 
-def inlineOk (pg : Prog) : Bool := !violates (inlineTrace pg)
-def runtimeOk (pg : Prog) : Bool := !violates (runtimeTrace pg)
-def callOk (pg : Prog) : Bool :=
-  !violates (summaryTrace pg (summarize pg.body))
+/-- CFG order: reserve a mutable argument when formed, then evaluate the
+    remaining arguments. Activation is the createEvs block in the call traces. -/
+inductive ArgStep where
+  | reserve (slot : Nat)
+  | owner (p : Path) (m : Mode)
+  deriving Repr
 
-/-! Alternative move entries for testing the footprint rule. -/
+def ArgStep.stmt : ArgStep → Stmt
+  | .reserve s => match pg.args[s]? with
+    | some (.view v) => .reserveView v
+    | _ => .access (base pg s) .R
+  | .owner p m => .access p m
+
+def evaluated : List ArgStep → Prog
+  | [] => pg
+  | st :: rest => { pg with pre := pg.pre ++ (st :: rest).map (ArgStep.stmt pg) }
+
+/-- The ordinary rule reserves in R. W and none are the eager and unchecked
+    reservation rules used in the counterexamples. -/
+def argsOk (reserved : List Path) (steps : List ArgStep)
+    (loan : Option Mode := some .R) : Bool :=
+  match steps with
+  | [] => true
+  | .reserve s :: rest => validSlot pg s &&
+    (parent pg s).all (fun v => (originOf pg v).2 == .W) &&
+    !(loan == some .W && reserved.any (overlap (base pg s))) &&
+    argsOk (base pg s :: reserved) rest loan
+  | .owner p m :: rest =>
+    !(reserved.any (fun q => overlap q p && loan.any (·.clash m))) && argsOk reserved rest loan
+
+/-- A reservation remains live from its creation to activation. Find a hit in
+    that interval from the loan's perspective, independently of the forward checker. -/
+def ArgStep.hits (q : Path) (loan : Mode) : ArgStep → Bool
+  | .owner p m => overlap q p && loan.clash m
+  | .reserve s => overlap q (base pg s) && loan.clash .R
+
+def reservationViolation (mode : Mode) : List ArgStep → Bool
+  | [] => false
+  | .reserve s :: rest => rest.any (ArgStep.hits pg (base pg s) mode) ||
+      reservationViolation mode rest
+  | .owner _ _ :: rest => reservationViolation mode rest
+
+def entryOk (sum : List Acc) := sum.all fun a => clearAt pg.moved (location pg a)
+
+def Stmt.storage (st : Stmt) : BodyAcc :=
+  let p := match st with
+    | .access p _ | .borrow _ p _ => p
+    | .use v | .reserveView v => (originOf pg v).1
+  ⟨0, p, match st with | .access _ .W => .W | _ => .R⟩
+
+def checkStorage (moved : List Path) (stmts : List Stmt) :=
+  walkStorage true (fun _ => []) moved (stmts.map (Stmt.storage pg))
+
+/-- Taking an address does not load its contents. The activation footprint
+    checks those contents after all owner expressions have been evaluated. -/
+def argStorage (steps : List ArgStep) : List Stmt :=
+  steps.filterMap fun | .owner p m => some (.access p m) | .reserve _ => none
+
+/-- Execute the extracted block and its continuation with the same storage rules. -/
+def region (strict : Bool) (pg : Prog) (dead : List Path) :=
+  (walkStorage strict (base pg) dead pg.body).bind fun after =>
+    walkStorage strict (fun _ => []) after (pg.post.map (Stmt.storage pg))
+
+def executionReadsUninit (dead : List Path) (steps : List ArgStep := []) :=
+  ((execBody (fun _ => []) dead ((argStorage steps).map (Stmt.storage pg))).bind
+    (region false (evaluated pg steps))).isNone
+
+def noStoreMoved := pg.body.all fun a =>
+  !a.mode.store || clearAt pg.moved (location pg a)
+
+def inlineOk :=
+  bodyOk pg && (region true pg pg.moved).isSome && !violates (inlineTrace pg)
+
+def runtimeOk (steps : List ArgStep := []) :=
+  !reservationViolation pg .R steps && !violates (runtimeTrace (evaluated pg steps))
+
+def checkedCall :=
+  bodyOk pg && entryOk pg (summarize pg.body) && (checkStorage pg pg.moved pg.post).isSome &&
+    !violates (summaryTrace pg (summarize pg.body))
+
+def callWithReservation (steps : List ArgStep) (loan : Option Mode) :=
+  argsOk pg [] steps loan && (checkStorage pg pg.moved (argStorage steps)).any fun moved =>
+    checkedCall { evaluated pg steps with moved }
+
+def callOk (steps : List ArgStep := []) := callWithReservation pg steps (some .R)
 
 def moveAsRead (a : BodyAcc) : Acc :=
   if a.mode == .move then ⟨a.slot, a.path, .R⟩ else a.effect
@@ -250,23 +359,19 @@ def moveAsRead (a : BodyAcc) : Acc :=
 def moveAtRoot (a : BodyAcc) : Acc :=
   if a.mode == .move then ⟨a.slot, [], .W⟩ else a.effect
 
-def callWithEffect (pg : Prog) (effect : BodyAcc → Acc) : Bool :=
+def callWithEffect (effect : BodyAcc → Acc) : Bool :=
   !violates (summaryTrace pg (compact (pg.body.map effect)))
-
-/-! ## Side conditions of the verdict equivalence (spec §8) -/
 
 def mentions (v : Nat) : Stmt → Bool
   | .use w => w == v
   | _ => false
 
-/-- Every view passed to the call is used after it. -/
-def viewArgsLiveOut (pg : Prog) : Bool :=
+def viewArgsLiveOut : Bool :=
   pg.args.all fun | .view v => pg.post.any (mentions v) | _ => true
 
-/-- Accesses through different slots never conflict on the caller's places. -/
-def slotsDisjoint (pg : Prog) : Bool :=
+def slotsDisjoint : Bool :=
   pg.effects.all fun a => pg.effects.all fun b =>
     a.slot == b.slot ||
-      !(overlap (target pg false a).2 (target pg false b).2 && a.mode.clash b.mode)
+      !(overlap (location pg a) (location pg b) && a.mode.clash b.mode)
 
 end Mutual

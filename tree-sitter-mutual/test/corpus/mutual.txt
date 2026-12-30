@@ -91,7 +91,8 @@ for i in 0.. { f::<u8>(i) }
 ---
 
 (source_file
-  (identifier)
+  (path
+    (identifier))
   (binary
     (range
       (integer)))

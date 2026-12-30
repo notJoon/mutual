@@ -9,7 +9,7 @@
 //! Static verification runs in three stages before any code executes: lossless parsing
 //! ([`DiagnosticKind::Syntax`]), lowering and bidirectional rank-N type and grade inference
 //! ([`DiagnosticKind::Lower`], [`DiagnosticKind::Type`]), and CFG dataflow for definite
-//! initialization, affine moves, linear consumption, closure captures, and match guards
+//! initialization, affine moves, linear consumption, closure captures, view lifetimes, borrow conflicts, and match guards
 //! ([`DiagnosticKind::Ownership`]). Keeping ownership in its own stage preserves pure type
 //! verdicts for type-only callers while letting bytecode compilation reuse the verified CFG.
 //!
@@ -27,6 +27,7 @@
 //! assert_eq!(out, b"7\n");
 //! ```
 mod arithmetic;
+mod borrow;
 mod cfg;
 /// Evaluates checked Mutual modules.
 pub mod eval;
@@ -34,7 +35,7 @@ mod lower;
 mod ownership;
 pub use eval::{eval, RuntimeKind};
 use infer::{
-    hir::{ExprId, Module},
+    hir::{strip_annotations, ExprId, Module},
     integer::Integer,
 };
 use syntax::{SyntaxNode, TextRange, TextSize};
@@ -66,8 +67,8 @@ pub enum DiagnosticKind {
     Syntax(syntax::ErrorKind),
     /// Reports a type checking error.
     Type(infer::ErrorKind),
-    /// Reports a move, initialization, linear drop, capture or match guard violation in otherwise well-typed code.
-    /// Examples include `use of a possibly moved value` and `closure capture requires a Copy value`.
+    /// Reports an invalid move, uninitialized read, linear drop, invalid capture, borrow
+    /// conflict, escaping view, or forbidden operation in a match guard.
     Ownership,
     /// Reports a lowering error.
     Lower(LowerKind),
@@ -111,10 +112,11 @@ impl Diagnostic {
 
 impl From<infer::Diagnostic> for Diagnostic {
     fn from(e: infer::Diagnostic) -> Self {
-        // Capture bounds are deferred value-usage checks on otherwise well-typed terms, so they
-        // surface under Ownership while structural declaration and type-argument errors stay Type.
         Self {
-            kind: if e.kind == infer::ErrorKind::NonCopyCapture {
+            kind: if matches!(
+                e.kind,
+                infer::ErrorKind::NonCopyCapture | infer::ErrorKind::SharedReborrow
+            ) {
                 DiagnosticKind::Ownership
             } else {
                 DiagnosticKind::Type(e.kind)
@@ -167,9 +169,13 @@ impl Program {
         self.types.target(id)
     }
 
-    /// Returns the resolved field indices for a read or store.
-    pub fn path(&self, id: ExprId) -> &[usize] {
-        self.types.path(id)
+    /// Returns the field index selected by this projection.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `id` identifies a checked field projection.
+    pub fn field_index(&self, id: ExprId) -> usize {
+        self.types.field_index(id)
     }
 
     /// Returns the inferred signature of a named function.
@@ -184,7 +190,8 @@ impl Program {
 ///
 /// Returns syntax, lowering or type diagnostics if the source cannot be checked.
 /// [`DiagnosticKind::Ownership`] reports invalid moves, reads before initialization,
-/// implicit linear drops, non-Copy captures and forbidden operations in match guards.
+/// implicit linear drops, invalid captures, borrow conflicts, escaping views, and forbidden
+/// operations in match guards.
 pub fn check(src: &str) -> Result<Program, Vec<Diagnostic>> {
     let tree = parse_tree(src)?;
     check_module(lower::lower(&tree)?)
@@ -196,16 +203,19 @@ fn parse_tree(src: &str) -> Result<syntax::SyntaxNode, Vec<Diagnostic>> {
         .map_err(|errors| errors.into_iter().map(Diagnostic::from).collect())
 }
 
-fn check_module(module: Module) -> Result<Program, Vec<Diagnostic>> {
+fn check_module(mut module: Module) -> Result<Program, Vec<Diagnostic>> {
     let types = infer::check_module(&module).map_err(type_errors)?;
-    check_ownership(&module, &types)?;
+    strip_and_check_ownership(&mut module, &types)?;
     Ok(Program { module, types })
 }
 
-fn check_ownership(m: &Module, t: &infer::Checked) -> Result<(), Vec<Diagnostic>> {
+fn strip_and_check_ownership(m: &mut Module, t: &infer::Checked) -> Result<(), Vec<Diagnostic>> {
+    for f in &mut m.functions {
+        strip_annotations(&mut f.body);
+    }
     m.functions
         .iter()
-        .try_for_each(|f| ownership::check(&cfg::function(t, f), Default::default()).map(|_| ()))
+        .try_for_each(|f| ownership::check(t, &cfg::function(t, f), Default::default()).map(|_| ()))
         .map_err(|e| vec![e])
 }
 
@@ -341,16 +351,17 @@ impl ReplSession {
         out: &mut dyn std::io::Write,
     ) -> Result<bool, Vec<Diagnostic>> {
         if tree.kind() == syntax::SyntaxKind::FILE {
-            let module = self.lower.declarations(&tree)?;
+            let mut module = self.lower.declarations(&tree)?;
             let mut infer = self.infer.clone();
             infer.declarations(&module).map_err(type_errors)?;
-            check_ownership(&module, infer.checked())?;
+            strip_and_check_ownership(&mut module, infer.checked())?;
             self.vm.compile(&module.functions, infer.checked());
             self.infer = infer;
             return Ok(false);
         }
-        let body = self.lower.statements(&tree).map_err(|e| vec![e])?;
+        let mut body = self.lower.statements(&tree).map_err(|e| vec![e])?;
         let infer = self.infer.with_statements(&body).map_err(type_errors)?;
+        strip_annotations(&mut body);
         let echo = self
             .vm
             .statements(&body, infer.checked(), out)

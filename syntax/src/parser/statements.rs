@@ -46,7 +46,7 @@ impl Parser<'_> {
             }
             _ => {
                 let binding_candidate = match self.kind() {
-                    L_PAREN => true,
+                    L_PAREN | L_BRACK => true,
                     MINUS => self.next() == INTEGER,
                     IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
                     token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
@@ -88,6 +88,9 @@ impl Parser<'_> {
         let start = self.mark();
         if self.kind() == L_PAREN {
             self.tuple(false, |p| p.pattern().map(|()| false))?;
+        } else if self.eat(L_BRACK) {
+            self.list(R_BRACK, Self::pattern)?;
+            self.finish(start, ARRAY);
         } else if self.eat(MINUS) {
             if self.kind() != INTEGER {
                 return self.expected(INTEGER);

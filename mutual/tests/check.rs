@@ -106,8 +106,12 @@ rejects! {
     outside: "fn f() { break }" => Type(BreakOutsideLoop), "break",
     condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Type(Mismatch), "x",
     unbound: "fn f() -> i32 { g() }" => Type(UnboundVariable), "g",
+    range_outside_for: "fn f() { r = 0..3 }" => Lower(LowerKind::Unsupported), "0..3",
+    grouped_range_outside_for: "fn f() { r = (0..3) }" => Lower(LowerKind::Unsupported), "0..3",
+    range_without_end: "fn f() { for _ in 0.. {} }" => Lower(LowerKind::Unsupported), "0..",
+    range_without_start: "fn f() { for _ in ..3 {} }" => Lower(LowerKind::Unsupported), "..3",
+    range_without_bounds: "fn f() { for _ in .. {} }" => Lower(LowerKind::Unsupported), "..",
     trait_decl: "trait S { }" => Lower(LowerKind::Unsupported), "trait S { }",
-    reference: "fn f(x: &i32) { }" => Lower(LowerKind::Unsupported), "&i32",
     escape: "fn f() { g = x -> (y -> x : forall a. a -> a) }" => Type(SkolemEscape), "y -> x",
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
@@ -120,7 +124,7 @@ rejects! {
     unknown_local_type: "fn f() { mut x: missing }" => Type(UnknownType), "missing",
     unrepresentable_literal: "fn f() { x = 9999999999999999999999999999999999999999 }" => Type(IntegerOutOfRange), "9999999999999999999999999999999999999999",
     unknown_suffix: "fn f() { print(1foo) }" => Lower(LowerKind::InvalidSuffix), "1foo",
-    double_reference: "fn f(p: &&u8) {}" => Lower(LowerKind::Unsupported), "&&u8",
+    double_reference: "fn f(p: &&u8) {}" => Type(InvalidView), "&&u8",
     mono: "fn f() { h = g -> { x = g(1i32); g(true) } }" => Type(Mismatch),
     bad_annotation: "fn f() { id = (x -> 1i32 : forall a. a -> a) }" => Type(Mismatch),
     pass_constant: "fn g(f: forall a. a -> a) -> i32 { f(1) }
@@ -163,7 +167,7 @@ fn type_at_records_checked_expressions_and_quantified_lambda() {
         "fn main() -> bool { id = (x -> x : forall a. a -> a); if true { false } else { true } }";
     let checked = check(src).unwrap();
     use infer::hir::{
-        ExprKind::{Ann, Block, If},
+        ExprKind::{Block, If},
         Stmt,
     };
     let Block(stmts, Some(branch)) = &checked.module().functions[0].body.kind else {
@@ -172,10 +176,7 @@ fn type_at_records_checked_expressions_and_quantified_lambda() {
     let If(_, yes, _) = &branch.kind else {
         panic!()
     };
-    let Stmt::Bind(_, _, annotation) = &stmts[0] else {
-        panic!()
-    };
-    let Ann(lambda, _) = &annotation.kind else {
+    let Stmt::Bind(_, _, lambda) = &stmts[0] else {
         panic!()
     };
     assert_eq!(checked.type_at(branch.id), Some(&Bool));
@@ -187,7 +188,6 @@ fn type_at_records_checked_expressions_and_quantified_lambda() {
         panic!("expected a lambda");
     };
     assert_eq!(checked.type_at(body.id), Some(&Var(binders[0])));
-    assert!(matches!(checked.type_at(annotation.id), Some(All(..))));
 }
 
 #[test]
@@ -261,11 +261,12 @@ rejects! {
     ord_call: "fn lt<a: Ord>(x,y: a) -> bool { x <= y }\nfn f() -> bool { lt(box(true),box(false)) }" => Type(Mismatch),"box(true)",
     recursive_wrapper: "struct Inline<a> { x: a }\nenum T { A(Inline<T>) }" => Type(RecursiveType),"T",
     immutable_field: "struct P { x: u8 }\nfn f(p: P) { p.x := 1 }" => Type(NotMutable),"p",
-    borrowed_receiver: "struct P {}\nimpl P { fn f(&self) {} }" => Lower(LowerKind::Unsupported),"&self",
     repeated_method: "struct P {}\nimpl P { fn f(self) {} }\nimpl P { fn f() {} }" => Type(DuplicateFunction),"f",
 }
 
 accepts! {
+    reference: "fn f(x: &i32) { }",
+    borrowed_receiver: "struct P {}\nimpl P { fn f(&self) {} }",
     boxed_wrapper: "struct Indirect<a> { x: Box<a> }\nenum T { A(Indirect<T>) }",
 }
 
@@ -474,4 +475,211 @@ rejects! {
     inferred_mut_shares_instantiation: "fn id<a>(x: a) -> a { x }
 
         fn main() { mut g = id; print(g(1i32)); print(g(true)) }" => Type(Mismatch), "true",
+}
+
+#[test]
+fn borrowing_a_temporary_names_the_temporary() {
+    for (src, mark) in [
+        (
+            "fn f(p: &(u8, u8)) -> u8 { p.0 }\nfn g() -> u8 { f(&(1u8, 2u8)) }",
+            "&(1u8, 2u8)",
+        ),
+        ("fn g() { r = &box(1u8) }", "&box(1u8)"),
+        ("fn g() { for x in &[1u8, 2] { print(x) } }", "&[1u8, 2]"),
+    ] {
+        let errors = check(src).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("temporary"), "{src}: {errors:?}");
+        assert_eq!(&src[errors[0].span.unwrap()], mark, "{src}");
+    }
+}
+
+/// Asserts that `src` is rejected at `mark` with a message and help that tell the user what to do.
+fn says(src: &str, kind: mutual::DiagnosticKind, mark: &str, message: &str, help: Option<&str>) {
+    let errors = check(src).unwrap_err();
+    let e = &errors[0];
+    assert_eq!(e.kind, kind, "{src}: {errors:?}");
+    assert_eq!(&src[e.span.unwrap()], mark, "{src}: {errors:?}");
+    assert!(e.message.contains(message), "{src}: {errors:?}");
+    if let Some(help) = help {
+        assert!(
+            e.help.is_some_and(|h| h.contains(help)),
+            "{src}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn mismatches_name_both_types() {
+    says(
+        "fn f(x: i32) -> i64 { x }",
+        Type(Mismatch),
+        "x",
+        "expected `i64`, found `i32`",
+        None,
+    );
+    says(
+        "fn f(a: [u8; 1]) -> [u8; 2] { a }",
+        Type(Mismatch),
+        "a",
+        "expected `[u8; 2]`, found `[u8; 1]`",
+        None,
+    );
+    says(
+        "fn f(a: [u8; 2]) -> u8 { a[true] }",
+        Type(Mismatch),
+        "true",
+        "array index must be an integer, found `bool`",
+        None,
+    );
+    says(
+        "fn f(r: &i32) -> i32 { r + 1 }",
+        Type(Mismatch),
+        "r",
+        "view",
+        Some("`*`"),
+    );
+}
+
+#[test]
+fn annotating_an_exclusive_view_as_shared_suggests_a_reborrow() {
+    says(
+        "struct P { n: u8 }
+impl P { fn get(&self) -> u8 { self.n } }
+fn f(q: &mut P) -> u8 { (q : &P).get() }",
+        Type(Mismatch),
+        "q",
+        "expected `&P`, found `&mut P`",
+        Some("&*"),
+    );
+}
+
+#[test]
+fn iterating_an_unknown_or_non_array_value_lists_what_can_be_iterated() {
+    says(
+        "fn main() { f = a -> { for x in a { print(x) } } }",
+        Type(NotIterable),
+        "a",
+        "its type is not known here",
+        Some("nnotate"),
+    );
+    says(
+        "fn main() { for x in 5u8 { print(x) } }",
+        Type(NotIterable),
+        "5u8",
+        "`u8`",
+        Some("range"),
+    );
+    says(
+        "fn main() { f = a -> a[0] }",
+        Type(Mismatch),
+        "a",
+        "its type is not known here",
+        Some("nnotate"),
+    );
+}
+
+#[test]
+fn a_polymorphic_use_of_an_unannotated_parameter_asks_for_an_annotation() {
+    for (src, ty) in [
+        (
+            "fn app(t: (forall a. a -> a, u8)) -> u8 { t.1 }\nfn main() { k = t -> app(t) }",
+            "(forall a. a -> a, u8)",
+        ),
+        (
+            "fn app(f: forall a. a -> a) -> u8 { f(7u8) }\nfn main() { k = f -> app(f) }",
+            "forall a. a -> a",
+        ),
+        (
+            "fn app<b>(t: (forall a. a -> a, b)) -> b { t.1 }\nfn main() { k = t -> app(t) }",
+            "forall a. a -> a",
+        ),
+    ] {
+        let mark = if src.contains("app(f)") { "f" } else { "t" };
+        says(src, Type(SkolemEscape), mark, ty, Some("nnotate"));
+        says(src, Type(SkolemEscape), mark, "unannotated", None);
+    }
+}
+
+#[test]
+fn an_unresolved_dereference_asks_for_an_annotation() {
+    says(
+        "fn main() { f = r -> *r }",
+        Type(UnknownReceiver),
+        "r",
+        "its type is not known here",
+        Some("nnotate"),
+    );
+    says(
+        "fn main() { f = r -> print(*r); f(1u8) }",
+        Type(Mismatch),
+        "r",
+        "cannot dereference",
+        None,
+    );
+}
+
+#[test]
+fn a_tuple_pattern_mismatch_points_at_the_pattern() {
+    says(
+        "fn f() { (a, b) = (1u8, 2u8, 3u8) }",
+        Type(Mismatch),
+        "(a, b)",
+        "(u8, u8, u8)",
+        None,
+    );
+}
+
+#[test]
+fn assigning_through_a_shared_view_names_the_view() {
+    says(
+        "fn f(r: &u8) { *r := 1u8 }",
+        Type(NotMutable),
+        "*r",
+        "cannot assign through a shared view of type `&u8`",
+        Some("&mut"),
+    );
+    says(
+        "fn main() { set = a -> { a[0] := 7u8 }; arr = [1u8, 2]; set(&arr) }",
+        Type(NotMutable),
+        "a[0]",
+        "cannot assign through a shared view of type `&[u8; 2]`",
+        Some("&mut"),
+    );
+}
+
+#[test]
+fn len_names_the_length_operation() {
+    says(
+        "fn f() { len(5u8) }",
+        Type(Mismatch),
+        "5u8",
+        "cannot take the length of a value of type `u8`",
+        None,
+    );
+    says(
+        "fn f() { g = x -> len(x) }",
+        Type(Mismatch),
+        "x",
+        "cannot take the length of `x`: its type is not known here",
+        Some("annotate"),
+    );
+}
+
+#[test]
+fn overflowing_array_lengths_report_integer_out_of_range() {
+    let size = "999999999999999999999999999999999999";
+    for src in [
+        format!("fn f(a: [u8; {size}]) {{}}"),
+        format!("fn f() {{ a = [1u8; {size}] }}"),
+    ] {
+        says(&src, Type(IntegerOutOfRange), size, "fitting usize", None);
+    }
+}
+
+#[test]
+fn deferred_argument_cannot_leak_a_skolem_into_an_outer_parameter() {
+    let src = "fn poly(f: forall a. (a -> a) -> ()) {}
+        fn main() { bad = y -> poly(x -> { k = t -> (); k(y); k(x) }) }";
+    assert_eq!(check(src).unwrap_err()[0].kind, Type(SkolemEscape));
 }

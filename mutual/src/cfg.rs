@@ -5,10 +5,10 @@
 //! ownership bookkeeping beyond clearing moved whole-local registers.
 use crate::RuntimeKind;
 use infer::hir::{
-    self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern,
-    Place::Var, Stmt,
+    self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern, Stmt,
 };
-use infer::{integer::Integer, Checked, Grade, InferredType as T};
+use infer::{integer::Integer, Adjustment, Checked, Grade, InferredType as T, Mode};
+use std::collections::BTreeMap;
 use syntax::TextRange;
 use {Action::*, Exit::*, Input::*, Rhs::*};
 
@@ -26,6 +26,12 @@ pub(crate) struct Local {
     pub grade: Grade,
     /// Key for the type in Checked, also retained by saved REPL bindings.
     pub type_id: Option<ExprId>,
+    /// Mode of a compiler-generated view.
+    pub view: Option<Mode>,
+    /// Direct mutable borrow held in this temporary until its call.
+    pub reserved: bool,
+    /// Cleanup for an iterator or a loan that lasts until scope exit.
+    pub scope: Option<ScopeRole>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
     pub unset: bool,
     /// Persists across REPL submissions and receives neither `Live` nor `Drop`.
@@ -38,18 +44,44 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
         closure: closure(t.type_at(s)),
         grade: t.grade(s),
         type_id: Some(s),
+        view: None,
+        reserved: false,
+        scope: None,
         unset,
         saved,
     }
 }
 
-/// A local followed by a path of field indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Projection {
+    Field(usize),
+    Index { register: Id },
+    Deref,
+}
+
+/// A local followed by field, index, and dereference projections.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Place(pub Id, pub Vec<usize>);
+pub(crate) struct Place(pub Id, pub Vec<Projection>);
 
 impl Place {
+    pub fn deref_prefixes(&self) -> impl Iterator<Item = Place> + '_ {
+        self.1
+            .iter()
+            .enumerate()
+            .filter(|(_, proj)| **proj == Projection::Deref)
+            .map(|(i, _)| Place(self.0, self.1[..i].to_vec()))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other) || other.contains(self)
+    }
+
     pub fn contains(&self, other: &Self) -> bool {
-        self.0 == other.0 && other.1.starts_with(&self.1)
+        self.0 == other.0
+            && self.1.len() <= other.1.len()
+            && self.1.iter().zip(&other.1).all(|(a, b)| {
+                matches!((a, b), (Projection::Index { .. }, Projection::Index { .. })) || a == b
+            })
     }
 }
 
@@ -75,8 +107,21 @@ fn read_id(id: Id, span: TextRange) -> Operand {
 
 #[derive(Debug)]
 pub(crate) enum Rhs {
+    Borrow(Mode, Place),
     /// Takes the value of an operand.
     Use(Operand),
+    /// Transfers an array into a consuming iterator in source order.
+    IntoIter(Operand),
+    CheckedIndex {
+        index: Operand,
+        len: usize,
+    },
+    Repeat {
+        element: Operand,
+        len: usize,
+    },
+    Len(Operand),
+    Print(Operand),
     /// Marks a declaration without an initializer.
     Uninit,
     /// Constructs a value from its shape and fields in declaration order.
@@ -93,6 +138,45 @@ pub(crate) enum Rhs {
     Call(Operand, Vec<Operand>),
 }
 
+impl Rhs {
+    pub fn operands(&self) -> impl Iterator<Item = &Operand> {
+        let (first, rest): (Option<&Operand>, &[Operand]) = match self {
+            Use(v)
+            | IntoIter(v)
+            | Len(v)
+            | Print(v)
+            | CheckedIndex { index: v, .. }
+            | Repeat { element: v, .. }
+            | Unary(_, v)
+            | Matches(v, _) => (Some(v), &[]),
+            Binary(_, a, b) => (Some(a), std::slice::from_ref(b)),
+            Call(f, xs) => (Some(f), xs),
+            Make(_, xs) => (None, xs),
+            Closure(..) | Borrow(..) | Uninit => (None, &[]),
+        };
+        first.into_iter().chain(rest)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeRole {
+    Consume,
+    Borrow,
+    Guard(GuardLoan),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GuardLoan {
+    Subject,
+    DerefPrefix,
+}
+
+#[derive(Debug)]
+pub(crate) struct Transfer {
+    pub path: Vec<usize>,
+    pub binding: Id,
+}
+
 #[derive(Debug)]
 pub(crate) enum Action {
     /// Marks the start of a local's lifetime in debug builds.
@@ -103,10 +187,19 @@ pub(crate) enum Action {
     #[cfg(debug_assertions)]
     Scope(Id),
     /// Stores a value, implicitly dropping the previous value if initialized.
-    Assign(Place, Rhs),
+    Assign {
+        dst: Place,
+        rhs: Rhs,
+        grade: Grade,
+    },
     /// Ends a local's lifetime. An uninitialized local has no value to release.
     Drop(Id),
-    GuardViolation,
+    Unpack {
+        root: Id,
+        fields: Vec<Transfer>,
+    },
+    DropRest(Id),
+    DiscardLinear(Id),
     /// Statically rejects a live linear local on `_` discard, projected field overwrite, REPL
     /// shadowing, or an unconsumed REPL tail without clearing registers captured by closures.
     CheckDrop(Id),
@@ -116,6 +209,13 @@ pub(crate) enum Action {
 pub(crate) enum Exit {
     /// Jumps to the target block.
     Goto(BlockId),
+    Next {
+        len: usize,
+        state: Id,
+        item: Id,
+        body: BlockId,
+        exhausted: BlockId,
+    },
     /// Jumps to the first target if the operand is true, or the second if false.
     If(Operand, BlockId, BlockId),
     /// Returns the operand to the caller.
@@ -136,6 +236,7 @@ pub(crate) struct Block {
 pub(crate) struct Graph {
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
+    pub field_names: BTreeMap<Place, String>,
     pub result: Id,
     pub entry_span: TextRange,
 }
@@ -147,15 +248,7 @@ struct Builder<'a> {
     current: Option<BlockId>,
     live: Vec<Id>,
     names: Vec<(Binding, Place)>,
-    guards: Vec<Place>,
     loops: Vec<(usize, BlockId, BlockId)>,
-}
-
-fn strip(mut e: &Expr) -> &Expr {
-    while let E::Ann(x, _) = &e.kind {
-        e = x;
-    }
-    e
 }
 
 fn closure(ty: Option<&T>) -> bool {
@@ -164,6 +257,10 @@ fn closure(ty: Option<&T>) -> bool {
 
 /// Builds a graph. Debug builds verify it and panic on a violation.
 fn build(t: &Checked, locals: Vec<Local>, body: &Expr, saved: bool, entry: TextRange) -> Graph {
+    debug_assert!(
+        !hir::has_annotations(body),
+        "type annotation reached CFG construction"
+    );
     let mut b = Builder {
         types: t,
         saved,
@@ -171,7 +268,6 @@ fn build(t: &Checked, locals: Vec<Local>, body: &Expr, saved: bool, entry: TextR
         graph: Graph::default(),
         live: vec![],
         names: vec![],
-        guards: vec![],
         loops: vec![],
     };
     b.graph.entry_span = entry;
@@ -237,7 +333,12 @@ impl Builder<'_> {
 
     fn drops(&mut self, mark: usize, span: TextRange) {
         for i in (mark..self.live.len()).rev() {
-            self.step(Drop(self.live[i]), span);
+            let id = self.live[i];
+            let action = match self.graph.locals[id as usize].scope {
+                Some(ScopeRole::Consume) => DropRest(id),
+                _ => Drop(id),
+            };
+            self.step(action, span);
         }
     }
 
@@ -252,44 +353,79 @@ impl Builder<'_> {
         self.names.iter().rev().find(|(n, _)| **n == name)
     }
 
-    fn atomic(&self, e: &Expr) -> Option<Operand> {
-        let inner = strip(e);
-        let v = match &inner.kind {
-            E::Integer { .. } => Int(self.types.literal(inner.id)?),
+    fn atomic(&mut self, e: &Expr) -> Option<Operand> {
+        let v = match &e.kind {
+            E::Integer { .. } => Int(self.types.literal(e.id)?),
             E::Bool(v) => Bool(*v),
             E::Unit => Unit,
-            E::Var(_) if self.types.target(inner.id).is_some() => {
-                Function(self.types.target(inner.id).unwrap() as Id)
+            E::Var(_) if self.types.target(e.id).is_some() => {
+                Function(self.types.target(e.id).unwrap() as Id)
             }
             E::Var(n) => self
                 .resolve(n)
                 .map(|(_, p)| Read(p.clone()))
                 .or(Builtin::named(n).map(Builtin))?,
-            E::Field(x, _) => {
+            E::Field(x, _) | E::Deref(x) => {
                 if let Operand(Read(mut p), base) = self.atomic(x)? {
-                    let s = match (self.graph.locals[p.0 as usize].unset, &strip(x).kind) {
-                        (false, _) => inner.span,
-                        (true, E::Var(_)) => x.span,
-                        _ => base,
-                    };
-                    p.1.extend(self.types.path(inner.id));
-                    return Some(Operand(Read(p), s));
+                    let span = self.project(e, &mut p, x, base);
+                    return Some(Operand(Read(p), span));
                 }
                 return None;
             }
             _ => return None,
         };
-        Some(Operand(v, inner.span))
+        Some(Operand(v, e.span))
     }
 
-    fn value(&mut self, mut op: Operand, src: ExprId, take: bool) -> Operand {
+    fn project(&mut self, e: &Expr, p: &mut Place, x: &Expr, base: TextRange) -> TextRange {
+        if matches!(e.kind, E::Deref(_)) || self.types.adjustment(x.id) == Some(Adjustment::Deref) {
+            p.1.push(Projection::Deref);
+        }
+        if let E::Index { index, .. } = &e.kind {
+            let register = self.slot(index.id);
+            let value = self.operand(index, false, false);
+            self.assign(
+                register,
+                CheckedIndex {
+                    index: value,
+                    len: self.types.array_len(e.id).unwrap(),
+                },
+                index.span,
+            );
+            p.1.push(Projection::Index { register });
+        }
+        if let E::Field(_, label) = &e.kind {
+            p.1.push(Projection::Field(self.types.field_index(e.id)));
+            self.graph
+                .field_names
+                .entry(p.clone())
+                .or_insert_with(|| label.clone());
+        }
+        if self.graph.locals[p.0 as usize].unset {
+            return base;
+        }
+        e.span
+    }
+
+    fn place(&mut self, e: &Expr) -> (Place, TextRange) {
+        if let Some(Operand(Read(p), span)) = self.atomic(e) {
+            return (p, span);
+        }
+        match &e.kind {
+            E::Field(x, _) | E::Index { base: x, .. } | E::Deref(x) => {
+                let (mut p, base) = self.place(x);
+                let span = self.project(e, &mut p, x, base);
+                (p, span)
+            }
+            _ => (Place(self.temp(e), vec![]), e.span),
+        }
+    }
+
+    fn value(&self, mut op: Operand, src: ExprId, take: bool) -> Operand {
         if let (true, Read(p)) = (take, &op.0) {
             if !(p.1.is_empty() && self.graph.locals[p.0 as usize].grade == Grade::Copy
                 || !p.1.is_empty() && self.types.is_copy(src))
             {
-                if self.guards.iter().any(|g| g.contains(p) || p.contains(g)) {
-                    self.step(GuardViolation, op.1);
-                }
                 op.0 = Move(p.clone());
             }
         }
@@ -297,9 +433,38 @@ impl Builder<'_> {
     }
 
     fn operand(&mut self, e: &Expr, snapshot: bool, take: bool) -> Operand {
-        let op = match self.atomic(e) {
+        if let Some(adj) = self.types.adjustment(e.id) {
+            let (mut p, _) = self.place(e);
+            if matches!(adj, Adjustment::Deref | Adjustment::Reborrow(_)) {
+                p.1.push(Projection::Deref);
+            }
+            let rhs = match adj {
+                Adjustment::Borrow(mode) | Adjustment::Reborrow(mode) => Borrow(mode, p),
+                Adjustment::Deref => Use(Operand(Read(p), e.span)),
+            };
+            let mut local = local(self.types, None, e.id, false, false);
+            match &rhs {
+                Borrow(mode, _) => local.view = Some(*mode),
+                _ => local.type_id = None, // The source type describes the view before dereferencing.
+            }
+            local.closure = true;
+            local.grade = match adj {
+                Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut) => Grade::Affine,
+                _ => Grade::Copy,
+            };
+            let id = self.alloc(local);
+            self.assign(id, rhs, e.span);
+            return self.value(read_id(id, e.span), e.id, take);
+        }
+        let atomic = self.atomic(e).or_else(|| {
+            matches!(e.kind, E::Field(..) | E::Index { .. } | E::Deref(_)).then(|| {
+                let (p, span) = self.place(e);
+                Operand(Read(p), span)
+            })
+        });
+        let op = match atomic {
             Some(op) => {
-                let op = self.value(op, strip(e).id, take);
+                let op = self.value(op, e.id, take);
                 if !snapshot || !matches!(op.0, Read(_) | Move(_)) {
                     return op;
                 }
@@ -307,7 +472,7 @@ impl Builder<'_> {
                 self.assign(id, Use(op), e.span);
                 read_id(id, e.span)
             }
-            None => read_id(self.temp(e), strip(e).span),
+            None => read_id(self.temp(e), e.span),
         };
         self.value(op, e.id, take)
     }
@@ -315,9 +480,10 @@ impl Builder<'_> {
     fn operands<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>, take: bool) -> Vec<Operand> {
         let xs: Vec<_> = xs.into_iter().collect();
         let last = xs.iter().rposition(|a| {
-            !self
-                .atomic(a)
-                .is_some_and(|v| !matches!(v.0, Read(p) if self.graph.locals[p.0 as usize].unset))
+            self.types.adjustment(a.id).is_some()
+                || !self.atomic(a).is_some_and(
+                    |v| !matches!(v.0, Read(p) if self.graph.locals[p.0 as usize].unset),
+                )
         });
         xs.into_iter()
             .enumerate()
@@ -325,15 +491,41 @@ impl Builder<'_> {
             .collect()
     }
 
+    fn call(&mut self, f: Operand, args: &[Expr], operands: Vec<Operand>) -> Rhs {
+        self.reserve_args(args, &operands);
+        Call(f, operands)
+    }
+
+    fn reserve_args(&mut self, args: &[Expr], operands: &[Operand]) {
+        for (arg, op) in args.iter().zip(operands) {
+            if matches!(arg.kind, E::Borrow(Mode::Mut, _))
+                || matches!(
+                    self.types.adjustment(arg.id),
+                    Some(Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))
+                )
+            {
+                if let Read(p) | Move(p) = &op.0 {
+                    self.graph.locals[p.0 as usize].reserved = true;
+                }
+            }
+        }
+    }
+
     fn assign(&mut self, dst: Id, rhs: Rhs, span: TextRange) {
-        self.step(Assign(Place(dst, vec![]), rhs), span);
+        self.step(
+            Assign {
+                dst: Place(dst, vec![]),
+                rhs,
+                grade: self.graph.locals[dst as usize].grade,
+            },
+            span,
+        );
     }
 
     fn expr(&mut self, e: &Expr, dest: Option<Id>) {
         if self.current.is_none() {
             return;
         }
-        let e = strip(e);
         let (span, mark) = (e.span, self.live.len());
         let dst = dest.unwrap_or_else(|| self.slot(e.id));
         let rhs = match &e.kind {
@@ -354,6 +546,10 @@ impl Builder<'_> {
                 self.optional(n.as_deref(), dst, span);
                 self.next(Goto(end), span, end);
                 None
+            }
+            E::For(loop_) => {
+                self.for_loop(e, loop_);
+                Some(Use(Operand(Unit, span)))
             }
             E::Loop(body) => {
                 let [head, end] = [self.block(), self.block()];
@@ -385,7 +581,7 @@ impl Builder<'_> {
                     LogicOp::Or => (end, right),
                     LogicOp::And => (right, end),
                 };
-                self.next(If(read_id(dst, strip(x).span), yes, no), span, right);
+                self.next(If(read_id(dst, x.span), yes, no), span, right);
                 self.expr(y, Some(dst));
                 self.next(Goto(end), span, end);
                 None
@@ -395,10 +591,18 @@ impl Builder<'_> {
                 Some(Binary(*op, ops.remove(0), ops.remove(0)))
             }
             E::Unary(op, x) => Some(Unary(*op, self.operand(x, false, true))),
-            E::Field(x, _) if self.atomic(e).is_none() => {
-                let p = Place(self.temp(x), self.types.path(e.id).to_vec());
-                Some(Use(self.value(Operand(Read(p), e.span), e.id, true)))
+            E::Borrow(mode, x) => {
+                let (p, _) = self.place(x);
+                Some(Borrow(*mode, p))
             }
+            E::Deref(_) | E::Field(..) | E::Index { .. } if self.atomic(e).is_none() => {
+                let (p, span) = self.place(e);
+                Some(Use(self.value(Operand(Read(p), span), e.id, true)))
+            }
+            E::Repeat { element, len } => Some(Repeat {
+                element: self.operand(element, false, true),
+                len: *len,
+            }),
             E::Make(shape, args) => {
                 let mut fs = vec![Operand(Unit, span); args.len()];
                 if args.iter().enumerate().any(|(i, (f, _))| i != *f) {
@@ -411,12 +615,21 @@ impl Builder<'_> {
             }
             E::Method(_, args, _) => {
                 let f = Function(self.types.target(e.id).unwrap() as Id);
-                Some(Call(Operand(f, span), self.operands(args, true)))
+                let operands = self.operands(args, true);
+                Some(self.call(Operand(f, span), args, operands))
+            }
+            E::App(_, args) if self.types.array_len(e.id).is_some() => {
+                Some(Len(self.operand(&args[0], false, false)))
             }
             E::App(f, args) => {
-                let take = !matches!(self.atomic(f), Some(Operand(Builtin(Builtin::Print), _)));
-                let mut ops = self.operands(std::iter::once(&**f).chain(args), take);
-                Some(Call(ops.remove(0), ops))
+                if let Some(take) = self.types.print_by_value(e.id) {
+                    let arg = self.operand(&args[0], false, take);
+                    self.reserve_args(args, std::slice::from_ref(&arg));
+                    Some(Print(arg))
+                } else {
+                    let mut ops = self.operands(std::iter::once(&**f).chain(args), true);
+                    Some(self.call(ops.remove(0), args, ops))
+                }
             }
             E::Lam {
                 params,
@@ -427,13 +640,13 @@ impl Builder<'_> {
                 self.match_arms(x, arms, dst, span);
                 None
             }
-            _ if self.atomic(e).is_some() => {
-                Some(Use(self.value(self.atomic(e).unwrap(), e.id, true)))
-            }
-            _ => {
-                self.end(Fail(RuntimeKind::InvalidValue), span);
-                None
-            }
+            _ => match self.atomic(e) {
+                Some(op) => Some(Use(self.value(op, e.id, true))),
+                None => {
+                    self.end(Fail(RuntimeKind::InvalidValue), span);
+                    None
+                }
+            },
         };
         if let Some(rhs) = rhs {
             self.assign(dst, rhs, span);
@@ -443,6 +656,112 @@ impl Builder<'_> {
             end = TextRange::empty(span.end());
         }
         self.leave(mark, end);
+    }
+
+    fn for_loop(&mut self, e: &Expr, loop_: &hir::ForLoop) {
+        let hir::ForLoop {
+            pat,
+            element,
+            source,
+            end,
+            body,
+        } = loop_;
+        let span = e.span;
+        let names = self.names.len();
+        let view = self
+            .types
+            .referents(source.id)
+            .iter()
+            .find(|r| r.path.is_empty())
+            .map(|r| r.mode);
+        let consume = end.is_none() && view.is_none();
+        let state = if consume {
+            let value = self.operand(source, false, true);
+            let state = self.slot(source.id);
+            self.assign(state, IntoIter(value), source.span);
+            state
+        } else {
+            self.temp(source)
+        };
+        let ty = match self.types.type_at(source.id) {
+            Some(T::Integer(t)) => *t,
+            _ => infer::IntTy::Usize,
+        };
+        let number = |n| Operand(Int(Integer::from_bits(ty, n)), span);
+        let index = if view.is_some() {
+            let i = self.alloc(Local::default());
+            self.assign(i, Use(number(0)), span);
+            i
+        } else {
+            state
+        };
+        let bound = end.as_ref().map(|end| read_id(self.temp(end), end.span));
+        if end.is_none() {
+            self.graph.locals[state as usize].scope = Some(if consume {
+                ScopeRole::Consume
+            } else {
+                ScopeRole::Borrow
+            });
+        }
+        let item = self.slot(*element);
+        let [head, enter, advance, done] = [self.block(), self.block(), self.block(), self.block()];
+        self.next(Goto(head), span, head);
+        if consume {
+            self.next(
+                Next {
+                    len: self.types.array_len(e.id).unwrap(),
+                    state,
+                    item,
+                    body: enter,
+                    exhausted: done,
+                },
+                span,
+                enter,
+            );
+        } else {
+            let limit = bound.unwrap_or_else(|| number(self.types.array_len(e.id).unwrap() as u64));
+            self.branch_on(done, span, |b| {
+                let flag = b.alloc(Local::default());
+                b.assign(
+                    flag,
+                    Binary(BinOp::Cmp(hir::CmpOp::Lt), read_id(index, span), limit),
+                    span,
+                );
+                read_id(flag, span)
+            });
+            self.next(Goto(enter), span, enter);
+            let rhs = match view {
+                Some(mode) => Borrow(
+                    mode,
+                    Place(
+                        state,
+                        vec![Projection::Deref, Projection::Index { register: index }],
+                    ),
+                ),
+                None => Use(read_id(index, span)),
+            };
+            self.assign(item, rhs, span);
+        }
+        let mark = self.live.len();
+        self.loops.push((mark, advance, done));
+        self.bind_value(pat, item, span, false);
+        self.expr(body, None);
+        self.loops.pop();
+        self.leave(mark, span);
+        self.names.truncate(names);
+        self.next(Goto(advance), span, advance);
+        if !consume {
+            self.assign(
+                index,
+                Binary(
+                    BinOp::Arith(hir::ArithOp::Add),
+                    read_id(index, span),
+                    number(1),
+                ),
+                span,
+            );
+        }
+        self.next(Goto(head), span, done);
     }
 
     fn lambda(&mut self, e: &Expr, ps: &Params<Option<hir::Type>>, cs: &[String], b: &Expr) -> Rhs {
@@ -479,7 +798,7 @@ impl Builder<'_> {
             self.step(CheckDrop(self.graph.result), v.unwrap().span);
         }
         self.drops(0, span);
-        let src = v.map_or(span, |e| strip(e).span);
+        let src = v.map_or(span, |e| e.span);
         self.end(Return(read_id(self.graph.result, src)), span);
     }
 
@@ -502,14 +821,27 @@ impl Builder<'_> {
         self.current = Some(yes);
     }
 
+    fn guard_loan(&mut self, subject: Place, part: GuardLoan, span: TextRange) {
+        let slot = self.alloc(Local {
+            view: Some(Mode::Shared),
+            closure: true,
+            scope: Some(ScopeRole::Guard(part)),
+            grade: Grade::Copy,
+            ..Local::default()
+        });
+        self.assign(slot, Borrow(Mode::Shared, subject), span);
+    }
+
     fn match_arms(&mut self, x: &Expr, arms: &[Arm], dst: Id, span: TextRange) {
         if arms.is_empty() {
             self.temp(x);
             return self.end(Fail(RuntimeKind::InvalidValue), span);
         }
-        let (src, source) = match self.atomic(x) {
-            Some(Operand(Read(p), s)) => (p, s),
-            _ => (Place(self.temp(x), vec![]), strip(x).span),
+        let place_subject = is_place(self.types, x);
+        let (src, source) = if place_subject {
+            self.place(x)
+        } else {
+            (Place(self.temp(x), vec![]), x.span)
         };
         let (input, end) = (Operand(Read(src.clone()), source), self.block());
         for Arm(p, guard, body) in arms {
@@ -520,14 +852,37 @@ impl Builder<'_> {
                 read_id(flag, span)
             });
             if let Some(g) = guard {
-                projections(p, &src, self.types, &mut self.names);
-                self.guards.push(src.clone());
-                self.branch_on(miss, g.span, |b| b.operand(g, false, false));
-                self.guards.pop();
+                projections(p, &src, &mut self.graph.field_names, &mut self.names);
+                self.branch_on(miss, g.span, |b| {
+                    for prefix in src.deref_prefixes() {
+                        b.guard_loan(prefix, GuardLoan::DerefPrefix, x.span);
+                    }
+                    b.guard_loan(src.clone(), GuardLoan::Subject, x.span);
+                    b.operand(g, false, false)
+                });
                 self.names.truncate(names);
             }
             let arm_mark = self.live.len();
-            self.bind_pat(p, &src, source, false, x.id);
+            if place_subject
+                && self.types.grade(x.id) == Grade::Linear
+                && matches!(p, Pattern::Product(..))
+                && !has_discard(p)
+            {
+                let tmp = self.slot(x.id);
+                let op = self.value(input.clone(), x.id, true);
+                self.assign(tmp, Use(op), source);
+                self.bind_value(p, tmp, source, false);
+            } else if place_subject {
+                let mut bindings = vec![];
+                projections(p, &src, &mut self.graph.field_names, &mut bindings);
+                for (name, place) in bindings {
+                    let id = self.alloc(local(self.types, Some(&name), name.0, false, false));
+                    let op = self.value(Operand(Read(place), source), name.0, true);
+                    self.assign(id, Use(op), source);
+                }
+            } else {
+                self.bind_value(p, src.0, source, false);
+            }
             self.expr(body, Some(dst));
             self.leave(arm_mark, span);
             self.names.truncate(names);
@@ -536,80 +891,109 @@ impl Builder<'_> {
         self.next(Fail(RuntimeKind::InvalidValue), span, end);
     }
 
-    fn check_shadow(&mut self, name: &str, saved: bool, span: TextRange) {
-        if let (true, Some((_, prev))) = (saved, self.resolve(name)) {
-            self.step(CheckDrop(prev.0), span);
-        }
-    }
-
-    fn bind_pat(&mut self, pat: &Pattern, root: &Place, sp: TextRange, sv: bool, src_id: ExprId) {
-        let mut bs = vec![];
-        if let Some(site) = projections(pat, root, self.types, &mut bs) {
-            self.step(CheckDrop(root.0), site);
-        }
-        // Destructuring a linear product reads each field first (avoiding partial-move rejection)
-        // and then consumes the whole root by moving it into a short-lived `Affine` slot.
-        let unpack =
-            self.types.grade(src_id) == Grade::Linear && matches!(pat, Pattern::Product(..));
-        for (n, p) in bs {
-            self.check_shadow(&n, sv, sp);
-            let id = self.alloc(local(self.types, Some(&n), n.0, false, sv));
-            let op = self.value(Operand(Read(p), sp), n.0, !unpack);
-            self.assign(id, Use(op), sp);
-        }
-        if unpack {
-            let (m, id) = (self.live.len(), self.slot(src_id));
-            self.graph.locals[id as usize].grade = Grade::Affine;
-            let op = self.value(Operand(Read(root.clone()), sp), src_id, true);
-            self.assign(id, Use(op), sp);
-            self.leave(m, sp);
-        }
+    fn bind_value(&mut self, pat: &Pattern, root: Id, span: TextRange, saved: bool) {
+        let mut fields = vec![];
+        walk_pattern(pat, &mut Vec::new(), None, &mut |pat, path, _| match pat {
+            Pattern::Any(Some(n)) => {
+                let binding = self.alloc(local(self.types, Some(n), n.0, false, saved));
+                fields.push(Transfer {
+                    path: path.to_vec(),
+                    binding,
+                });
+            }
+            Pattern::Discard(id, site) if self.types.grade(*id) == Grade::Linear => {
+                self.step(DiscardLinear(root), *site)
+            }
+            _ => {}
+        });
+        self.step(Unpack { root, fields }, span);
     }
 
     fn stmt(&mut self, s: &Stmt, saved: bool) {
-        match s {
+        let first = self.names.len();
+        let span = match s {
             Stmt::Bind(n, _, e) => {
                 let id = self.alloc(local(self.types, None, n.0, false, saved));
                 self.expr(e, Some(id));
-                self.check_shadow(n, saved, e.span);
                 self.graph.locals[id as usize].name = Some(n.1.clone());
                 self.names.push((n.clone(), Place(id, vec![])));
+                e.span
             }
             Stmt::Declare(n, _) => {
-                self.check_shadow(n, saved, self.graph.entry_span);
                 let id = self.alloc(local(self.types, Some(n), n.0, true, saved));
                 self.assign(id, Uninit, TextRange::default());
+                self.graph.entry_span
             }
             Stmt::Destructure(p, span, e) => {
                 let (pos, src) = (self.live.len(), self.temp(e));
-                self.bind_pat(p, &Place(src, vec![]), *span, saved, e.id);
+                self.bind_value(p, src, *span, saved);
                 self.step(Drop(src), *span);
                 self.live.remove(pos);
+                *span
             }
             Stmt::Store(v, e) => {
-                let Var {
-                    name,
-                    span,
-                    id,
-                    fields,
-                } = v;
-                let (mark, input) = (self.live.len(), self.operand(e, false, true));
-                let mut p = self.resolve(name).expect("checked assignment").1.clone();
-                if !fields.is_empty() {
-                    p.1.extend(self.types.path(*id));
-                }
-                if self.guards.iter().any(|g| g.0 == p.0) {
-                    self.step(GuardViolation, *span);
-                }
-                let root = p.0;
-                self.step(Assign(p, Use(input)), *span);
-                // Checked after `Assign` so an uninitialized or moved root reports that error first.
-                if !fields.is_empty() && self.types.grade(*id) == Grade::Linear {
-                    self.step(CheckDrop(root), *span);
-                }
-                self.leave(mark, *span);
+                let mark = self.live.len();
+                let (p, _) = self.place(v);
+                let input = self.operand(e, false, true);
+                self.step(
+                    Assign {
+                        dst: p,
+                        rhs: Use(input),
+                        grade: self.types.grade(v.id),
+                    },
+                    v.span,
+                );
+                self.leave(mark, v.span);
+                return;
             }
-            Stmt::Expr(e) => self.expr(e, None),
+            Stmt::Expr(e) => return self.expr(e, None),
+        };
+        if saved {
+            // Unpack establishes all linear obligations before a later binding can hide one.
+            for i in first..self.names.len() {
+                let name = &self.names[i].0;
+                if let Some((_, prev)) = self.names[..i].iter().rev().find(|(n, _)| n.1 == name.1) {
+                    self.step(CheckDrop(prev.0), span);
+                }
+            }
+        }
+    }
+}
+
+fn is_place(types: &Checked, e: &Expr) -> bool {
+    match &e.kind {
+        E::Var(_) | E::Deref(_) => true,
+        E::Field(base, _) | E::Index { base, .. } => {
+            types.adjustment(base.id) == Some(Adjustment::Deref) || is_place(types, base)
+        }
+        _ => false,
+    }
+}
+
+fn has_discard(p: &Pattern) -> bool {
+    match p {
+        Pattern::Discard(..) => true,
+        Pattern::Product(_, fields) => fields.iter().any(has_discard),
+        _ => false,
+    }
+}
+
+fn walk_pattern(
+    pat: &Pattern,
+    path: &mut Vec<usize>,
+    label: Option<&str>,
+    visit: &mut impl FnMut(&Pattern, &[usize], Option<&str>),
+) {
+    visit(pat, path, label);
+    if let Pattern::Product(shape, fields) = pat {
+        for (i, field) in fields.iter().enumerate() {
+            let label = match shape {
+                hir::Shape::Record(_, labels) => Some(labels[i].as_str()),
+                _ => None,
+            };
+            path.push(i);
+            walk_pattern(field, path, label, visit);
+            path.pop();
         }
     }
 }
@@ -617,22 +1001,21 @@ impl Builder<'_> {
 fn projections(
     p: &Pattern,
     src: &Place,
-    types: &Checked,
+    field_names: &mut BTreeMap<Place, String>,
     out: &mut Vec<(Binding, Place)>,
-) -> Option<TextRange> {
-    match p {
-        Pattern::Discard(id, sp) if types.grade(*id) == Grade::Linear => Some(*sp),
-        Pattern::Any(Some(n)) => {
-            out.push((n.clone(), src.clone()));
-            None
+) {
+    walk_pattern(p, &mut Vec::new(), None, &mut |pat, path, label| {
+        let mut field = src.clone();
+        field.1.extend(path.iter().copied().map(Projection::Field));
+        if let Some(label) = label {
+            field_names
+                .entry(field.clone())
+                .or_insert_with(|| label.to_owned());
         }
-        Pattern::Product(_, ps) => ps.iter().enumerate().fold(None, |hit, (i, p)| {
-            let mut field = src.clone();
-            field.1.push(i);
-            hit.or(projections(p, &field, types, out))
-        }),
-        _ => None,
-    }
+        if let Pattern::Any(Some(name)) = pat {
+            out.push((name.clone(), field));
+        }
+    });
 }
 
 fn param_locals<T>(types: &Checked, ps: &Params<T>) -> Vec<Local> {
@@ -645,6 +1028,8 @@ fn param_locals<T>(types: &Checked, ps: &Params<T>) -> Vec<Local> {
 /// Lowers one checked function with its parameters in calling-convention order.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn function(types: &Checked, f: &hir::Function) -> Graph {
+    #[cfg(debug_assertions)]
+    types.verify_cfg_inputs(&f.body);
     let ps = param_locals(types, &f.params);
     build(types, ps, &f.body, false, f.name_span)
 }
@@ -652,6 +1037,8 @@ pub(crate) fn function(types: &Checked, f: &hir::Function) -> Graph {
 /// Lowers a submission with its persistent locals kept across calls.
 /// Debug builds verify the graph and panic on a violation.
 pub(crate) fn chunk(types: &Checked, e: &Expr, locals: Vec<Local>) -> Graph {
+    #[cfg(debug_assertions)]
+    types.verify_cfg_inputs(e);
     build(types, locals, e, true, e.span)
 }
 
@@ -662,7 +1049,8 @@ impl Graph {
     /// - Each local may have at most one `Live`; saved locals and the result have none.
     /// - Reads, writes and captures require a live local, a saved local or the result.
     /// - Only live locals may be dropped, and all live IDs must be below each scope bound.
-    /// - Dropping a moved local releases nothing.
+    /// - Unpack destinations are distinct and their source paths are disjoint.
+    /// - Next transfers one element from the iterator. DropRest only cleans up iterators.
     /// - A return requires an empty live set.
     fn verify(&self) {
         use std::collections::BTreeSet;
@@ -688,14 +1076,34 @@ impl Graph {
                     "local {id} used without Live in block {i}"
                 );
             };
+            let check_place = |p: &Place, live: &BTreeSet<Id>| {
+                check(p.0, live);
+                for proj in &p.1 {
+                    if let Projection::Index { register } = proj {
+                        check(*register, live);
+                    }
+                }
+            };
             let read = |v: &Operand, live: &BTreeSet<Id>| {
                 if let Read(p) | Move(p) = &v.0 {
-                    check(p.0, live);
+                    check_place(p, live);
                 }
             };
             for (step, _) in &b.steps {
                 match step {
-                    GuardViolation => {}
+                    Unpack { root, fields } => {
+                        check(*root, &live);
+                        let mut paths = BTreeSet::new();
+                        let mut destinations = BTreeSet::from([*root]);
+                        for f in fields {
+                            check(f.binding, &live);
+                            assert!(destinations.insert(f.binding));
+                            assert!(paths.insert(&f.path));
+                        }
+                        let paths: Vec<_> = paths.into_iter().collect();
+                        assert!(paths.windows(2).all(|pair| !pair[1].starts_with(pair[0])));
+                    }
+                    DiscardLinear(id) => check(*id, &live),
                     CheckDrop(id) => check(*id, &live),
                     Scope(first) => assert!(
                         live.last().is_none_or(|&id| id < *first),
@@ -712,26 +1120,61 @@ impl Graph {
                             "duplicate Live for local {id} in block {i}"
                         );
                     }
-                    Drop(id) => assert!(
-                        live.remove(id),
-                        "local {id} dropped while not live in block {i}"
-                    ),
-                    Assign(p, rhs) => {
-                        check(p.0, &live);
+                    DropRest(id) | Drop(id) => {
+                        assert_eq!(
+                            matches!(step, DropRest(_)),
+                            self.locals[*id as usize].scope == Some(ScopeRole::Consume)
+                        );
+                        assert!(
+                            live.remove(id),
+                            "local {id} dropped while not live in block {i}"
+                        );
+                    }
+                    Assign { dst: p, rhs, .. } => {
+                        check_place(p, &live);
+                        assert_eq!(
+                            matches!(rhs, IntoIter(_)),
+                            self.locals[p.0 as usize].scope == Some(ScopeRole::Consume)
+                        );
+                        if let Use(Operand(Read(field), _)) = rhs {
+                            assert!(
+                                field.1.is_empty()
+                                    || !p.1.is_empty()
+                                    || self.locals[p.0 as usize].grade == Grade::Copy
+                                    || self.locals[p.0 as usize].name.is_none(),
+                                "non-Copy field copied into a binding while its root still owns it"
+                            );
+                        }
+                        for v in rhs.operands() {
+                            read(v, &live);
+                        }
                         match rhs {
-                            Use(v) | Unary(_, v) | Matches(v, _) => read(v, &live),
-                            Binary(_, a, b) => [a, b].into_iter().for_each(|v| read(v, &live)),
-                            Make(_, xs) => xs.iter().for_each(|v| read(v, &live)),
-                            Call(f, xs) => {
-                                std::iter::once(f).chain(xs).for_each(|v| read(v, &live))
-                            }
                             Closure(_, ids) => ids.iter().for_each(|&id| check(id, &live)),
-                            Uninit => {}
+                            Borrow(_, p) => check_place(p, &live),
+                            _ => {}
                         }
                     }
                 }
             }
             match &b.exit.as_ref().unwrap().0 {
+                Next {
+                    state,
+                    item,
+                    body,
+                    exhausted,
+                    ..
+                } => {
+                    assert_eq!(self.locals[*state as usize].scope, Some(ScopeRole::Consume));
+                    assert_ne!(state, item);
+                    assert_eq!(
+                        self.locals[*state as usize].grade,
+                        self.locals[*item as usize].grade
+                    );
+                    for id in [state, item] {
+                        check(*id, &live);
+                    }
+                    pending.extend([(*body, live.clone()), (*exhausted, live)]);
+                }
                 Goto(y) => pending.push((*y, live)),
                 If(v, y, n) => {
                     read(v, &live);
@@ -761,6 +1204,7 @@ fn rejects_live_local_at_return() {
     };
     Graph {
         locals: vec![Local::default(); 3],
+        field_names: BTreeMap::default(),
         result: 2,
         entry_span: s,
         blocks: vec![
@@ -778,18 +1222,23 @@ fn nested_field_reads_keep_the_parameter_as_their_root() {
         crate::check("fn f(p: ((i32, i32), i32)) -> (i32, i32) { a = p.0.0; (a, p.0.1) }").unwrap();
     let g = function(&p.types, &p.module.functions[0]);
     let mut assigns = g.blocks[0].steps.iter().filter_map(|(s, _)| match s {
-        Assign(dst, rhs) => Some((dst, rhs)),
+        Assign { dst, rhs, .. } => Some((dst, rhs)),
         _ => None,
     });
     let Some((a, Use(Operand(Read(first), _)))) = assigns.next() else {
         panic!("expected a field read");
     };
-    assert_eq!((first.0, first.1.as_slice()), (0, &[0, 0][..]));
+    assert_eq!(
+        (first.0, first.1.as_slice()),
+        (0, &[Projection::Field(0), Projection::Field(0)][..])
+    );
     let Some((_, Make(_, args))) = assigns.next() else {
         panic!("expected both tuple operands in place");
     };
     assert!(matches!(&args[0].0, Read(p) if p.0 == a.0 && p.1.is_empty()));
-    assert!(matches!(&args[1].0, Read(p) if p.0 == 0 && p.1 == [0, 1]));
+    assert!(
+        matches!(&args[1].0, Read(p) if p.0 == 0 && p.1 == [Projection::Field(0), Projection::Field(1)])
+    );
 }
 
 #[cfg(test)]
@@ -852,4 +1301,41 @@ fn linear_grades_reach_locals() {
             ("id", Grade::Copy)
         ]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn borrow_paths_and_partially_inferred_view_slots() {
+    let p = crate::check(
+        "fn project(t: &mut (&mut i32,)) -> &mut i32 { &mut *(t.0) }
+                          fn f() { h = x -> { pair = (true, &x); print(pair) } }",
+    )
+    .unwrap();
+    let graph = function(&p.types, &p.module.functions[0]);
+    assert!(graph.blocks[0].steps.iter().any(|(step,_)| matches!(step,
+        Assign { rhs: Borrow(Mode::Mut, Place(0,path)), .. } if path == &[Projection::Deref, Projection::Field(0), Projection::Deref])));
+    let graph = function(&p.types, &p.module.functions[1]);
+    let lambda = graph.blocks[0]
+        .steps
+        .iter()
+        .find_map(|(s, _)| match s {
+            Assign {
+                rhs: Closure(g, _), ..
+            } => Some(g),
+            _ => None,
+        })
+        .unwrap();
+    let pair = lambda
+        .locals
+        .iter()
+        .find(|l| l.name.as_deref() == Some("pair"))
+        .unwrap()
+        .type_id
+        .unwrap();
+    assert!(p.types.type_at(pair).is_none());
+    let [referent] = p.types.referents(pair) else {
+        panic!("expected one view slot")
+    };
+    assert_eq!(referent.path, [Some(1)]);
+    assert_eq!(referent.mode, Mode::Shared);
 }

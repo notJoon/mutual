@@ -62,7 +62,8 @@ impl Parser<'_> {
 
     fn binary(&mut self, min: u8, before_body: bool) -> Result<bool> {
         let start = self.mark();
-        let mut place = self.prefix(before_body)?;
+        let missing_start = min == 1 && self.kind() == DOT_DOT;
+        let mut place = !missing_start && self.prefix(before_body)?;
         let mut previous = None;
         while let Some((op, prec)) = self.operator() {
             if prec < min {
@@ -104,7 +105,14 @@ impl Parser<'_> {
             if !open_range {
                 self.nested(|p| p.binary(prec + 1, before_body))?;
             }
-            self.finish(start, BINARY);
+            self.finish(
+                start,
+                if missing_start && op == DOT_DOT {
+                    PREFIX
+                } else {
+                    BINARY
+                },
+            );
             place = false;
             previous = Some((op, prec, span));
         }
@@ -227,7 +235,7 @@ impl Parser<'_> {
             }
             FOR_KW => {
                 self.bump();
-                self.name_atom()?;
+                self.pattern()?;
                 self.need(IN_KW)?;
                 self.expression(true)?;
                 self.block()?;

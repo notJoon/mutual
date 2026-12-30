@@ -6,7 +6,7 @@
 use infer::{
     hir::{
         ArithOp, Arm, BinOp, Builtin, CmpOp, Expr, ExprKind as E, Function, LogicOp, Pattern,
-        Place, Shape, Stmt, Type, UnOp,
+        Shape, Stmt, Type, UnOp,
     },
     InferredType, IntTy,
 };
@@ -137,7 +137,7 @@ enum Task<'a> {
     Unit,
     Scope(usize),
     Bind(&'a str),
-    Store(&'a str, &'a [usize]),
+    Store(&'a str, Vec<usize>),
     Unary(UnOp),
     Arith(ArithOp),
     Cmp(CmpOp),
@@ -279,8 +279,11 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                         frame.expr(a);
                     }
                 }
+                E::For(_) | E::Index { .. } | E::Repeat { .. } | E::Deref(_) | E::Borrow(..) => {
+                    unreachable!("views and arrays are outside the differential generator")
+                }
                 E::Field(x, _) => {
-                    frame.push(Task::Field(program.path(e.id)[0]), span);
+                    frame.push(Task::Field(program.field_index(e.id)), span);
                     frame.expr(x);
                 }
                 E::Match(x, arms) => {
@@ -303,7 +306,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     }
                     frame.expr(f);
                 }
-                E::Ann(e, _) => frame.expr(e),
+                E::Ann(..) => unreachable!("checked bodies have no type annotations"),
                 E::Block(stmts, tail) => {
                     frame.push(Task::Scope(frame.env.len()), span);
                     if let Some(t) = tail {
@@ -375,26 +378,18 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.push(Task::Destructure(p), *span);
                     frame.expr(e);
                 }
-                Stmt::Store(
-                    Place::Var {
-                        name,
-                        span,
-                        fields,
-                        id,
-                    },
-                    e,
-                ) => {
-                    frame.push(
-                        Task::Store(
-                            name,
-                            if fields.is_empty() {
-                                &[]
-                            } else {
-                                program.path(*id)
-                            },
-                        ),
-                        *span,
-                    );
+                Stmt::Store(place, e) => {
+                    let mut base = place;
+                    let mut path = Vec::new();
+                    while let E::Field(x, _) = &base.kind {
+                        path.push(program.field_index(base.id));
+                        base = x;
+                    }
+                    let E::Var(name) = &base.kind else {
+                        unreachable!("generator emits local and field stores")
+                    };
+                    path.reverse();
+                    frame.push(Task::Store(name, path), base.span);
                     frame.expr(e);
                 }
             },
@@ -414,7 +409,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                 let mut field = slot
                     .as_mut()
                     .ok_or_else(|| error(RuntimeKind::Uninitialized))?;
-                for &i in path {
+                for i in path {
                     let Value::Product(_, vs) = field else {
                         return Err(error(RuntimeKind::InvalidValue));
                     };
