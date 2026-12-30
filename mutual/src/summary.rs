@@ -49,6 +49,19 @@ pub(crate) struct Origin {
     pub opaque: bool,
 }
 
+impl Origin {
+    /// The caller place this origin names, `argument ++ slot ++ [Deref] ++ path`, or `None`
+    /// when the argument is not a place. Parameter locals are numbered like the call operands.
+    pub fn in_caller(&self, args: &[Operand]) -> Option<Place> {
+        let arg = crate::borrow::place(args.get(self.slot.0 as usize)?)?;
+        let mut p = arg.clone();
+        p.1.extend(&self.slot.1);
+        p.1.push(Projection::Deref);
+        p.1.extend(&self.path);
+        Some(p)
+    }
+}
+
 /// Converts a loan that reaches the callee's result into an origin, or `None` when its target is
 /// not behind a parameter view (the caller then treats the summary as unknown).
 fn origin(g: &Graph, loan: &Loan) -> Option<Origin> {
@@ -194,11 +207,11 @@ fn callees(g: &Graph, found: &mut BTreeSet<usize>) {
 ///
 /// `edges[v]` lists the callees of vertex `v`. Returns every vertex exactly once, grouped into
 /// components sorted by vertex, with each component after all components it calls into, so
-/// processing them in order handles callees first. A vertex with a self edge is a component of
-/// its own; the caller decides recursion from the edges.
+/// processing them in order handles callees first. A component does not say whether it is
+/// recursive; a single vertex may or may not have a self edge.
 ///
-/// Runs in `O(V + E)` with an explicit frame stack instead of native recursion, so a call chain
-/// of any length cannot overflow the stack.
+/// Runs in `O(V + E)` plus sorting each component, with an explicit frame stack instead of native
+/// recursion, so a call chain of any length cannot overflow the stack.
 fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = edges.len();
     let mut index = vec![None; n];
@@ -324,8 +337,10 @@ impl Group<'_> {
 /// Returns one diagnostic when any function is rejected, and leaves `summaries` unchanged, so a
 /// failed REPL submission keeps the previous table. Components that call a rejected component are
 /// skipped, and the reported error is the first in declaration order among the functions that
-/// were checked; every diagnostic is therefore judged with final callee summaries, and a callee's
-/// error is reported before its caller's even if the caller is declared first.
+/// were checked, so a callee's error is reported before its caller's even if the caller is
+/// declared first. Inside a recursive component the first member rejected in work-queue order is
+/// reported, possibly from a round before the fixpoint: the verdict is the same, but the
+/// diagnostic may point at a later statement than the conflict the final summaries would show.
 pub(crate) fn check(
     types: &Checked,
     functions: &[Function],

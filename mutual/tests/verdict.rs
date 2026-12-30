@@ -785,3 +785,11 @@ pair!(ret_mutual_recursion,
      fn f(d: &D, k: u8) -> &u8 { if k == 0 { &d.a } else { g(d, k - 1) } }
      fn g(d: &D, k: u8) -> &u8 { if k == 0 { &d.b } else { f(d, k - 1) } }
      fn main() { mut d = D { a: 1, b: 2, c: 3 }; r = f(&d, 1); d.b := 4; print(*r) }" => Ownership, "borrowed");
+
+pair!(ret_public_signature,
+    include_str!("ret/wrap-pub-ok.mt") => "3\n",
+    include_str!("ret/title-pub-bad.mt") => Ownership, "cannot write `d.body.n`");
+
+pair!(ret_public_cycle,
+    include_str!("ret/chain-ok.mt") => "3\n3\n",
+    include_str!("ret/pub-cycle-bad.mt") => Ownership, "cannot write `d.body.n`");

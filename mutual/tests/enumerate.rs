@@ -484,7 +484,7 @@ const AFTER: &[&str] = &[
 #[test]
 fn returned_views_match_inlining() {
     let mut failures = Vec::new();
-    for (params, body) in RETURNS {
+    for ((params, body), via_view) in RETURNS.iter().flat_map(|r| [(r, false), (r, true)]) {
         let exclusive = params.contains("&mut");
         // Each parameter is passed as a borrow of the struct with its name, or as the bool `c`.
         let args: Vec<String> = params
@@ -494,8 +494,22 @@ fn returned_views_match_inlining() {
                 (name, ty) => format!("{}{name}", ty.trim_end_matches('S')),
             })
             .collect();
-        let args = args.join(", ");
-        let expr = body.replace("{s}", "s").replace("{c}", "c");
+        let mut args = args.join(", ");
+        let callee = body.replace("{s}", "s").replace("{c}", "c");
+        let mut expr = callee.clone();
+        // Pass `s` through a view variable that stays usable after the call.
+        let view = if !via_view {
+            ""
+        } else if exclusive {
+            "    v = &mut s\n"
+        } else {
+            "    v = &s\n"
+        };
+        if via_view {
+            let borrow = if exclusive { "&mut s" } else { "&s" };
+            args = args.replacen(borrow, "v", 1);
+            expr = body.replace("{s}", "v").replace("{c}", "c");
+        }
         let mut after = AFTER.to_vec();
         if exclusive {
             after.push("*r := 7");
@@ -507,13 +521,13 @@ fn returned_views_match_inlining() {
                 .collect();
             let main = |init: &str| {
                 format!(
-                    "fn main() {{\n    mut s = S {{ a: 1, b: 2, p: (3, 4) }}\n    mut u = S {{ a: 5, b: 6, p: (7, 8) }}\n    c = true\n    r = {init}\n{rest}    print(s.b)\n    print(u.a)\n}}\n"
+                    "fn main() {{\n    mut s = S {{ a: 1, b: 2, p: (3, 4) }}\n    mut u = S {{ a: 5, b: 6, p: (7, 8) }}\n    c = true\n{view}    r = {init}\n{rest}    print(s.b)\n    print(u.a)\n}}\n"
                 )
             };
             let decl = "struct S { a: u8, b: u8, p: (u8, u8) }\n";
             let call = |vis: &str| {
                 format!(
-                    "{decl}{vis}fn f({params}) -> {} {{ {expr} }}\n{}",
+                    "{decl}{vis}fn f({params}) -> {} {{ {callee} }}\n{}",
                     if exclusive { "&mut u8" } else { "&u8" },
                     main(&format!("f({args})"))
                 )

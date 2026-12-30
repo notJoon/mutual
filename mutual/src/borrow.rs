@@ -107,7 +107,7 @@ fn split(p: &Place) -> Option<(Place, &[Projection])> {
     Some((Place(p.0, p.1[..i].to_vec()), &p.1[i + 1..]))
 }
 
-fn place(v: &Operand) -> Option<&Place> {
+pub(crate) fn place(v: &Operand) -> Option<&Place> {
     match &v.0 {
         Input::Read(p) | Input::Move(p) => Some(p),
         _ => None,
@@ -576,11 +576,7 @@ impl State {
     ) -> Option<Loans> {
         let mut loans = Loans::new();
         for origin in origins {
-            let mut p = place(args.get(origin.slot.0 as usize)?)?.clone();
-            p.1.extend(&origin.slot.1);
-            p.1.push(Projection::Deref);
-            p.1.extend(&origin.path);
-            for (target, via) in self.targets(&p) {
+            for (target, via) in self.targets(&origin.in_caller(args)?) {
                 let mut loan = Loan::new(slot, target, mode, Some(via?), sp);
                 loan.opaque |= origin.opaque;
                 loans.insert(loan);
@@ -706,7 +702,11 @@ impl State {
             let summary = match callee.0 {
                 Input::Function(id) => match layout.summaries.get(id) {
                     Entry::Private(summary) => Some(summary),
-                    Entry::Public | Entry::Pending => None,
+                    Entry::Public => None,
+                    Entry::Pending => {
+                        debug_assert!(false, "callee {id} checked before its summary");
+                        None
+                    }
                 },
                 _ => None,
             };
