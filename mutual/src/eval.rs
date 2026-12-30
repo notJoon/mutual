@@ -579,6 +579,7 @@ impl Compiler<'_> {
     fn assign(&mut self, dst: Reg, rhs: &Rhs, span: TextRange, g: &Graph) {
         let (op, spans) = match rhs {
             Rhs::Use(v) | Rhs::IntoIter(v) => return self.put(dst, v, span),
+            Rhs::Freeze(_) => return,
             Rhs::Borrow(_mode, p) => (Op::Borrow(dst, p.0, self.view_path(p)), [span; 3]),
             Rhs::CheckedIndex { index, len } => (
                 Op::CheckedIndex(dst, self.read(index, None), *len),

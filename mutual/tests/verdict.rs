@@ -539,9 +539,9 @@ pair!(borrow_stored_result,
     "fn first(t: &(u8,&u8)) -> &u8 { &t.0 }
      fn main() { x = 2u8; mut t = (1u8,&x); t.1 := first(&t); print(*(t.1)) }" => Ownership, "borrowed");
 
-pair!(borrow_two_phase,
+pair!(borrow_late_formation,
     include_str!("borrow/two-phase-ok.mt") => "C { n: 2 }\n",
-    include_str!("borrow/two-phase-bad.mt") => Ownership, "cannot write `c.n`");
+    include_str!("borrow/late-view-receiver-bad.mt") => Ownership, "cannot read `c.n`");
 
 pair!(array_store,
     include_str!("array/store-ok.mt") => "[0, 5, 0, 0]\n",

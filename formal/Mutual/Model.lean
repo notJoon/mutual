@@ -112,7 +112,7 @@ inductive Arg where
 inductive Stmt
   | access (p : Path) (m : Mode)
   | borrow (v : Nat) (p : Path) (m : Mode)
-  | reserveView (v : Nat) | use (v : Nat)
+  | move (p : Path) | use (v : Nat)
   deriving DecidableEq, Repr
 
 structure Prog where
@@ -176,9 +176,9 @@ def declaredAfter : List Nat → List Stmt → Option (List Nat)
   | seen, [] => some seen
   | seen, .borrow v _ _ :: rest =>
     if v ∈ seen then none else declaredAfter (v :: seen) rest
-  | seen, .use v :: rest | seen, .reserveView v :: rest =>
+  | seen, .use v :: rest =>
     if v ∈ seen then declaredAfter seen rest else none
-  | seen, .access _ _ :: rest => declaredAfter seen rest
+  | seen, .access _ _ :: rest | seen, .move _ :: rest => declaredAfter seen rest
 
 variable (pg : Prog)
 
@@ -192,7 +192,7 @@ def originOf (v : Nat) : Path × Mode :=
 def stmtEv : Stmt → Ev
   | .access p m => .acc none p m
   | .borrow v p m => .create (.user v) p m
-  | .reserveView v => .acc (some (.user v)) (originOf pg v).1 .R
+  | .move p => .acc none p .W
   | .use v => .acc (some (.user v)) (originOf pg v).1 (originOf pg v).2
 
 def parent (s : Nat) : Option Nat :=
@@ -267,63 +267,38 @@ def compact (xs : List Acc) :=
 
 def summarize (body : List BodyAcc) : List Acc := compact (body.map BodyAcc.effect)
 
-/-- CFG order: reserve a mutable argument when formed, then evaluate the
-    remaining arguments. Activation is the createEvs block in the call traces. -/
+/-- Evaluate all argument expressions before createEvs forms the call loans. -/
 inductive ArgStep where
-  | reserve (slot : Nat)
+  | mutArg (slot : Nat)  -- identifies an exclusive argument without accessing its place
   | owner (p : Path) (m : Mode)
+  | move (p : Path)
   deriving Repr
 
-def ArgStep.stmt : ArgStep → Stmt
-  | .reserve s => match pg.args[s]? with
-    | some (.view v) => .reserveView v
-    | _ => .access (base pg s) .R
-  | .owner p m => .access p m
+def mutArgsWf (steps : List ArgStep) := steps.all fun
+  | .mutArg s => validSlot pg s && (parent pg s).all (fun v => (originOf pg v).2 == .W)
+  | _ => true
+
+def ArgStep.stmt : ArgStep → Option Stmt
+  | .mutArg _ => none
+  | .owner p m => some (.access p m)
+  | .move p => some (.move p)
+
+def argStorage (steps : List ArgStep) := steps.filterMap ArgStep.stmt
 
 def evaluated : List ArgStep → Prog
   | [] => pg
-  | st :: rest => { pg with pre := pg.pre ++ (st :: rest).map (ArgStep.stmt pg) }
-
-/-- The ordinary rule reserves in R. W and none are the eager and unchecked
-    reservation rules used in the counterexamples. -/
-def argsOk (reserved : List Path) (steps : List ArgStep)
-    (loan : Option Mode := some .R) : Bool :=
-  match steps with
-  | [] => true
-  | .reserve s :: rest => validSlot pg s &&
-    (parent pg s).all (fun v => (originOf pg v).2 == .W) &&
-    !(loan == some .W && reserved.any (overlap (base pg s))) &&
-    argsOk (base pg s :: reserved) rest loan
-  | .owner p m :: rest =>
-    !(reserved.any (fun q => overlap q p && loan.any (·.clash m))) && argsOk reserved rest loan
-
-/-- A reservation remains live from its creation to activation. Find a hit in
-    that interval from the loan's perspective, independently of the forward checker. -/
-def ArgStep.hits (q : Path) (loan : Mode) : ArgStep → Bool
-  | .owner p m => overlap q p && loan.clash m
-  | .reserve s => overlap q (base pg s) && loan.clash .R
-
-def reservationViolation (mode : Mode) : List ArgStep → Bool
-  | [] => false
-  | .reserve s :: rest => rest.any (ArgStep.hits pg (base pg s) mode) ||
-      reservationViolation mode rest
-  | .owner _ _ :: rest => reservationViolation mode rest
+  | st :: rest => { pg with pre := pg.pre ++ argStorage (st :: rest) }
 
 def entryOk (sum : List Acc) := sum.all fun a => clearAt pg.moved (location pg a)
 
 def Stmt.storage (st : Stmt) : BodyAcc :=
   let p := match st with
-    | .access p _ | .borrow _ p _ => p
-    | .use v | .reserveView v => (originOf pg v).1
-  ⟨0, p, match st with | .access _ .W => .W | _ => .R⟩
+    | .access p _ | .borrow _ p _ | .move p => p
+    | .use v => (originOf pg v).1
+  ⟨0, p, match st with | .access _ .W => .W | .move _ => .move | _ => .R⟩
 
 def checkStorage (moved : List Path) (stmts : List Stmt) :=
   walkStorage true (fun _ => []) moved (stmts.map (Stmt.storage pg))
-
-/-- Taking an address does not load its contents. The activation footprint
-    checks those contents after all owner expressions have been evaluated. -/
-def argStorage (steps : List ArgStep) : List Stmt :=
-  steps.filterMap fun | .owner p m => some (.access p m) | .reserve _ => none
 
 /-- Execute the extracted block and its continuation with the same storage rules. -/
 def region (strict : Bool) (pg : Prog) (dead : List Path) :=
@@ -341,17 +316,15 @@ def inlineOk :=
   bodyOk pg && (region true pg pg.moved).isSome && !violates (inlineTrace pg)
 
 def runtimeOk (steps : List ArgStep := []) :=
-  !reservationViolation pg .R steps && !violates (runtimeTrace (evaluated pg steps))
+  !violates (runtimeTrace (evaluated pg steps))
 
 def checkedCall :=
   bodyOk pg && entryOk pg (summarize pg.body) && (checkStorage pg pg.moved pg.post).isSome &&
     !violates (summaryTrace pg (summarize pg.body))
 
-def callWithReservation (steps : List ArgStep) (loan : Option Mode) :=
-  argsOk pg [] steps loan && (checkStorage pg pg.moved (argStorage steps)).any fun moved =>
+def callOk (steps : List ArgStep := []) :=
+  mutArgsWf pg steps && (checkStorage pg pg.moved (argStorage steps)).any fun moved =>
     checkedCall { evaluated pg steps with moved }
-
-def callOk (steps : List ArgStep := []) := callWithReservation pg steps (some .R)
 
 def moveAsRead (a : BodyAcc) : Acc :=
   if a.mode == .move then ⟨a.slot, a.path, .R⟩ else a.effect

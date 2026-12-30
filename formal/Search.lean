@@ -48,8 +48,6 @@ def searchRules : IO Unit := do
   let mut calls := 0
   let mut executions := 0
   let mut splits := 0
-  let mut eager := 0
-  let mut writes := 0
   let ops := (List.range 2).flatMap fun s => rels.flatMap fun p =>
     [BodyOp.R, .move, .W, .linearStore].map fun op => (⟨s,p,op⟩ : BodyAcc)
   for body in upTo ops 3 do
@@ -67,7 +65,7 @@ def searchRules : IO Unit := do
     let pg : Prog := {pre := [], args := [.place [0],.place [0]], post := [], body}
     if inlineOk pg && executionReadsUninit pg [] then
       throw (IO.userError s!"inline uninitialized read: {repr pg}")
-  let steps := upTo [ArgStep.reserve 0, .reserve 1, .owner [0,0] .R, .owner [0,0] .W] 2
+  let steps := upTo [ArgStep.mutArg 0, .mutArg 1, .owner [0,0] .R, .owner [0,0] .W, .move [0,0], .move [0,1]] 2
   let contexts : List (List Stmt × List Arg) := [
     ([], [.place [0], .place [0,0]]), ([], [.place [0], .place [1]]),
     ([.borrow 0 [0] .W], [.view 0, .place [1]]),
@@ -86,29 +84,27 @@ def searchRules : IO Unit := do
             throw (IO.userError s!"inline uninitialized read: {repr pg}")
           if call && !direct || side && noStoreMoved pg && call != direct then
             throw (IO.userError s!"partial move: {repr pg}")
-          if side && !noStoreMoved pg && direct && !call then splits := splits + 1
           for ev in steps do
             calls := calls + 1
             let run := runtimeOk pg ev
             let ok := callOk pg ev
             if ok && !run then throw (IO.userError s!"loan: {repr (pg,ev)}")
-            if argsOk pg [] ev then
-              if let some after := checkStorage pg pg.moved (argStorage ev) then
-                let atCall := {evaluated pg ev with moved := after}
-                if viewArgsLiveOut atCall && slotsDisjoint atCall && noStoreMoved atCall &&
-                    ok != inlineOk atCall then
-                    throw (IO.userError s!"staged verdict: {repr (pg,ev)}")
+            if let some after := checkStorage pg pg.moved (argStorage ev) then
+              let atCall := {evaluated pg ev with moved := after}
+              if mutArgsWf pg ev && viewArgsLiveOut atCall && slotsDisjoint atCall then
+                let inlined := inlineOk atCall
+                if noStoreMoved atCall && ok != inlined then
+                  throw (IO.userError s!"staged verdict: {repr (pg,ev)}")
+                if !noStoreMoved atCall && inlined && !ok then splits := splits + 1
             for dead in moved.foldr (fun p sets => sets ++ sets.map (p :: ·)) [[]] do
               executions := executions + 1
               if ok && executionReadsUninit pg dead ev then
                 throw (IO.userError s!"uninitialized: {repr (pg,ev,dead)}")
-            if ok && !callWithReservation pg ev (some .W) then eager := eager + 1
-            if callWithReservation pg ev none && !run then writes := writes + 1
   IO.println s!"refill executions {holes}, accepted {accepted}, unsafe without death check {death}"
   IO.println s!"aliased inline bodies {aliases.length}"
   IO.println <| s!"staged calls {calls}, concrete executions {executions}, " ++
-    s!"partial-move splits {splits}, eager rejects {eager}, reservation hits {writes}"
-  if death == 0 || splits == 0 || eager == 0 || writes == 0 then
+    s!"partial-move splits {splits}"
+  if death == 0 || splits == 0 then
     throw (IO.userError "missing rule witness")
 
 def main (args : List String) : IO Unit := do

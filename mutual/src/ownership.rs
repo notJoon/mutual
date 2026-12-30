@@ -158,7 +158,7 @@ fn step(
                         check(types, body, State::default())?;
                     }
                 }
-                Rhs::Borrow(_, p) => access(s, p, span, false)?,
+                Rhs::Borrow(_, p) | Rhs::Freeze(p) => access(s, p, span, false)?,
                 _ => {}
             }
             if p.1.is_empty() {

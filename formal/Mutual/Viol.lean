@@ -56,16 +56,4 @@ theorem caller_transfer (pg : Prog) (mid hits uses : List Ev)
   have tripleHit {a b c : Ev} {xs : List Ev} (h : [a,b,c] <+ xs) : b ∈ xs := h.subset (by simp)
   grind only [P_create]
 
-/-- A forward check against pending reservations excludes a later conflicting
-    access for each dynamic reservation, including those already pending. -/
-theorem argsOk_sound {pg : Prog} {pending : List Path} {steps : List ArgStep}
-    (ok : argsOk pg pending steps = true) :
-    reservationViolation pg .R steps = false ∧
-      ∀ p ∈ pending, steps.any (ArgStep.hits pg p .R) = false := by
-  induction steps generalizing pending with
-  | nil => simp [reservationViolation]
-  | cons st rest ih =>
-    cases st <;> have tail := ih (Bool.and_eq_true_iff.mp ok).2 <;>
-      simp_all [argsOk, reservationViolation, ArgStep.hits, Mode.clash] <;> grind
-
 end Mutual

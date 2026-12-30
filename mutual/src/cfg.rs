@@ -28,8 +28,6 @@ pub(crate) struct Local {
     pub type_id: Option<ExprId>,
     /// Mode of a compiler-generated view.
     pub view: Option<Mode>,
-    /// Direct mutable borrow held in this temporary until its call.
-    pub reserved: bool,
     /// Cleanup for an iterator or a loan that lasts until scope exit.
     pub scope: Option<ScopeRole>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
@@ -45,7 +43,6 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
         grade: t.grade(s),
         type_id: Some(s),
         view: None,
-        reserved: false,
         scope: None,
         unset,
         saved,
@@ -108,6 +105,8 @@ fn read_id(id: Id, span: TextRange) -> Operand {
 #[derive(Debug)]
 pub(crate) enum Rhs {
     Borrow(Mode, Place),
+    /// Locks view storage in the checker without creating a runtime view.
+    Freeze(Place),
     /// Takes the value of an operand.
     Use(Operand),
     /// Transfers an array into a consuming iterator in source order.
@@ -152,23 +151,30 @@ impl Rhs {
             Binary(_, a, b) => (Some(a), std::slice::from_ref(b)),
             Call(f, xs) => (Some(f), xs),
             Make(_, xs) => (None, xs),
-            Closure(..) | Borrow(..) | Uninit => (None, &[]),
+            Closure(..) | Borrow(..) | Freeze(_) | Uninit => (None, &[]),
         };
         first.into_iter().chain(rest)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ScopeRole {
     Consume,
     Borrow,
-    Guard(GuardLoan),
+    DerefPrefix(PrefixOrigin),
+    GuardSubject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum GuardLoan {
-    Subject,
-    DerefPrefix,
+pub(crate) enum PrefixOrigin {
+    Guard,
+    PendingArgument,
+}
+
+impl ScopeRole {
+    pub fn holds_loan(self) -> bool {
+        self != Self::Consume
+    }
 }
 
 #[derive(Debug)]
@@ -432,27 +438,38 @@ impl Builder<'_> {
         op
     }
 
+    fn adjusted_slot(&mut self, e: &Expr, adj: Adjustment) -> Id {
+        let mut local = local(self.types, None, e.id, false, false);
+        local.closure = true;
+        local.grade = Grade::Copy;
+        match adj {
+            Adjustment::Borrow(mode) | Adjustment::Reborrow(mode) => {
+                local.view = Some(mode);
+                if mode == Mode::Mut {
+                    local.grade = Grade::Affine;
+                }
+            }
+            Adjustment::Deref => local.type_id = None, // The source type describes the view.
+        }
+        self.alloc(local)
+    }
+
+    fn adjusted_place(&mut self, e: &Expr, adj: Adjustment) -> Place {
+        let (mut p, _) = self.place(e);
+        if matches!(adj, Adjustment::Deref | Adjustment::Reborrow(_)) {
+            p.1.push(Projection::Deref);
+        }
+        p
+    }
+
     fn operand(&mut self, e: &Expr, snapshot: bool, take: bool) -> Operand {
         if let Some(adj) = self.types.adjustment(e.id) {
-            let (mut p, _) = self.place(e);
-            if matches!(adj, Adjustment::Deref | Adjustment::Reborrow(_)) {
-                p.1.push(Projection::Deref);
-            }
+            let p = self.adjusted_place(e, adj);
             let rhs = match adj {
                 Adjustment::Borrow(mode) | Adjustment::Reborrow(mode) => Borrow(mode, p),
                 Adjustment::Deref => Use(Operand(Read(p), e.span)),
             };
-            let mut local = local(self.types, None, e.id, false, false);
-            match &rhs {
-                Borrow(mode, _) => local.view = Some(*mode),
-                _ => local.type_id = None, // The source type describes the view before dereferencing.
-            }
-            local.closure = true;
-            local.grade = match adj {
-                Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut) => Grade::Affine,
-                _ => Grade::Copy,
-            };
-            let id = self.alloc(local);
+            let id = self.adjusted_slot(e, adj);
             self.assign(id, rhs, e.span);
             return self.value(read_id(id, e.span), e.id, take);
         }
@@ -477,38 +494,112 @@ impl Builder<'_> {
         self.value(op, e.id, take)
     }
 
+    fn needs_evaluation(&mut self, e: &Expr, call: bool) -> bool {
+        self.types.adjustment(e.id).is_some()
+            || match self.atomic(e) {
+                Some(Operand(Read(p), _)) => {
+                    // A call argument's last read through a view can end its loan before the next argument.
+                    self.graph.locals[p.0 as usize].unset
+                        || call && p.1.contains(&Projection::Deref)
+                }
+                Some(_) => false,
+                None => true,
+            }
+    }
+
     fn operands<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>, take: bool) -> Vec<Operand> {
         let xs: Vec<_> = xs.into_iter().collect();
-        let last = xs.iter().rposition(|a| {
-            self.types.adjustment(a.id).is_some()
-                || !self.atomic(a).is_some_and(
-                    |v| !matches!(v.0, Read(p) if self.graph.locals[p.0 as usize].unset),
-                )
-        });
+        let last = xs.iter().rposition(|a| self.needs_evaluation(a, false));
         xs.into_iter()
             .enumerate()
             .map(|(i, a)| self.operand(a, last.is_some_and(|l| i < l), take))
             .collect()
     }
 
-    fn call(&mut self, f: Operand, args: &[Expr], operands: Vec<Operand>) -> Rhs {
-        self.reserve_args(args, &operands);
-        Call(f, operands)
+    fn freeze_prefixes(
+        &mut self,
+        place: &Place,
+        origin: PrefixOrigin,
+        span: TextRange,
+    ) -> std::ops::Range<Id> {
+        let first = self.graph.locals.len() as Id;
+        for prefix in place.deref_prefixes() {
+            let slot = self.alloc(Local {
+                view: Some(Mode::Shared),
+                scope: Some(ScopeRole::DerefPrefix(origin)),
+                grade: Grade::Copy,
+                ..Local::default()
+            });
+            self.assign(slot, Freeze(prefix), span);
+        }
+        first..self.graph.locals.len() as Id
     }
 
-    fn reserve_args(&mut self, args: &[Expr], operands: &[Operand]) {
-        for (arg, op) in args.iter().zip(operands) {
-            if matches!(arg.kind, E::Borrow(Mode::Mut, _))
-                || matches!(
-                    self.types.adjustment(arg.id),
-                    Some(Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))
-                )
-            {
-                if let Read(p) | Move(p) = &op.0 {
-                    self.graph.locals[p.0 as usize].reserved = true;
-                }
-            }
+    fn call_args(&mut self, args: &[Expr], last: Option<usize>) -> Vec<Operand> {
+        struct PendingBorrow {
+            dst: Id,
+            mode: Mode,
+            place: Place,
+            span: TextRange,
         }
+
+        let mut pending = Vec::new();
+        let mut locks = Vec::new();
+        let mut operands = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let adjustment = self.types.adjustment(arg.id);
+            // Evaluate index expressions and temporary bases at the argument's source position.
+            let (place, dst) = match (&arg.kind, adjustment) {
+                (E::Borrow(Mode::Mut, base), None | Some(Adjustment::Reborrow(_))) => {
+                    (self.place(base).0, self.slot(arg.id))
+                }
+                (
+                    _,
+                    Some(adj @ (Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))),
+                ) => (self.adjusted_place(arg, adj), self.adjusted_slot(arg, adj)),
+                _ => {
+                    // Deferred borrows activate after the last argument has been evaluated.
+                    let snapshot = (i + 1 < args.len() && last.is_some_and(|last| i <= last))
+                        || !pending.is_empty();
+                    operands.push(self.operand(arg, snapshot, true));
+                    continue;
+                }
+            };
+            if i + 1 < args.len() {
+                locks.extend(
+                    self.freeze_prefixes(&place, PrefixOrigin::PendingArgument, arg.span)
+                        .map(|slot| (slot, arg.span)),
+                );
+            }
+            let mut defer = |dst, mode, place| {
+                pending.push(PendingBorrow {
+                    dst,
+                    mode,
+                    place,
+                    span: arg.span,
+                });
+                Place(dst, vec![])
+            };
+            let mut place = defer(dst, Mode::Mut, place);
+            if let (E::Borrow(Mode::Mut, _), Some(adj @ Adjustment::Reborrow(mode))) =
+                (&arg.kind, adjustment)
+            {
+                place.1.push(Projection::Deref);
+                place = defer(self.adjusted_slot(arg, adj), mode, place);
+            }
+            operands.push(self.value(Operand(Read(place), arg.span), arg.id, true));
+        }
+        for &(slot, span) in locks.iter().rev() {
+            self.step(Drop(slot), span);
+        }
+        if !locks.is_empty() {
+            let mut slots = locks.iter().map(|(slot, _)| slot).peekable();
+            self.live.retain(|id| slots.next_if_eq(&id).is_none());
+        }
+        for borrow in pending {
+            self.assign(borrow.dst, Borrow(borrow.mode, borrow.place), borrow.span);
+        }
+        operands
     }
 
     fn assign(&mut self, dst: Id, rhs: Rhs, span: TextRange) {
@@ -615,8 +706,8 @@ impl Builder<'_> {
             }
             E::Method(_, args, _) => {
                 let f = Function(self.types.target(e.id).unwrap() as Id);
-                let operands = self.operands(args, true);
-                Some(self.call(Operand(f, span), args, operands))
+                let last = args.iter().rposition(|a| self.needs_evaluation(a, true));
+                Some(Call(Operand(f, span), self.call_args(args, last)))
             }
             E::App(_, args) if self.types.array_len(e.id).is_some() => {
                 Some(Len(self.operand(&args[0], false, false)))
@@ -624,11 +715,13 @@ impl Builder<'_> {
             E::App(f, args) => {
                 if let Some(take) = self.types.print_by_value(e.id) {
                     let arg = self.operand(&args[0], false, take);
-                    self.reserve_args(args, std::slice::from_ref(&arg));
                     Some(Print(arg))
                 } else {
-                    let mut ops = self.operands(std::iter::once(&**f).chain(args), true);
-                    Some(self.call(ops.remove(0), args, ops))
+                    let last = args.iter().rposition(|a| self.needs_evaluation(a, true));
+                    let snapshot =
+                        last.is_some() || !args.is_empty() && self.needs_evaluation(f, true);
+                    let f = self.operand(f, snapshot, true);
+                    Some(Call(f, self.call_args(args, last)))
                 }
             }
             E::Lam {
@@ -821,11 +914,11 @@ impl Builder<'_> {
         self.current = Some(yes);
     }
 
-    fn guard_loan(&mut self, subject: Place, part: GuardLoan, span: TextRange) {
+    fn guard_loan(&mut self, subject: Place, span: TextRange) {
         let slot = self.alloc(Local {
             view: Some(Mode::Shared),
             closure: true,
-            scope: Some(ScopeRole::Guard(part)),
+            scope: Some(ScopeRole::GuardSubject),
             grade: Grade::Copy,
             ..Local::default()
         });
@@ -854,10 +947,8 @@ impl Builder<'_> {
             if let Some(g) = guard {
                 projections(p, &src, &mut self.graph.field_names, &mut self.names);
                 self.branch_on(miss, g.span, |b| {
-                    for prefix in src.deref_prefixes() {
-                        b.guard_loan(prefix, GuardLoan::DerefPrefix, x.span);
-                    }
-                    b.guard_loan(src.clone(), GuardLoan::Subject, x.span);
+                    b.freeze_prefixes(&src, PrefixOrigin::Guard, x.span);
+                    b.guard_loan(src.clone(), x.span);
                     b.operand(g, false, false)
                 });
                 self.names.truncate(names);
@@ -1136,6 +1227,13 @@ impl Graph {
                             matches!(rhs, IntoIter(_)),
                             self.locals[p.0 as usize].scope == Some(ScopeRole::Consume)
                         );
+                        assert_eq!(
+                            matches!(rhs, Freeze(_)),
+                            matches!(
+                                self.locals[p.0 as usize].scope,
+                                Some(ScopeRole::DerefPrefix(_))
+                            )
+                        );
                         if let Use(Operand(Read(field), _)) = rhs {
                             assert!(
                                 field.1.is_empty()
@@ -1150,7 +1248,7 @@ impl Graph {
                         }
                         match rhs {
                             Closure(_, ids) => ids.iter().for_each(|&id| check(id, &live)),
-                            Borrow(_, p) => check_place(p, &live),
+                            Borrow(_, p) | Freeze(p) => check_place(p, &live),
                             _ => {}
                         }
                     }

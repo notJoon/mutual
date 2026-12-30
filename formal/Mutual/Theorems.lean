@@ -226,13 +226,11 @@ private theorem guard_mono {xs ys : List Ev} (h : Viol xs → Viol ys) :
 theorem callOk_runtimeOk (pg : Prog) (steps : List ArgStep := []) :
     callOk pg steps = true → runtimeOk pg steps = true := by
   intro accepted
-  obtain ⟨args,ok⟩ := Bool.and_eq_true_iff.mp accepted
-  obtain ⟨moved,h,ok⟩ := (Option.any_eq_true _ _).mp ok
+  obtain ⟨moved,_,ok⟩ := (Option.any_eq_true _ _).mp (Bool.and_eq_true_iff.mp accepted).2
   let atCall := {evaluated pg steps with moved}
   have checked : checkedCall atCall = true := ok
-  exact Bool.and_eq_true_iff.mpr ⟨by simp [(argsOk_sound args).1],
-    guard_mono (call_sound atCall _ (summarize_covers atCall.body))
-      (Bool.and_eq_true_iff.mp checked).2⟩
+  exact guard_mono (call_sound atCall _ (summarize_covers atCall.body))
+    (Bool.and_eq_true_iff.mp checked).2
 
 /-- Includes linear refills and stores to ancestors of the moved field. -/
 theorem refilled_moveAsRead_sound (pg : Prog) (body : bodyOk pg = true) :
@@ -392,8 +390,7 @@ private theorem region_safe (strict : Bool) (pg : Prog) {dead : List Path} (hd :
 theorem callOk_no_uninit (pg : Prog) (steps : List ArgStep) {dead : List Path}
     (hd : dead ⊆ pg.moved) (ok : callOk pg steps = true) :
     executionReadsUninit pg dead steps = false := by
-  obtain ⟨_,checked⟩ := Bool.and_eq_true_iff.mp ok
-  obtain ⟨moved,h,checked⟩ := (Option.any_eq_true _ _).mp checked
+  obtain ⟨moved,h,checked⟩ := (Option.any_eq_true _ _).mp (Bool.and_eq_true_iff.mp ok).2
   obtain ⟨out,run,tracked⟩ := walk_mono _ _ false h hd
   let atCall := {evaluated pg steps with moved}
   have safe := region_safe false atCall tracked checked
@@ -444,17 +441,16 @@ theorem verdict_eq (pg : Prog) (hlive : viewArgsLiveOut pg = true) (hdisj : slot
   exact ⟨⟨⟨hb,(entryOk_iff pg).2 entry⟩,Option.isSome_iff_exists.mpr ⟨final,hf⟩⟩,
     guard_mono (inline_no_looser pg _ (summarize_exact pg.body) hlive hdisj) ht⟩
 
-/-- The argument expressions and reservations have already been checked in the
-    caller. Compare extraction at the resulting program point. -/
-theorem verdict_eq_after_args (pg : Prog) (steps : List ArgStep) {moved : List Path}
-    (args : argsOk pg [] steps)
+/-- Compare extraction in the storage state left by argument evaluation. -/
+theorem verdict_eq_noReserve (pg : Prog) (steps : List ArgStep) {moved : List Path}
+    (wf : mutArgsWf pg steps = true)
     (state : checkStorage pg pg.moved (argStorage steps) = some moved)
     (live : viewArgsLiveOut (evaluated pg steps) = true)
     (disjoint : slotsDisjoint (evaluated pg steps) = true)
     (stores : noStoreMoved {evaluated pg steps with moved} = true) :
     callOk pg steps = inlineOk {evaluated pg steps with moved} := by
   have eq := verdict_eq {evaluated pg steps with moved} live disjoint stores
-  simpa [callOk, callWithReservation, state, args] using
+  simpa [callOk, wf, state] using
     (show checkedCall {evaluated pg steps with moved} = _ from eq)
 
 theorem inlineOk_no_uninit (pg : Prog) {dead : List Path} (hd : dead ⊆ pg.moved)

@@ -1,7 +1,7 @@
 //! Slot liveness runs backwards. Origins and holes run forwards on the same CFG.
 //! A reborrow carries its ancestors' permissions, but a parent cannot act for its child.
 use crate::cfg::{
-    Action, Exit, Graph, GuardLoan, Input, Operand, Place, Projection, Rhs, ScopeRole,
+    Action, Exit, Graph, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
 use crate::{Diagnostic, DiagnosticKind};
 use infer::{Checked, Grade, InferredType, Mode};
@@ -25,9 +25,7 @@ pub(crate) struct Loan {
     end: u32,
     target: Place,
     exclusive: bool,
-    guard: Option<GuardLoan>,
-    // Source place of a mutable call argument until call_access activates it.
-    reservation: Option<Place>,
+    scope: Option<ScopeRole>,
     ancestors: BTreeSet<Site>,
     // A call may return an unknown projection of this target.
     opaque: bool,
@@ -54,8 +52,7 @@ impl Loan {
             end: span.end().into(),
             target,
             exclusive: mode == Mode::Mut,
-            guard: None,
-            reservation: None,
+            scope: None,
             ancestors,
             opaque: parent.is_some_and(|l| l.opaque),
         }
@@ -71,7 +68,6 @@ enum Access {
     Read,
     Write,
     Move,
-    Reserve,
     Drop,
 }
 
@@ -80,7 +76,6 @@ impl Access {
         match self {
             Self::Read => "read",
             Self::Write => "write",
-            Self::Reserve => "borrow",
             Self::Move => "move",
             Self::Drop => "drop",
         }
@@ -199,7 +194,7 @@ impl Layout<'_> {
                         self.uses(live, src);
                     }
                 }
-                if let Rhs::Borrow(_, src) = rhs {
+                if let Rhs::Borrow(_, src) | Rhs::Freeze(src) = rhs {
                     self.uses(live, src);
                 }
             }
@@ -396,19 +391,19 @@ impl State {
                 "live dereferenced view has no origin"
             );
         }
-        let write = !matches!(access, Access::Read | Access::Reserve);
+        let write = access != Access::Read;
         let verb = access.verb();
         let mut accesses = Vec::new();
         for prefix in p.deref_prefixes() {
             accesses.extend(self.targets(&prefix).into_iter().map(|path| (path, true)));
         }
         accesses.extend(self.targets(p).into_iter().map(|path| (path, false)));
-        // Loop and guard loans stay active until their hidden locals are dropped.
+        // Loop, guard, and pending-argument loans stay active until their hidden locals are dropped.
         let scope_loans = self.origins.keys().filter(|slot| {
-            matches!(
-                layout.graph.locals[slot.0 as usize].scope,
-                Some(ScopeRole::Borrow | ScopeRole::Guard(_))
-            ) && !live.contains(*slot)
+            layout.graph.locals[slot.0 as usize]
+                .scope
+                .is_some_and(ScopeRole::holds_loan)
+                && !live.contains(*slot)
         });
         let loans: Vec<_> = live
             .iter()
@@ -422,7 +417,7 @@ impl State {
                 return Err(error(sp, format!("cannot {verb} out of a shared view")));
             }
             let conflicts = |loan: &Loan| {
-                (write || loan.exclusive && loan.reservation.is_none())
+                (write || loan.exclusive)
                     && storage_overlaps(&target, &loan.target)
                     && !via.is_some_and(|l| l.site == loan.site || l.ancestors.contains(&loan.site))
             };
@@ -441,37 +436,32 @@ impl State {
                 );
             }
             for &loan in &loans {
-                // Following a guarded view slot reads the slot, even for a write to its referent.
-                if through_prefix && loan.guard == Some(GuardLoan::DerefPrefix) {
+                // Following a guarded or pending view slot reads the slot, even for a write to its referent.
+                if through_prefix && matches!(loan.scope, Some(ScopeRole::DerefPrefix(_))) {
                     continue;
                 }
-                // Activation through a temporary still crosses the original view slots.
-                let guarded_prefix = loan.guard == Some(GuardLoan::Subject)
-                    && access == Access::Write
-                    && via
-                        .and_then(|l| l.reservation.as_ref())
-                        .is_some_and(|source| {
-                            source.deref_prefixes().any(|prefix| {
-                                self.targets(&prefix)
-                                    .iter()
-                                    .any(|(target, _)| storage_overlaps(target, &loan.target))
-                            })
-                        });
-                if conflicts(loan) || guarded_prefix {
-                    if loan.guard.is_some() {
-                        let mut d = error(sp, "cannot move or modify the match subject in a guard");
-                        d.related = Some((loan.span(), "match subject is shared during its guard"));
-                        return Err(d);
-                    }
-                    let source = via.and_then(|l| l.reservation.as_ref()).unwrap_or(p);
-                    let mut d = error(
-                        sp,
-                        format!(
-                            "cannot {verb} `{}` while it is borrowed",
-                            layout.name(source)
+                if conflicts(loan) {
+                    let (message, related) = match loan.scope {
+                        Some(
+                            ScopeRole::GuardSubject | ScopeRole::DerefPrefix(PrefixOrigin::Guard),
+                        ) => (
+                            "cannot move or modify the match subject in a guard".to_owned(),
+                            "match subject is shared during its guard",
                         ),
-                    );
-                    d.related = Some((loan.span(), "borrow created here"));
+                        Some(ScopeRole::DerefPrefix(PrefixOrigin::PendingArgument)) => (
+                            format!(
+                                "cannot {verb} `{}` while a pending argument borrows through it",
+                                layout.name(p)
+                            ),
+                            "borrowed at the call",
+                        ),
+                        _ => (
+                            format!("cannot {verb} `{}` while it is borrowed", layout.name(p)),
+                            "borrow created here",
+                        ),
+                    };
+                    let mut d = error(sp, message);
+                    d.related = Some((loan.span(), related));
                     return Err(d);
                 }
             }
@@ -509,8 +499,13 @@ impl State {
         Ok(())
     }
 
-    fn initialized(&self, layout: &Layout, p: &Place, sp: TextRange) -> Result<(), Diagnostic> {
-        if let Some((hole, at)) = self.holes.iter().find(|(hole, _)| p.overlaps(hole)) {
+    fn initialized(
+        &self,
+        layout: &Layout,
+        sp: TextRange,
+        overlaps: impl Fn(&Place) -> bool,
+    ) -> Result<(), Diagnostic> {
+        if let Some((hole, at)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
             return Err(Self::refill_error(layout, hole, sp, *at));
         }
         Ok(())
@@ -585,7 +580,7 @@ impl State {
             layout.verify_operand(v, live);
             let Some(p) = place(v) else { continue };
 
-            self.initialized(layout, p, v.1)?;
+            self.initialized(layout, v.1, |hole| p.overlaps(hole))?;
             let moving = matches!(v.0, Input::Move(_));
             self.access(
                 layout,
@@ -651,15 +646,22 @@ impl State {
                 self.access(layout, &Place(*id, vec![]), Access::Read, live, sp)?;
             }
         }
-        if let Rhs::Borrow(mode, p) = rhs {
-            let reserved = *mode == Mode::Mut && layout.graph.locals[dst.0 as usize].reserved;
-            self.initialized(layout, p, sp)?;
+        let borrow = match rhs {
+            Rhs::Borrow(mode, p) => {
+                self.initialized(layout, sp, |hole| p.overlaps(hole))?;
+                Some((*mode, p))
+            }
+            Rhs::Freeze(p) => {
+                self.initialized(layout, sp, |hole| storage_overlaps(p, hole))?;
+                Some((Mode::Shared, p))
+            }
+            _ => None,
+        };
+        if let Some((mode, p)) = borrow {
             self.access(
                 layout,
                 p,
-                if reserved {
-                    Access::Reserve
-                } else if *mode == Mode::Mut {
+                if mode == Mode::Mut {
                     Access::Write
                 } else {
                     Access::Read
@@ -668,11 +670,8 @@ impl State {
                 sp,
             )?;
             for (target, parent) in self.targets(p) {
-                let mut loan = Loan::new(dst, target, *mode, parent, sp);
-                if let Some(ScopeRole::Guard(part)) = layout.graph.locals[dst.0 as usize].scope {
-                    loan.guard = Some(part);
-                }
-                loan.reservation = reserved.then(|| p.clone());
+                let mut loan = Loan::new(dst, target, mode, parent, sp);
+                loan.scope = layout.graph.locals[dst.0 as usize].scope;
                 result.entry(dst.clone()).or_default().insert(loan);
             }
         }
@@ -699,7 +698,7 @@ impl State {
         if through_view && grade == Grade::Linear && !self.definite.contains(dst) {
             return Err(error(sp, "cannot overwrite a linear value through a view"));
         }
-        if matches!(rhs, Rhs::Borrow(..) | Rhs::Call(..)) {
+        if borrow.is_some() || matches!(rhs, Rhs::Call(..)) {
             // Two live generations of one site must not grant each other authority on a back edge.
             let surviving = self.reachable(
                 after
@@ -834,7 +833,7 @@ pub(crate) fn check(
                 }
                 Action::Unpack { root, fields } => {
                     let root = Place(*root, vec![]);
-                    s.initialized(&layout, &root, *sp)?;
+                    s.initialized(&layout, *sp, |hole| root.overlaps(hole))?;
                     s.access(&layout, &root, Access::Move, live, *sp)?;
                     for field in fields {
                         let path = field.path.iter().copied().map(Projection::Field).collect();
@@ -858,7 +857,7 @@ pub(crate) fn check(
             #[cfg(debug_assertions)]
             layout.verify_operand(v, points[i].last().unwrap());
             if let Some(p) = place(v) {
-                s.initialized(&layout, p, *sp)?;
+                s.initialized(&layout, *sp, |hole| p.overlaps(hole))?;
                 s.access(&layout, p, Access::Read, points[i].last().unwrap(), v.1)?;
             }
         }

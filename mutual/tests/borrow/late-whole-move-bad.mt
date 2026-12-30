@@ -1,4 +1,4 @@
-// The setter reserves its receiver before the argument writes the field.
+// An argument that moves the whole receiver leaves nothing to borrow.
 struct C { n: i32 }
 
 impl C {
@@ -8,7 +8,7 @@ impl C {
 fn main() {
     mut c = C { n: 1 }
     c.set({
-        c.n := 5
-        1
+        d = c
+        2
     })
 }

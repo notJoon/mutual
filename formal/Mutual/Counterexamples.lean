@@ -67,16 +67,30 @@ theorem linear_refill_definite :
 private def setter : Prog :=
   { pre := [], body := [⟨0,[0],.W⟩], args := [.place [0]], post := [] }
 
-theorem need_sharedReservation :
-    let get := [ArgStep.reserve 0, .owner [0,0] .R]
-    callOk setter get = true ∧ runtimeOk setter get = true ∧
-    callWithReservation setter get (some .W) = false := by decide
+/-- The former whole-place shared reservation, from formation to activation. -/
+private def earlyIntervalOk (pg : Prog) (p : Path) (mode : Mode) :=
+  let t := slotTag pg 0
+  !violates [.create t (base pg 0) .R, .acc none p mode, .touch t]
 
-theorem need_reservationWriteCheck :
-    let write := [ArgStep.reserve 0, .owner [0,0] .W]
-    callOk setter write = false ∧ callWithReservation setter write none = true ∧
-    runtimeOk setter write = false ∧
-    callOk setter [.owner [0,0] .W, .reserve 0] = true := by decide
+theorem need_lateFormation :
+    let steps := [ArgStep.mutArg 0, .owner [0,1] .W]
+    earlyIntervalOk setter [0,1] .W = false ∧ callOk setter steps = true ∧
+      inlineOk (evaluated setter steps) = true := by decide
+
+/-- The shared interval permits the owner read. The existing exclusive parent
+    stays live until the body writes through it, in both the call and inline traces. -/
+theorem need_lateFormation_view :
+    let pg := { setter with pre := [.borrow 0 [0] .W], args := [.view 0] }
+    let steps := [ArgStep.mutArg 0, .owner [0,0] .R]
+    earlyIntervalOk pg [0,0] .R = true ∧ callOk pg steps = false ∧
+      inlineOk (evaluated pg steps) = false := by decide
+
+theorem argMove_entry :
+    let moved := [ArgStep.mutArg 0, .move [0,0]]
+    let atCall := {evaluated setter moved with moved := [[0,0]]}
+    checkStorage setter [] (argStorage moved) = some [[0,0]] ∧
+      noStoreMoved atCall = false ∧ inlineOk atCall = true ∧ callOk setter moved = false ∧
+      callOk setter [.mutArg 0, .move [0,1]] = true := by decide
 
 theorem need_noStoreMoved :
     let pg := { setter with moved := [[0,0]], post := [.access [0] .R] }

@@ -4,7 +4,7 @@
 
 ```sh
 lake build          # 증명 검사
-lake exe search     # 구멍, 인자 평가, 호출 전 이동을 포함한 호출 프로그램 전수 검색
+lake exe search     # 구멍과 인자 평가 중 이동을 포함한 호출 프로그램 전수 검색
 lake env lean --run GradeSearch.lean  # 작은 타입, 치환, 메타 해결 전수 검색
 lake env lean --run PromotionSearch.lean # 작은 선언 집합과 검사 순서 전수 검색
 lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루프와 소비 반복 전수 검색
@@ -14,14 +14,15 @@ lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루�
 
 | 정리 | 내용 |
 |---|---|
-| `callOk_runtimeOk`, `argsOk_sound` | 인자 평가 중에는 이미 예약한 장소와 겹치는 소유자 쓰기가 없고, 활성화부터 호출이 끝날 때까지 대출 위반이 없다 |
+| `callOk_runtimeOk` | 허용한 호출의 실행 추적에는 인자 평가와 반환 뒤의 접근까지 대출 위반이 없다. |
 | `refill_no_uninit` | 각 뷰가 가능한 출처 중 어느 하나를 가리켜도 복구 검사를 통과한 본문은 미초기화 경로를 읽지 않는다 |
 | `callOk_no_uninit`, `inlineOk_no_uninit` | 호출 전 이동했을 수 있는 경로 중 어느 것이 실제로 비어 있어도 허용한 프로그램은 미초기화 경로를 읽지 않는다. 호출에서는 인자 평가와 반환 뒤의 읽기까지 검사한다 |
 | `need_liveHole`, `refill_one_origin`, `linear_refill_definite` | 마지막 사용 검사를 빼면 소유자가 빈 경로를 읽고 중단할 수 있다. 같은 뷰를 통한 저장은 선택된 출처만 채운다. 선형 저장은 모든 유입 경로에서 정확히 그 자리가 비어 있어야 한다 |
-| `need_sharedReservation`, `need_reservationWriteCheck` | 처음부터 배타로 예약하면 수신자를 읽는 인자를 거부한다. 예약 중 쓰기를 허용하면 활성화 전에 실행 위반이 생긴다 |
+| `need_lateFormation`, `need_lateFormation_view` | 수신자 전체를 미리 공유로 예약하면 인라인이 허용하는 형제 필드 쓰기를 거부한다. 공유 예약 자체는 소유자 읽기를 허용한다. 수신자가 기존 배타 뷰이면 호출과 인라인 모두 그 읽기를 거부한다. |
+| `argMove_entry` | 인자에서 이동한 필드를 본문이 쓰면 호출은 진입 시 거부하고 인라인은 저장으로 복구한다. 형제 필드를 이동하면 호출도 허용한다. |
 | `callOk_inlineOk` | 호출 판정은 인라인 판정보다 느슨하지 않다 |
 | `summarize_covers`, `summarize_exact`, `entryOk_iff`, `verdict_eq` | 명세 §5 조건 2, 3, 4에서 호출과 인라인 판정이 같다. 호출 전 이동 경로와 겹치는지는 압축한 요약과 모든 본문 접근에서 판정이 같다 |
-| `verdict_eq_after_args` | 인자 평가를 통과하면 그 직후의 이동 상태에서 동등성이 성립한다. 호출 전 이동이 없으면 기존 조건 2와 4만으로 충분하다 |
+| `verdict_eq_noReserve` | 배타 인자의 슬롯과 부모 권한이 유효하고 인자 평가의 저장소 검사가 성공하면, 그 직후의 이동 상태에서 조건 2·3·4로 호출과 인라인 판정이 같다. |
 | `need_viewArgsLiveOut`, `need_noStoreMoved`, `need_slotsDisjoint` | 조건 2, 3, 4를 각각 빼면 판정이 갈린다. 조건 3의 반례에서 인라인 저장은 이동한 필드를 다시 채우지만 호출은 진입할 때 그 필드의 `W`를 거부한다 |
 | `need_moveW`, `refilled_moveAsRead_covers`, `refilled_moveAsRead_sound` | 이동만 `R`로 세면 복구 전 본문에서 공유 대출 위반을 놓친다. 모든 이동을 복구한 본문에서는 복구 저장이 `W`를 남겨 이 반례가 생기지 않는다 |
 | `need_movePath` | `p.a`를 이동하고 복구할 때 슬롯 전체를 `W`로 잡으면 `p.b`의 공유 대출 때문에 인라인이 허용하는 호출을 거부한다 |
@@ -54,9 +55,9 @@ lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루�
 
 | 공리 | 정리 |
 |---|---|
-| `propext` | `need_liveHole`, `refill_one_origin`, `linear_refill_definite`, `need_sharedReservation`, `need_reservationWriteCheck` |
+| `propext` | `need_liveHole`, `refill_one_origin`, `linear_refill_definite`, `need_lateFormation`, `need_lateFormation_view`, `argMove_entry` |
 | `propext`, `Quot.sound` | `summarize_covers`, `summarize_exact`, `entryOk_iff`, `need_slotsDisjoint`, `need_viewArgsLiveOut`, `need_noStoreMoved`, `need_moveW`, `need_movePath` |
-| `propext`, `Quot.sound`, `Classical.choice` | `refilled_moveAsRead_covers`, `argsOk_sound`, `callOk_runtimeOk`, `refilled_moveAsRead_sound`, `refill_no_uninit`, `callOk_no_uninit`, `inlineOk_no_uninit`, `callOk_inlineOk`, `verdict_eq`, `verdict_eq_after_args` |
+| `propext`, `Quot.sound`, `Classical.choice` | `refilled_moveAsRead_covers`, `callOk_runtimeOk`, `refilled_moveAsRead_sound`, `refill_no_uninit`, `callOk_no_uninit`, `inlineOk_no_uninit`, `callOk_inlineOk`, `verdict_eq`, `verdict_eq_noReserve` |
 
 ### `Mutual.Grades`
 
@@ -80,8 +81,8 @@ lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루�
 - 구멍이 열린 뷰는 남은 명령에서 다시 쓰여야 하며 정상 반환에는 구멍이 없어야 한다. `need_liveHole`은 뷰 뒤에서 이동하고 소유자를 읽은 뒤 중단한다. 정상 반환 검사를 그대로 둔 채 마지막 사용 검사만 빼도 읽기가 일어난다.
 - 복구 검사기는 가능한 출처를 모두 고려한다. 실행은 뷰마다 출처 하나를 고정하고 절대 경로에 미초기화를 기록한다. 함수 본문은 매개변수별로 검사하며, 호출에서는 이동한 슬롯의 대출이 다른 슬롯을 통한 겹치는 접근을 막는다. 이동 요약은 복구 저장의 범위와 관계없이 이동한 경로에만 `W`를 기록한다.
 - 접근 모드가 부모 뷰의 권한을 넘으면 그 접근은 부모 대출과 충돌한다. 인라인 추적은 뷰 접근 직후에 사용을 표시하므로 마지막 접근이 읽기 전용 뷰를 통한 쓰기여도 위반을 검출한다.
-- `cfg.rs`가 표시하는 배타 인자와 수신자를 `reserve`로 나타낸다. 인자 평가 순서대로 빌린 장소를 공유로 예약한다. 호출 직전에는 요약의 경로별 모드로 활성화하고 뷰 인자는 호출 끝까지 살아 있다고 본다. `c.get() + 1`에서는 소유자 읽기만 대출 판정에 영향을 준다.
-- 호출자의 `moved`는 인자 평가 전에 이동했을 수 있는 절대 경로다. 인자 평가 뒤 호출은 어느 모드든 `use`가 그 경로와 겹치면 거부한다. 인라인은 이동과 저장 순서대로 상태를 바꾸므로 읽기 전에 직접 저장해 빈 필드를 복구할 수 있다. 조건 3(`noStoreMoved`)은 추출한 본문의 저장이 진입 시 이동 경로와 겹치지 않는다는 뜻이다.
+- 모든 인자 식을 먼저 평가한다. `mutArg`는 배타 인자의 슬롯과 부모 뷰의 권한만 확인한다. 자동으로 빌리는 수신자를 포함해 모든 배타 대출은 호출 직전에 만든다. 호출은 요약에 나온 경로와 모드로 빌리고 뷰 인자를 호출 끝까지 살려 둔다.
+- 호출자의 `moved`는 인자 평가 전에 이동했을 수 있는 절대 경로다. 인자를 평가하면서 이동한 경로를 추가하고 저장으로 채운 경로를 지운다. 호출 진입 시 요약의 접근이 남은 이동 경로와 겹치면 거부한다. 인라인은 본문의 저장으로 빈 필드를 복구할 수 있다. 조건 3(`noStoreMoved`)은 본문의 저장이 호출 진입 시 이동 경로와 겹치지 않는다는 뜻이다.
 - 등급은 Copy, Affine, Linear 순이다. 쌍과 자료 인자는 성분의 등급을 전파하고 공유 뷰와 화살표는 항상 Copy다. 선언 검증은 필드에서 뷰를 찾고 비제네릭 선언에서는 forall 안의 선형 성분까지 확인한다.
 - 강체 변수의 등급은 사용 제약으로 정한다. Comparable은 Unrestricted와 ViewFree를 함의한다. forall은 드브루인 인덱스로 변수를 묶고 본문에서는 그 변수를 Unrestricted로 둔다.
 - 미해결 메타의 임시 등급과 해결 시 검사하는 사용 상한을 구분한다. 캡처하지 않은 `ANY` 메타는 같은 제출에서 Affine으로 보이다가 Linear로 풀릴 수 있다(`unclamped_counterexample`). 제출이 끝나면 REPL은 남은 메타의 사용 상한을 Affine 이하로 저장한다.
@@ -98,7 +99,7 @@ lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루�
 
 복구 검색은 슬롯 2개, 상대 경로 3개, 접근 4종으로 길이 3 이하의 본문을 만든다. 정상 반환과 중단, 가능한 두 출처를 조합한 실행 57,700건 중 9,348건을 허용했고 미초기화 읽기는 없었다. 마지막 사용 검사를 빼면 678건에서 빈 자리를 읽었다. 같은 소유자를 가리키는 두 슬롯의 인라인 본문 585개에서도 허용 뒤 미초기화 읽기는 없었다.
 
-단계별 호출 검색은 인자 배치 4종, 호출 뒤 문장열 3종, 본문과 인자 평가 길이 2 이하, 진입 이동 집합 4종으로 호출 605,808건을 생성한다. 각 이동 집합의 모든 부분집합을 실제 미초기화 상태로 둔 1,363,068건에서 건전성 반례는 없었다. 조건 2와 4를 유지하고 조건 3을 뺐을 때 판정이 466건 갈렸다. 처음부터 배타로 예약하면 6,487건을 더 거부하고, 예약 중 쓰기를 허용하면 실행 위반 2,895건을 놓쳤다.
+단계별 호출 검색은 인자 배치 4종, 호출 뒤 문장열 3종, 초기 이동 집합 4종을 쓴다. 본문과 인자 평가의 길이는 각각 2 이하다. 같은 필드와 형제 필드의 이동을 포함해 호출 1,240,464건을 검사했다. 인자 평가 뒤 조건 2·3·4에서 판정이 갈린 사례는 없었다. 조건 3을 빼면 인라인이 허용하고 호출이 거부한 사례가 10,362건이다. 각 초기 이동 집합의 모든 부분집합을 실제 미초기화 상태로 둔 실행 2,791,044건에서 건전성 반례는 없었다.
 
 메타와 해결 타입 2,160쌍 중 clamp 전 Affine에서 Linear로 풀린 경우는 30쌍이다. 캡처 또는 clamp 뒤의 등급 상한에는 반례가 없다. 미해결 성분에 제약을 넘긴 뒤 가능한 최종 등급 배정 10,292건에서도 상한이 보존됐다.
 
@@ -115,5 +116,5 @@ lake env lean --run LinearSearch.lean # 작은 명령 프로그램, 분기, 루�
 - 호출 모델에는 호출이 하나뿐이고 분기와 루프가 없다. 선형 CFG는 분기와 중첩 루프를 다룬다. 조건식은 가능한 양쪽 간선으로 나타내고 소비 배열의 원소는 선형 토큰 또는 아핀 상자로 둔다. 빌린 배열의 반복, 범위 산술, 재귀와 무한 실행의 종료성은 다루지 않는다. Rust 내림과 Lean 내림 사이의 번역 정리도 범위 밖이다.
 - 인자 재대여만 모델링한다. 본문 안의 추가 재대여와 지역 뷰는 없다. 그래서 명세 §5의 "호출이 더 관대한" 방향은 다루지 않는다.
 - 복구 정리는 여러 출처 중 하나를 택하는 뷰를 다룬다. 호출 대출 추적에서는 뷰 인자의 출처가 하나다. 반환 뷰의 출처 집합 추론, 뷰 구조체, CFG에서 마지막 사용과 분기별 구멍을 구하는 과정은 모델에 없다.
-- 실행 비교는 인자 식의 대출과 소유자 접근을 입력으로 받는다. 중첩 호출이나 수신자 자동 빌림을 소스에서 CFG로 내리는 과정은 증명하지 않았다.
-- 호출 활성화와 조건 3은 명세의 경로별 `use`를 따른다. 현재 Rust 구현은 로드맵 5b 전이라 인자 전체를 검사한다. `p.a`를 이동한 뒤 `p.b`를 직접 읽으면 허용하지만, `p.b`만 읽는 함수에 `&p`를 넘기면 현재 구현은 거부한다.
+- 실행 비교는 배타 인자의 슬롯과 인자 식의 소유자 읽기·쓰기·이동을 입력으로 받는다. 중첩 호출이나 수신자 자동 빌림을 소스에서 CFG로 내리는 과정은 증명하지 않았다.
+- 호출 진입 검사와 조건 3은 명세의 경로별 `use`를 따른다. 현재 Rust 구현은 로드맵 5b 전이라 인자 전체를 검사한다. `p.a`를 이동한 뒤 `p.b`를 직접 읽으면 허용하지만, `p.b`만 읽는 함수에 `&p`를 넘기면 현재 구현은 거부한다.
