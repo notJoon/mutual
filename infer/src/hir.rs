@@ -361,6 +361,8 @@ pub struct Function {
     pub name_span: TextRange,
     /// The declared function name.
     pub name: String,
+    /// Declared `pub`, so callers judge it by its signature.
+    pub public: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Parameters constrained to comparable values.

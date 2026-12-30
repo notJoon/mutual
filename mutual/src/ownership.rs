@@ -7,6 +7,7 @@
 //!   Joins also union obligations: if only one branch consumes a linear local, the join keeps it
 //!   in both `dead` (forbidding later reads) and `live` (forbidding scope exit without consumption).
 use crate::cfg::{Action, Exit, Graph, Id, Input, Operand, Place, Projection, Rhs};
+use crate::summary::{Summaries, Summary};
 use crate::{Diagnostic, DiagnosticKind};
 use infer::Grade::Linear;
 use std::collections::{BTreeMap, VecDeque};
@@ -109,6 +110,7 @@ fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnost
 
 fn step(
     types: &infer::Checked,
+    summaries: &Summaries,
     g: &Graph,
     s: &mut State,
     act: &Action,
@@ -155,7 +157,7 @@ fn step(
                     ids.iter()
                         .try_for_each(|&id| access(s, &Place(id, vec![]), span, false))?;
                     if first_visit {
-                        check(types, body, State::default())?;
+                        check(types, summaries, body, State::default())?;
                     }
                 }
                 Rhs::Borrow(_, p) | Rhs::Freeze(p) => access(s, p, span, false)?,
@@ -177,29 +179,45 @@ fn step(
     Ok(())
 }
 
+pub(crate) struct Outcome {
+    pub state: State,
+    pub summary: Summary,
+}
+
+/// Checks `g` and returns the state at its exit with the `ret` summary of its result.
 pub(crate) fn check(
     types: &infer::Checked,
+    summaries: &Summaries,
+    g: &Graph,
+    mut initial: State,
+) -> Result<Outcome, Diagnostic> {
+    let origins = std::mem::take(&mut initial.origins);
+    let invalid = std::mem::take(&mut initial.invalid);
+    let moves = check_moves(types, summaries, g, initial);
+    let outcome = crate::borrow::check(crate::borrow::CheckInput {
+        types,
+        graph: g,
+        origins,
+        invalid,
+        summaries,
+        #[cfg(debug_assertions)]
+        initialized_operands: moves.is_ok(),
+    })?;
+    let mut state = moves?;
+    state.origins = outcome.origins;
+    state.invalid = outcome.invalid;
+    Ok(Outcome {
+        state,
+        summary: outcome.summary,
+    })
+}
+
+fn check_moves(
+    types: &infer::Checked,
+    summaries: &Summaries,
     g: &Graph,
     mut initial: State,
 ) -> Result<State, Diagnostic> {
-    let origins = std::mem::take(&mut initial.origins);
-    let invalid = std::mem::take(&mut initial.invalid);
-    let moves = check_moves(types, g, initial);
-    let (origins, invalid) = crate::borrow::check(
-        types,
-        g,
-        origins,
-        invalid,
-        #[cfg(debug_assertions)]
-        moves.is_ok(),
-    )?;
-    let mut state = moves?;
-    state.origins = origins;
-    state.invalid = invalid;
-    Ok(state)
-}
-
-fn check_moves(types: &infer::Checked, g: &Graph, mut initial: State) -> Result<State, Diagnostic> {
     for (id, l) in g.locals[..g.result as usize].iter().enumerate() {
         if !l.saved && l.grade == Linear {
             initial.live.insert(id as Id, g.entry_span);
@@ -212,7 +230,7 @@ fn check_moves(types: &infer::Checked, g: &Graph, mut initial: State) -> Result<
         let first_visit = !std::mem::replace(&mut visited[i], true);
         let (mut s, b) = (entries[&i].clone(), &g.blocks[i]);
         for (a, sp) in &b.steps {
-            step(types, g, &mut s, a, first_visit, *sp)?;
+            step(types, summaries, g, &mut s, a, first_visit, *sp)?;
         }
         let (exit, span) = b.exit.as_ref().unwrap();
         if let Exit::If(v, ..) | Exit::Return(v) = exit {

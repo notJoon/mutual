@@ -498,7 +498,7 @@ pair!(borrow_tuple_slots,
 pair!(borrow_tuple_call_result,
     "fn both(a,b: &u8) -> (&u8,&u8) { (a,b) }
      fn main() { mut a = 1u8; b = 2u8; t = both(&a,&b); print(*(t.1)); a := 3 }" => "2\n",
-    "fn both(a,b: &u8) -> (&u8,&u8) { (a,b) }
+    "pub fn both(a,b: &u8) -> (&u8,&u8) { (a,b) }
      fn main() { mut a = 1u8; b = 2u8; t = both(&a,&b); a := 3; print(*(t.1)) }" => Ownership, "borrowed");
 
 pair!(borrow_nested_tuple,
@@ -536,7 +536,7 @@ pair!(borrow_loop_exit,
 
 pair!(borrow_stored_result,
     "fn main() { x = 2u8; mut t = (1u8,&x); t.1 := &t.0; print(*(t.1)) }" => "1\n",
-    "fn first(t: &(u8,&u8)) -> &u8 { &t.0 }
+    "pub fn first(t: &(u8,&u8)) -> &u8 { &t.0 }
      fn main() { x = 2u8; mut t = (1u8,&x); t.1 := first(&t); print(*(t.1)) }" => Ownership, "borrowed");
 
 pair!(borrow_late_formation,
@@ -763,3 +763,25 @@ pair!(linear_view_returned_by_call,
     "linear struct Outer { b: Box<u8> }
      fn field(o: &mut Outer) -> &mut Box<u8> { &mut o.b }
      fn replace(p: &mut Outer) { r = field(p); old = *r; *r := box(2u8) }" => Ownership, "cannot move a field out of a linear value");
+
+pair!(ret_title,
+    include_str!("ret/title-call-ok.mt") => "3\n",
+    include_str!("ret/title-call-bad.mt") => Ownership, "borrowed");
+
+pair!(ret_title_mut,
+    include_str!("ret/mut-title-ok.mt") => "7\n8\n",
+    include_str!("ret/mut-title-bad.mt") => Ownership, "borrowed");
+
+pair!(ret_tuple,
+    include_str!("ret/tuple-ok.mt") => "5\n6\n",
+    include_str!("ret/tuple-bad.mt") => Ownership, "borrowed");
+
+pair!(ret_mutual_recursion,
+    "struct D { a: u8, b: u8, c: u8 }
+     fn f(d: &D, k: u8) -> &u8 { if k == 0 { &d.a } else { g(d, k - 1) } }
+     fn g(d: &D, k: u8) -> &u8 { if k == 0 { &d.b } else { f(d, k - 1) } }
+     fn main() { mut d = D { a: 1, b: 2, c: 3 }; r = f(&d, 1); d.c := 4; print(*r) }" => "2\n",
+    "struct D { a: u8, b: u8, c: u8 }
+     fn f(d: &D, k: u8) -> &u8 { if k == 0 { &d.a } else { g(d, k - 1) } }
+     fn g(d: &D, k: u8) -> &u8 { if k == 0 { &d.b } else { f(d, k - 1) } }
+     fn main() { mut d = D { a: 1, b: 2, c: 3 }; r = f(&d, 1); d.b := 4; print(*r) }" => Ownership, "borrowed");

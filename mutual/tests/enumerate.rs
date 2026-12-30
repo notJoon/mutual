@@ -453,3 +453,100 @@ fn bounded_full() {
     enumerate(3);
     assert!(arrays.failures.is_empty());
 }
+
+/// Returned-view callees, as (signature, body). `{s}` is the struct argument and `{c}` a bool.
+const RETURNS: &[(&str, &str)] = &[
+    ("s: &S", "&{s}.a"),
+    ("s: &S", "&{s}.p.0"),
+    ("s: &S, c: bool", "if {c} { &{s}.a } else { &{s}.b }"),
+    ("s: &mut S", "&mut {s}.a"),
+    ("s: &mut S", "&mut {s}.p.0"),
+    (
+        "s: &mut S, c: bool",
+        "if {c} { &mut {s}.a } else { &mut {s}.b }",
+    ),
+    ("s: &S, u: &S", "&{s}.a"),
+    ("s: &mut S, u: &mut S", "&mut {s}.a"),
+];
+
+const AFTER: &[&str] = &[
+    "print(*r)",
+    "s.a := 9",
+    "s.b := 9",
+    "s.p.1 := 9",
+    "print(s.a)",
+    "print(s.p.0)",
+    "u.a := 9",
+];
+
+/// Extracting a returned view into a private function gives the same verdict and output as
+/// writing it inline; a public function, judged by its signature, is never more permissive.
+#[test]
+fn returned_views_match_inlining() {
+    let mut failures = Vec::new();
+    for (params, body) in RETURNS {
+        let exclusive = params.contains("&mut");
+        // Each parameter is passed as a borrow of the struct with its name, or as the bool `c`.
+        let args: Vec<String> = params
+            .split(", ")
+            .map(|p| match p.split_once(": ").unwrap() {
+                (name, "bool") => name.to_string(),
+                (name, ty) => format!("{}{name}", ty.trim_end_matches('S')),
+            })
+            .collect();
+        let args = args.join(", ");
+        let expr = body.replace("{s}", "s").replace("{c}", "c");
+        let mut after = AFTER.to_vec();
+        if exclusive {
+            after.push("*r := 7");
+        }
+        words(after.len(), 3, &mut Vec::new(), &mut |word| {
+            let rest: String = word
+                .iter()
+                .map(|&i| format!("    {}\n", after[i]))
+                .collect();
+            let main = |init: &str| {
+                format!(
+                    "fn main() {{\n    mut s = S {{ a: 1, b: 2, p: (3, 4) }}\n    mut u = S {{ a: 5, b: 6, p: (7, 8) }}\n    c = true\n    r = {init}\n{rest}    print(s.b)\n    print(u.a)\n}}\n"
+                )
+            };
+            let decl = "struct S { a: u8, b: u8, p: (u8, u8) }\n";
+            let call = |vis: &str| {
+                format!(
+                    "{decl}{vis}fn f({params}) -> {} {{ {expr} }}\n{}",
+                    if exclusive { "&mut u8" } else { "&u8" },
+                    main(&format!("f({args})"))
+                )
+            };
+            let inlined = format!("{decl}{}", main(&expr));
+            let run = |src: &str| {
+                check(src).ok().map(|p| {
+                    let mut out = Vec::new();
+                    let result = eval(&p, &mut out).map_err(|e| format!("{:?}", e.kind));
+                    (result, out)
+                })
+            };
+            let (private, public, inline) = (run(&call("")), run(&call("pub ")), run(&inlined));
+            if private.is_some() != inline.is_some() {
+                failures.push(format!(
+                    "verdict differs (private {}, inline {}):\n{}",
+                    private.is_some(),
+                    inline.is_some(),
+                    call("")
+                ));
+            } else if let (Some(a), Some(b)) = (&private, &inline) {
+                if a != b {
+                    failures.push(format!("run differs:\n{}", call("")));
+                }
+            }
+            if public.is_some() && inline.is_none() {
+                failures.push(format!("public is more permissive:\n{}", call("pub ")));
+            }
+        });
+    }
+    let mut kinds = BTreeMap::<&str, usize>::new();
+    for f in &failures {
+        *kinds.entry(f.lines().next().unwrap()).or_default() += 1;
+    }
+    assert!(failures.is_empty(), "{kinds:?}\nfirst:\n{}", failures[0]);
+}

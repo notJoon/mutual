@@ -33,6 +33,7 @@ mod cfg;
 pub mod eval;
 mod lower;
 mod ownership;
+mod summary;
 pub use eval::{eval, RuntimeKind};
 use infer::{
     hir::{strip_annotations, ExprId, Module},
@@ -205,18 +206,19 @@ fn parse_tree(src: &str) -> Result<syntax::SyntaxNode, Vec<Diagnostic>> {
 
 fn check_module(mut module: Module) -> Result<Program, Vec<Diagnostic>> {
     let types = infer::check_module(&module).map_err(type_errors)?;
-    strip_and_check_ownership(&mut module, &types)?;
+    strip_and_check_ownership(&mut module, &types, &mut Default::default())?;
     Ok(Program { module, types })
 }
 
-fn strip_and_check_ownership(m: &mut Module, t: &infer::Checked) -> Result<(), Vec<Diagnostic>> {
+fn strip_and_check_ownership(
+    m: &mut Module,
+    t: &infer::Checked,
+    summaries: &mut summary::Summaries,
+) -> Result<(), Vec<Diagnostic>> {
     for f in &mut m.functions {
         strip_annotations(&mut f.body);
     }
-    m.functions
-        .iter()
-        .try_for_each(|f| ownership::check(t, &cfg::function(t, f), Default::default()).map(|_| ()))
-        .map_err(|e| vec![e])
+    summary::check(t, &m.functions, summaries).map_err(|e| vec![e])
 }
 
 /// A rejected submission and the source its diagnostics refer to.
@@ -310,6 +312,8 @@ pub struct ReplSession {
     lower: lower::Cx,
     infer: infer::Session,
     vm: eval::Vm,
+    // Summaries of every accepted function, indexed like the compiled functions.
+    summaries: summary::Summaries,
     source: String,
 }
 
@@ -354,8 +358,9 @@ impl ReplSession {
             let mut module = self.lower.declarations(&tree)?;
             let mut infer = self.infer.clone();
             infer.declarations(&module).map_err(type_errors)?;
-            strip_and_check_ownership(&mut module, infer.checked())?;
+            strip_and_check_ownership(&mut module, infer.checked(), &mut self.summaries)?;
             self.vm.compile(&module.functions, infer.checked());
+            debug_assert_eq!(self.summaries.len(), self.vm.function_count());
             self.infer = infer;
             return Ok(false);
         }
@@ -364,7 +369,7 @@ impl ReplSession {
         strip_annotations(&mut body);
         let echo = self
             .vm
-            .statements(&body, infer.checked(), out)
+            .statements(&body, infer.checked(), &self.summaries, out)
             .map_err(|e| vec![e])?;
         self.infer = infer;
         Ok(echo)

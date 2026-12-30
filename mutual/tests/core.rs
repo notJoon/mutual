@@ -235,3 +235,68 @@ fn repl_shadowed_saved_slots_cannot_retain_local_views() {
     assert!(submit(&mut repl, &mut out, "print(u)"));
     assert_eq!(out, b"(1,)\n");
 }
+
+#[test]
+fn repl_keeps_returned_view_summaries_of_accepted_declarations() {
+    let (mut repl, mut out) = session();
+    assert!(submit(&mut repl, &mut out, "struct D { a: u8, b: u8 }"));
+    assert!(submit(&mut repl, &mut out, "fn fa(d: &D) -> &u8 { &d.a }"));
+    assert!(!submit(
+        &mut repl,
+        &mut out,
+        "fn fb(d: &D) -> &u8 { &d.b }
+         fn bad() -> u8 { mut x = 1u8; r = &x; x := 2; *r }"
+    ));
+    assert!(submit(&mut repl, &mut out, "fn g(d: &D) -> &u8 { fa(d) }"));
+    assert!(submit(&mut repl, &mut out, "mut d = D { a: 1, b: 2 }"));
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "t = g(&d); d.b := 5; print(*t)"
+    ));
+    assert!(!submit(
+        &mut repl,
+        &mut out,
+        "u = g(&d); d.a := 5; print(*u)"
+    ));
+    assert_eq!(out, b"1\n");
+}
+
+#[test]
+fn repl_solves_recursive_summaries_and_keeps_them_after_a_failed_group() {
+    let (mut repl, mut out) = session();
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "struct D { a: u8, b: u8, c: u8 }"
+    ));
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "fn f(d: &D, k: u8) -> &u8 { if k == 0 { &d.a } else { g(d, k - 1) } }
+         fn g(d: &D, k: u8) -> &u8 { if k == 0 { &d.b } else { f(d, k - 1) } }"
+    ));
+    // A rejected group that calls an accepted function leaves its summary intact.
+    assert!(!submit(
+        &mut repl,
+        &mut out,
+        "fn h(d: &D) -> &u8 { f(d, 1) }
+         fn bad() -> u8 { mut x = 1u8; r = &x; x := 2; *r }"
+    ));
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "mut d = D { a: 1, b: 2, c: 3 }"
+    ));
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "t = f(&d, 1); d.c := 5; print(*t)"
+    ));
+    assert!(!submit(
+        &mut repl,
+        &mut out,
+        "u = f(&d, 1); d.b := 5; print(*u)"
+    ));
+    assert_eq!(out, b"2\n");
+}

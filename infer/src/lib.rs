@@ -45,6 +45,7 @@
 //!     functions: vec![Function {
 //!         name_span: span,
 //!         name: "open".into(),
+//!         public: false,
 //!         type_params: vec![],
 //!         ord: vec![],
 //!         receiver: None,

@@ -3,6 +3,7 @@
 use crate::cfg::{
     Action, Exit, Graph, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
+use crate::summary::{Entry, Origin, Summaries, Summary};
 use crate::{Diagnostic, DiagnosticKind};
 use infer::{Checked, Grade, InferredType, Mode};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -23,12 +24,12 @@ struct Site {
 pub(crate) struct Loan {
     site: Site,
     end: u32,
-    target: Place,
+    pub(crate) target: Place,
     exclusive: bool,
     scope: Option<ScopeRole>,
     ancestors: BTreeSet<Site>,
     // A call may return an unknown projection of this target.
-    opaque: bool,
+    pub(crate) opaque: bool,
 }
 
 impl Loan {
@@ -135,6 +136,7 @@ struct Layout<'a> {
     nested: BTreeMap<Place, Mode>,
     saved: Slots,
     linear_targets: Slots,
+    summaries: &'a Summaries,
 }
 
 impl Layout<'_> {
@@ -562,6 +564,31 @@ impl State {
         Ok(())
     }
 
+    // Loans for one result view slot from the callee's `ret`: each origin is the argument place
+    // followed by the slot's relative path, resolved through the argument's own origins.
+    fn returned<'a>(
+        &self,
+        origins: impl Iterator<Item = &'a Origin>,
+        args: &[Operand],
+        slot: &Place,
+        mode: Mode,
+        sp: TextRange,
+    ) -> Option<Loans> {
+        let mut loans = Loans::new();
+        for origin in origins {
+            let mut p = place(args.get(origin.slot.0 as usize)?)?.clone();
+            p.1.extend(&origin.slot.1);
+            p.1.push(Projection::Deref);
+            p.1.extend(&origin.path);
+            for (target, via) in self.targets(&p) {
+                let mut loan = Loan::new(slot, target, mode, Some(via?), sp);
+                loan.opaque |= origin.opaque;
+                loans.insert(loan);
+            }
+        }
+        Some(loans)
+    }
+
     fn assign(
         &mut self,
         layout: &Layout,
@@ -675,20 +702,43 @@ impl State {
                 result.entry(dst.clone()).or_default().insert(loan);
             }
         }
-        if matches!(rhs, Rhs::Call(..)) {
+        if let Rhs::Call(callee, xs) = rhs {
+            let summary = match callee.0 {
+                Input::Function(id) => match layout.summaries.get(id) {
+                    Entry::Private(summary) => Some(summary),
+                    Entry::Public | Entry::Pending => None,
+                },
+                _ => None,
+            };
             for (slot, mode) in &layout.modes {
                 if !dst.contains(slot) {
                     continue;
                 }
+                let key = &slot.1[dst.1.len()..];
+                let loans = summary
+                    .and_then(|summary| summary.origins(key))
+                    .and_then(|origins| {
+                        let loans = self.returned(origins, xs, slot, *mode, sp);
+                        debug_assert!(loans.is_some(), "could not resolve a static result origin");
+                        loans
+                    })
+                    .unwrap_or_else(|| {
+                        args.iter()
+                            .map(|parent| {
+                                let target = parent.target.clone();
+                                let mut loan = Loan::new(slot, target, *mode, Some(parent), sp);
+                                loan.opaque = true;
+                                loan
+                            })
+                            .collect()
+                    });
                 // Returning a view requires a source loan. Without one the call cannot return.
                 #[cfg(debug_assertions)]
-                if args.is_empty() {
+                if loans.is_empty() {
                     self.unreachable = true;
                 }
-                for parent in &args {
-                    let mut loan = Loan::new(slot, parent.target.clone(), *mode, Some(parent), sp);
-                    loan.opaque = true;
-                    result.entry(slot.clone()).or_default().insert(loan);
+                if !loans.is_empty() {
+                    result.entry(slot.clone()).or_default().extend(loans);
                 }
             }
         }
@@ -742,13 +792,34 @@ impl State {
     }
 }
 
-pub(crate) fn check(
-    types: &Checked,
-    g: &Graph,
-    initial: Origins,
-    invalid: Slots,
-    #[cfg(debug_assertions)] initialized_operands: bool,
-) -> Result<(Origins, Slots), Diagnostic> {
+/// The borrow facts that outlive one checked graph.
+pub(crate) struct Outcome {
+    /// Loans held by saved slots after the graph returns.
+    pub origins: Origins,
+    pub invalid: Slots,
+    pub summary: Summary,
+}
+
+pub(crate) struct CheckInput<'a> {
+    pub types: &'a Checked,
+    pub graph: &'a Graph,
+    pub origins: Origins,
+    pub invalid: Slots,
+    pub summaries: &'a Summaries,
+    #[cfg(debug_assertions)]
+    pub initialized_operands: bool,
+}
+
+pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
+    let CheckInput {
+        types,
+        graph: g,
+        origins: initial,
+        invalid,
+        summaries,
+        #[cfg(debug_assertions)]
+        initialized_operands,
+    } = input;
     let mut nested = BTreeMap::new();
     let mut linear_targets = Slots::new();
     let mut parameters = BTreeMap::new();
@@ -791,7 +862,11 @@ pub(crate) fn check(
         }
     }
     if modes.is_empty() {
-        return Ok((Origins::new(), Slots::new()));
+        return Ok(Outcome {
+            origins: Origins::new(),
+            invalid: Slots::new(),
+            summary: Summary::bottom(),
+        });
     }
     let saved = modes
         .keys()
@@ -807,6 +882,7 @@ pub(crate) fn check(
         saved,
         linear_targets,
         nested,
+        summaries,
     };
     let points = layout.liveness();
     let mut state = State {
@@ -821,6 +897,7 @@ pub(crate) fn check(
     let mut entries = BTreeMap::from([(0, state)]);
     let mut queue = VecDeque::from([0]);
     let mut returned = State::default();
+    let mut results = Origins::new();
     while let Some(i) = queue.pop_front() {
         let mut s = entries[&i].clone();
         let b = &g.blocks[i];
@@ -875,6 +952,12 @@ pub(crate) fn check(
                     return Err(d);
                 }
             }
+            for (slot, loans) in s.origins.iter().filter(|(slot, _)| slot.0 == g.result) {
+                results
+                    .entry(slot.clone())
+                    .or_default()
+                    .extend(loans.iter().cloned());
+            }
             s.origins.retain(|p, _| {
                 debug_assert!((p.0 as usize) < g.locals.len(), "origin slot outside graph");
                 g.locals[p.0 as usize].saved
@@ -893,5 +976,10 @@ pub(crate) fn check(
             queue.push_back(next);
         }
     }
-    Ok((returned.origins, returned.invalid))
+    let result_slots = layout.modes.keys().filter(|slot| slot.0 == g.result);
+    Ok(Outcome {
+        origins: returned.origins,
+        invalid: returned.invalid,
+        summary: Summary::from_returns(g, result_slots, &results),
+    })
 }

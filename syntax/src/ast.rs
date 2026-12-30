@@ -85,6 +85,11 @@ impl FnDef {
         &self.0
     }
 
+    /// Returns whether the declaration is marked `pub`.
+    pub fn is_public(&self) -> bool {
+        self.0.parent().is_some_and(|p| p.kind() == PUB_ITEM)
+    }
+
     /// Returns the declared name.
     pub fn name(&self) -> Option<SyntaxToken> {
         Atom(child(&self.0, ATOM)?).name()

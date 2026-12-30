@@ -52,7 +52,7 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Projection {
     Field(usize),
-    Index { register: Id },
+    Index { register: Option<Id> },
     Deref,
 }
 
@@ -61,6 +61,17 @@ pub(crate) enum Projection {
 pub(crate) struct Place(pub Id, pub Vec<Projection>);
 
 impl Place {
+    /// Erases graph-local index registers for use in a function summary.
+    pub fn canonical(&self) -> Self {
+        let mut place = self.clone();
+        for projection in &mut place.1 {
+            if let Projection::Index { register } = projection {
+                *register = None;
+            }
+        }
+        place
+    }
+
     pub fn deref_prefixes(&self) -> impl Iterator<Item = Place> + '_ {
         self.1
             .iter()
@@ -398,7 +409,9 @@ impl Builder<'_> {
                 },
                 index.span,
             );
-            p.1.push(Projection::Index { register });
+            p.1.push(Projection::Index {
+                register: Some(register),
+            });
         }
         if let E::Field(_, label) = &e.kind {
             p.1.push(Projection::Field(self.types.field_index(e.id)));
@@ -828,7 +841,12 @@ impl Builder<'_> {
                     mode,
                     Place(
                         state,
-                        vec![Projection::Deref, Projection::Index { register: index }],
+                        vec![
+                            Projection::Deref,
+                            Projection::Index {
+                                register: Some(index),
+                            },
+                        ],
                     ),
                 ),
                 None => Use(read_id(index, span)),
@@ -1171,7 +1189,7 @@ impl Graph {
                 check(p.0, live);
                 for proj in &p.1 {
                     if let Projection::Index { register } = proj {
-                        check(*register, live);
+                        check(register.expect("wildcard index in CFG"), live);
                     }
                 }
             };

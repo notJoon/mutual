@@ -4,6 +4,7 @@
 //! share one value stack: a callee's registers start right after its callee slot, where the
 //! caller placed the arguments, and the result replaces the callee slot.
 use crate::cfg::{self, Action, Exit, Graph, Input, Operand, Place, Projection, Rhs};
+use crate::summary::Summaries;
 use crate::{arithmetic, Diagnostic, DiagnosticKind, EntryKind, Program};
 use infer::{
     hir::{ArithOp, BinOp, Builtin, CmpOp, Expr, Function, Pattern, Shape, Type, UnOp},
@@ -242,7 +243,9 @@ fn resolve<'a>(
     for projection in path {
         match projection {
             Projection::Index { register } => {
-                let Value::Integer(n) = stack.get(base + *register as usize)? else {
+                let Value::Integer(n) =
+                    stack.get(base + register.expect("wildcard index in bytecode") as usize)?
+                else {
                     return None;
                 };
                 suffix.push(n.bits() as usize);
@@ -516,7 +519,9 @@ impl Compiler<'_> {
                 let mut from = p.0;
                 for &field in &p.1 {
                     let op = match field {
-                        Projection::Index { register } => Op::Index(dst, from, register),
+                        Projection::Index { register } => {
+                            Op::Index(dst, from, register.expect("wildcard index in CFG"))
+                        }
                         Projection::Field(i) => Op::Field(dst, from, i),
                         Projection::Deref => Op::Deref(dst, from),
                     };
@@ -971,6 +976,10 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
 }
 
 impl Vm {
+    pub(crate) fn function_count(&self) -> usize {
+        self.functions.len()
+    }
+
     pub(crate) fn compile(&mut self, functions: &[Function], types: &infer::Checked) {
         for f in functions {
             let graph = cfg::function(types, f);
@@ -982,25 +991,28 @@ impl Vm {
         &mut self,
         block: &Expr,
         types: &infer::Checked,
+        summaries: &Summaries,
         out: &mut dyn Write,
     ) -> Result<bool, Diagnostic> {
         // The chunk only pushes onto the saved scope, so truncation restores it.
         let scope = self.scope.len();
         let stack = self.stack.clone();
         let lambdas = self.lambdas.len();
-        self.run_statements(block, types, out).inspect_err(|_| {
-            self.scope.truncate(scope);
-            self.stack = stack;
-            if self.lambdas.len() > lambdas {
-                Rc::make_mut(&mut self.lambdas).truncate(lambdas);
-            }
-        })
+        self.run_statements(block, types, summaries, out)
+            .inspect_err(|_| {
+                self.scope.truncate(scope);
+                self.stack = stack;
+                if self.lambdas.len() > lambdas {
+                    Rc::make_mut(&mut self.lambdas).truncate(lambdas);
+                }
+            })
     }
 
     fn run_statements(
         &mut self,
         block: &Expr,
         types: &infer::Checked,
+        summaries: &Summaries,
         out: &mut dyn Write,
     ) -> Result<bool, Diagnostic> {
         let mut locals: Vec<_> = (0..self.stack.len())
@@ -1015,7 +1027,8 @@ impl Vm {
         }
         let first = locals.len();
         let graph = cfg::chunk(types, block, locals);
-        let ownership = crate::ownership::check(types, &graph, self.ownership.clone())?;
+        let ownership =
+            crate::ownership::check(types, summaries, &graph, self.ownership.clone())?.state;
         for (i, l) in graph
             .locals
             .iter()

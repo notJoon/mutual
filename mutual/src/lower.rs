@@ -260,6 +260,7 @@ fn function(
             Some((_, _, id)) => format!("{id}::{fname}"),
             None => fname.to_string(),
         },
+        public: f.is_public(),
         receiver,
         ord,
         body: expr(ast::Expr::Block(body), cx)?,
