@@ -122,6 +122,7 @@ kinds! {
         ANNOTATION => "Represents a type annotation.",
         ARRAY => "Represents array.",
         REPEAT => "Represents an array repetition.",
+        LET => "Represents a pattern condition.",
         IF => "Represents if.",
         MATCH => "Represents match.",
         ARM => "Represents a match arm.",

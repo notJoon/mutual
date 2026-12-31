@@ -6,6 +6,7 @@
 ["import" "pub" "fn" "struct" "enum" "impl" "for" "trait" "copy" "linear"
  "view" "mut" "out" "from" "use" "where" "forall" "once" "dyn" "return"
  "break" "continue" "if" "else" "match" "in" "while" "loop" "unsafe"] @keyword
+(let_condition "let" @keyword)
 "self" @variable.builtin
 
 (function_definition name: (identifier) @function)

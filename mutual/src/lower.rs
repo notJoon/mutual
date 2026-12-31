@@ -314,10 +314,7 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                 Bound(cx.id(), name(s.name().ok_or_else(missing)?)?),
                 cx.ty(s.ty().ok_or_else(missing)?)?,
             ),
-            ast::Statement::Store(s) => Stmt::Store(
-                expr(s.place().ok_or_else(missing)?, cx)?,
-                expr(s.value().ok_or_else(missing)?, cx)?,
-            ),
+            ast::Statement::Store(s) => store(&s, cx)?,
             ast::Statement::Expr(n) => {
                 let value = expr(n, cx)?;
                 if statements.peek().is_none() && !b.has_trailing_semicolon() {
@@ -333,6 +330,87 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
         stmts.push(stmt);
     }
     Ok(ExprKind::Block(stmts, tail))
+}
+
+fn store(s: &ast::Store, cx: &mut Cx) -> Result<Stmt> {
+    let missing = || unsupported(s.syntax());
+    Ok(Stmt::Store(
+        expr(s.place().ok_or_else(missing)?, cx)?,
+        expr(s.value().ok_or_else(missing)?, cx)?,
+    ))
+}
+
+fn match_arm(
+    node: Node,
+    guard: Option<ast::Expr>,
+    body: ast::Statement,
+    cx: &mut Cx,
+) -> Result<Arm> {
+    if node.descendants().any(|n| n.kind() == ARRAY) {
+        return Err(Diagnostic::new(
+            DiagnosticKind::Lower(LowerKind::Unsupported),
+            node.text_range(),
+            "array patterns are unsupported in pattern tests",
+        ));
+    }
+    let pat = cx.pattern(&node)?;
+    let start = cx.locals.len();
+    cx.declare(&pat);
+    let result = (|| {
+        let guard = guard.map(|g| expr(g, cx)).transpose()?;
+        let body = match body {
+            ast::Statement::Expr(e) => expr(e, cx)?,
+            ast::Statement::Store(s) => {
+                let stmt = store(&s, cx)?;
+                cx.expr(s.syntax().text_range(), ExprKind::Block(vec![stmt], None))
+            }
+            _ => return Err(unsupported(&node)),
+        };
+        Ok(Arm(pat, guard, body))
+    })();
+    cx.locals.truncate(start);
+    result
+}
+
+enum Fallback {
+    Else(ast::Expr),
+    Unit,
+    Break,
+}
+
+fn let_match(
+    test: ast::Let,
+    body: Option<ast::Expr>,
+    fallback: Fallback,
+    cx: &mut Cx,
+) -> Result<ExprKind> {
+    use ExprKind as E;
+    let missing = || unsupported(test.syntax());
+    let subject = expr(test.value().ok_or_else(missing)?, cx)?;
+    let mut arm = match_arm(
+        test.pattern().ok_or_else(missing)?,
+        None,
+        ast::Statement::Expr(body.ok_or_else(missing)?),
+        cx,
+    )?;
+    let span = test
+        .syntax()
+        .first_token()
+        .ok_or_else(missing)?
+        .text_range();
+    let discard = Pattern::Discard(cx.id(), span);
+    let other = match fallback {
+        Fallback::Else(branch) => expr(branch, cx)?,
+        Fallback::Unit => {
+            arm.2 = cx.expr(arm.2.span, E::Ann(arm.2.into(), Type::Unit));
+            cx.expr(span, E::Unit)
+        }
+        Fallback::Break => cx.expr(span, E::Break),
+    };
+    Ok(E::Match(
+        subject.into(),
+        vec![arm, Arm(discard, None, other)],
+    ))
 }
 
 fn integer(token: &syntax::SyntaxToken, negative: bool) -> Result<ExprKind> {
@@ -459,17 +537,29 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             return Ok(cx.expr(value.span, E::Ann(value, ty)));
         }
         A::Block(b) => block(b, cx)?,
-        A::If(i) => E::If(
-            operand(i.condition(), cx)?,
-            operand(i.then_branch(), cx)?,
-            optional(i.else_branch(), cx)?,
-        ),
+        A::If(i) => {
+            if let Some(test) = i.test() {
+                let fallback = i.else_branch().map_or(Fallback::Unit, Fallback::Else);
+                let_match(test, i.then_branch(), fallback, cx)?
+            } else {
+                E::If(
+                    operand(i.condition(), cx)?,
+                    operand(i.then_branch(), cx)?,
+                    optional(i.else_branch(), cx)?,
+                )
+            }
+        }
         A::While(w) => {
-            let cond = operand(w.condition(), cx)?;
-            let body = operand(w.body(), cx)?;
             let span = syntax.text_range();
-            let exit = cx.expr(span, E::Break);
-            E::Loop(cx.expr(span, E::If(cond, body, Some(exit.into()))).into())
+            let body = if let Some(test) = w.test() {
+                let_match(test, w.body(), Fallback::Break, cx)?
+            } else {
+                let cond = operand(w.condition(), cx)?;
+                let body = operand(w.body(), cx)?;
+                let exit = cx.expr(span, E::Break);
+                E::If(cond, body, Some(exit.into()))
+            };
+            E::Loop(cx.expr(span, body).into())
         }
         A::Loop(l) => E::Loop(operand(l.body(), cx)?),
         A::Break(_) => E::Break,
@@ -580,26 +670,15 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         A::Other(n) if n.kind() == MATCH => {
             let subject = node_expr(first(n)?, cx)?;
             let mut arms = Vec::new();
-            for arm in n.children().skip(1) {
-                let node = first(&arm)?;
-                if node.descendants().any(|n| n.kind() == ARRAY) {
-                    return Err(Diagnostic::new(
-                        DiagnosticKind::Lower(LowerKind::Unsupported),
-                        node.text_range(),
-                        "array patterns are unsupported in match arms",
-                    ));
-                }
-                let pat = cx.pattern(&node)?;
-                let start = cx.locals.len();
-                cx.declare(&pat);
-                let guard = arm
-                    .children()
-                    .find(|n| n.kind() == GUARD)
-                    .map(|g| node_expr(first(&g)?, cx))
-                    .transpose()?;
-                let body = node_expr(last(&arm)?, cx)?;
-                arms.push(Arm(pat, guard, body));
-                cx.locals.truncate(start);
+            for node in n.children().skip(1) {
+                let missing = || unsupported(&node);
+                let arm = ast::Arm::cast(node.clone()).ok_or_else(missing)?;
+                arms.push(match_arm(
+                    arm.pattern().ok_or_else(missing)?,
+                    arm.guard(),
+                    arm.body().ok_or_else(missing)?,
+                    cx,
+                )?);
             }
             E::Match(subject.into(), arms)
         }

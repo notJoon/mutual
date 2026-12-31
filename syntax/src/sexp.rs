@@ -79,6 +79,7 @@ pub fn sexp(node: &SyntaxNode) -> String {
         LAMBDA => "lambda",
         ARRAY => "array",
         REPEAT => "repeat",
+        LET => "let",
         IF => "if",
         MATCH => "match",
         ARM => "arm",

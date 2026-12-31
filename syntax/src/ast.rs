@@ -18,6 +18,8 @@ view! {
     PrefixExpr => "Views a prefix operator and its operand.",
     Group => "Views a parenthesized expression or type.",
     Annotation => "Views an expression with a type annotation.",
+    Arm => "Views a match arm.",
+    Let => "Views a pattern condition.",
     IfExpr => "Views a condition and its branches.",
     WhileExpr => "Views a conditional loop.",
     LoopExpr => "Views an unconditional loop.",
@@ -158,12 +160,7 @@ impl Block {
 
     /// Iterates over statements, including the trailing expression.
     pub fn statements(&self) -> impl Iterator<Item = Statement> {
-        self.0.children().map(|n| match n.kind() {
-            BIND | MUT_BIND => Statement::Bind(Binding(n)),
-            MUT_DECL => Statement::Declare(Declaration(n)),
-            STORE => Statement::Store(Store(n)),
-            _ => Statement::Expr(Expr::cast(n.clone()).unwrap_or(Expr::Other(n))),
-        })
+        self.0.children().map(Statement::from)
     }
 
     /// Returns whether a semicolon terminates the final statement.
@@ -187,6 +184,60 @@ pub enum Statement {
     Store(Store),
     /// Evaluates an expression.
     Expr(Expr),
+}
+
+impl From<SyntaxNode> for Statement {
+    fn from(n: SyntaxNode) -> Self {
+        match n.kind() {
+            BIND | MUT_BIND => Statement::Bind(Binding(n)),
+            MUT_DECL => Statement::Declare(Declaration(n)),
+            STORE => Statement::Store(Store(n)),
+            _ => Statement::Expr(Expr::cast(n.clone()).unwrap_or(Expr::Other(n))),
+        }
+    }
+}
+
+impl Arm {
+    /// Wraps a match arm.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == ARM).then_some(Self(node))
+    }
+
+    /// Returns the pattern node.
+    pub fn pattern(&self) -> Option<SyntaxNode> {
+        self.0.first_child()
+    }
+
+    /// Returns the guard expression.
+    pub fn guard(&self) -> Option<Expr> {
+        Expr::cast(child(&self.0, GUARD)?.first_child()?)
+    }
+
+    /// Returns the arm body.
+    pub fn body(&self) -> Option<Statement> {
+        self.0
+            .children()
+            .skip(1)
+            .find(|n| n.kind() != GUARD)
+            .map(Statement::from)
+    }
+}
+
+impl Let {
+    /// Returns the underlying condition node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        &self.0
+    }
+
+    /// Returns the pattern node.
+    pub fn pattern(&self) -> Option<SyntaxNode> {
+        self.0.first_child()
+    }
+
+    /// Returns the expression tested against the pattern.
+    pub fn value(&self) -> Option<Expr> {
+        Expr::cast(self.0.children().nth(1)?)
+    }
 }
 
 macro_rules! syntax_enum {
@@ -376,6 +427,11 @@ impl Annotation {
 }
 
 impl IfExpr {
+    /// Returns the pattern condition, when present.
+    pub fn test(&self) -> Option<Let> {
+        self.0.first_child().filter(|n| n.kind() == LET).map(Let)
+    }
+
     /// Returns the condition node.
     pub fn condition(&self) -> Option<Expr> {
         Expr::cast(self.0.first_child()?)
@@ -393,6 +449,11 @@ impl IfExpr {
 }
 
 impl WhileExpr {
+    /// Returns the pattern condition, when present.
+    pub fn test(&self) -> Option<Let> {
+        self.0.first_child().filter(|n| n.kind() == LET).map(Let)
+    }
+
     /// Returns the condition node.
     pub fn condition(&self) -> Option<Expr> {
         Expr::cast(self.0.first_child()?)
@@ -431,6 +492,11 @@ impl Declaration {
 }
 
 impl Store {
+    /// Returns the underlying assignment node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        &self.0
+    }
+
     /// Returns the place node.
     pub fn place(&self) -> Option<Expr> {
         Expr::cast(self.0.first_child()?)

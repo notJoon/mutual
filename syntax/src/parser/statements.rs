@@ -64,17 +64,55 @@ impl Parser<'_> {
             self.finish(start, ERROR);
         }
         let checkpoint = self.checkpoint();
+        if self.eat(MUT_KW) {
+            self.name_atom()?;
+            let kind = if self.eat(COLON) {
+                self.ty()?;
+                if self.kind() == EQ {
+                    let error = self.unexpected(Expected::StatementEnd);
+                    return Err(error.hint("annotate the value, as in `mut x = (1 : i32)`"));
+                }
+                MUT_DECL
+            } else {
+                self.need(EQ)?;
+                self.expr()?;
+                MUT_BIND
+            };
+            self.finish(checkpoint.event, kind);
+            return Ok(());
+        }
+        let binding_candidate = match self.kind() {
+            L_PAREN | L_BRACK => true,
+            MINUS => self.next() == INTEGER,
+            IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
+            token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
+        };
+        if binding_candidate {
+            if self.pattern().is_ok() && self.eat(EQ) {
+                self.expr()?;
+                self.finish(checkpoint.event, BIND);
+                return Ok(());
+            }
+            self.rewind(checkpoint);
+        }
+        self.statement_body(checkpoint, false)
+    }
+
+    pub(super) fn statement_body(&mut self, checkpoint: Checkpoint, in_arm: bool) -> Result {
+        let at_end = |p: &Self| {
+            matches!(p.kind(), EOF | R_BRACE | NEWLINE | SEMI) || (in_arm && p.kind() == COMMA)
+        };
         let kind = match self.kind() {
             RETURN_KW => {
                 self.bump();
-                if !matches!(self.kind(), EOF | R_BRACE | NEWLINE | SEMI) {
+                if !at_end(self) {
                     self.expr()?;
                 }
                 RETURN
             }
             BREAK_KW => {
                 self.bump();
-                if !matches!(self.kind(), EOF | R_BRACE | NEWLINE | SEMI) {
+                if !at_end(self) {
                     let error = self.unexpected(Expected::StatementEnd);
                     return Err(error.hint("`break` does not take a value"));
                 }
@@ -84,39 +122,9 @@ impl Parser<'_> {
                 self.bump();
                 CONTINUE
             }
-            MUT_KW => {
-                self.bump();
-                self.name_atom()?;
-                if self.eat(COLON) {
-                    self.ty()?;
-                    if self.kind() == EQ {
-                        let error = self.unexpected(Expected::StatementEnd);
-                        return Err(error.hint("annotate the value, as in `mut x = (1 : i32)`"));
-                    }
-                    MUT_DECL
-                } else {
-                    self.need(EQ)?;
-                    self.expr()?;
-                    MUT_BIND
-                }
-            }
             _ => {
-                let binding_candidate = match self.kind() {
-                    L_PAREN | L_BRACK => true,
-                    MINUS => self.next() == INTEGER,
-                    IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
-                    token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
-                };
-                if binding_candidate {
-                    if self.pattern().is_ok() && self.eat(EQ) {
-                        self.expr()?;
-                        self.finish(checkpoint.event, BIND);
-                        return Ok(());
-                    }
-                    self.rewind(checkpoint);
-                }
                 let place = self.expr()?;
-                if self.kind() == COLON {
+                if !in_arm && self.kind() == COLON {
                     // Consuming the type keeps a `;` in `[T; n]` from ending the statement.
                     let error = self.unexpected(Expected::StatementEnd);
                     self.bump();

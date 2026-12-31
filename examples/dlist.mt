@@ -33,34 +33,28 @@ impl List {
   }
 
   fn push_back(&mut self, v: i32) {
-    match self.alloc(v) {
-      Nil -> ()
-      At(i) -> {
-        match self.tail {
-          Nil -> { self.head := At(i) }
-          At(t) -> {
-            self.nodes[t].next := At(i)
-            self.nodes[i].prev := At(t)
-          }
+    if let At(i) = self.alloc(v) {
+      match self.tail {
+        Nil -> self.head := At(i)
+        At(t) -> {
+          self.nodes[t].next := At(i)
+          self.nodes[i].prev := At(t)
         }
-        self.tail := At(i)
       }
+      self.tail := At(i)
     }
   }
 
   fn push_front(&mut self, v: i32) {
-    match self.alloc(v) {
-      Nil -> ()
-      At(i) -> {
-        match self.head {
-          Nil -> { self.tail := At(i) }
-          At(h) -> {
-            self.nodes[h].prev := At(i)
-            self.nodes[i].next := At(h)
-          }
+    if let At(i) = self.alloc(v) {
+      match self.head {
+        Nil -> self.tail := At(i)
+        At(h) -> {
+          self.nodes[h].prev := At(i)
+          self.nodes[i].next := At(h)
         }
-        self.head := At(i)
       }
+      self.head := At(i)
     }
   }
 
@@ -68,12 +62,12 @@ impl List {
   fn remove(&mut self, i: usize) -> i32 {
     n = self.nodes[i]
     match n.prev {
-      Nil -> { self.head := n.next }
-      At(p) -> { self.nodes[p].next := n.next }
+      Nil -> self.head := n.next
+      At(p) -> self.nodes[p].next := n.next
     }
     match n.next {
-      Nil -> { self.tail := n.prev }
-      At(q) -> { self.nodes[q].prev := n.prev }
+      Nil -> self.tail := n.prev
+      At(q) -> self.nodes[q].prev := n.prev
     }
     self.nodes[i].next := self.free
     self.free := At(i)
@@ -82,27 +76,17 @@ impl List {
 
   fn print_forward(&self) {
     mut cur = self.head
-    loop {
-      match cur {
-        Nil -> { break }
-        At(i) -> {
-          print(self.nodes[i].val)
-          cur := self.nodes[i].next
-        }
-      }
+    while let At(i) = cur {
+      print(self.nodes[i].val)
+      cur := self.nodes[i].next
     }
   }
 
   fn print_backward(&self) {
     mut cur = self.tail
-    loop {
-      match cur {
-        Nil -> { break }
-        At(i) -> {
-          print(self.nodes[i].val)
-          cur := self.nodes[i].prev
-        }
-      }
+    while let At(i) = cur {
+      print(self.nodes[i].val)
+      cur := self.nodes[i].prev
     }
   }
 }

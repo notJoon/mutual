@@ -106,3 +106,128 @@ for i in 0.. { f::<u8>(i) }
             (identifier))))
       (path
         (identifier)))))
+
+==================
+Pattern conditions and assignment in an arm
+==================
+if let Some(x) = opt {
+  while let Some(y) = cur { match y { A -> cur := x } }
+}
+---
+
+(source_file
+  (if_expression
+    (let_condition
+      (path
+        (identifier))
+      (path
+        (identifier))
+      (path
+        (identifier)))
+    (block
+      (let_condition
+        (path
+          (identifier))
+        (path
+          (identifier))
+        (path
+          (identifier)))
+      (block
+        (match_expression
+          (path
+            (identifier))
+          (arm
+            (path
+              (identifier))
+            (assignment
+              (path
+                (identifier))
+              (path
+                (identifier)))))))))
+
+==================
+Equality with a variable named let
+==================
+if let == x {}
+---
+
+(source_file
+  (if_expression
+    (binary
+      (path
+        (identifier))
+      (path
+        (identifier)))
+    (block)))
+
+==================
+Grouped logical operators in pattern conditions
+==================
+if let true = (a && b) {}
+while let true = (a || b) {}
+---
+
+(source_file
+  (if_expression
+    (let_condition
+      (boolean)
+      (tuple
+        (binary
+          (path
+            (identifier))
+          (path
+            (identifier)))))
+    (block))
+  (let_condition
+    (boolean)
+    (tuple
+      (binary
+        (path
+          (identifier))
+        (path
+          (identifier)))))
+  (block))
+
+==================
+Comparison and bitwise operands in pattern conditions
+==================
+if let true = a & mask == f(b || c) {}
+---
+
+(source_file
+  (if_expression
+    (let_condition
+      (boolean)
+      (binary
+        (binary
+          (path
+            (identifier))
+          (path
+            (identifier)))
+        (call
+          (path
+            (identifier))
+          (binary
+            (path
+              (identifier))
+            (path
+              (identifier))))))
+    (block)))
+
+==================
+Logical AND in an if let subject
+:error
+==================
+if let true = a && b {}
+---
+
+(source_file)
+
+==================
+Logical OR in a while let subject
+:error
+==================
+while let true = a || b {}
+---
+
+(source_file)

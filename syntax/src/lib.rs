@@ -127,10 +127,6 @@ impl fmt::Display for Expected {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Construct {
-    /// Reports `if let`.
-    IfLet,
-    /// Reports `while let`.
-    WhileLet,
     /// Reports a `let` binding.
     Let,
     /// Reports a `const` item.
@@ -154,8 +150,6 @@ pub enum Construct {
 impl fmt::Display for Construct {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::IfLet => "`if let` is not supported",
-            Self::WhileLet => "`while let` is not supported",
             Self::Let => "bindings are written without `let`",
             Self::Const => "`const` items are not supported",
             Self::Use => "`use` declarations are not supported",
@@ -288,9 +282,6 @@ impl Error {
             ErrorKind::InvalidPlace => "`:=` needs a variable, field, index, or `*` place",
             ErrorKind::NestingLimit => "split the code with intermediate bindings or functions",
             ErrorKind::ItemInFunction => "move the declaration out of the function",
-            ErrorKind::Unsupported(Construct::IfLet | Construct::WhileLet) => {
-                "use `match` to test a pattern"
-            }
             ErrorKind::Unsupported(Construct::Let) => {
                 "write `x = 1`, or `mut x = 1` for a mutable binding"
             }

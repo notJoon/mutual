@@ -243,9 +243,7 @@ impl Parser<'_> {
                 return Ok(false);
             }
             IF_KW => {
-                self.bump();
-                self.reject_let(Construct::IfLet)?;
-                self.expression(true)?;
+                self.condition()?;
                 self.block()?;
                 if self.eat(ELSE_KW) {
                     if self.kind() == IF_KW {
@@ -269,9 +267,7 @@ impl Parser<'_> {
                 FOR
             }
             WHILE_KW => {
-                self.bump();
-                self.reject_let(Construct::WhileLet)?;
-                self.expression(true)?;
+                self.condition()?;
                 self.block()?;
                 WHILE
             }
@@ -295,13 +291,49 @@ impl Parser<'_> {
         Ok(false)
     }
 
-    fn reject_let(&self, construct: Construct) -> Result {
-        if self.kind() == IDENT
-            && self.text() == "let"
-            && matches!(self.next(), IDENT | L_PAREN | L_BRACK | UNDERSCORE)
-        {
-            return Err(self.error(ErrorKind::Unsupported(construct)));
+    fn condition(&mut self) -> Result {
+        let keyword = self.bump();
+        if self.kind() != IDENT || self.text() != "let" {
+            return self.expression(true).map(drop);
         }
+        let speculative = match self.next() {
+            IDENT | UNDERSCORE | INTEGER | STRING | TRUE_KW | FALSE_KW | MUT_KW => false,
+            L_PAREN | L_BRACK | MINUS => true,
+            _ => return self.expression(true).map(drop),
+        };
+        let checkpoint = self.checkpoint();
+        self.bump();
+        self.eat(NEWLINE);
+        if self.kind() == MUT_KW {
+            return Err(self
+                .unexpected(Expected::Pattern)
+                .hint("patterns cannot use `mut`"));
+        }
+        let pattern = self.pattern();
+        if speculative && (pattern.is_err() || self.kind() != EQ) {
+            self.rewind(checkpoint);
+            return self.expression(true).map(drop);
+        }
+        pattern?;
+        if self.kind() == EQ_EQ {
+            let hint = if keyword == IF_KW {
+                "`if let` tests a pattern with `=`"
+            } else {
+                "`while let` tests a pattern with `=`"
+            };
+            return Err(self.unexpected(EQ).hint(hint));
+        }
+        self.need(EQ)?;
+        self.nested(|p| p.binary(4, true))?;
+        if matches!(self.operator(), Some((AMP_AMP | PIPE_PIPE, _))) {
+            let hint = if keyword == IF_KW {
+                "`if let` cannot be combined with `&&` or `||`; nest an `if`"
+            } else {
+                "`while let` cannot be combined with `&&` or `||`; nest an `if`"
+            };
+            return Err(self.unexpected(L_BRACE).hint(hint));
+        }
+        self.finish(checkpoint.event, LET);
         Ok(())
     }
 
@@ -326,7 +358,7 @@ impl Parser<'_> {
                 continue;
             }
             let hint = match self.kind() {
-                EQ | COLON_EQ => "wrap the arm body in `{ }`",
+                EQ => "assign with `:=`, or wrap a binding in `{ }`",
                 _ => "separate match arms with `,` or a line break",
             };
             let error = self
@@ -358,9 +390,13 @@ impl Parser<'_> {
             _ => None,
         };
         self.need(THIN_ARROW).map_err(|e| e.with_hint(hint))?;
-        let hint = matches!(self.kind(), BREAK_KW | CONTINUE_KW | RETURN_KW | MUT_KW)
-            .then_some("wrap the arm body in `{ }`");
-        self.expr().map_err(|e| e.with_hint(hint))?;
+        if self.kind() == MUT_KW {
+            return Err(self
+                .unexpected(Expected::Expression)
+                .hint("wrap the arm body in `{ }`"));
+        }
+        let body = self.checkpoint();
+        self.statement_body(body, true)?;
         self.finish(arm, ARM);
         Ok(())
     }

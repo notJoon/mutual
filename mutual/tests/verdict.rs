@@ -598,6 +598,25 @@ fn rollback(t: Tx) {
 }
 ";
 
+pair!(if_let_scope,
+    "enum Opt { Some(u8), Empty }
+     fn main() { if let Some(x) = Some(7) { print(x) } }" => "7\n",
+    "enum Opt { Some(u8), Empty }
+     fn main() { if let Some(x) = Empty {} else { print(x) } }" => DiagnosticKind::Type(infer::ErrorKind::UnboundVariable), "x");
+
+pair!(if_let_linear_discard,
+    &format!("{TX}fn main() {{
+        p = (begin(2), false)
+        if let (t, true) = p {{ rollback(t) }} else {{ (t, _) = p; rollback(t) }}
+    }}") => "2\n",
+    &format!("{TX}fn main() {{ if let (t, true) = (begin(2), false) {{ rollback(t) }} }}") => Ownership, "linear value is dropped");
+
+pair!(while_let_restore,
+    "enum Opt { Some(Box<u8>), Empty }
+     fn main() { mut p = Some(box(3)); while let Some(b) = p { print(unbox(b)); p := Empty } }" => "3\n",
+    "enum Opt { Some(Box<u8>), Empty }
+     fn main() { mut p = Some(box(3)); while let Some(b) = p { print(unbox(b)) } }" => Ownership, "moved");
+
 pair!(place_match_discard,
     &format!("{TX}fn show(r: &mut (Tx, bool)) {{
         match *r {{ (_, flag) -> print(flag) }}

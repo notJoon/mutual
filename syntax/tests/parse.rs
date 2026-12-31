@@ -71,6 +71,21 @@ fn grammar_boundaries() {
             "match x { -1 -> 0, _ -> 1 }",
             "(match x (arm -1 0) (arm _ 1))",
         ),
+        (
+            "match x { A -> p.f := 0, B -> break, C -> continue, D -> return, E -> return 1 }",
+            "(match x (arm A (store (. p f) 0)) (arm B (break)) (arm C (continue)) (arm D (return)) (arm E (return 1)))",
+        ),
+        ("match x { A -> return\n B -> 1 }", "(match x (arm A (return)) (arm B 1))"),
+        (
+            "if let\nSome(x) = a {} else if let -1 = y {} else {}",
+            "(if (let (Some x) a) (block) (if (let -1 y) (block) (block)))",
+        ),
+        ("while let (x, true) = f() {}", "(while (let (tuple x true) (call f)) (block))"),
+        ("if let == x {}", "(if (== let x) (block))"),
+        ("if let {}", "(if let (block))"),
+        ("if let(a) == b {}", "(if (== (call let a) b) (block))"),
+        ("if let[0] == 1 {}", "(if (== (index let 0) 1) (block))"),
+        ("if let - 1 > 0 {}", "(if (> (- let 1) 0) (block))"),
     ] {
         if src.starts_with("fn ") {
             assert_eq!(sexp(&parse(src).into_result().unwrap()), tree);
@@ -82,8 +97,15 @@ fn grammar_boundaries() {
         parse("fn f()\n{ g() }").errors[0].kind,
         ErrorKind::TopLevelStatement
     );
-    for src in ["a + b := c", "*f() := c"] {
-        assert_eq!(parse(&body(src)).errors[0].kind, ErrorKind::InvalidPlace);
+    for (src, place) in [
+        ("a + b := c", "a + b"),
+        ("*f() := c", "*f()"),
+        ("match x { A -> 1 := 2 }", "1"),
+    ] {
+        let src = body(src);
+        let error = &parse(&src).errors[0];
+        assert_eq!(error.kind, ErrorKind::InvalidPlace);
+        assert_eq!(&src[error.span], place);
     }
 }
 
@@ -328,6 +350,21 @@ fn diagnostic_guidance() {
             "fn f() { a & b | c }",
             Some("use parentheses to group the operators"),
             Some("previous operator here"),
+        ),
+        (
+            "fn f() { match x { A -> mut y = 1 } }",
+            Some("wrap the arm body in `{ }`"),
+            None,
+        ),
+        (
+            "fn f() { match x { A -> x = 1 } }",
+            Some("assign with `:=`, or wrap a binding in `{ }`"),
+            None,
+        ),
+        (
+            "fn f() { if let P = a && b {} }",
+            Some("`if let` cannot be combined with `&&` or `||`; nest an `if`"),
+            None,
         ),
         ("fn f(", None, Some("opened here")),
     ] {
