@@ -102,6 +102,16 @@ fn assert_execution(src: &str, expected_output: &str, error: Option<(mutual::Run
 }
 
 #[test]
+fn explicit_panic() {
+    for (src, call) in [
+        ("fn main() -> bool { loop { panic(); break } }", "panic()"),
+        ("fn main() { f = panic; f(); print(true) }", "f()"),
+    ] {
+        assert_execution(src, "", Some((mutual::RuntimeKind::Panic, call)));
+    }
+}
+
+#[test]
 fn integer_boundaries() {
     use mutual::RuntimeKind::{InvalidShift, Overflow};
     for (expr, expected) in [

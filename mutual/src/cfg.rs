@@ -854,6 +854,10 @@ impl Builder<'_> {
             E::App(_, args) if self.types.array_len(e.id).is_some() => {
                 Some(Len(self.operand(&args[0], false, false)))
             }
+            E::App(..) if self.types.panics(e.id) => {
+                self.end(Fail(RuntimeKind::Panic), span);
+                None
+            }
             E::App(f, args) => {
                 if let Some(take) = self.types.print_by_value(e.id) {
                     let arg = self.operand(&args[0], false, take);

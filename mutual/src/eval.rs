@@ -38,6 +38,8 @@ pub enum RuntimeKind {
     InvalidValue,
     /// The output writer returned an error.
     Output,
+    /// The program explicitly called `panic`.
+    Panic,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -52,6 +54,7 @@ impl fmt::Display for RuntimeKind {
             Self::Uninitialized => "read of an uninitialized local",
             Self::InvalidValue => "unexpected value",
             Self::Output => "failed to write output",
+            Self::Panic => "explicit panic",
         })
     }
 }
@@ -1495,6 +1498,7 @@ impl Code {
                             regs[r] = Value::Unit;
                             continue;
                         }
+                        Value::Builtin(Builtin::Panic) => fail!(RuntimeKind::Panic, 0),
                         Value::Function(f) => (&*functions[*f as usize], 0),
                         Value::Closure(c) => (&*lambdas[c.code as usize].code, c.len),
                         _ => fail!(RuntimeKind::InvalidValue, 0),

@@ -146,15 +146,18 @@ pub enum Builtin {
     Box,
     /// Extracts a boxed value.
     Unbox,
+    /// Stops execution with a runtime error.
+    Panic,
 }
 
 impl Builtin {
-    /// Recognizes `print`, `box`, and `unbox` by their source names.
+    /// Recognizes a prelude function by its source name.
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "print" => Some(Self::Print),
             "box" => Some(Self::Box),
             "unbox" => Some(Self::Unbox),
+            "panic" => Some(Self::Panic),
             _ => None,
         }
     }

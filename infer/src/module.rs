@@ -8,6 +8,7 @@ pub struct Checked {
     array_lengths: HashMap<ExprId, usize>,
     fields: HashMap<ExprId, usize>,
     print_by_value: HashMap<ExprId, bool>,
+    panics: std::collections::HashSet<ExprId>,
     types: Vec<Option<InferredType>>,
     grades: Vec<Option<Grade>>,
     referents: HashMap<ExprId, Vec<Referent>>,
@@ -103,6 +104,11 @@ impl Checked {
         self.print_by_value.get(&id).copied()
     }
 
+    /// Whether the call is a direct prelude `panic` call, which diverges.
+    pub fn panics(&self, id: ExprId) -> bool {
+        self.panics.contains(&id)
+    }
+
     /// Fixed extent for a checked index or intrinsic length call.
     pub fn array_len(&self, id: ExprId) -> Option<usize> {
         self.array_lengths.get(&id).copied()
@@ -189,7 +195,7 @@ pub fn check_module(module: &hir::Module) -> Result<Checked, Vec<Diagnostic>> {
 /// whole session, because every fragment records into one [`Checked`].
 ///
 /// A failed declaration group or statement fragment leaves the session unchanged.
-/// A new session provides the `Box` type and the functions `print`, `box`, and `unbox`.
+/// A new session provides the `Box` type and the functions `print`, `box`, `unbox`, and `panic`.
 #[derive(Clone)]
 pub struct Session {
     entry: Infer,
@@ -202,15 +208,16 @@ impl Default for Session {
         let mut entry = Infer::default();
         let b = &mut entry.bindings;
         b.data.insert("Box".into(), (Grade::Affine, vec![false]));
-        let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Ty, Ty)| {
+        let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Vec<Ty>, Ty)| {
             let a = b.parameter(c, "a");
-            let (arg, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
-            let sig = All(vec![a], arrow(vec![arg], res).into());
+            let (args, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
+            let sig = All(vec![a], arrow(args, res).into());
             b.globals.insert(name.into(), (sig, None));
         };
-        def("print", Constraint::UNRESTRICTED, |a, _| (a, Unit));
-        def("box", Constraint::VIEW_FREE, |a, b| (a, b));
-        def("unbox", Constraint::VIEW_FREE, |a, b| (b, a));
+        def("print", Constraint::UNRESTRICTED, |a, _| (vec![a], Unit));
+        def("box", Constraint::VIEW_FREE, |a, b| (vec![a], b));
+        def("unbox", Constraint::VIEW_FREE, |a, b| (vec![b], a));
+        def("panic", Constraint::ANY, |a, _| (vec![], a));
         Self {
             entry,
             checked: Checked::default(),
@@ -529,6 +536,7 @@ impl Infer {
         checked.array_lengths.extend(self.array_lengths.drain());
         checked.fields.extend(self.fields.drain());
         checked.print_by_value.extend(self.print_by_value.drain());
+        checked.panics.extend(self.panics.drain());
         checked.targets.extend(self.targets.drain());
     }
 }

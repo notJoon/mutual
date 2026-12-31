@@ -20,42 +20,40 @@ fn empty() -> List {
 }
 
 impl List {
-  // A full list returns Nil, so push ignores the value.
-  fn alloc(&mut self, v: i32) -> Link {
+  // Returns the slot index, or panics if the list is full.
+  fn alloc(&mut self, v: i32) -> usize {
     match self.free {
-      Nil -> Nil
+      Nil -> panic()
       At(i) -> {
         self.free := self.nodes[i].next
         self.nodes[i] := Node { val: v, prev: Nil, next: Nil }
-        At(i)
+        i
       }
     }
   }
 
   fn push_back(&mut self, v: i32) {
-    if let At(i) = self.alloc(v) {
-      match self.tail {
-        Nil -> self.head := At(i)
-        At(t) -> {
-          self.nodes[t].next := At(i)
-          self.nodes[i].prev := At(t)
-        }
+    i = self.alloc(v)
+    match self.tail {
+      Nil -> self.head := At(i)
+      At(t) -> {
+        self.nodes[t].next := At(i)
+        self.nodes[i].prev := At(t)
       }
-      self.tail := At(i)
     }
+    self.tail := At(i)
   }
 
   fn push_front(&mut self, v: i32) {
-    if let At(i) = self.alloc(v) {
-      match self.head {
-        Nil -> self.tail := At(i)
-        At(h) -> {
-          self.nodes[h].prev := At(i)
-          self.nodes[i].next := At(h)
-        }
+    i = self.alloc(v)
+    match self.head {
+      Nil -> self.tail := At(i)
+      At(h) -> {
+        self.nodes[h].prev := At(i)
+        self.nodes[i].next := At(h)
       }
-      self.head := At(i)
     }
+    self.head := At(i)
   }
 
   // Unlinks slot i in O(1) and returns its value.

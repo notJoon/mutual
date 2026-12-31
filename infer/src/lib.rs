@@ -481,6 +481,7 @@ struct Infer {
     array_lengths: HashMap<ExprId, usize>,
     fields: HashMap<ExprId, usize>,
     print_by_value: HashMap<ExprId, bool>,
+    panics: std::collections::HashSet<ExprId>,
     pattern_integers: Vec<(Ty, i128, TextRange)>,
     first_id: usize,
     solutions: Vec<Option<Ty>>,
@@ -1702,6 +1703,10 @@ impl Infer {
                     self.check(&xs[0], &args[0])?;
                 } else {
                     self.arguments(xs, &args)?;
+                }
+                if self.direct_builtin(callee, "panic") {
+                    self.panics.insert(e.id);
+                    self.diverges = true;
                 }
                 res
             }

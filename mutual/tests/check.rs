@@ -104,6 +104,11 @@ rejects! {
     widening: "fn f(x: i32) -> i64 { x }" => Type(Mismatch), "x",
     immutable: "fn f() { x = 1i32; x := 2i32 }" => Type(NotMutable), "x",
     outside: "fn f() { break }" => Type(BreakOutsideLoop), "break",
+    panic_alias_keeps_break_reachable: "fn f() -> bool { stop = panic; loop { stop(); break } }"
+        => Type(Mismatch), "loop { stop(); break }",
+    panic_alias_requires_initialization: "fn f(c: bool) {
+        stop = panic; mut x: i32; if c { x := 1 } else { stop() }; print(x)
+    }" => mutual::DiagnosticKind::Ownership, "x",
     condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Type(Mismatch), "x",
     unbound: "fn f() -> i32 { g() }" => Type(UnboundVariable), "g",
     range_outside_for: "fn f() { r = 0..3 }" => Lower(LowerKind::Unsupported), "0..3",

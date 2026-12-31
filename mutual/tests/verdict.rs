@@ -270,6 +270,16 @@ pair!(linear_return,
     transaction!("fn main() { rollback(begin()) }") => "3\n",
     transaction!("fn f(t: Tx) { return }") => Ownership, "dropped");
 
+pair!(linear_panic,
+    transaction!("fn f(t: Tx, c: bool) { match c { true -> rollback(t), false -> panic() } }
+                  fn main() { f(begin(), true) }") => "3\n",
+    transaction!("fn f(t: Tx, c: bool) { match c { true -> rollback(t), false -> () } }") => Ownership, "dropped");
+
+pair!(initialization_after_panic_branch,
+    "fn f(c: bool) { mut x: i32; if c { x := 1 } else { panic() }; print(x) }
+     fn main() { f(true) }" => "1\n",
+    "fn f(c: bool) { panic = () -> (); mut x: i32; if c { x := 1 } else { panic() }; print(x) }" => Ownership, "before it is assigned");
+
 pair!(linear_projected_store,
     transaction!("fn main() { mut x = (begin(), true); x.1 := false; (t, _) = x; rollback(t) }") => "3\n",
     transaction!("fn main() { mut x = (begin(), true); x.0 := begin(); (t, _) = x; rollback(t) }") => Ownership, "dropped");

@@ -553,6 +553,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                         frame.values.push(Value::Unit);
                         continue;
                     }
+                    Value::Builtin(Builtin::Panic) => return Err(error(RuntimeKind::Panic)),
                     Value::Function(f) => Frame::new(
                         &f.body,
                         f.params
