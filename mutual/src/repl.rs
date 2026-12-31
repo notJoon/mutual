@@ -1,6 +1,6 @@
 mod highlight;
 
-use super::render;
+use super::{render, stderr};
 use mutual::{Diagnostic, DiagnosticKind, ReplSession, RuntimeKind};
 use rustyline::{error::ReadlineError, history::DefaultHistory, Editor};
 use std::{
@@ -60,15 +60,63 @@ struct LoadedFile {
     path: PathBuf,
     range: TextRange,
     before: ReplSession,
+    /// Number of accepted inputs in `before`.
+    inputs: usize,
+}
+
+const COMMANDS: &str = ":load <path>  Load or switch files\n\
+                        :cancel       Discard the unfinished input\n\
+                        :help         List the commands\n\
+                        clear         Clear the screen\n\
+                        exit, :quit   Quit the REPL";
+
+enum Command<'a> {
+    Load(&'a Path),
+    Cancel,
+    Help,
+    Quit,
+}
+
+/// Parses a line starting with `:`. An unknown name yields `None`, and misuse yields a message and
+/// its help.
+fn command(line: &str) -> Option<Result<Command<'_>, (String, String)>> {
+    let (name, args) = line
+        .split_once(char::is_whitespace)
+        .map_or((line, ""), |(name, args)| (name, args.trim()));
+    let command = match name {
+        ":load" if args.is_empty() => {
+            let help = "write `:load <path>`".into();
+            return Some(Err(("`:load` requires a path".into(), help)));
+        }
+        ":load" => return Some(Ok(Command::Load(Path::new(args)))),
+        ":cancel" => Command::Cancel,
+        ":help" => Command::Help,
+        ":quit" => Command::Quit,
+        _ => return None,
+    };
+    if !args.is_empty() {
+        let help = format!("write `{name}` on its own");
+        return Some(Err((format!("`{name}` takes no arguments"), help)));
+    }
+    Some(Ok(command))
+}
+
+const COMMAND_HELP: &str = "the commands are `:load <path>`, `:cancel`, `:help` and `:quit`";
+
+fn command_error(message: &str, help: &str) {
+    stderr!("<repl>: error[Command]: {message}");
+    stderr!("help: {help}");
 }
 
 /// Diagnostics use offsets in the combined session source, but users need locations in their input or file.
+/// A span in an earlier accepted input is shown relative to that input.
 fn report(
     src: &str,
     errors: Vec<Diagnostic>,
     input: TextRange,
     path: &Path,
     loaded: Option<&LoadedFile>,
+    earlier: &[TextRange],
 ) -> io::Result<()> {
     let mut indices = HashMap::new();
     for mut error in errors {
@@ -77,16 +125,19 @@ fn report(
         }
         let (range, file) = std::iter::once((input, path))
             .chain(loaded.map(|file| (file.range, file.path.as_path())))
+            .chain(earlier.iter().map(|range| (*range, Path::new("<repl>"))))
             .find(|(range, _)| {
                 error.span.is_none_or(|s| range.contains_range(s))
-                    && error.related.is_none_or(|(s, _)| range.contains_range(s))
+                    && error.notes.iter().all(|(s, _)| range.contains_range(*s))
             })
             .unwrap_or((
                 TextRange::up_to(TextSize::of(src)),
                 Path::new("<repl session>"),
             ));
         error.span = error.span.map(|s| s - range.start());
-        error.related = error.related.map(|(s, label)| (s - range.start(), label));
+        for (span, _) in &mut error.notes {
+            *span -= range.start();
+        }
         let source = &src[range];
         let index = indices
             .entry(range)
@@ -96,7 +147,8 @@ fn report(
     Ok(())
 }
 
-pub(super) fn run() -> io::Result<()> {
+/// Runs the REPL and returns whether a piped session had no failed input.
+pub(super) fn run() -> io::Result<bool> {
     let stdin = io::stdin();
     let mut editor = if stdin.is_terminal() && io::stdout().is_terminal() {
         let mut editor = Editor::<highlight::MutualHighlighter, DefaultHistory>::new()
@@ -104,12 +156,7 @@ pub(super) fn run() -> io::Result<()> {
         if super::color_enabled() {
             editor.set_helper(Some(highlight::MutualHighlighter::default()));
         }
-        writeln!(
-            io::stdout(),
-            ":load <path>  Load or switch files\n\
-             clear         Clear the screen\n\
-             exit          Quit the REPL"
-        )?;
+        writeln!(io::stdout(), "{COMMANDS}")?;
         Some(editor)
     } else {
         None
@@ -120,6 +167,9 @@ pub(super) fn run() -> io::Result<()> {
     let mut indent = String::new();
     let mut session = ReplSession::default();
     let mut loaded: Option<LoadedFile> = None;
+    // Session source ranges of the accepted inputs, in submission order.
+    let mut inputs: Vec<TextRange> = Vec::new();
+    let mut failed = false;
 
     loop {
         line.clear();
@@ -146,10 +196,49 @@ pub(super) fn run() -> io::Result<()> {
         } else if stdin.lock().read_line(&mut line)? == 0 {
             break;
         }
+        let trimmed = line.trim();
         let mut file = None;
-        if pending.is_empty() {
-            match line.trim() {
-                "exit" | ":quit" => return Ok(()),
+        if trimmed.starts_with(':') {
+            match command(trimmed) {
+                Some(Ok(Command::Quit)) => return Ok(editor.is_some() || !failed),
+                Some(Ok(Command::Help)) => {
+                    writeln!(out, "{COMMANDS}")?;
+                    continue;
+                }
+                Some(Ok(Command::Cancel)) if pending.is_empty() => {
+                    stderr!("nothing to cancel");
+                    continue;
+                }
+                Some(Ok(Command::Cancel)) => {
+                    pending.clear();
+                    continue;
+                }
+                Some(Ok(Command::Load(_))) if !pending.is_empty() => {
+                    failed = true;
+                    command_error(
+                        "`:load` cannot run while input is unfinished",
+                        "finish the input, or discard it with `:cancel`",
+                    );
+                    continue;
+                }
+                Some(Ok(Command::Load(path))) => file = Some(path),
+                Some(Err((message, help))) => {
+                    failed = true;
+                    command_error(&message, &help);
+                    continue;
+                }
+                None if pending.is_empty() => {
+                    failed = true;
+                    let name = trimmed.split(char::is_whitespace).next().unwrap();
+                    command_error(&format!("unknown command `{name}`"), COMMAND_HELP);
+                    continue;
+                }
+                // A continuation line can start with `:`, such as the annotation in `(e\n: u8)`.
+                None => {}
+            }
+        } else if pending.is_empty() {
+            match trimmed {
+                "exit" => return Ok(editor.is_some() || !failed),
                 "clear" => {
                     if let Some(editor) = &mut editor {
                         editor.clear_screen().map_err(io::Error::other)?;
@@ -157,27 +246,17 @@ pub(super) fn run() -> io::Result<()> {
                     continue;
                 }
                 "" => continue,
-                ":load" => {
-                    eprintln!("usage: :load <path>");
-                    continue;
-                }
                 comment if comment.starts_with("//") && !comment.contains('\n') => continue,
-                command => {
-                    if let Some((":load", path)) = command.split_once(char::is_whitespace) {
-                        file = Some(Path::new(path.trim_start()));
-                    }
-                }
+                _ => {}
             }
-        } else if line.trim() == ":cancel" {
-            pending.clear();
-            continue;
         }
         let path = file.unwrap_or(Path::new("<repl>"));
         let submission = if let Some(path) = file {
             let source = match fs::read_to_string(path) {
                 Ok(source) => source,
                 Err(error) => {
-                    eprintln!("{}: error[Io]: {error}", path.display());
+                    failed = true;
+                    stderr!("{}: error[Io]: {error}", path.display());
                     continue;
                 }
             };
@@ -196,12 +275,14 @@ pub(super) fn run() -> io::Result<()> {
                 continue;
             }
             Submission::Invalid(input, errors) => {
+                failed = true;
                 report(
                     &input,
                     errors.into_iter().map(Diagnostic::from).collect(),
                     TextRange::up_to(TextSize::of(input.as_str())),
                     path,
                     None,
+                    &[],
                 )?;
                 continue;
             }
@@ -209,6 +290,7 @@ pub(super) fn run() -> io::Result<()> {
         };
         if let Some(file) = file {
             let base = loaded.as_ref().map_or(&session, |old| &old.before);
+            let kept = loaded.as_ref().map_or(inputs.len(), |old| old.inputs);
             let range = base.next_range(&input);
             let mut candidate = base.clone();
             match candidate.submit(tree, &mut io::sink()) {
@@ -216,13 +298,26 @@ pub(super) fn run() -> io::Result<()> {
                     let previous = std::mem::replace(&mut session, candidate);
                     // The first load's prior session stays the base for later file switches.
                     let before = loaded.take().map_or(previous, |old| old.before);
+                    inputs.truncate(kept);
                     loaded = Some(LoadedFile {
                         path: file.to_owned(),
                         range,
                         before,
+                        inputs: kept,
                     });
                 }
-                Err(rejected) => report(&rejected.source, rejected.diagnostics, range, path, None)?,
+                Err(rejected) => {
+                    failed = true;
+                    let earlier = &inputs[..kept];
+                    report(
+                        &rejected.source,
+                        rejected.diagnostics,
+                        range,
+                        path,
+                        None,
+                        earlier,
+                    )?;
+                }
             }
             continue;
         }
@@ -230,14 +325,19 @@ pub(super) fn run() -> io::Result<()> {
         let range = session.next_range(&input);
         let result = session.submit(tree, &mut out);
         out.flush()?;
-        if let Err(rejected) = result {
-            report(
-                &rejected.source,
-                rejected.diagnostics,
-                range,
-                path,
-                loaded.as_ref(),
-            )?;
+        match result {
+            Ok(_) => inputs.push(range),
+            Err(rejected) => {
+                failed = true;
+                report(
+                    &rejected.source,
+                    rejected.diagnostics,
+                    range,
+                    path,
+                    loaded.as_ref(),
+                    &inputs,
+                )?;
+            }
         }
     }
     if !pending.is_empty() {
@@ -246,7 +346,7 @@ pub(super) fn run() -> io::Result<()> {
             "incomplete input at end of session",
         ));
     }
-    Ok(())
+    Ok(editor.is_some() || !failed)
 }
 
 #[cfg(test)]

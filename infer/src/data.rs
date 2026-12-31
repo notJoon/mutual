@@ -20,6 +20,10 @@ impl Constructor {
             .collect();
         self.fields.iter().map(|t| t.subst(&replacements)).collect()
     }
+
+    pub(super) fn is_record(&self) -> bool {
+        matches!(self.shape, Shape::Record(..))
+    }
 }
 
 enum Inline<'a> {
@@ -217,6 +221,24 @@ impl Infer {
         Err(kind)
     }
 
+    pub(super) fn unknown_type(&mut self, name: &str, span: TextRange) -> ErrorKind {
+        let names = self.bindings.data.keys().map(String::as_str);
+        let help = similar_name(name, names).map(|n| format!("did you mean `{n}`?").into());
+        self.describe_error(
+            ErrorKind::UnknownType,
+            span,
+            format!("unknown type `{name}`"),
+            help,
+        )
+    }
+
+    pub(super) fn record_labels(&self, owner: &str) -> &[String] {
+        match self.bindings.constructors.get(owner).map(|c| &c.shape) {
+            Some(Shape::Record(_, labels)) => labels,
+            _ => &[],
+        }
+    }
+
     // Nominal arguments are monotypes (§7.4), so their variance cannot affect subsumption.
     pub(super) fn nominal(
         &mut self,
@@ -225,10 +247,16 @@ impl Infer {
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
         let Some((_, bounds)) = self.bindings.data.get(n) else {
-            return self.fail(ErrorKind::UnknownType, s);
+            return Err(self.unknown_type(n, s));
         };
         if bounds.len() != args.len() {
-            return self.fail(ErrorKind::ArityMismatch, s);
+            let message = format!(
+                "`{n}` expects {} but {} {} supplied",
+                count(bounds.len(), "type argument"),
+                args.len(),
+                was(args.len())
+            );
+            return Err(self.describe_error(ErrorKind::ArityMismatch, s, message, None));
         }
         let mut types = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
@@ -270,6 +298,21 @@ impl Infer {
         expected: Option<&Ty>,
         span: TextRange,
     ) -> Result<Ty, ErrorKind> {
+        // A tuple or array literal of another shape, or under an integer or comparison bound,
+        // fails anyway, so its elements are inferred first and the mismatch shows their types.
+        let mismatched = match (shape, expected) {
+            (Shape::Tuple, Some(Tuple(fields))) => fields.len() != args.len(),
+            (Shape::Array, Some(Array { len, .. })) => *len != args.len(),
+            (Shape::Tuple | Shape::Array, Some(Meta(i))) => {
+                self.meta_constraint(*i).numeric != Numeric::None
+            }
+            (Shape::Tuple | Shape::Array, Some(_)) => true,
+            _ => false,
+        };
+        if let (true, Some(expected)) = (mismatched, expected) {
+            let found = self.product(shape, args, None, span)?;
+            return Err(self.type_mismatch(span, &found, expected));
+        }
         let (fields, result) = match shape {
             // Rules tup1 and tup2 (§7.4) allow an expected tuple to supply polymorphic field types.
             Shape::Tuple => {
@@ -304,7 +347,16 @@ impl Infer {
             Shape::Record(n, _) | Shape::Variant(n) => self.constructor(n),
         };
         if fields.len() != args.len() {
-            return Err(ErrorKind::ArityMismatch);
+            let subject = match shape {
+                Shape::Variant(n) | Shape::Record(n, _) => format!("`{n}`"),
+                _ => "this constructor".into(),
+            };
+            return Err(self.arity_error(
+                &subject,
+                count(fields.len(), "argument"),
+                args.len(),
+                span,
+            ));
         }
         if let Some(expected) = expected.filter(|ty| **ty != result) {
             self.sub_at(&result, expected, span)?;
@@ -315,31 +367,75 @@ impl Infer {
         Ok(result)
     }
 
-    pub(super) fn field(&self, ty: &Ty, field: &str) -> Result<(usize, Ty), ErrorKind> {
-        let bad = ErrorKind::UnknownField;
-        match self.zonk(ty) {
-            Tuple(ts) => {
-                let i = field.parse::<usize>().map_err(|_| bad)?;
-                Ok((i, ts.get(i).ok_or(bad)?.clone()))
-            }
+    pub(super) fn field(
+        &mut self,
+        ty: &Ty,
+        field: &str,
+        x: &Expr,
+        span: TextRange,
+    ) -> Result<(usize, Ty), ErrorKind> {
+        let ty = self.zonk(ty);
+        let found = match &ty {
+            Tuple(ts) => field
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| Some((i, ts.get(i)?.clone()))),
             Named(n, args) => {
-                let c = self.bindings.constructors.get(&n).ok_or(bad)?;
-                let Shape::Record(_, labels) = &c.shape else {
-                    return Err(bad);
-                };
-                let i = labels.iter().position(|l| l == field).ok_or(bad)?;
-                Ok((i, c.fields(&args)[i].clone()))
+                let labels = self.record_labels(n);
+                labels.iter().position(|l| l == field).map(|i| {
+                    let c = &self.bindings.constructors[n];
+                    (i, c.fields(args)[i].clone())
+                })
             }
-            _ => Err(bad),
+            Meta(_) => {
+                return Err(self.unknown_receiver(&format!("access field `{field}` of"), x));
+            }
+            _ => None,
+        };
+        if let Some(found) = found {
+            return Ok(found);
         }
+        let help = match &ty {
+            Named(n, _) => similar_name(field, self.record_labels(n).iter().map(String::as_str))
+                .map(|l| format!("did you mean `{l}`?").into()),
+            _ => None,
+        };
+        let message = format!("no field `{field}` on type `{}`", self.type_text(&ty));
+        Err(self.describe_error(ErrorKind::UnknownField, span, message, help))
     }
 
-    pub(super) fn pattern(
+    fn pattern_type(
         &mut self,
         p: &Pattern,
         t: &Ty,
+        pattern: &Ty,
         span: TextRange,
     ) -> Result<(), ErrorKind> {
+        self.unify(t, pattern)
+            .map_err(|kind| self.pattern_error(kind, p, t, pattern, span))
+    }
+
+    fn pattern_error(
+        &mut self,
+        kind: ErrorKind,
+        p: &Pattern,
+        t: &Ty,
+        pattern: &Ty,
+        span: TextRange,
+    ) -> ErrorKind {
+        if kind != ErrorKind::Mismatch {
+            self.blame(kind, span);
+            return kind;
+        }
+        let mut printer = self.printer();
+        let expected = printer.text(t);
+        let found = printer.text(pattern);
+        let message =
+            format!("pattern `{p}` of type `{found}` cannot match a value of type `{expected}`");
+        self.describe_error(kind, span, message, None)
+    }
+
+    pub(super) fn pattern(&mut self, p: &Pattern, t: &Ty) -> Result<(), ErrorKind> {
         match p {
             Pattern::Any(n) => {
                 if let Some(n) = n {
@@ -347,47 +443,50 @@ impl Infer {
                 }
             }
             Pattern::Discard(id, _) => *self.type_slot(*id) = Some(t.clone()),
-            Pattern::Unit => self.unify(t, &Unit)?,
-            Pattern::Bool(_) => self.unify(t, &Bool)?,
-            Pattern::Integer(n, suffix) => {
-                let ty = suffix.map_or_else(|| self.integer(span), Integer);
-                self.unify(t, &ty)?;
-                self.pattern_integers.push((ty, *n, span));
+            Pattern::Unit(span) => self.pattern_type(p, t, &Unit, *span)?,
+            Pattern::Bool(_, span) => self.pattern_type(p, t, &Bool, *span)?,
+            Pattern::Integer(n, suffix, span) => {
+                let ty = suffix.map_or_else(|| self.integer(*span), Integer);
+                self.pattern_type(p, t, &ty, *span)?;
+                self.pattern_integers.push((ty, *n, *span));
             }
-            Pattern::Product(shape, ps) => {
+            Pattern::Product(shape, ps, span) => {
+                let span = *span;
                 let fields = match shape {
                     Shape::Variant(n) | Shape::Record(n, _) => {
                         let (fields, result) = self.constructor(n);
-                        self.unify(t, &result)?;
+                        self.pattern_type(p, t, &result, span)?;
                         fields
                     }
-                    Shape::Tuple => {
-                        self.tuple_parts(self.zonk(t), ps.len())
-                            .inspect_err(|kind| {
-                                self.blame_mismatch(*kind, span, t, |cx| {
-                                    Tuple(ps.iter().map(|_| cx.meta()).collect())
-                                });
-                            })?
-                    }
+                    Shape::Tuple => self.tuple_parts(self.zonk(t), ps.len()).map_err(|kind| {
+                        let tuple = Tuple(ps.iter().map(|_| self.meta()).collect());
+                        self.pattern_error(kind, p, t, &tuple, span)
+                    })?,
                     Shape::Array => {
                         let element = self.meta();
                         self.constrain(&element, Constraint::VIEW_FREE)?;
-                        self.unify(
-                            t,
-                            &Array {
-                                element: Box::new(element.clone()),
-                                len: ps.len(),
-                            },
-                        )?;
+                        let array = Array {
+                            element: Box::new(element.clone()),
+                            len: ps.len(),
+                        };
+                        self.pattern_type(p, t, &array, span)?;
                         vec![element; ps.len()]
                     }
                     Shape::Box => unreachable!(),
                 };
                 if ps.len() != fields.len() {
-                    return Err(ErrorKind::ArityMismatch);
+                    let (Shape::Variant(n) | Shape::Record(n, _)) = shape else {
+                        unreachable!("tuple and array patterns fix their own length")
+                    };
+                    let message = format!(
+                        "`{n}` has {} but the pattern `{p}` has {}",
+                        count(fields.len(), "field"),
+                        ps.len()
+                    );
+                    return Err(self.describe_error(ErrorKind::ArityMismatch, span, message, None));
                 }
                 for (p, t) in ps.iter().zip(fields) {
-                    self.pattern(p, &t, span)?;
+                    self.pattern(p, &t)?;
                 }
             }
         }
@@ -410,7 +509,7 @@ impl Infer {
         for Arm(p, g, b) in arms {
             let scope = self.env.len();
             self.diverges = before;
-            self.pattern(p, &ty, span)?;
+            self.pattern(p, &ty)?;
             if let Some(g) = g {
                 self.check(g, &Bool)?;
             } else {
@@ -508,19 +607,24 @@ impl Infer {
             let witness = self.witness(tail, tails)?;
             return Some(std::iter::once("_".into()).chain(witness).collect());
         }
+        // Witness heads are synthetic, so they carry no source span.
+        let none = TextRange::default();
         let wild = Pattern::Any(None);
         let mut heads = Vec::new();
         match self.zonk(ty) {
-            Bool => heads.extend([false, true].map(|b| (Pattern::Bool(b), vec![]))),
-            Unit => heads.push((Pattern::Unit, vec![])),
+            Bool => heads.extend([false, true].map(|b| (Pattern::Bool(b, none), vec![]))),
+            Unit => heads.push((Pattern::Unit(none), vec![])),
             Array { element, len }
                 if rows
                     .iter()
-                    .any(|row| matches!(&row[0], Pattern::Product(Shape::Array, _))) =>
+                    .any(|row| matches!(&row[0], Pattern::Product(Shape::Array, ..))) =>
             {
-                heads.push((Pattern::Product(Shape::Array, vec![]), vec![*element; len]))
+                heads.push((
+                    Pattern::Product(Shape::Array, vec![], none),
+                    vec![*element; len],
+                ))
             }
-            Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![]), ts)),
+            Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![], none), ts)),
             Named(n, args) if n != "Box" => {
                 let mut cs = self
                     .bindings
@@ -533,7 +637,10 @@ impl Infer {
                     _ => "",
                 });
                 for c in cs {
-                    heads.push((Pattern::Product(c.shape.clone(), vec![]), c.fields(&args)));
+                    heads.push((
+                        Pattern::Product(c.shape.clone(), vec![], none),
+                        c.fields(&args),
+                    ));
                 }
             }
             t => {
@@ -543,7 +650,7 @@ impl Infer {
                 let mut ints = rows
                     .iter()
                     .filter_map(|r| match r[0] {
-                        Pattern::Integer(n, _) => Some(n),
+                        Pattern::Integer(n, ..) => Some(n),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -563,7 +670,7 @@ impl Infer {
                     heads.push((wild.clone(), vec![]));
                 }
                 for n in ints {
-                    heads.push((Pattern::Integer(n, None), vec![]));
+                    heads.push((Pattern::Integer(n, None, none), vec![]));
                 }
             }
         }
@@ -573,10 +680,10 @@ impl Infer {
             for row in &rows {
                 let mut prefix = match (&row[0], &head) {
                     (Pattern::Any(_) | Pattern::Discard(..), _) => vec![wild.clone(); count],
-                    (Pattern::Product(s, ps), Pattern::Product(t, _)) if s == t => ps.clone(),
-                    (Pattern::Integer(a, _), Pattern::Integer(b, _)) if a == b => vec![],
-                    (Pattern::Bool(a), Pattern::Bool(b)) if a == b => vec![],
-                    (Pattern::Unit, Pattern::Unit) => vec![],
+                    (Pattern::Product(s, ps, _), Pattern::Product(t, ..)) if s == t => ps.clone(),
+                    (Pattern::Integer(a, ..), Pattern::Integer(b, ..)) if a == b => vec![],
+                    (Pattern::Bool(a, _), Pattern::Bool(b, _)) if a == b => vec![],
+                    (Pattern::Unit(_), Pattern::Unit(_)) => vec![],
                     _ => continue,
                 };
                 prefix.extend_from_slice(&row[1..]);
@@ -600,19 +707,19 @@ impl Infer {
             let rest = parts.split_off(count);
             let value = match head {
                 Pattern::Any(_) | Pattern::Discard(..) => "_".into(),
-                Pattern::Unit => "()".into(),
-                Pattern::Bool(b) => b.to_string(),
-                Pattern::Integer(n, _) => n.to_string(),
-                Pattern::Product(Shape::Variant(n), _) if count == 0 => n,
-                Pattern::Product(Shape::Variant(n), _) => format!("{n}({})", parts.join(", ")),
-                Pattern::Product(Shape::Tuple, _) => format!(
+                Pattern::Unit(_) => "()".into(),
+                Pattern::Bool(b, _) => b.to_string(),
+                Pattern::Integer(n, ..) => n.to_string(),
+                Pattern::Product(Shape::Variant(n), ..) if count == 0 => n,
+                Pattern::Product(Shape::Variant(n), ..) => format!("{n}({})", parts.join(", ")),
+                Pattern::Product(Shape::Tuple, ..) => format!(
                     "({}{})",
                     parts.join(", "),
                     if count == 1 { "," } else { "" }
                 ),
-                Pattern::Product(Shape::Array, _) => format!("[{}]", parts.join(", ")),
-                Pattern::Product(Shape::Box, _) => unreachable!(),
-                Pattern::Product(Shape::Record(n, ls), _) => {
+                Pattern::Product(Shape::Array, ..) => format!("[{}]", parts.join(", ")),
+                Pattern::Product(Shape::Box, ..) => unreachable!(),
+                Pattern::Product(Shape::Record(n, ls), ..) => {
                     let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));
                     format!("{n} {{ {} }}", s.collect::<Vec<_>>().join(", "))
                 }

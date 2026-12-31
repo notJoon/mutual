@@ -315,14 +315,14 @@ pub enum Pattern {
     /// A source `_` wildcard, recording an [`ExprId`] for its matched [`crate::Grade`] and its
     /// span so ownership checking can reject discarding a linear value.
     Discard(ExprId, TextRange),
-    /// Matches a tuple, record, or enum variant in declaration order.
-    Product(Shape, Vec<Pattern>),
+    /// Matches a tuple, record, or enum variant in declaration order, located by its span.
+    Product(Shape, Vec<Pattern>, TextRange),
     /// Matches a Boolean.
-    Bool(bool),
+    Bool(bool, TextRange),
     /// Matches a machine integer.
-    Integer(i128, Option<IntTy>),
+    Integer(i128, Option<IntTy>, TextRange),
     /// Matches unit.
-    Unit,
+    Unit(TextRange),
 }
 
 impl Pattern {
@@ -330,12 +330,29 @@ impl Pattern {
     pub fn bindings<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::Any(Some(n)) => out.push(n),
-            Self::Product(_, ps) => {
+            Self::Product(_, ps, _) => {
                 for p in ps {
                     p.bindings(out);
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Writes the pattern in source notation.
+impl std::fmt::Display for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any(Some(n)) => f.write_str(n),
+            Self::Any(None) | Self::Discard(..) => f.write_str("_"),
+            Self::Unit(_) => f.write_str("()"),
+            Self::Bool(b, _) => write!(f, "{b}"),
+            Self::Integer(n, suffix, _) => write!(f, "{n}{}", suffix.map_or("", IntTy::name)),
+            Self::Product(shape, ps, _) => shape.display(ps, f, |p| match p {
+                Self::Product(shape, ps, _) => Some((shape, ps.as_slice())),
+                _ => None,
+            }),
         }
     }
 }
@@ -471,7 +488,6 @@ macro_rules! visit_children {
     }};
 }
 
-#[cfg(debug_assertions)]
 pub(super) fn visit_children(e: &Expr, mut visit: impl FnMut(&Expr)) {
     visit_children!(e, visit);
 }

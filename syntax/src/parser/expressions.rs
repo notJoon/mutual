@@ -69,6 +69,7 @@ impl Parser<'_> {
             if prec < min {
                 break;
             }
+            self.reject_assignment_operator(op)?;
             let mut span = self.tokens[self.pos.i].span;
             if matches!(op, LT_LT | GT_GT | AMP_AMP) {
                 self.trivia();
@@ -89,11 +90,14 @@ impl Parser<'_> {
                         _ => None,
                     };
                     if let Some(kind) = kind {
-                        return Err(Error {
-                            kind,
-                            span,
+                        let mut error = Error {
                             related: Some(earlier),
-                        });
+                            ..Error::new(kind, span)
+                        };
+                        if (prev, op) == (LT, GT) {
+                            error = error.hint("write type arguments as `f::<T>(x)`");
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -117,6 +121,27 @@ impl Parser<'_> {
             previous = Some((op, prec, span));
         }
         Ok(place)
+    }
+
+    // Rejects `+=` and `++`, which would otherwise surface as a missing operand.
+    fn reject_assignment_operator(&self, op: SyntaxKind) -> Result {
+        let width = if matches!(op, LT_LT | GT_GT | AMP_AMP) {
+            2
+        } else {
+            1
+        };
+        let next = &self.tokens[self.pos.i + width];
+        let arithmetic = matches!(
+            op,
+            PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | LT_LT | GT_GT
+        );
+        let construct = match (op, next.kind) {
+            (PLUS, PLUS) => Construct::Increment,
+            (_, EQ) if arithmetic => Construct::CompoundAssignment,
+            _ => return Ok(()),
+        };
+        let span = self.tokens[self.pos.i].span.cover(next.span);
+        Err(Error::new(ErrorKind::Unsupported(construct), span))
     }
 
     fn prefix(&mut self, before_body: bool) -> Result<bool> {
@@ -184,6 +209,7 @@ impl Parser<'_> {
             self.list(R_BRACK, |p| p.expr().map(drop))?;
             return Ok(ARRAY);
         }
+        self.separator(R_BRACK)?;
         self.need(R_BRACK)?;
         Ok(ARRAY)
     }
@@ -218,6 +244,7 @@ impl Parser<'_> {
             }
             IF_KW => {
                 self.bump();
+                self.reject_let(Construct::IfLet)?;
                 self.expression(true)?;
                 self.block()?;
                 if self.eat(ELSE_KW) {
@@ -243,6 +270,7 @@ impl Parser<'_> {
             }
             WHILE_KW => {
                 self.bump();
+                self.reject_let(Construct::WhileLet)?;
                 self.expression(true)?;
                 self.block()?;
                 WHILE
@@ -252,10 +280,29 @@ impl Parser<'_> {
                 self.block()?;
                 kind
             }
-            _ => return self.expected(Expected::Expression),
+            found => {
+                let hint = match found {
+                    PIPE | PIPE_PIPE => Some("lambdas are written `x -> e`"),
+                    ELSE_KW => Some("put `else` on the same line as `}`"),
+                    _ => None,
+                };
+                return self
+                    .expected(Expected::Expression)
+                    .map_err(|e| e.with_hint(hint));
+            }
         };
         self.finish(start, kind);
         Ok(false)
+    }
+
+    fn reject_let(&self, construct: Construct) -> Result {
+        if self.kind() == IDENT
+            && self.text() == "let"
+            && matches!(self.next(), IDENT | L_PAREN | L_BRACK | UNDERSCORE)
+        {
+            return Err(self.error(ErrorKind::Unsupported(construct)));
+        }
+        Ok(())
     }
 
     fn match_expr(&mut self) -> Result {
@@ -271,21 +318,27 @@ impl Parser<'_> {
                 self.recover(checkpoint, e, COMMA);
                 continue;
             }
-            if !self.eat(COMMA)
-                && !self.eat(NEWLINE)
-                && self.kind() != R_BRACE
-                && !self.implicit_close(R_BRACE)
+            if self.eat(COMMA)
+                || self.eat(NEWLINE)
+                || self.kind() == R_BRACE
+                || self.implicit_close(R_BRACE)
             {
-                let start = self.mark();
-                self.events
-                    .push(Event::Error(self.error(ErrorKind::Unexpected {
-                        expected: vec![Expected::Token(COMMA), Expected::Token(NEWLINE)],
-                        found: self.kind(),
-                    })));
-                if self.eat(SEMI) {
-                    self.finish(start, ERROR);
-                }
+                continue;
             }
+            let hint = match self.kind() {
+                EQ | COLON_EQ => "wrap the arm body in `{ }`",
+                _ => "separate match arms with `,` or a line break",
+            };
+            let error = self
+                .unexpected_any(vec![COMMA.into(), NEWLINE.into()])
+                .hint(hint);
+            // Another arm may follow directly. Anything else belongs to the bad arm.
+            if self.literal() || matches!(self.kind(), IDENT | UNDERSCORE | L_PAREN | L_BRACK) {
+                self.events.push(Event::Error(error));
+                continue;
+            }
+            let checkpoint = self.checkpoint();
+            self.recover(checkpoint, error, COMMA);
         }
         Ok(())
     }
@@ -299,8 +352,15 @@ impl Parser<'_> {
             self.nested(|p| p.binary(1, false))?;
             self.finish(guard, GUARD);
         }
-        self.need(THIN_ARROW)?;
-        self.expr()?;
+        let hint = match self.found() {
+            (_, _, "=>") => Some("match arms use `->`"),
+            (PIPE, ..) => Some("or-patterns are not supported; write one arm per pattern"),
+            _ => None,
+        };
+        self.need(THIN_ARROW).map_err(|e| e.with_hint(hint))?;
+        let hint = matches!(self.kind(), BREAK_KW | CONTINUE_KW | RETURN_KW | MUT_KW)
+            .then_some("wrap the arm body in `{ }`");
+        self.expr().map_err(|e| e.with_hint(hint))?;
         self.finish(arm, ARM);
         Ok(())
     }

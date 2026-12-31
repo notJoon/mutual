@@ -52,7 +52,7 @@ macro_rules! records {
 
 pair!(definite_initialization,
     "fn main() -> u8 { mut x: u8; x := 1; x }" => "1\n",
-    "fn main() -> u8 { mut x: u8; x }" => Ownership, "uninitialized");
+    "fn main() -> u8 { mut x: u8; x }" => Ownership, "before it is assigned");
 
 pair!(call_arguments,
     records!("p = mk(); q = mk(); consume(p, q)") => "3\n3\n",
@@ -120,11 +120,11 @@ pair!(constructor_field_order,
 
 pair!(lambda_initialization,
     "fn main() { f = () -> { mut x: u8; x := 3; x }; print(f()) }" => "3\n",
-    "fn main() { f = () -> { mut x: u8; x } }" => Ownership, "uninitialized");
+    "fn main() { f = () -> { mut x: u8; x } }" => Ownership, "before it is assigned");
 
 pair!(initialized_capture,
     "fn main() { mut x: u8; x := 3; f = () -> x; print(f()) }" => "3\n",
-    "fn main() { mut x: u8; f = () -> x; x := 3 }" => Ownership, "uninitialized");
+    "fn main() { mut x: u8; f = () -> x; x := 3 }" => Ownership, "before it is assigned");
 
 pair!(comparison_snapshot,
     "fn same<a: Ord>(x: a) -> bool { x == { print(x); x } }
@@ -134,7 +134,7 @@ pair!(comparison_snapshot,
 pair!(initialization_at_join,
     "fn f(b: bool) -> u8 { mut x: u8; if b { x := 1 } else { x := 2 }; x }
      fn main() { print(f(false)) }" => "2\n",
-    "fn f(b: bool) -> u8 { mut x: u8; if b { x := 1 }; x }" => Ownership, "uninitialized");
+    "fn f(b: bool) -> u8 { mut x: u8; if b { x := 1 }; x }" => Ownership, "before it is assigned");
 
 use infer::ErrorKind::{
     DuplicateField, LinearField, LinearTypeArgument, MissingField, NonExhaustive,
@@ -226,7 +226,7 @@ pair!(linear_overwrite,
 
 pair!(linear_field_move,
     include_str!("linear/field-ok.mt") => "3\n",
-    include_str!("linear/field-bad.mt") => Ownership, "cannot move a field");
+    include_str!("linear/field-bad.mt") => Ownership, "out of linear value `t`");
 
 pair!(linear_some,
     include_str!("linear/some-ok.mt") => "7\n",
@@ -300,12 +300,12 @@ fn linear_diagnostics_locate_the_discard_and_parameter() {
     let src = tx!("fn f(t: Tx) { (_, n) = (t, 1u8) }");
     let d = check(src).unwrap_err().remove(0);
     assert_eq!(&src[d.span.unwrap()], "_");
-    assert_eq!(&src[d.related.unwrap().0], "(t, 1u8)");
+    assert_eq!(&src[d.notes[0].0], "(t, 1u8)");
 
     let src = tx!("fn id<a>(v: a) -> a { v }\nfn f(t: Tx) -> Tx { id(t) }");
     let d = check(src).unwrap_err().remove(0);
     assert_eq!(d.kind, DiagnosticKind::Type(LinearTypeArgument));
-    assert_eq!(&src[d.related.unwrap().0], "a");
+    assert_eq!(&src[d.notes[0].0], "a");
 }
 
 use infer::ErrorKind::{InvalidView, Mismatch, NotMutable, UnknownReceiver};
@@ -324,7 +324,7 @@ pair!(mutable_field,
      fn main() { mut p = P { x: 1 }; q = p; set(&mut p); print(p); print(q) }" => "P { x: 5 }\nP { x: 1 }\n",
     "struct P { x: i32 }
      fn set(p: &mut P) { p.x := 5 }
-     fn main() { p = P { x: 1 }; set(&mut p) }" => Type(NotMutable), "mutable");
+     fn main() { p = P { x: 1 }; set(&mut p) }" => Type(NotMutable), "not declared `mut`");
 
 pair!(scalar_deref,
     "fn inc(n: &mut i32) { *n := *n + 1 }
@@ -338,7 +338,7 @@ pair!(view_methods,
      fn main() { mut p = P { x: 1 }; p.set(); r = &mut p; r.set(); print(r.get()) }" => "7\n",
     "struct P {}
      impl P { fn set(&mut self) {} }
-     fn main() { p = P {}; p.set() }" => Type(NotMutable), "mutable");
+     fn main() { p = P {}; p.set() }" => Type(NotMutable), "not declared `mut`");
 
 pair!(reborrow_argument,
     "struct P { x: i32 }
@@ -374,7 +374,7 @@ pair!(projected_reborrow,
     "struct P { x: i32 }
      fn get(r: &mut P) -> &mut i32 { &mut r.x }
      fn main() { mut p = P { x: 4 }; t = (get(&mut p),); *(t.0) := 8; print(p) }" => "P { x: 8 }\n",
-    "fn bad(r: &mut Box<i32>) -> Box<i32> { *r }" => Ownership, "must be refilled");
+    "fn bad(r: &mut Box<i32>) -> Box<i32> { *r }" => Ownership, "is not put back");
 
 pair!(inferred_reborrow_mode,
     "fn main() { mut a = 1i32; b = 2i32; r = &mut a; s = &b;
@@ -390,7 +390,7 @@ pair!(inferred_view_argument,
 pair!(read_returned_view,
     "fn get(r: &Box<i32>) -> &Box<i32> { r }
      fn main() { b = box(4i32); print(*get(&b)); print(b) }" => "4\n4\n",
-    "fn bad(r: &Box<i32>) -> Box<i32> { *r }" => Ownership, "move out");
+    "fn bad(r: &Box<i32>) -> Box<i32> { *r }" => Ownership, "out of a shared view");
 
 pair!(explicit_view_operand,
     "fn plus(r: &i32) -> i32 { *r + 1 }
@@ -444,7 +444,7 @@ fn a_call_without_a_view_source_cannot_return_a_view() {
 
 pair!(borrow_return,
     include_str!("borrow/return-ok.mt") => "1\n",
-    include_str!("borrow/return-bad.mt") => Ownership, "returns a view of a local");
+    include_str!("borrow/return-bad.mt") => Ownership, "returns a view of local `x`");
 
 pair!(borrow_arguments,
     include_str!("borrow/arguments-ok.mt") => "(3, 3)\n",
@@ -452,11 +452,11 @@ pair!(borrow_arguments,
 
 pair!(borrow_conn,
     include_str!("borrow/conn-ok.mt") => "Busy(3, 0)\nIdle(3)\n",
-    include_str!("borrow/conn-bad.mt") => Ownership, "refilled");
+    include_str!("borrow/conn-bad.mt") => Ownership, "is not put back");
 
 pair!(borrow_conn_box,
     include_str!("borrow/conn-box-ok.mt") => "Busy(3, 0)\nIdle(3)\n",
-    include_str!("borrow/conn-box-bad.mt") => Ownership, "move out");
+    include_str!("borrow/conn-box-bad.mt") => Ownership, "out of a shared view");
 
 pair!(borrow_lexer,
     include_str!("borrow/lexer-ok.mt") => "7\n",
@@ -508,14 +508,14 @@ pair!(borrow_nested_tuple,
 pair!(borrow_tuple_escape,
     "fn f(p: &u8) -> (&u8,) { (p,) }
      fn main() { x = 3u8; print(f(&x)) }" => "(3,)\n",
-    "fn f(p: &u8) -> (&u8,&u8) { x = 3u8; (p,&x) }" => Ownership, "returns a view of a local");
+    "fn f(p: &u8) -> (&u8,&u8) { x = 3u8; (p,&x) }" => Ownership, "returns a view of local `x`");
 
 pair!(borrow_conditional_refill,
     "fn f(k: bool) { mut a = box(1u8); mut b = box(2u8); r = if k { &mut a } else { &mut b };
         old = *r; *r := box(9u8); print(old); print(a); print(b) }
      fn main() { f(false) }" => "2\n1\n9\n",
     "fn f(k: bool) { mut a = box(1u8); mut b = box(2u8); r = if k { &mut a } else { &mut b };
-        old = *r; a := old }" => Ownership, "refilled");
+        old = *r; a := old }" => Ownership, "is not put back");
 
 pair!(borrow_linear_refill_at_join,
     tx!("fn f(r: &mut Tx) { *r := *r }
@@ -528,7 +528,7 @@ pair!(borrow_partial_refill,
      fn f(r: &mut P) { old = r.a; print(r.b); r.a := old }
      fn main() { mut p = P { a: box(3u8), b: 4 }; f(&mut p); print(p.a) }" => "4\n3\n",
     "struct P { a: Box<u8>, b: u8 }
-     fn f(r: &mut P) { old = r.a; print(r); r.a := old }" => Ownership, "refilled");
+     fn f(r: &mut P) { old = r.a; print(r); r.a := old }" => Ownership, "is not put back");
 
 pair!(borrow_loop_exit,
     "fn main() { mut x = 1u8; mut r: &u8; loop { r := &x; break }; print(*r); x := 2 }" => "1\n",
@@ -545,11 +545,11 @@ pair!(borrow_late_formation,
 
 pair!(array_store,
     include_str!("array/store-ok.mt") => "[0, 5, 0, 0]\n",
-    include_str!("array/store-bad.mt") => Type(NotMutable), "mutable");
+    include_str!("array/store-bad.mt") => Type(NotMutable), "not declared `mut`");
 
 pair!(array_last_use,
     include_str!("array/last-use-ok.mt") => "1\n",
-    include_str!("array/last-use-bad.mt") => Ownership, "[*]");
+    include_str!("array/last-use-bad.mt") => Ownership, "cannot write `a[1]`");
 
 pair!(array_nic,
     include_str!("array/nic-ok.mt") => "9\n",
@@ -658,7 +658,7 @@ pair!(copy_loop_evaluates_once,
             print(unbox(b))
         }
         print(a)
-    }" => DiagnosticKind::Ownership, "possibly moved");
+    }" => DiagnosticKind::Ownership, "use of moved value `a`");
 
 pair!(exclusive_loop,
     "fn main() {
@@ -715,7 +715,11 @@ fn moving_a_linear_field_through_a_field_view() {
     ] {
         let d = &check(&src).unwrap_err()[0];
         assert_eq!(d.kind, Ownership);
-        assert_eq!(d.message, "cannot move a field out of a linear value");
+        assert!(
+            d.message.contains("it points into linear value"),
+            "{}",
+            d.message
+        );
     }
 }
 
@@ -762,7 +766,7 @@ pair!(linear_view_returned_by_call,
          print(*(&o.n)); s = &mut o.n; print(*s); Outer { n } = old; Outer { n } = o }" => "2\n2\n",
     "linear struct Outer { b: Box<u8> }
      fn field(o: &mut Outer) -> &mut Box<u8> { &mut o.b }
-     fn replace(p: &mut Outer) { r = field(p); old = *r; *r := box(2u8) }" => Ownership, "cannot move a field out of a linear value");
+     fn replace(p: &mut Outer) { r = field(p); old = *r; *r := box(2u8) }" => Ownership, "it points into linear value");
 
 pair!(ret_title,
     include_str!("ret/title-call-ok.mt") => "3\n",

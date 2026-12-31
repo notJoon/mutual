@@ -46,3 +46,37 @@ pub(crate) fn binary(op: ArithOp, left: Integer, right: Integer) -> Result<Integ
     };
     Ok(Integer::from_bits(ty, bits))
 }
+
+/// Describes a failed binary operation with its operands, such as `255 + 1` overflowing `u8`.
+#[cold]
+pub(crate) fn describe(kind: RuntimeKind, op: ArithOp, left: Integer, right: Integer) -> String {
+    let (a, b, ty) = (left.value(), right.value(), left.ty().name());
+    let symbol = match op {
+        ArithOp::Add => "+",
+        ArithOp::Sub => "-",
+        ArithOp::Mul => "*",
+        ArithOp::Div => "/",
+        ArithOp::Rem => "%",
+        ArithOp::Shl => "<<",
+        ArithOp::Shr => ">>",
+        _ => return kind.to_string(),
+    };
+    match kind {
+        Overflow => format!("`{a} {symbol} {b}` overflows `{ty}`"),
+        DivisionByZero => format!("`{a} {symbol} {b}` divides by zero"),
+        InvalidShift => format!(
+            "shift amount `{b}` is outside `0..{}` for `{ty}`",
+            left.ty().bits()
+        ),
+        _ => kind.to_string(),
+    }
+}
+
+/// Describes a failed negation with its operand.
+#[cold]
+pub(crate) fn describe_negation(kind: RuntimeKind, n: Integer) -> String {
+    if kind != Overflow {
+        return kind.to_string();
+    }
+    format!("`-({})` overflows `{}`", n.value(), n.ty().name())
+}

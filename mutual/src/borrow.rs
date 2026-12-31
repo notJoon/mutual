@@ -6,10 +6,13 @@ use crate::cfg::{
 use crate::summary::{Entry, Origin, Summaries, Summary};
 use crate::{Diagnostic, DiagnosticKind};
 use infer::{Checked, Grade, InferredType, Mode};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use syntax::TextRange;
 
 pub(crate) type Slots = BTreeSet<Place>;
+/// Invalidated saved views, with the owner access and owner that invalidated each.
+pub(crate) type Invalid = BTreeMap<Place, (TextRange, String)>;
 type Loans = BTreeSet<Loan>;
 pub(crate) type Origins = BTreeMap<Place, Loans>;
 
@@ -70,18 +73,28 @@ enum Access {
     Write,
     Move,
     Drop,
+    Borrow(Mode),
 }
 
 impl Access {
-    fn verb(self) -> &'static str {
+    fn writes(self) -> bool {
+        !matches!(self, Self::Read | Self::Borrow(Mode::Shared))
+    }
+
+    /// Describes the attempted access to `place` as it follows "cannot".
+    fn action(self, place: &str) -> String {
         match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Move => "move",
-            Self::Drop => "drop",
+            Self::Read => format!("read {place}"),
+            Self::Write => format!("write {place}"),
+            Self::Move => format!("move {place}"),
+            Self::Drop => format!("drop {place}"),
+            Self::Borrow(Mode::Mut) => format!("borrow {place} as exclusive"),
+            Self::Borrow(Mode::Shared) => format!("borrow {place} as shared"),
         }
     }
 }
+
+const BEFORE_USE: &str = " before this use";
 
 fn error(span: TextRange, msg: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Ownership, span, msg)
@@ -114,19 +127,6 @@ pub(crate) fn place(v: &Operand) -> Option<&Place> {
     }
 }
 
-fn successors(exit: &Exit) -> Vec<usize> {
-    match exit {
-        Exit::Goto(i) => vec![*i],
-        Exit::If(_, a, b)
-        | Exit::Next {
-            body: a,
-            exhausted: b,
-            ..
-        } => vec![*a, *b],
-        _ => vec![],
-    }
-}
-
 struct Layout<'a> {
     graph: &'a Graph,
     types: &'a Checked,
@@ -137,6 +137,8 @@ struct Layout<'a> {
     saved: Slots,
     linear_targets: Slots,
     summaries: &'a Summaries,
+    // The block and step being checked, where a search for the next use of a view starts.
+    at: Cell<(usize, usize)>,
 }
 
 impl Layout<'_> {
@@ -206,7 +208,7 @@ impl Layout<'_> {
 
     fn exit_live(&self, exit: &Exit, entries: &[Slots]) -> Slots {
         let mut live = Slots::new();
-        for next in successors(exit) {
+        for next in exit.successors() {
             live.extend(entries[next].iter().cloned());
         }
         if let Exit::If(v, ..) | Exit::Return(v) = exit {
@@ -223,7 +225,7 @@ impl Layout<'_> {
         let mut preds = vec![vec![]; blocks.len()];
         let mut queue: VecDeque<_> = (0..blocks.len()).rev().collect();
         for (i, b) in blocks.iter().enumerate() {
-            for next in successors(&b.exit.as_ref().unwrap().0) {
+            for next in b.exit.as_ref().unwrap().0.successors() {
                 preds[next].push(i);
             }
         }
@@ -253,31 +255,42 @@ impl Layout<'_> {
             .collect()
     }
 
-    fn name(&self, p: &Place) -> String {
-        let mut name = self.graph.locals[p.0 as usize]
-            .name
-            .clone()
-            .unwrap_or_else(|| "temporary".into());
-        let mut prefix = Place(p.0, vec![]);
-        for proj in &p.1 {
-            prefix.1.push(*proj);
-            match proj {
-                Projection::Deref => name.insert(0, '*'),
-                Projection::Index { .. } => name.push_str("[*]"),
-                Projection::Field(i) => {
-                    if name.starts_with('*') {
-                        name = format!("({name})");
-                    }
-                    name.push('.');
-                    if let Some(label) = self.graph.field_names.get(&prefix) {
-                        name.push_str(label);
-                    } else {
-                        name.push_str(&i.to_string());
-                    }
+    /// Finds the nearest later use of a view slot on a path where it stays live.
+    fn next_use(&self, slot: &Place) -> Option<TextRange> {
+        let blocks = &self.graph.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut queue = VecDeque::from([self.at.get()]);
+        'blocks: while let Some((i, from)) = queue.pop_front() {
+            let b = &blocks[i];
+            for (action, sp) in b.steps.iter().skip(from) {
+                let mut used = Slots::new();
+                self.before(action, &mut used);
+                if used.contains(slot) {
+                    return Some(*sp);
+                }
+                let mut kept = Slots::from([slot.clone()]);
+                self.before(action, &mut kept);
+                if !kept.contains(slot) {
+                    continue 'blocks;
+                }
+            }
+            let exit = &b.exit.as_ref().unwrap().0;
+            if let Exit::If(v, ..) | Exit::Return(v) = exit {
+                let mut used = Slots::new();
+                if let Some(p) = place(v) {
+                    self.uses(&mut used, p);
+                }
+                if used.contains(slot) {
+                    return Some(v.1);
+                }
+            }
+            for next in exit.successors() {
+                if !std::mem::replace(&mut seen[next], true) {
+                    queue.push_back((next, 0));
                 }
             }
         }
-        name
+        None
     }
 }
 
@@ -286,18 +299,25 @@ struct State {
     #[cfg(debug_assertions)]
     unreachable: bool,
     origins: Origins,
-    invalid: Slots,
+    invalid: Invalid,
     holes: BTreeMap<Place, TextRange>,
     // A linear store needs a hole on every incoming path.
     definite: Slots,
+    // Sites whose loans may have come around a loop since they were created. Only messages use it.
+    carried: BTreeSet<Site>,
 }
 
 impl State {
     fn join(&mut self, other: &Self) -> bool {
         let sizes = (self.origins.len(), self.holes.len(), self.definite.len());
-        let count = self.invalid.len();
-        self.invalid.extend(other.invalid.iter().cloned());
-        let mut changed = count != self.invalid.len();
+        let count = (self.invalid.len(), self.carried.len());
+        for (slot, site) in &other.invalid {
+            self.invalid
+                .entry(slot.clone())
+                .or_insert_with(|| site.clone());
+        }
+        self.carried.extend(other.carried.iter().cloned());
+        let mut changed = count != (self.invalid.len(), self.carried.len());
         #[cfg(debug_assertions)]
         {
             changed |= self.unreachable && !other.unreachable;
@@ -360,6 +380,45 @@ impl State {
         found
     }
 
+    /// Describes a place, naming what a temporary view points to.
+    fn describe(&self, layout: &Layout, p: &Place) -> String {
+        let g = layout.graph;
+        if g.locals[p.0 as usize].name.is_none() {
+            if let Some((target, _)) = self
+                .targets(p)
+                .into_iter()
+                .find(|(target, _)| g.locals[target.0 as usize].name.is_some())
+            {
+                return g.describe(&target);
+            }
+        }
+        g.describe(p)
+    }
+
+    // Adds where the holder of a conflicting loan is used next, which keeps the loan live.
+    fn later_use(
+        layout: &Layout,
+        d: Diagnostic,
+        holder: Option<&Place>,
+        previous: bool,
+    ) -> Diagnostic {
+        // A loop or guard loan lasts until its scope ends, which its creation note already says.
+        let Some(holder) = holder.filter(|h| layout.graph.locals[h.0 as usize].scope.is_none())
+        else {
+            return d;
+        };
+        let Some(at) = layout.next_use(holder) else {
+            return d;
+        };
+        match layout.graph.name(&Place(holder.0, vec![])) {
+            Some(name) if previous => d.note(
+                at,
+                format!("`{name}` still holds that borrow and is used here"),
+            ),
+            _ => d.note(at, "borrow later used here"),
+        }
+    }
+
     fn access(
         &mut self,
         layout: &Layout,
@@ -368,18 +427,17 @@ impl State {
         live: &Slots,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        if let Some(slot) = self
+        if let Some((slot, site)) = self
             .invalid
             .iter()
-            .find(|slot| access != Access::Drop && slot.overlaps(p))
+            .find(|(slot, _)| access != Access::Drop && slot.overlaps(p))
         {
-            return Err(error(
-                sp,
-                format!(
-                    "view `{}` was invalidated by a later use of its owner",
-                    layout.name(slot)
-                ),
-            ));
+            let message = format!(
+                "view {} was invalidated by a later use of its owner",
+                layout.graph.describe(slot)
+            );
+            let (at, owner) = site;
+            return Err(error(sp, message).note(*at, format!("owner {owner} used here")));
         }
         #[cfg(debug_assertions)]
         if let Some((slot, _)) = split(p) {
@@ -393,8 +451,7 @@ impl State {
                 "live dereferenced view has no origin"
             );
         }
-        let write = access != Access::Read;
-        let verb = access.verb();
+        let write = access.writes();
         let mut accesses = Vec::new();
         for prefix in p.deref_prefixes() {
             accesses.extend(self.targets(&prefix).into_iter().map(|path| (path, true)));
@@ -407,12 +464,18 @@ impl State {
                 .is_some_and(ScopeRole::holds_loan)
                 && !live.contains(*slot)
         });
-        let loans: Vec<_> = live
+        let held: Vec<(Option<&Place>, &Loan)> = live
             .iter()
-            .chain(scope_loans)
-            .filter(|slot| access != Access::Drop || slot.0 != layout.graph.result)
-            .flat_map(|slot| self.reachable(self.origins.get(slot).into_iter().flatten()))
+            .map(|slot| (Some(slot), slot))
+            .chain(scope_loans.map(|slot| (None, slot)))
+            .filter(|(_, slot)| access != Access::Drop || slot.0 != layout.graph.result)
+            .flat_map(|(holder, slot)| {
+                self.reachable(self.origins.get(slot).into_iter().flatten())
+                    .into_iter()
+                    .map(move |loan| (holder, loan))
+            })
             .collect();
+        let name = || self.describe(layout, p);
         // A moved view keeps pointing where its reborrows point, so the two would alias.
         if access == Access::Move {
             let moved: BTreeSet<&Site> = self
@@ -421,22 +484,30 @@ impl State {
                 .filter(|(slot, _)| p.contains(slot))
                 .flat_map(|(_, held)| held.iter().map(|loan| &loan.site))
                 .collect();
-            if let Some(loan) = loans
+            if let Some((holder, loan)) = held
                 .iter()
-                .find(|loan| loan.ancestors.iter().any(|site| moved.contains(site)))
+                .find(|(_, loan)| loan.ancestors.iter().any(|site| moved.contains(site)))
             {
-                let mut d = error(
-                    sp,
-                    format!("cannot move `{}` while it is reborrowed", layout.name(p)),
-                );
-                d.related = Some((loan.span(), "reborrow created here"));
-                return Err(d);
+                let d = error(sp, format!("cannot move {} while it is reborrowed", name()))
+                    .note(loan.span(), "reborrow created here");
+                return Err(Self::later_use(layout, d, *holder, false));
             }
         }
-        let mut invalid = Slots::new();
+        let mut invalid = Invalid::new();
         for ((target, via), through_prefix) in accesses {
-            if access != Access::Read && via.is_some_and(|l| !l.exclusive) {
-                return Err(error(sp, format!("cannot {verb} out of a shared view")));
+            if let Some(view) = via.filter(|l| write && !l.exclusive) {
+                let message = match access {
+                    Access::Move => format!("cannot move {} out of a shared view", name()),
+                    _ => format!("cannot {} through a shared view", access.action(&name())),
+                };
+                let mut d = error(sp, message);
+                if view.span() != layout.graph.entry_span {
+                    d = d.note(view.span(), "shared view created here");
+                }
+                if access == Access::Move {
+                    d = d.help("only Copy values can be taken through `&`");
+                }
+                return Err(d);
             }
             let conflicts = |loan: &Loan| {
                 (write || loan.exclusive)
@@ -445,6 +516,7 @@ impl State {
             };
             // Only session owners can outlive the submission. Local escapes are checked at Return.
             if layout.graph.locals[target.0 as usize].saved {
+                let owner = (sp, layout.graph.describe(&target));
                 invalid.extend(
                     layout
                         .saved
@@ -454,68 +526,95 @@ impl State {
                                 self.reachable(origins.iter()).into_iter().any(conflicts)
                             })
                         })
-                        .cloned(),
+                        .map(|slot| (slot.clone(), owner.clone())),
                 );
             }
-            for &loan in &loans {
+            for &(holder, loan) in &held {
                 // Following a guarded or pending view slot reads the slot, even for a write to its referent.
                 if through_prefix && matches!(loan.scope, Some(ScopeRole::DerefPrefix(_))) {
                     continue;
                 }
-                if conflicts(loan) {
-                    let (message, related) = match loan.scope {
-                        Some(
-                            ScopeRole::GuardSubject | ScopeRole::DerefPrefix(PrefixOrigin::Guard),
-                        ) => (
+                if !conflicts(loan) {
+                    continue;
+                }
+                let previous = self.carried.contains(&loan.site);
+                let (message, created) = match loan.scope {
+                    Some(ScopeRole::GuardSubject | ScopeRole::DerefPrefix(PrefixOrigin::Guard)) => {
+                        (
                             "cannot move or modify the match subject in a guard".to_owned(),
                             "match subject is shared during its guard",
+                        )
+                    }
+                    Some(ScopeRole::DerefPrefix(PrefixOrigin::PendingArgument)) => (
+                        format!(
+                            "cannot {} while a pending argument borrows through it",
+                            access.action(&name())
                         ),
-                        Some(ScopeRole::DerefPrefix(PrefixOrigin::PendingArgument)) => (
-                            format!(
-                                "cannot {verb} `{}` while a pending argument borrows through it",
-                                layout.name(p)
-                            ),
-                            "borrowed at the call",
+                        "borrowed at the call",
+                    ),
+                    _ if access == Access::Drop => (
+                        format!("{} goes out of scope while it is still borrowed", name()),
+                        "borrow created here",
+                    ),
+                    _ if previous => (
+                        format!(
+                            "cannot {} while the borrow from the previous iteration is still live",
+                            access.action(&name())
                         ),
-                        _ => (
-                            format!("cannot {verb} `{}` while it is borrowed", layout.name(p)),
-                            "borrow created here",
-                        ),
-                    };
-                    let mut d = error(sp, message);
-                    d.related = Some((loan.span(), related));
-                    return Err(d);
-                }
+                        "borrow created here in a previous iteration",
+                    ),
+                    Some(ScopeRole::Borrow) => (
+                        format!("cannot {} while it is borrowed", access.action(&name())),
+                        "borrowed here until the loop ends",
+                    ),
+                    _ => (
+                        format!("cannot {} while it is borrowed", access.action(&name())),
+                        "borrow created here",
+                    ),
+                };
+                let d = error(sp, message).note(loan.span(), created);
+                return Err(Self::later_use(layout, d, holder, previous));
             }
         }
-        for slot in invalid {
+        for (slot, site) in invalid {
             self.origins.remove(&slot);
-            self.invalid.insert(slot);
+            self.invalid.insert(slot, site);
         }
         Ok(())
     }
 
-    fn refill_error(layout: &Layout, p: &Place, sp: TextRange, at: TextRange) -> Diagnostic {
+    fn refill_error(
+        layout: &Layout,
+        p: &Place,
+        message: &str,
+        sp: TextRange,
+        at: TextRange,
+    ) -> Diagnostic {
         let mut d = error(
             sp,
             format!(
-                "`{}` must be refilled before this use or the view's last use",
-                layout.name(p)
+                "value moved out of {} is not put back{message}",
+                layout.graph.describe(p)
             ),
-        );
-        d.related = Some((at, "value moved here"));
+        )
+        .note(at, "value moved out here");
+        if let Some(name) = layout.graph.name(p) {
+            d = d.help(format!("assign `{name} := ...` on every path"));
+        }
         d
     }
 
+    /// Requires every hole to be refilled before its view dies (`live`) or the function returns.
     fn check_holes(
         &self,
         layout: &Layout,
         live: Option<&Slots>,
+        message: &str,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
         for (hole, at) in &self.holes {
             if live.is_none_or(|slots| !slots.contains(&split(hole).unwrap().0)) {
-                return Err(Self::refill_error(layout, hole, sp, *at));
+                return Err(Self::refill_error(layout, hole, message, sp, *at));
             }
         }
         Ok(())
@@ -528,7 +627,7 @@ impl State {
         overlaps: impl Fn(&Place) -> bool,
     ) -> Result<(), Diagnostic> {
         if let Some((hole, at)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
-            return Err(Self::refill_error(layout, hole, sp, *at));
+            return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
         }
         Ok(())
     }
@@ -640,27 +739,32 @@ impl State {
                 moved.push(p);
             }
             if moving && p.1.contains(&Projection::Deref) {
-                let inside_linear = |place: &Place| {
+                let linear_root = |place: &Place| {
                     layout
                         .linear_targets
                         .iter()
-                        .any(|root| root != place && covers(root, place))
+                        .find(|root| *root != place && covers(root, place))
+                        .cloned()
                 };
-                if inside_linear(p)
-                    || self.targets(p).iter().any(|(target, via)| {
-                        if inside_linear(target) {
-                            return true;
-                        }
+                let root = linear_root(p).or_else(|| {
+                    self.targets(p).iter().find_map(|(target, via)| {
                         // A call result can point to an unknown field of its source.
-                        via.is_some_and(|l| l.opaque)
+                        let opaque = via.is_some_and(|l| l.opaque)
                             && layout.linear_targets.contains(target)
                             && layout
                                 .storage_type(target)
                                 .zip(layout.storage_type(p))
-                                .is_none_or(|(root, moved)| root != moved)
+                                .is_none_or(|(root, moved)| root != moved);
+                        linear_root(target).or_else(|| opaque.then(|| target.clone()))
                     })
-                {
-                    return Err(error(v.1, "cannot move a field out of a linear value"));
+                });
+                if let Some(root) = root {
+                    let message = format!(
+                        "cannot move out of {}: it points into linear value {}",
+                        self.describe(layout, p),
+                        self.describe(layout, &root)
+                    );
+                    return Err(error(v.1, message).help(crate::ownership::LINEAR_FIELD_HELP));
                 }
                 self.holes.insert(p.clone(), v.1);
                 self.definite.insert(p.clone());
@@ -701,17 +805,11 @@ impl State {
             _ => None,
         };
         if let Some((mode, p)) = borrow {
-            self.access(
-                layout,
-                p,
-                if mode == Mode::Mut {
-                    Access::Write
-                } else {
-                    Access::Read
-                },
-                live,
-                sp,
-            )?;
+            let access = match rhs {
+                Rhs::Freeze(_) => Access::Read,
+                _ => Access::Borrow(mode),
+            };
+            self.access(layout, p, access, live, sp)?;
             for (target, parent) in self.targets(p) {
                 let mut loan = Loan::new(dst, target, mode, parent, sp);
                 loan.scope = layout.graph.locals[dst.0 as usize].scope;
@@ -783,21 +881,23 @@ impl State {
                         && storage_overlaps(&new.target, &old.target)
                         && (old.site == new.site || old.ancestors.contains(&new.site))
                 }) {
-                    let mut d = error(sp, "cannot renew a borrow while its previous loan is live");
-                    d.related = Some((old.span(), "previous loan created here"));
-                    return Err(d);
+                    let d = error(sp, "cannot renew a borrow while its previous loan is live");
+                    return Err(d.note(old.span(), "previous loan created here"));
                 }
             }
         }
         for (hole, at) in &self.holes {
             if dst.overlaps(hole) && !(covers(dst, hole) && split(dst).is_some()) {
-                return Err(Self::refill_error(layout, hole, sp, *at));
+                return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
             }
         }
         self.holes.retain(|p, _| !dst.contains(p));
         self.definite.retain(|p| !dst.contains(p));
         self.origins.retain(|p, _| !covers(dst, p));
-        self.invalid.retain(|p| !covers(dst, p));
+        self.invalid.retain(|p, _| !covers(dst, p));
+        for loan in result.values().flatten() {
+            self.carried.remove(&loan.site);
+        }
         self.origins.extend(result);
         #[cfg(debug_assertions)]
         if matches!(rhs, Rhs::Call(..))
@@ -808,6 +908,8 @@ impl State {
         {
             self.unreachable = true;
         }
+        let (block, step) = layout.at.get();
+        layout.at.set((block, step + 1));
         self.access(layout, dst, Access::Write, after, sp)
     }
 }
@@ -816,7 +918,7 @@ impl State {
 pub(crate) struct Outcome {
     /// Loans held by saved slots after the graph returns.
     pub origins: Origins,
-    pub invalid: Slots,
+    pub invalid: Invalid,
     pub summary: Summary,
 }
 
@@ -824,7 +926,7 @@ pub(crate) struct CheckInput<'a> {
     pub types: &'a Checked,
     pub graph: &'a Graph,
     pub origins: Origins,
-    pub invalid: Slots,
+    pub invalid: Invalid,
     pub summaries: &'a Summaries,
     #[cfg(debug_assertions)]
     pub initialized_operands: bool,
@@ -884,7 +986,7 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
     if modes.is_empty() {
         return Ok(Outcome {
             origins: Origins::new(),
-            invalid: Slots::new(),
+            invalid: Invalid::new(),
             summary: Summary::bottom(),
         });
     }
@@ -903,8 +1005,10 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         linear_targets,
         nested,
         summaries,
+        at: Cell::new((0, 0)),
     };
     let points = layout.liveness();
+    let back = g.back_edges();
     let mut state = State {
         origins: initial,
         invalid,
@@ -922,6 +1026,7 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         let mut s = entries[&i].clone();
         let b = &g.blocks[i];
         for (j, (a, sp)) in b.steps.iter().enumerate() {
+            layout.at.set((i, j));
             let live = &points[i][j];
             let after = &points[i][j + 1];
             match a {
@@ -947,9 +1052,10 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
                 }
                 _ => {}
             }
-            s.check_holes(&layout, Some(after), *sp)?;
+            s.check_holes(&layout, Some(after), "", *sp)?;
         }
         let (exit, sp) = b.exit.as_ref().unwrap();
+        layout.at.set((i, b.steps.len()));
         if let Exit::Return(v) | Exit::If(v, ..) = exit {
             #[cfg(debug_assertions)]
             layout.verify_operand(v, points[i].last().unwrap());
@@ -959,7 +1065,7 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
             }
         }
         if matches!(exit, Exit::Return(_)) {
-            s.check_holes(&layout, None, *sp)?;
+            s.check_holes(&layout, None, " before the function returns", *sp)?;
             for (slot, loans) in &s.origins {
                 if slot.0 != g.result && !layout.saved.contains(slot) {
                     continue;
@@ -967,9 +1073,11 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
                 if let Some(l) = s.reachable(loans.iter()).into_iter().find(|l| {
                     !l.target.1.contains(&Projection::Deref) && !g.locals[l.target.0 as usize].saved
                 }) {
-                    let mut d = error(*sp, "returns a view of a local");
-                    d.related = Some((l.span(), "borrow created here"));
-                    return Err(d);
+                    let message = match g.name(&Place(l.target.0, vec![])) {
+                        Some(name) => format!("returns a view of local `{name}`"),
+                        None => "returns a view of a local".into(),
+                    };
+                    return Err(error(*sp, message).note(l.span(), "borrow created here"));
                 }
             }
             for (slot, loans) in s.origins.iter().filter(|(slot, _)| slot.0 == g.result) {
@@ -984,14 +1092,28 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
             });
             returned.join(&s);
         }
-        for next in successors(exit) {
-            s.check_holes(&layout, Some(&points[next][0]), *sp)?;
+        for next in exit.successors() {
+            // The path that skips a refill leaves at the end of the branch or loop.
+            let join = crate::cfg::last_char(*sp);
+            let message = " on every path";
+            s.check_holes(&layout, Some(&points[next][0]), message, join)?;
+            let around;
+            let out = if back.contains(&(i, next)) {
+                let mut state = s.clone();
+                state
+                    .carried
+                    .extend(s.origins.values().flatten().map(|l| l.site.clone()));
+                around = state;
+                &around
+            } else {
+                &s
+            };
             if let Some(prev) = entries.get_mut(&next) {
-                if !prev.join(&s) {
+                if !prev.join(out) {
                     continue;
                 }
             } else {
-                entries.insert(next, s.clone());
+                entries.insert(next, out.clone());
             }
             queue.push_back(next);
         }

@@ -8,8 +8,8 @@ use infer::hir::{
     self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern, Stmt,
 };
 use infer::{integer::Integer, Adjustment, Checked, Grade, InferredType as T, Mode};
-use std::collections::BTreeMap;
-use syntax::TextRange;
+use std::collections::{BTreeMap, BTreeSet};
+use syntax::{TextRange, TextSize};
 use {Action::*, Exit::*, Input::*, Rhs::*};
 
 pub(crate) type Id = u32;
@@ -241,6 +241,21 @@ pub(crate) enum Exit {
     Fail(RuntimeKind),
 }
 
+impl Exit {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Goto(i) => vec![*i],
+            If(_, a, b)
+            | Next {
+                body: a,
+                exhausted: b,
+                ..
+            } => vec![*a, *b],
+            Return(_) | Fail(_) => vec![],
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Block {
     pub steps: Vec<(Action, TextRange)>,
@@ -256,6 +271,108 @@ pub(crate) struct Graph {
     pub field_names: BTreeMap<Place, String>,
     pub result: Id,
     pub entry_span: TextRange,
+}
+
+impl Graph {
+    /// Writes a place as source syntax, or returns `None` for a temporary or an index whose value
+    /// is unknown. A view followed by a field or index is written as the automatic dereference.
+    pub fn name(&self, p: &Place) -> Option<String> {
+        let mut name = self.locals[p.0 as usize].name.clone()?;
+        let mut derefs = 0;
+        for (i, proj) in p.1.iter().enumerate() {
+            match proj {
+                Projection::Deref => {
+                    derefs += 1;
+                    continue;
+                }
+                Projection::Field(n) => {
+                    let label = self.field_names.get(&Place(p.0, p.1[..=i].to_vec()));
+                    match label {
+                        Some(label) => name = format!("{name}.{label}"),
+                        None => name = format!("{name}.{n}"),
+                    }
+                }
+                Projection::Index { register } => {
+                    name = format!("{name}[{}]", self.index_text((*register)?)?);
+                }
+            }
+            derefs = 0;
+        }
+        Some(format!("{}{name}", "*".repeat(derefs)))
+    }
+
+    /// Describes a place for a message, naming the array when an element index is unknown.
+    pub fn describe(&self, p: &Place) -> String {
+        if let Some(name) = self.name(p) {
+            return format!("`{name}`");
+        }
+        let index =
+            p.1.iter()
+                .position(|q| matches!(q, Projection::Index { .. }));
+        match index.and_then(|i| Some((i, self.name(&Place(p.0, p.1[..i].to_vec()))?))) {
+            Some((i, base)) if i + 1 == p.1.len() => format!("an element of `{base}`"),
+            Some((_, base)) => format!("part of an element of `{base}`"),
+            None => "a temporary value".into(),
+        }
+    }
+
+    // The written literal or named local that selected an element.
+    fn index_text(&self, register: Id) -> Option<String> {
+        let index = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.steps)
+            .find_map(|(a, _)| match a {
+                Assign {
+                    dst: Place(id, path),
+                    rhs: CheckedIndex { index, .. },
+                    ..
+                } if *id == register && path.is_empty() => Some(index),
+                _ => None,
+            })?;
+        match &index.0 {
+            Int(n) => Some(n.value().to_string()),
+            Read(p) => self.name(p),
+            _ => None,
+        }
+    }
+
+    /// Returns the edges that reach a block still on the depth-first path, closing a loop.
+    pub fn back_edges(&self) -> BTreeSet<(BlockId, BlockId)> {
+        let mut on_path = vec![None; self.blocks.len()];
+        let mut back = BTreeSet::new();
+        let mut stack = vec![(0, self.successors(0))];
+        on_path[0] = Some(true);
+        while let Some((from, next)) = stack.last_mut() {
+            let from = *from;
+            let Some(to) = next.pop() else {
+                on_path[from] = Some(false);
+                stack.pop();
+                continue;
+            };
+            match on_path[to] {
+                None => {
+                    on_path[to] = Some(true);
+                    stack.push((to, self.successors(to)));
+                }
+                Some(true) => _ = back.insert((from, to)),
+                Some(false) => {}
+            }
+        }
+        back
+    }
+
+    pub fn successors(&self, block: BlockId) -> Vec<BlockId> {
+        self.blocks[block].exit.as_ref().unwrap().0.successors()
+    }
+}
+
+/// Locates the last character of a span, such as the closing brace of a block.
+pub(crate) fn last_char(span: TextRange) -> TextRange {
+    if span.is_empty() {
+        return span;
+    }
+    TextRange::new(span.end() - TextSize::from(1), span.end())
 }
 
 struct Builder<'a> {
@@ -295,7 +412,13 @@ fn build(t: &Checked, locals: Vec<Local>, body: &Expr, saved: bool, entry: TextR
     }
     let res = local(t, None, body.id, false, false);
     b.graph.locals.push(res);
-    b.ret(Some(body), TextRange::empty(body.span.end()), saved);
+    // A submission has no closing brace, so its exit sits just past the last statement.
+    let exit = match body.kind {
+        _ if saved => TextRange::empty(body.span.end()),
+        E::Block(..) => last_char(body.span),
+        _ => body.span,
+    };
+    b.ret(Some(body), exit, saved);
     #[cfg(debug_assertions)]
     b.graph.verify();
     b.graph
@@ -631,6 +754,7 @@ impl Builder<'_> {
             return;
         }
         let (span, mark) = (e.span, self.live.len());
+        let mut end = span;
         let dst = dest.unwrap_or_else(|| self.slot(e.id));
         let rhs = match &e.kind {
             E::Block(stmts, tail) => {
@@ -640,6 +764,11 @@ impl Builder<'_> {
                 }
                 self.optional(tail.as_deref(), dst, span);
                 self.names.truncate(names);
+                end = if saved {
+                    TextRange::empty(span.end())
+                } else {
+                    last_char(span)
+                };
                 None
             }
             E::If(c, y, n) => {
@@ -757,10 +886,6 @@ impl Builder<'_> {
         if let Some(rhs) = rhs {
             self.assign(dst, rhs, span);
         }
-        let mut end = span;
-        if matches!(e.kind, E::Block(..)) {
-            end = TextRange::empty(span.end());
-        }
         self.leave(mark, end);
     }
 
@@ -858,7 +983,11 @@ impl Builder<'_> {
         self.bind_value(pat, item, span, false);
         self.expr(body, None);
         self.loops.pop();
-        self.leave(mark, span);
+        let body_end = match body.kind {
+            E::Block(..) => last_char(body.span),
+            _ => span,
+        };
+        self.leave(mark, body_end);
         self.names.truncate(names);
         self.next(Goto(advance), span, advance);
         if !consume {
@@ -1082,7 +1211,7 @@ fn is_place(types: &Checked, e: &Expr) -> bool {
 fn has_discard(p: &Pattern) -> bool {
     match p {
         Pattern::Discard(..) => true,
-        Pattern::Product(_, fields) => fields.iter().any(has_discard),
+        Pattern::Product(_, fields, _) => fields.iter().any(has_discard),
         _ => false,
     }
 }
@@ -1094,7 +1223,7 @@ fn walk_pattern(
     visit: &mut impl FnMut(&Pattern, &[usize], Option<&str>),
 ) {
     visit(pat, path, label);
-    if let Pattern::Product(shape, fields) = pat {
+    if let Pattern::Product(shape, fields, _) = pat {
         for (i, field) in fields.iter().enumerate() {
             let label = match shape {
                 hir::Shape::Record(_, labels) => Some(labels[i].as_str()),

@@ -89,7 +89,7 @@ macro_rules! rejects {
 }
 
 rejects! {
-    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }" => mutual::DiagnosticKind::Ownership, "y -> x",
+    constant: "fn constant<a,b>(x: a) -> b -> a { y -> x }" => mutual::DiagnosticKind::Ownership, "x",
     nested_match: "enum E { A, B(bool) }\nfn f(x: E) { match x { A -> (), B(true) -> () } }" => Type(NonExhaustive), "match x { A -> (), B(true) -> () }",
     missing_field: "struct P { x: bool }\nfn f() -> P { P {} }" => Type(MissingField), "P {}",
     repeated_field: "struct P { x: bool }\nfn f() -> P { P { x: true, x: false } }" => Type(DuplicateField), "x",
@@ -157,7 +157,10 @@ fn duplicate_function_points_to_second_name() {
         src.rfind("main").unwrap()
     );
     assert_eq!(&src[errors[0].span.unwrap()], "main");
-    assert_eq!(errors[0].message, "duplicate function definition");
+    assert_eq!(
+        errors[0].message,
+        "function `main` is defined more than once"
+    );
 }
 
 #[test]
@@ -202,13 +205,16 @@ fn parse_diagnostic_preserves_previous_operator() {
     );
     assert_eq!(usize::from(e.span.unwrap().start()), 15);
     assert_eq!(
-        e.related,
-        Some((
+        e.notes,
+        [(
             syntax::TextRange::new(11.into(), 12.into()),
-            "previous operator here"
-        ))
+            "previous operator here".to_owned()
+        )]
     );
-    assert_eq!(e.help, Some("use parentheses to group the operators"));
+    assert_eq!(
+        e.help.as_deref(),
+        Some("use parentheses to group the operators")
+    );
 }
 
 #[test]
@@ -216,7 +222,7 @@ fn assignment_to_capture_reports_value_semantics() {
     let errors = check("fn main() { mut n = 0u8; next = () -> { n := n + 1; n } }").unwrap_err();
     assert_eq!(errors[0].kind, Type(NotMutable));
     assert_eq!(
-        errors[0].help,
+        errors[0].help.as_deref(),
         Some("closures capture by value; return the new value instead")
     );
 }
@@ -503,7 +509,7 @@ fn says(src: &str, kind: mutual::DiagnosticKind, mark: &str, message: &str, help
     assert!(e.message.contains(message), "{src}: {errors:?}");
     if let Some(help) = help {
         assert!(
-            e.help.is_some_and(|h| h.contains(help)),
+            e.help.as_ref().is_some_and(|h| h.contains(help)),
             "{src}: {errors:?}"
         );
     }
@@ -673,7 +679,13 @@ fn overflowing_array_lengths_report_integer_out_of_range() {
         format!("fn f(a: [u8; {size}]) {{}}"),
         format!("fn f() {{ a = [1u8; {size}] }}"),
     ] {
-        says(&src, Type(IntegerOutOfRange), size, "fitting usize", None);
+        says(
+            &src,
+            Type(IntegerOutOfRange),
+            size,
+            "does not fit `usize`",
+            None,
+        );
     }
 }
 

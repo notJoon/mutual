@@ -86,16 +86,16 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     /// Locates the primary error in bytes.
     pub span: Option<TextRange>,
-    /// Locates and describes a related source range.
-    pub related: Option<(TextRange, &'static str)>,
+    /// Locates and describes related source ranges in display order.
+    pub notes: Vec<(TextRange, String)>,
     /// Suggests a correction when available.
-    pub help: Option<&'static str>,
+    pub help: Option<Box<str>>,
     /// Describes the error for the user.
     pub message: String,
 }
 
 impl Diagnostic {
-    /// Creates a diagnostic without a related range or help.
+    /// Creates a diagnostic without notes or help.
     pub fn new(
         kind: DiagnosticKind,
         span: impl Into<Option<TextRange>>,
@@ -104,10 +104,23 @@ impl Diagnostic {
         Self {
             kind,
             span: span.into(),
-            related: None,
+            notes: Vec::new(),
             help: None,
             message: message.into(),
         }
+    }
+
+    /// Adds a note unless it would repeat the primary location or an earlier note.
+    pub(crate) fn note(mut self, span: TextRange, label: impl Into<String>) -> Self {
+        if self.span != Some(span) && self.notes.iter().all(|(at, _)| *at != span) {
+            self.notes.push((span, label.into()));
+        }
+        self
+    }
+
+    pub(crate) fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into().into_boxed_str());
+        self
     }
 }
 
@@ -123,7 +136,7 @@ impl From<infer::Diagnostic> for Diagnostic {
                 DiagnosticKind::Type(e.kind)
             },
             span: Some(e.span),
-            related: e.related,
+            notes: e.related.map(|(s, l)| (s, l.into())).into_iter().collect(),
             help: e.help,
             message: e.message,
         }
@@ -135,8 +148,13 @@ impl From<syntax::Error> for Diagnostic {
         Self {
             span: Some(e.span),
             message: e.to_string(),
-            related: e.related.zip(e.related_label()),
-            help: e.help(),
+            notes: e
+                .related
+                .zip(e.related_label())
+                .map(|(s, l)| (s, l.into()))
+                .into_iter()
+                .collect(),
+            help: e.help().map(Into::into),
             kind: DiagnosticKind::Syntax(e.kind),
         }
     }

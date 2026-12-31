@@ -3,7 +3,7 @@ use super::*;
 impl Parser<'_> {
     pub(super) fn item(&mut self) -> Result {
         if !item_start(self.kind()) {
-            return Err(self.error(ErrorKind::TopLevelStatement));
+            return Err(self.not_item(self.error(ErrorKind::TopLevelStatement)));
         }
         let start = self.mark();
         let public = self.eat(PUB_KW);
@@ -12,6 +12,24 @@ impl Parser<'_> {
             self.finish(start, PUB_ITEM);
         }
         Ok(())
+    }
+
+    // Explains a token that cannot start an item, or returns `fallback`.
+    fn not_item(&self, fallback: Error) -> Error {
+        let kind = match self.kind() {
+            R_BRACE | R_PAREN | R_BRACK => ErrorKind::UnmatchedDelimiter {
+                close: self.text().chars().next().unwrap(),
+            },
+            USE_KW => ErrorKind::Unsupported(Construct::Use),
+            IDENT if self.text() == "const" && self.next() == IDENT => {
+                ErrorKind::Unsupported(Construct::Const)
+            }
+            L_BRACE if fallback.kind == ErrorKind::TopLevelStatement => {
+                return fallback.hint("move `{` onto the `fn` line");
+            }
+            _ => return fallback,
+        };
+        self.error(kind)
     }
 
     fn item_body(&mut self) -> Result {
@@ -56,6 +74,9 @@ impl Parser<'_> {
                 self.header()?;
                 self.need(L_BRACE)?;
                 self.list(R_BRACE, |p| {
+                    if p.kind() == PUB_KW {
+                        return Err(p.unexpected(IDENT).hint("fields take no `pub`"));
+                    }
                     if kind == STRUCT {
                         return p.constraint();
                     }
@@ -128,7 +149,7 @@ impl Parser<'_> {
 
     fn function(&mut self) -> Result {
         let start = self.mark();
-        self.need(FN_KW)?;
+        self.need(FN_KW).map_err(|e| self.not_item(e))?;
         self.header()?;
         let params = self.mark();
         self.need(L_PAREN)?;
@@ -144,6 +165,10 @@ impl Parser<'_> {
             } else if p.kind() == SELF_KW {
                 p.atom();
             } else {
+                if p.kind() == MUT_KW {
+                    let error = p.unexpected(IDENT);
+                    return Err(error.hint("rebind the parameter in the body, as in `mut x = x`"));
+                }
                 p.name_atom()?;
                 while p.eat(COMMA) {
                     p.name_atom()?;
@@ -155,6 +180,10 @@ impl Parser<'_> {
             Ok(())
         })?;
         self.finish(params, PARAMS);
+        if matches!(self.kind(), IDENT | COLON | AMP | L_PAREN | L_BRACK) {
+            let error = self.unexpected(THIN_ARROW);
+            return Err(error.hint("write `->` before the return type"));
+        }
         if self.kind() == THIN_ARROW {
             let ret = self.mark();
             self.bump();

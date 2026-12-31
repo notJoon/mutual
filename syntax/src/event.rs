@@ -1,4 +1,4 @@
-use crate::{lexer::Token, Error, MutualLang, ParseOutput, SyntaxKind, TextRange};
+use crate::{lexer::Token, Error, ErrorKind, MutualLang, ParseOutput, SyntaxKind, TextRange};
 use rowan::{GreenNodeBuilder, Language};
 
 pub(crate) enum Event {
@@ -54,11 +54,10 @@ pub(crate) fn build(
             }
             Event::FlatError(at) => {
                 let (checkpoint, start) = checkpoints[at];
-                errors.push(Error {
-                    kind: crate::ErrorKind::NestingLimit,
-                    span: TextRange::new(start, offset),
-                    related: None,
-                });
+                errors.push(Error::new(
+                    ErrorKind::NestingLimit,
+                    TextRange::new(start, offset),
+                ));
                 builder.start_node_at(checkpoint, MutualLang::kind_to_raw(SyntaxKind::ERROR));
                 builder.finish_node();
             }
@@ -76,6 +75,18 @@ pub(crate) fn build(
         }
     }
     debug_assert_eq!(tokens.next().unwrap().kind, SyntaxKind::EOF);
+    // An unterminated string swallows the closing delimiters after it.
+    let strings: Vec<_> = errors
+        .iter()
+        .filter(|e| e.kind == ErrorKind::UnterminatedString)
+        .map(|e| e.span.start())
+        .collect();
+    errors.retain(|e| {
+        !matches!(e.kind, ErrorKind::UnclosedDelimiter { .. })
+            || !strings.iter().any(|&string| {
+                e.related.is_some_and(|open| open.start() < string) && string <= e.span.start()
+            })
+    });
     errors.sort_by_key(|e| e.span.start());
     errors.dedup_by(|a, b| a.span == b.span && a.related == b.related && a.kind == b.kind);
     ParseOutput {

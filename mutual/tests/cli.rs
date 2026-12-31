@@ -88,7 +88,7 @@ fn golden() {
             session.push_str("main()\n");
         }
         let loaded = repl(session.as_bytes());
-        assert!(loaded.status.success(), "{name}");
+        assert_eq!(loaded.status.code(), Some(i32::from(code != 0)), "{name}");
         if code == 0 {
             assert!(
                 loaded.stderr.is_empty(),
@@ -110,9 +110,10 @@ fn parse_help() {
     let o = cli(&["check", file.to_str().unwrap()]);
     fs::remove_file(file).unwrap();
     assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8(o.stderr).unwrap().lines().any(
-        |line| line == "help: move `{` onto the `fn` line or wrap the statement in a function"
-    ));
+    assert!(String::from_utf8(o.stderr)
+        .unwrap()
+        .lines()
+        .any(|line| line == "help: move `{` onto the `fn` line"));
 }
 
 #[test]
@@ -392,7 +393,7 @@ fn repl_replaces_the_active_file_only_after_a_successful_load() {
           :load examples/hello.mt\nmain()\nn\nx\n\
           :load examples/hello.mt\ngreet(false)\n",
     );
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"55\n8\ntrue\n42\n()\n6\nfalse\n");
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -406,7 +407,7 @@ fn repl_replaces_the_active_file_only_after_a_successful_load() {
 #[test]
 fn repl_load_preserves_session_after_errors() {
     let output = repl(b"n = 5u32\nprint(n)\n:load examples/missing.mt\n:load examples/errors/arity.mt\n:load examples/fib.mt\nfib(n)\n");
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"5\n5\n");
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -433,10 +434,10 @@ fn repl_renders_errors_at_the_users_input() {
         b"fn f() -> u8 { 255u8 + 1 }\nx = true\n{\n  1u8 < 2u8 < 3u8\nmissing\nreturn\nf()\nx\n",
     );
     let errors = String::from_utf8(result.stderr).unwrap();
-    assert!(result.status.success());
+    assert_eq!(result.status.code(), Some(1));
     assert_eq!(result.stdout, b"true\n");
     assert!(
-        errors.contains("<repl session>:1:16: runtime error[Overflow]"),
+        errors.contains("<repl>:1:16: runtime error[Overflow]"),
         "{errors}"
     );
     assert!(errors.contains("<repl>:2:13: error[Parse]"), "{errors}");
@@ -461,7 +462,7 @@ fn repl_renders_errors_at_the_users_input() {
 #[test]
 fn repl_retains_bindings_and_recovers_from_errors() {
     let output = repl(b"mut n = 1u8\nf = x -> x + n\nprint(n)\nn := 2\nf(n)\nmissing\nn := 255u8 + 1\nn\n:quit\nprint(false)\n");
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"1\n3\n2\n");
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(

@@ -1,6 +1,8 @@
 //! Parses Mutual source into lossless syntax trees and structured diagnostics.
 
 const NESTING_LIMIT: usize = 64;
+// A byte order mark is trivia at the start of a file and takes no column.
+const BOM: char = '\u{feff}';
 
 /// Provides typed views of Mutual syntax nodes.
 pub mod ast;
@@ -32,14 +34,18 @@ impl<'a> LineIndex<'a> {
         Self { source, starts }
     }
 
-    /// Returns a one-based source line without its newline terminator.
+    /// Returns a one-based source line without its newline terminator or byte order mark.
     pub fn line_text(&self, line: usize) -> Option<&'a str> {
         let start = *self.starts.get(line.checked_sub(1)?)?;
         let end = self
             .starts
             .get(line)
             .map_or(self.source.len(), |next| next - 1);
-        Some(self.source[start..end].trim_end_matches('\r'))
+        Some(
+            self.source[start..end]
+                .trim_end_matches('\r')
+                .trim_start_matches(BOM),
+        )
     }
 
     /// Returns the line and column at a character boundary in the indexed source.
@@ -53,7 +59,7 @@ impl<'a> LineIndex<'a> {
     /// Returns the text from the start of the line up to the offset.
     pub fn line_prefix(&self, offset: TextSize) -> &'a str {
         let before = &self.source[..usize::from(offset)];
-        before.rsplit('\n').next().unwrap()
+        before.rsplit('\n').next().unwrap().trim_start_matches(BOM)
     }
 }
 
@@ -89,27 +95,76 @@ impl From<SyntaxKind> for Expected {
 
 fn description(kind: SyntaxKind) -> &'static str {
     match kind {
-        SyntaxKind::IDENT => "name",
-        SyntaxKind::INTEGER => "integer",
-        SyntaxKind::STRING => "string",
+        SyntaxKind::IDENT => "a name",
+        SyntaxKind::INTEGER => "an integer",
+        SyntaxKind::STRING => "a string",
         SyntaxKind::EOF => "end of file",
-        SyntaxKind::NEWLINE => "line end",
-        _ => kind.spelling().unwrap_or("invalid token"),
+        SyntaxKind::NEWLINE => "end of line",
+        _ => "an invalid token",
     }
 }
 
 impl fmt::Display for Expected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Token(kind) => description(*kind),
-            Self::Expression => "expression",
-            Self::Type => "type",
-            Self::Pattern => "pattern",
-            Self::StatementEnd => "statement end",
-            Self::Item => "item",
-            Self::AngleArgument => "angle argument",
-            Self::ArrayLength => "array length",
-            Self::FunctionType => "function type",
+            Self::Token(kind) => match kind.spelling() {
+                Some(spelling) => return write!(f, "`{spelling}`"),
+                None => description(*kind),
+            },
+            Self::Expression => "an expression",
+            Self::Type => "a type",
+            Self::Pattern => "a pattern",
+            Self::StatementEnd => "`;` or end of line",
+            Self::Item => "an item",
+            Self::AngleArgument => "a generic argument",
+            Self::ArrayLength => "an array length",
+            Self::FunctionType => "a function type",
+        })
+    }
+}
+
+/// Names a construct the parser recognizes but the language does not support.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Construct {
+    /// Reports `if let`.
+    IfLet,
+    /// Reports `while let`.
+    WhileLet,
+    /// Reports a `let` binding.
+    Let,
+    /// Reports a `const` item.
+    Const,
+    /// Reports a `use` declaration.
+    Use,
+    /// Reports an operator such as `+=`.
+    CompoundAssignment,
+    /// Reports `++`.
+    Increment,
+    /// Reports a literal such as `1.5`.
+    Float,
+    /// Reports a literal such as `'a'`.
+    Char,
+    /// Reports a `/* */` comment.
+    BlockComment,
+    /// Reports a name with non-ASCII characters.
+    NonAsciiName,
+}
+
+impl fmt::Display for Construct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::IfLet => "`if let` is not supported",
+            Self::WhileLet => "`while let` is not supported",
+            Self::Let => "bindings are written without `let`",
+            Self::Const => "`const` items are not supported",
+            Self::Use => "`use` declarations are not supported",
+            Self::CompoundAssignment => "compound assignment is not supported",
+            Self::Increment => "increment operators are not supported",
+            Self::Float => "floating-point literals are not supported",
+            Self::Char => "character literals are not supported",
+            Self::BlockComment => "block comments are not supported",
+            Self::NonAsciiName => "non-ASCII names are not supported",
         })
     }
 }
@@ -132,6 +187,11 @@ pub enum ErrorKind {
         /// Identifies the opening delimiter.
         open: char,
     },
+    /// Reports a closing delimiter without an opening one.
+    UnmatchedDelimiter {
+        /// Identifies the closing delimiter.
+        close: char,
+    },
     /// Reports a chain of non-associative operators.
     NonAssociative {
         /// Identifies the second operator.
@@ -148,6 +208,15 @@ pub enum ErrorKind {
     InvalidPlace,
     /// Reports a statement outside a function.
     TopLevelStatement,
+    /// Reports an item declared inside a function body.
+    ItemInFunction,
+    /// Reports a keyword used as a name.
+    Keyword {
+        /// Identifies the keyword.
+        keyword: SyntaxKind,
+    },
+    /// Reports an unsupported construct.
+    Unsupported(Construct),
     /// Reports an unrecognized token.
     InvalidToken,
     /// Reports a string without a closing quote.
@@ -164,19 +233,71 @@ pub struct Error {
     pub span: TextRange,
     /// Locates a related delimiter or operator in bytes.
     pub related: Option<TextRange>,
+    hint: Option<&'static str>,
+    // The found token's source text lives here rather than in `ErrorKind`, which callers
+    // embed in their own diagnostics and should stay small.
+    text: Box<str>,
 }
 
 impl Error {
+    pub(crate) fn new(kind: ErrorKind, span: TextRange) -> Self {
+        Self {
+            kind,
+            span,
+            related: None,
+            hint: None,
+            text: Box::default(),
+        }
+    }
+
+    pub(crate) fn unexpected(
+        expected: Vec<Expected>,
+        found: SyntaxKind,
+        text: &str,
+        span: TextRange,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::new(ErrorKind::Unexpected { expected, found }, span)
+        }
+    }
+
+    pub(crate) fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+
+    // Context advice refines only unexpected-token errors. A delimiter or keyword error
+    // raised at the same place keeps its own wording.
+    pub(crate) fn with_hint(mut self, hint: Option<&'static str>) -> Self {
+        if matches!(self.kind, ErrorKind::Unexpected { .. }) {
+            self.hint = hint.or(self.hint);
+        }
+        self
+    }
+
     /// Suggests a correction when one is available.
     pub fn help(&self) -> Option<&'static str> {
+        if self.hint.is_some() {
+            return self.hint;
+        }
         Some(match self.kind {
-            ErrorKind::TopLevelStatement => {
-                "move `{` onto the `fn` line or wrap the statement in a function"
-            }
             ErrorKind::NonAssociative { .. } | ErrorKind::MixedBitwise { .. } => {
                 "use parentheses to group the operators"
             }
-            ErrorKind::InvalidPlace => ":= needs a variable, field, index, or `*` place",
+            ErrorKind::InvalidPlace => "`:=` needs a variable, field, index, or `*` place",
+            ErrorKind::NestingLimit => "split the code with intermediate bindings or functions",
+            ErrorKind::ItemInFunction => "move the declaration out of the function",
+            ErrorKind::Unsupported(Construct::IfLet | Construct::WhileLet) => {
+                "use `match` to test a pattern"
+            }
+            ErrorKind::Unsupported(Construct::Let) => {
+                "write `x = 1`, or `mut x = 1` for a mutable binding"
+            }
+            ErrorKind::Unsupported(Construct::CompoundAssignment | Construct::Increment) => {
+                "write `x := x + 1`"
+            }
+            ErrorKind::Unsupported(Construct::BlockComment) => "use `//` line comments",
             _ => return None,
         })
     }
@@ -193,33 +314,50 @@ impl Error {
     }
 }
 
+fn spelling(kind: SyntaxKind) -> &'static str {
+    kind.spelling().unwrap_or_default()
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use ErrorKind::*;
         match &self.kind {
             Unexpected { expected, found } => {
-                write!(f, "expected ")?;
+                f.write_str("expected ")?;
                 for (i, alternative) in expected.iter().enumerate() {
                     if i > 0 {
-                        f.write_str(" or ")?;
+                        f.write_str(if i + 1 < expected.len() { ", " } else { " or " })?;
                     }
                     write!(f, "{alternative}")?;
                 }
-                write!(f, ", found {:?}", description(*found))
+                match found {
+                    SyntaxKind::NEWLINE | SyntaxKind::EOF => {
+                        write!(f, ", found {}", description(*found))
+                    }
+                    _ => write!(f, ", found `{}`", self.text),
+                }
             }
-            UnclosedDelimiter { open } => write!(f, "unclosed delimiter {open:?}"),
+            UnclosedDelimiter { open } => write!(f, "unclosed delimiter `{open}`"),
+            UnmatchedDelimiter { close } => write!(f, "unmatched `{close}`"),
             NonAssociative { op } => {
-                write!(f, "parentheses required before {:?}", description(*op))
+                write!(f, "parentheses required before `{}`", spelling(*op))
             }
             MixedBitwise { first, second } => write!(
                 f,
-                "parentheses required to mix {:?} and {:?}",
-                description(*first),
-                description(*second)
+                "parentheses required to mix `{}` and `{}`",
+                spelling(*first),
+                spelling(*second)
             ),
-            NestingLimit => f.write_str("nesting limit exceeded"),
+            NestingLimit => write!(
+                f,
+                "nesting exceeds the limit of {} levels",
+                crate::NESTING_LIMIT
+            ),
             InvalidPlace => f.write_str("invalid assignment place"),
-            TopLevelStatement => f.write_str("statement at file scope"),
+            TopLevelStatement => f.write_str("statements must be inside a function"),
+            ItemInFunction => f.write_str("items cannot be declared inside a function"),
+            Keyword { keyword } => write!(f, "`{}` is a keyword", spelling(*keyword)),
+            Unsupported(construct) => write!(f, "{construct}"),
             InvalidToken => f.write_str("invalid token"),
             UnterminatedString => f.write_str("unterminated string"),
         }

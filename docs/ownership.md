@@ -49,12 +49,13 @@ fn main() {
 마지막 줄의 `print(x)`에서 소유권 오류가 납니다. 컴파일러는 상자가 어디에서 이동했는지도 함께 알려 줍니다.
 
 ```text
-error[Ownership]: use of a possibly moved value
+error[Ownership]: use of moved value `x`
   print(x)
         ^
 note: value moved here
   show(x)
        ^
+help: move this use before the move
 ```
 
 `show(x)`를 호출할 때 상자는 `x`에서 매개변수 `value`로 이동합니다. 따라서 `show` 안에서는 `print(value)`로 값을 읽을 수 있습니다. 함수가 끝나도 상자가 저절로 `x`에 돌아오지는 않습니다.

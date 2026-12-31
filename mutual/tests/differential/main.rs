@@ -24,9 +24,10 @@ fn observe(src: &str, run: impl FnOnce(&mut Vec<u8>) -> Result<(), Diagnostic>) 
             mutual::DiagnosticKind::Runtime(mutual::RuntimeKind::Uninitialized),
             "{src}"
         );
-        // Compare the offsets as well as the text: two reads of `u` have the same text.
+        // Compare the offsets as well as the text: two reads of `u` have the same text. The
+        // message is left out because the VM adds operand values that the reference omits.
         let text = e.span.map(|s| &src[s]);
-        format!("{:?} at {:?} {text:?}: {}", e.kind, e.span, e.message)
+        format!("{:?} at {:?} {text:?}", e.kind, e.span)
     });
     Outcome {
         output: String::from_utf8(out).unwrap(),

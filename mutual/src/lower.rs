@@ -7,10 +7,25 @@ use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
 type Result<T> = std::result::Result<T, Diagnostic>;
 
 fn unsupported(n: &Node) -> Diagnostic {
+    let has = |kind| n.children_with_tokens().any(|x| x.kind() == kind);
+    let message = match n.kind() {
+        ATOM if has(STRING) => "string literals are not supported",
+        BINARY | PREFIX if has(DOT_DOT) => "ranges are only supported in `for` loops",
+        TRAIT => "traits are not supported yet",
+        IMPL if has(FOR_TYPE) => "trait implementations are not supported yet",
+        IMPL => "this `impl` target is not supported",
+        IMPORT => "imports are not supported yet",
+        WHERE => "`where` clauses are not supported yet",
+        FROM => "`from` clauses are not supported yet",
+        USE => "`use` clauses are not supported yet",
+        SPECIALIZE => "explicit type arguments are not supported yet",
+        CONSTRAINT => "trait bounds are not supported here",
+        _ => "this syntax is not supported",
+    };
     Diagnostic::new(
         DiagnosticKind::Lower(LowerKind::Unsupported),
         n.text_range(),
-        format!("unsupported {:?}: {}", n.kind(), n.text()),
+        message,
     )
 }
 
@@ -343,16 +358,22 @@ fn integer(token: &syntax::SyntaxToken, negative: bool) -> Result<ExprKind> {
 }
 
 fn array_len(node: &Node) -> Result<usize> {
-    node.text().to_string().parse::<usize>().map_err(|err| {
-        let kind = match err.kind() {
-            std::num::IntErrorKind::PosOverflow => infer::ErrorKind::IntegerOutOfRange,
-            _ => infer::ErrorKind::Mismatch,
-        };
-        invalid(
-            kind,
-            node,
-            "array length must be a natural number fitting usize",
-        )
+    let text = node.text().to_string();
+    let (digits, suffix) = text.split_at(
+        text.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    if digits.is_empty() {
+        let message = "array length must be an integer literal";
+        return Err(invalid(infer::ErrorKind::Mismatch, node, message));
+    }
+    if !suffix.is_empty() && suffix != "usize" {
+        let message = format!("array length has type `usize`, but its suffix is `{suffix}`");
+        return Err(invalid(infer::ErrorKind::Mismatch, node, message));
+    }
+    digits.parse::<usize>().map_err(|_| {
+        let message = format!("array length `{digits}` does not fit `usize`");
+        invalid(infer::ErrorKind::IntegerOutOfRange, node, message)
     })
 }
 
@@ -530,11 +551,10 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                 .cloned()
             {
                 if c.args().next().is_none() {
-                    return Err(invalid(
-                        infer::ErrorKind::ArityMismatch,
-                        syntax,
-                        "use the bare variant name",
-                    ));
+                    let message = format!("variant `{}` is called with no arguments", path(node));
+                    let mut d = invalid(infer::ErrorKind::ArityMismatch, syntax, message);
+                    d.help = Some("write a variant without a payload by its bare name".into());
+                    return Err(d);
                 }
                 E::Make(
                     shape,
@@ -631,7 +651,7 @@ fn path(n: &Node) -> String {
         .collect()
 }
 
-fn invalid(kind: infer::ErrorKind, n: &Node, message: &str) -> Diagnostic {
+fn invalid(kind: infer::ErrorKind, n: &Node, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Type(kind), n.text_range(), message)
 }
 
@@ -654,7 +674,8 @@ impl Cx {
         let head = parts.next().ok_or_else(|| unsupported(n))?;
         let id = name(head.clone())?;
         if self.data_params.contains_key(&id) || id == "Box" {
-            return Err(invalid(DuplicateConstructor, &head, "duplicate type name"));
+            let message = format!("type `{id}` is defined more than once");
+            return Err(invalid(DuplicateConstructor, &head, message));
         }
         let mut params = Vec::new();
         let mut ord = Vec::new();
@@ -672,7 +693,8 @@ impl Cx {
                     let field = first(&part)?;
                     let label = name(field.clone())?;
                     if labels.contains(&label) {
-                        return Err(invalid(DuplicateField, &field, "duplicate field"));
+                        let message = format!("duplicate field `{label}`");
+                        return Err(invalid(DuplicateField, &field, message));
                     }
                     labels.push(label);
                     fields.push(self.node_ty(last(&part)?)?);
@@ -685,12 +707,9 @@ impl Cx {
                     };
                     let label = name(head.clone())?;
                     let shape = Shape::Variant(label.clone());
-                    if self.shapes.insert(label, shape.clone()).is_some() {
-                        return Err(invalid(
-                            DuplicateConstructor,
-                            &head,
-                            "duplicate constructor",
-                        ));
+                    if self.shapes.insert(label.clone(), shape.clone()).is_some() {
+                        let message = format!("constructor `{label}` is defined more than once");
+                        return Err(invalid(DuplicateConstructor, &head, message));
                     }
                     constructors.push((
                         shape,
@@ -705,11 +724,8 @@ impl Cx {
         if n.kind() == STRUCT {
             let shape = Shape::Record(id.clone(), labels);
             if self.shapes.insert(id.clone(), shape.clone()).is_some() {
-                return Err(invalid(
-                    DuplicateConstructor,
-                    &head,
-                    "duplicate constructor",
-                ));
+                let message = format!("constructor `{id}` is defined more than once");
+                return Err(invalid(DuplicateConstructor, &head, message));
             }
             constructors.push((shape, fields));
         }
@@ -788,11 +804,12 @@ impl Cx {
                     .skip(skip)
                     .map(|p| cx.pattern(&p))
                     .collect::<Result<_>>()?,
+                n.text_range(),
             ))
         };
         match n.kind() {
             GROUP => self.pattern(&first(n)?),
-            UNIT => Ok(Pattern::Unit),
+            UNIT => Ok(Pattern::Unit(n.text_range())),
             ARRAY => product(self, Shape::Array, 0),
             TUPLE => product(self, Shape::Tuple, 0),
             RECORD => {
@@ -804,16 +821,22 @@ impl Cx {
                         None => Pattern::Any(Some(Bound(self.id(), name(first(&field)?)?))),
                     };
                 }
-                Ok(Pattern::Product(shape, patterns))
+                Ok(Pattern::Product(shape, patterns, n.text_range()))
             }
             APPLY => {
                 let id = name(first(n)?)?;
                 match self.shapes.get(&id).cloned() {
                     Some(shape @ Shape::Variant(_)) => product(self, shape, 1),
-                    _ => Err(invalid(
+                    Some(_) => {
+                        let message = format!("`{id}` is a struct, not an enum variant");
+                        let mut d = invalid(infer::ErrorKind::UnboundVariable, n, message);
+                        d.help = Some(format!("match it with `{id} {{ .. }}`").into());
+                        Err(d)
+                    }
+                    None => Err(invalid(
                         infer::ErrorKind::UnboundVariable,
                         n,
-                        "unknown variant",
+                        format!("unknown variant `{id}`"),
                     )),
                 }
             }
@@ -821,7 +844,9 @@ impl Cx {
                 let token = n.first_token().ok_or_else(|| unsupported(n))?;
                 match token.kind() {
                     UNDERSCORE => Ok(Pattern::Discard(self.id(), token.text_range())),
-                    TRUE_KW | FALSE_KW => Ok(Pattern::Bool(token.kind() == TRUE_KW)),
+                    TRUE_KW | FALSE_KW => {
+                        Ok(Pattern::Bool(token.kind() == TRUE_KW, n.text_range()))
+                    }
                     INTEGER | MINUS => {
                         let token = n.last_token().ok_or_else(|| unsupported(n))?;
                         let ExprKind::Integer { value, suffix } =
@@ -834,10 +859,11 @@ impl Cx {
                                 invalid(
                                     infer::ErrorKind::IntegerOutOfRange,
                                     n,
-                                    "integer literal out of range",
+                                    "integer literal does not fit any integer type",
                                 )
                             })?,
                             suffix,
+                            n.text_range(),
                         ))
                     }
                     _ => {
@@ -856,26 +882,56 @@ impl Cx {
     fn record_fields(&self, n: &Node) -> Result<(Shape, Vec<(usize, Node)>)> {
         use infer::ErrorKind::*;
         let head = first(n)?;
-        let Some(Shape::Record(record_name, labels)) = self.shapes.get(&path(&head)).cloned()
-        else {
-            return Err(invalid(UnknownType, &head, "expected a struct name"));
+        let id = path(&head);
+        let (record_name, labels) = match self.shapes.get(&id).cloned() {
+            Some(Shape::Record(record_name, labels)) => (record_name, labels),
+            Some(_) => {
+                let message = format!("`{id}` is an enum variant, not a struct");
+                return Err(invalid(UnknownType, &head, message));
+            }
+            None => {
+                return Err(invalid(
+                    UnknownType,
+                    &head,
+                    format!("unknown struct `{id}`"),
+                ))
+            }
         };
         let mut args = Vec::new();
         let mut seen = vec![false; labels.len()];
         for node in n.children().skip(1) {
             let field = first(&node)?;
             let label = name(field.clone())?;
-            let i = labels
-                .iter()
-                .position(|n| n == &label)
-                .ok_or_else(|| invalid(UnknownField, &field, "unknown field"))?;
+            let Some(i) = labels.iter().position(|n| n == &label) else {
+                let message = format!("struct `{record_name}` has no field `{label}`");
+                let mut d = invalid(UnknownField, &field, message);
+                d.help = infer::similar_name(&label, labels.iter().map(String::as_str))
+                    .map(|l| format!("did you mean `{l}`?").into());
+                return Err(d);
+            };
             if std::mem::replace(&mut seen[i], true) {
-                return Err(invalid(DuplicateField, &field, "duplicate field"));
+                let message = format!("duplicate field `{label}`");
+                return Err(invalid(DuplicateField, &field, message));
             }
             args.push((i, node));
         }
         if args.len() != labels.len() {
-            return Err(invalid(MissingField, n, "missing field"));
+            let missing = labels
+                .iter()
+                .zip(&seen)
+                .filter(|(_, seen)| !**seen)
+                .map(|(l, _)| format!("`{l}`"))
+                .collect::<Vec<_>>();
+            let fields = if missing.len() == 1 {
+                "field"
+            } else {
+                "fields"
+            };
+            let message = format!(
+                "missing {fields} {} of struct `{record_name}`",
+                missing.join(", ")
+            );
+            return Err(invalid(MissingField, n, message));
         }
         Ok((Shape::Record(record_name, labels), args))
     }

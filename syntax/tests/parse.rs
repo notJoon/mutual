@@ -131,7 +131,7 @@ fn unicode_column_and_display() {
     let err = &parse(&src).errors[0];
     assert_eq!(LineIndex::new(&src).line_col(err.span.start()), (2, 13));
     assert_eq!(&src[err.span], ")");
-    assert_eq!(err.to_string(), "expected expression, found \")\"");
+    assert_eq!(err.to_string(), "unmatched `)`");
 }
 
 #[test]
@@ -313,14 +313,10 @@ fn comparison_after_generic_close() {
 #[test]
 fn diagnostic_guidance() {
     for (src, help, related) in [
-        (
-            "fn f()\n{}",
-            Some("move `{` onto the `fn` line or wrap the statement in a function"),
-            None,
-        ),
+        ("fn f()\n{}", Some("move `{` onto the `fn` line"), None),
         (
             "fn f() { 1 := 2 }",
-            Some(":= needs a variable, field, index, or `*` place"),
+            Some("`:=` needs a variable, field, index, or `*` place"),
             None,
         ),
         (

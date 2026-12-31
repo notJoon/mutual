@@ -1,6 +1,8 @@
 use crate::event::{build, Event};
 use crate::lexer::{lex, natural, Lexed, Token};
-use crate::{Error, ErrorKind, Expected, ParseOutput, SyntaxKind, SyntaxNode, TextRange, TextSize};
+use crate::{
+    Construct, Error, ErrorKind, Expected, ParseOutput, SyntaxKind, SyntaxNode, TextRange, TextSize,
+};
 use SyntaxKind::*;
 
 mod expressions;
@@ -69,6 +71,21 @@ fn item_start(s: SyntaxKind) -> bool {
             | COPY_KW
             | LINEAR_KW
             | VIEW_KW
+    )
+}
+
+fn closes(open: SyntaxKind, close: SyntaxKind) -> bool {
+    matches!(
+        (open, close),
+        (L_PAREN, R_PAREN) | (L_BRACK, R_BRACK) | (L_BRACE, R_BRACE)
+    )
+}
+
+// Keywords that read like ordinary names and start no expression or pattern.
+fn reserved(s: SyntaxKind) -> bool {
+    matches!(
+        s,
+        FROM_KW | USE_KW | WHERE_KW | IN_KW | OUT_KW | ONCE_KW | FORALL_KW | DYN_KW
     )
 }
 
@@ -235,15 +252,27 @@ impl<'a> Parser<'a> {
             .map_or(EOF, |token| token.kind)
     }
 
-    fn error(&self, kind: ErrorKind) -> Error {
-        Error {
-            kind,
-            span: match self.pos.newline {
-                LineBreak::Terminator(span) => span,
-                _ => self.tokens[self.pos.i].span,
-            },
-            related: None,
+    fn text(&self) -> &'a str {
+        self.tokens[self.pos.i].text
+    }
+
+    // Returns the current token, reading `=>` as one token so that its diagnostic covers
+    // both characters.
+    fn found(&self) -> (SyntaxKind, TextRange, &'a str) {
+        if let LineBreak::Terminator(span) = self.pos.newline {
+            return (NEWLINE, span, "");
         }
+        let token = &self.tokens[self.pos.i];
+        if let Some(next) = self.tokens.get(self.pos.i + 1) {
+            if token.kind == EQ && next.kind == GT {
+                return (EQ, token.span.cover(next.span), "=>");
+            }
+        }
+        (token.kind, token.span, token.text)
+    }
+
+    fn error(&self, kind: ErrorKind) -> Error {
+        Error::new(kind, self.found().1)
     }
 
     fn unclosed(&self, i: usize) -> Error {
@@ -257,25 +286,52 @@ impl<'a> Parser<'a> {
     }
 
     fn expected<T>(&self, expected: impl Into<Expected>) -> Result<T> {
-        let expected = expected.into();
+        self.expected_any(vec![expected.into()])
+    }
+
+    fn expected_any<T>(&self, expected: Vec<Expected>) -> Result<T> {
         let found = self.kind();
+        let closer = |s| matches!(s, R_PAREN | R_BRACK | R_BRACE);
         if found == EOF
             || self.item_boundary()
-            || (matches!(found, R_PAREN | R_BRACK | R_BRACE)
-                && matches!(expected, Expected::Token(R_PAREN | R_BRACK | R_BRACE)))
+            || (closer(found)
+                && expected
+                    .iter()
+                    .any(|e| matches!(e, Expected::Token(s) if closer(*s))))
         {
             if let Some(i) = self.pos.open {
                 return Err(self.unclosed(i));
             }
         }
-        Err(self.unexpected(expected))
+        if closer(found)
+            && self
+                .pos
+                .open
+                .is_none_or(|i| !closes(self.tokens[i].kind, found))
+        {
+            return Err(self.error(ErrorKind::UnmatchedDelimiter {
+                close: self.text().chars().next().unwrap(),
+            }));
+        }
+        let name = |e: &Expected| {
+            matches!(
+                e,
+                Expected::Token(IDENT) | Expected::Expression | Expected::Pattern
+            )
+        };
+        if reserved(found) && expected.iter().any(name) {
+            return Err(self.error(ErrorKind::Keyword { keyword: found }));
+        }
+        Err(self.unexpected_any(expected))
     }
 
     fn unexpected(&self, expected: impl Into<Expected>) -> Error {
-        self.error(ErrorKind::Unexpected {
-            expected: vec![expected.into()],
-            found: self.kind(),
-        })
+        self.unexpected_any(vec![expected.into()])
+    }
+
+    fn unexpected_any(&self, expected: Vec<Expected>) -> Error {
+        let (found, span, text) = self.found();
+        Error::unexpected(expected, found, text, span)
     }
 
     fn bump(&mut self) -> SyntaxKind {
@@ -344,8 +400,11 @@ impl<'a> Parser<'a> {
                     .find(|&i| self.tokens[i].kind == L_BRACE);
                 if inner_block.is_none() {
                     // Keep the caller's closing brace, but consume stray file-level braces.
-                    if token == SEMI || (self.pos.i == pos.i && pos.open.is_none()) {
+                    if token == SEMI {
                         self.bump();
+                    } else if self.pos.i == pos.i && pos.open.is_none() {
+                        self.bump();
+                        self.eat(NEWLINE);
                     }
                     break;
                 }
@@ -373,12 +432,10 @@ impl<'a> Parser<'a> {
 
     fn implicit_close(&self, end: SyntaxKind) -> bool {
         self.kind() == EOF
-            && self.pos.open.is_some_and(|i| {
-                matches!(
-                    (self.tokens[i].kind, end),
-                    (L_PAREN, R_PAREN) | (L_BRACK, R_BRACK) | (L_BRACE, R_BRACE)
-                )
-            })
+            && self
+                .pos
+                .open
+                .is_some_and(|i| closes(self.tokens[i].kind, end))
     }
 
     fn eat(&mut self, s: SyntaxKind) -> bool {
@@ -408,7 +465,15 @@ impl<'a> Parser<'a> {
         if self.eat(NEWLINE) || self.eat(SEMI) || matches!(self.kind(), R_BRACE | EOF) {
             return Ok(());
         }
+        let hint = match self.found() {
+            (_, _, "=>") => Some("lambdas are written `x -> e`"),
+            (EQ, ..) => Some("assign with `:=`"),
+            (IDENT, _, "and" | "or") => Some("write `&&` and `||` for logical operators"),
+            _ if self.tokens[self.pos.prev].text == "not" => Some("write `!` for logical negation"),
+            _ => None,
+        };
         self.expected(Expected::StatementEnd)
+            .map_err(|e| e.with_hint(hint))
     }
 
     fn ident(&mut self) -> Result {
@@ -456,9 +521,13 @@ impl<'a> Parser<'a> {
     fn list(&mut self, end: SyntaxKind, mut element: impl FnMut(&mut Self) -> Result) -> Result {
         while self.kind() != end && !self.implicit_close(end) {
             element(self)?;
-            if !self.eat(COMMA) {
-                break;
+            if self.eat(COMMA) {
+                continue;
             }
+            if end == R_BRACE {
+                self.eat(NEWLINE);
+            }
+            self.separator(end)?;
         }
         if end == R_BRACE {
             self.eat(NEWLINE);
@@ -468,6 +537,21 @@ impl<'a> Parser<'a> {
             self.pos.newline.terminate();
         }
         Ok(())
+    }
+
+    // Rejects a list element that follows the previous one without a comma.
+    fn separator(&self, end: SyntaxKind) -> Result {
+        if self.kind() == end || self.implicit_close(end) {
+            return Ok(());
+        }
+        // Advise a comma only where another element plausibly starts.
+        let element = self.literal()
+            || matches!(
+                self.kind(),
+                IDENT | SELF_KW | UNDERSCORE | AMP | STAR | MINUS | BANG
+            );
+        self.expected_any(vec![COMMA.into(), end.into()])
+            .map_err(|e| e.with_hint(element.then_some("separate elements with `,`")))
     }
 
     fn angles(&mut self, element: impl FnMut(&mut Self) -> Result) -> Result {
@@ -502,6 +586,7 @@ impl<'a> Parser<'a> {
             self.finish(start, TUPLE);
             return Ok(false);
         }
+        self.separator(R_PAREN)?;
         self.need(R_PAREN)?;
         self.finish(start, GROUP);
         Ok(first)

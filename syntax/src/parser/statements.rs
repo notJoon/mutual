@@ -5,8 +5,12 @@ impl Parser<'_> {
         let block = self.mark();
         self.need(L_BRACE)?;
         while !self.eat(R_BRACE) {
-            if self.kind() == EOF || self.item_boundary() {
+            if self.kind() == EOF || (self.item_boundary() && !self.closed_later()) {
                 return self.expected(R_BRACE);
+            }
+            if self.item_boundary() {
+                self.nested_item();
+                continue;
             }
             self.terminated(Self::stmt);
         }
@@ -14,7 +18,51 @@ impl Parser<'_> {
         Ok(())
     }
 
+    // Distinguishes an item declared inside this block from an item that follows a block
+    // missing its `}`: only the former leaves a closing brace for this block.
+    fn closed_later(&self) -> bool {
+        let mut depth = 0usize;
+        for token in &self.tokens[self.pos.i..] {
+            match token.kind {
+                L_BRACE => depth += 1,
+                R_BRACE if depth == 0 => return true,
+                R_BRACE => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn nested_item(&mut self) {
+        let checkpoint = self.checkpoint();
+        let error = self.error(ErrorKind::ItemInFunction);
+        if let Err(e) = self.nested(Self::item) {
+            let error = if e.kind == ErrorKind::NestingLimit {
+                e
+            } else {
+                error
+            };
+            return self.recover(checkpoint, error, SEMI);
+        }
+        self.events.push(Event::Error(error));
+        self.finish(checkpoint.event, ERROR);
+        if !self.eat(NEWLINE) {
+            self.eat(SEMI);
+        }
+    }
+
     pub(super) fn stmt(&mut self) -> Result {
+        // Reports `let` once and parses the binding that follows it.
+        while self.kind() == IDENT
+            && self.text() == "let"
+            && matches!(self.next(), IDENT | MUT_KW | L_PAREN | L_BRACK | UNDERSCORE)
+        {
+            let error = self.error(ErrorKind::Unsupported(Construct::Let));
+            self.events.push(Event::Error(error));
+            let start = self.mark();
+            self.bump();
+            self.finish(start, ERROR);
+        }
         let checkpoint = self.checkpoint();
         let kind = match self.kind() {
             RETURN_KW => {
@@ -26,6 +74,10 @@ impl Parser<'_> {
             }
             BREAK_KW => {
                 self.bump();
+                if !matches!(self.kind(), EOF | R_BRACE | NEWLINE | SEMI) {
+                    let error = self.unexpected(Expected::StatementEnd);
+                    return Err(error.hint("`break` does not take a value"));
+                }
                 BREAK
             }
             CONTINUE_KW => {
@@ -37,6 +89,10 @@ impl Parser<'_> {
                 self.name_atom()?;
                 if self.eat(COLON) {
                     self.ty()?;
+                    if self.kind() == EQ {
+                        let error = self.unexpected(Expected::StatementEnd);
+                        return Err(error.hint("annotate the value, as in `mut x = (1 : i32)`"));
+                    }
                     MUT_DECL
                 } else {
                     self.need(EQ)?;
@@ -60,6 +116,13 @@ impl Parser<'_> {
                     self.rewind(checkpoint);
                 }
                 let place = self.expr()?;
+                if self.kind() == COLON {
+                    // Consuming the type keeps a `;` in `[T; n]` from ending the statement.
+                    let error = self.unexpected(Expected::StatementEnd);
+                    self.bump();
+                    let _ = self.ty();
+                    return Err(error.hint("annotate the value, as in `x = (1 : i32)`"));
+                }
                 if self.kind() != COLON_EQ {
                     return Ok(());
                 }

@@ -591,10 +591,10 @@ fn bind<'a>(p: &'a Pattern, v: &Value<'a>, env: &mut Env<'a>) -> bool {
             true
         }
         Pattern::Discard(..) => true,
-        Pattern::Unit => matches!(v, Value::Unit),
-        Pattern::Integer(n, _) => matches!(v,Value::Integer(i) if i.value==*n),
-        Pattern::Bool(b) => matches!(v,Value::Bool(i) if i==b),
-        Pattern::Product(shape, ps) => {
+        Pattern::Unit(_) => matches!(v, Value::Unit),
+        Pattern::Integer(n, ..) => matches!(v,Value::Integer(i) if i.value==*n),
+        Pattern::Bool(b, _) => matches!(v,Value::Bool(i) if i==b),
+        Pattern::Product(shape, ps, _) => {
             matches!(v,Value::Product(s,vs) if *s==shape && ps.iter().zip(vs).all(|(p,v)|bind(p,v,env)))
         }
     }

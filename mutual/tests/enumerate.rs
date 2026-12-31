@@ -301,10 +301,10 @@ fn array_match(rows: &[&str]) -> Result<(), Vec<mutual::Diagnostic>> {
                 .split(", ")
                 .map(|atom| match atom {
                     "_" => Pattern::Any(None),
-                    b => Pattern::Bool(b.parse().unwrap()),
+                    b => Pattern::Bool(b.parse().unwrap(), syntax::TextRange::default()),
                 })
                 .collect();
-            Pattern::Product(Shape::Array, elements)
+            Pattern::Product(Shape::Array, elements, syntax::TextRange::default())
         };
         arms.push(Arm(pattern, guard, expr(ExprKind::Unit)));
     }

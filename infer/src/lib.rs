@@ -66,12 +66,15 @@ mod data;
 pub mod hir;
 pub mod integer;
 mod module;
+mod print;
 /// Access mode of a view.
 pub use hir::Mode;
 use hir::{Arm, Pattern, Receiver, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic, Referent, Session};
+pub use print::similar_name;
+use print::{count, was};
 use std::collections::HashMap;
 use text_size::TextRange;
 
@@ -407,6 +410,8 @@ impl Constraint {
 #[derive(Clone, Default)]
 struct Bindings {
     parameters: Vec<Constraint>,
+    /// Declared name of each type binder, parallel to `parameters`.
+    names: Vec<String>,
     data: HashMap<String, (Grade, Vec<bool>)>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
@@ -416,9 +421,10 @@ struct Bindings {
 }
 
 impl Bindings {
-    fn parameter(&mut self, bound: Constraint) -> usize {
+    fn parameter(&mut self, bound: Constraint, name: &str) -> usize {
         let id = self.parameters.len();
         self.parameters.push(bound);
+        self.names.push(name.into());
         id
     }
 }
@@ -435,13 +441,6 @@ enum Operation {
 struct Projection {
     base: Ty,
     span: TextRange,
-}
-
-#[derive(Clone, Copy)]
-struct RootError {
-    kind: ErrorKind,
-    span: TextRange,
-    captured: bool,
 }
 
 #[derive(Clone)]
@@ -465,7 +464,8 @@ enum Obligation {
         projections: Vec<Projection>,
         mode: Mode,
         shared_error: ErrorKind,
-        root_error: Option<RootError>,
+        // Reported when no view along the projections grants the access.
+        root_error: Option<Diagnostic>,
     },
 }
 
@@ -488,6 +488,11 @@ struct Infer {
     vars: Vec<(String, usize)>,
     constraints: Vec<Constraint>,
     capture_error: Option<TextRange>,
+    // Each closure capture by its first use, the captured name, and the binding type.
+    captures: Vec<(TextRange, String, Ty)>,
+    capture_diagnostic: Option<Diagnostic>,
+    // Names the variable of the last failed escape check until a diagnostic reports it.
+    escape_message: Option<String>,
     linear_argument_site: Option<TextRange>,
     integers: Vec<(usize, TextRange)>,
     index_defaults: Vec<usize>,
@@ -679,18 +684,29 @@ impl Infer {
         }
         // Only after checking can a solved variable expose a skolem in a local or a related type (§§6.4, 6.5).
         // A return can also constrain an enclosing result slot. Closed global signatures need no check.
-        if self
+        let escaped = self
             .env
             .iter()
-            .map(|(_, t, _)| t)
-            .chain(&self.return_types)
-            .chain(roots.iter().copied())
-            .any(|t| self.zonk(t).any(&mut local_skolem))
-        {
-            return Err(ErrorKind::SkolemEscape);
-        }
-
-        Ok(())
+            .map(|(n, t, _)| (Some(n), t))
+            .chain(self.return_types.iter().map(|t| (None, t)))
+            .chain(roots.iter().map(|t| (None, *t)))
+            .find_map(|(name, t)| {
+                let mut skolem = None;
+                self.zonk(t).any(&mut |x| {
+                    skolem = Some(x.clone()).filter(|x| local_skolem(x));
+                    skolem.is_some()
+                });
+                Some((name, skolem?))
+            });
+        let Some((name, skolem)) = escaped else {
+            return Ok(());
+        };
+        let var = self.type_text(&skolem);
+        self.escape_message = Some(match name {
+            Some(name) => format!("type variable `{var}` escapes its scope through `{name}`"),
+            None => format!("type variable `{var}` escapes its scope"),
+        });
+        Err(ErrorKind::SkolemEscape)
     }
 
     // subsCheck and subsCheckRho (§6.5) ask whether a value of type a can be used at type b.
@@ -737,7 +753,28 @@ impl Infer {
                 self.product(shape, args, Some(&target), e.span)?;
             }
             ExprKind::Lam { params, .. } => {
-                let (args, res) = self.parts(target, params.len())?;
+                let (args, res) =
+                    self.parts(target.clone(), params.len()).map_err(|kind| {
+                        match (kind, &target) {
+                            (ErrorKind::ArityMismatch, Arr(expected, _)) => {
+                                let message = format!(
+                                    "closure takes {} but the expected type `{}` takes {}",
+                                    count(params.len(), "parameter"),
+                                    self.type_text(&target),
+                                    expected.len()
+                                );
+                                self.describe_error(kind, e.span, message, None)
+                            }
+                            (ErrorKind::Mismatch, _) => {
+                                let closure = arrow(
+                                    params.iter().map(|_| self.meta()).collect(),
+                                    self.meta(),
+                                );
+                                self.type_mismatch(e.span, &closure, &target)
+                            }
+                            _ => kind,
+                        }
+                    })?;
                 self.lambda(e, Some((args, res)))?;
             }
             ExprKind::Block(stmts, tail) => {
@@ -760,7 +797,8 @@ impl Infer {
                     ErrorKind::SkolemEscape if matches!(src, Meta(_)) => self
                         .parameter_error(e, &src, t, first_skolem)
                         .unwrap_or(kind),
-                    ErrorKind::Mismatch => self.type_mismatch(e.span, &src, t),
+                    ErrorKind::Mismatch => self.expression_mismatch(e.span, &src, t, Some(e)),
+                    ErrorKind::OccursCheck => self.occurs_error(e, &src, t),
                     _ => kind,
                 });
             }
@@ -785,8 +823,24 @@ impl Infer {
         Some(self.describe_error(
             ErrorKind::SkolemEscape, e.span,
             format!("parameter `{name}` is used at polymorphic type `{expected}`, but an unannotated lambda parameter has a monotype"),
-            Some("annotate the parameter with that type, for example `(t : T) -> ...`, or annotate the whole lambda"),
+            Some("annotate the parameter with that type, for example `(t : T) -> ...`, or annotate the whole lambda".into()),
         ))
+    }
+
+    fn occurs_error(&mut self, e: &Expr, src: &Ty, target: &Ty) -> ErrorKind {
+        let (src, target) = (self.zonk(src), self.zonk(target));
+        let (var, ty) = if matches!(src, Meta(_)) {
+            (&src, &target)
+        } else {
+            (&target, &src)
+        };
+        let mut printer = self.printer().naming_metas();
+        let message = format!(
+            "infinite type: `{}` would have to equal `{}`",
+            printer.text(var),
+            printer.text(ty)
+        );
+        self.describe_error(ErrorKind::OccursCheck, e.span, message, None)
     }
 
     fn reference(&mut self, mode: Mode, ty: Ty) -> Result<Ty, ErrorKind> {
@@ -850,21 +904,27 @@ impl Infer {
                     if binding.is_some_and(|i| mode == Mode::Shared || self.env[i].2 && !captured) {
                         break None;
                     }
-                    break Some(RootError {
-                        kind: ErrorKind::NotMutable,
-                        span: e.span,
-                        captured,
+                    let (message, help) = match binding {
+                        Some(_) if captured => (
+                            format!("cannot mutate `{n}` inside a closure"),
+                            Some("closures capture by value; return the new value instead".into()),
+                        ),
+                        Some(_) => (
+                            format!("cannot mutate `{n}`: it is not declared `mut`"),
+                            Some(format!("declare it with `mut {n} = ...`").into()),
+                        ),
+                        None => (format!("cannot mutate `{n}`: it is not a local"), None),
+                    };
+                    break Some(Diagnostic {
+                        message,
+                        help,
+                        ..module::diagnostic(ErrorKind::NotMutable, e.span)
                     });
                 }
                 _ => {
-                    break Some(RootError {
-                        kind: if borrow_span.is_some() {
-                            ErrorKind::BorrowedTemporary
-                        } else {
-                            ErrorKind::NotMutable
-                        },
-                        span: borrow_span.unwrap_or(e.span),
-                        captured: false,
+                    break Some(match borrow_span {
+                        Some(span) => module::diagnostic(ErrorKind::BorrowedTemporary, span),
+                        None => module::diagnostic(ErrorKind::NotMutable, e.span),
                     })
                 }
             }
@@ -995,10 +1055,6 @@ impl Infer {
         ty
     }
 
-    fn type_text(&self, ty: &Ty) -> String {
-        render(ty, 0, &mut HashMap::new(), &self.bindings.parameters)
-    }
-
     fn sub_at(&mut self, src: &Ty, target: &Ty, span: TextRange) -> Result<(), ErrorKind> {
         self.sub(src, target)
             .inspect_err(|kind| self.blame_mismatch(*kind, span, src, |_| target.clone()))
@@ -1020,27 +1076,65 @@ impl Infer {
     }
 
     fn type_mismatch(&mut self, span: TextRange, src: &Ty, target: &Ty) -> ErrorKind {
+        self.expression_mismatch(span, src, target, None)
+    }
+
+    fn expression_mismatch(
+        &mut self,
+        span: TextRange,
+        src: &Ty,
+        target: &Ty,
+        e: Option<&Expr>,
+    ) -> ErrorKind {
         let (src, target) = (self.zonk(src), self.zonk(target));
-        let found = self.type_text(&src);
-        let (message, help) = if matches!(src, Ref(..))
-            && matches!(target, Meta(i) if self.constraints[i - self.first_id].numeric == Numeric::Integer)
-        {
-            (
+        let mut printer = self.printer();
+        let expected = printer.text(&target);
+        let found = printer.text(&src);
+        let bound = match target {
+            Meta(i) => self.meta_constraint(i).numeric,
+            _ => Numeric::None,
+        };
+        let (message, help) = match (&src, bound) {
+            (Ref(..), Numeric::Integer) => (
                 format!("incompatible types: `{found}` is a view, expected an integer"),
-                Some("dereference the view with `*`, for example `*r + 1`"),
-            )
-        } else {
-            let help = matches!((&src, &target), (Ref(Mode::Mut, a), Ref(Mode::Shared, b)) if a == b)
-                .then_some("`&mut` becomes `&` only as a call argument or method receiver; call the method on the `&mut` view directly, or reborrow it with `&*`");
-            (
-                format!(
-                    "incompatible types: expected `{}`, found `{found}`",
-                    self.type_text(&target)
+                Some("dereference the view with `*`, for example `*r + 1`".into()),
+            ),
+            (Ref(..), Numeric::Comparable) => (
+                format!("`{found}` is a view and cannot be compared"),
+                Some("dereference the view with `*`, for example `*r == 1`".into()),
+            ),
+            (Rigid(_) | Skolem { .. }, Numeric::Comparable) => (
+                format!("`{found}` is not comparable"),
+                Some(format!("add the bound `<{found}: Ord>`").into()),
+            ),
+            (_, Numeric::Comparable) => (
+                format!("`{found}` is not comparable"),
+                Some(
+                    "comparison needs an integer, `bool`, `()` or a type variable bounded by `Ord`"
+                        .into(),
                 ),
-                help,
-            )
+            ),
+            _ => (
+                format!("incompatible types: expected `{expected}`, found `{found}`"),
+                view_help(&src, &target, e),
+            ),
         };
         self.describe_error(ErrorKind::Mismatch, span, message, help)
+    }
+
+    // `takes` names the expected count with its noun, such as `2 arguments`.
+    fn arity_error(
+        &mut self,
+        subject: &str,
+        takes: String,
+        supplied: usize,
+        span: TextRange,
+    ) -> ErrorKind {
+        let message = format!(
+            "{subject} takes {takes} but {supplied} {} supplied",
+            was(supplied)
+        );
+        self.describe_error(ErrorKind::ArityMismatch, span, message, None)
     }
 
     fn describe_error(
@@ -1048,7 +1142,7 @@ impl Infer {
         kind: ErrorKind,
         span: TextRange,
         message: String,
-        help: Option<&'static str>,
+        help: Option<Box<str>>,
     ) -> ErrorKind {
         self.error = Some(Diagnostic {
             message,
@@ -1131,7 +1225,7 @@ impl Infer {
                 shared_error,
                 root_error,
             } => {
-                let mut root_error = *root_error;
+                let mut root_error = root_error.clone();
                 for projection in projections {
                     match self.zonk(&projection.base) {
                         Meta(_) => {
@@ -1150,13 +1244,9 @@ impl Infer {
                     }
                 }
                 if let Some(root) = root_error {
-                    let mut error = module::diagnostic(root.kind, root.span);
-                    if root.captured {
-                        error.help =
-                            Some("closures capture by value; return the new value instead");
-                    }
-                    self.error = Some(error);
-                    return Err(root.kind);
+                    let kind = root.kind;
+                    self.error = Some(root);
+                    return Err(kind);
                 }
                 Ok(Unit)
             }
@@ -1178,7 +1268,7 @@ impl Infer {
             kind,
             span,
             message,
-            Some("pass an exclusive view `&mut` instead of `&`"),
+            Some("pass an exclusive view `&mut` instead of `&`".into()),
         )
     }
 
@@ -1229,7 +1319,70 @@ impl Infer {
         } else {
             format!("cannot {verb} a value of type `{}`", self.type_text(ty))
         };
-        self.describe_error(kind, span, message, help)
+        self.describe_error(kind, span, message, help.map(Into::into))
+    }
+
+    fn unknown_receiver(&mut self, action: &str, x: &Expr) -> ErrorKind {
+        let subject = variable_name(x).map_or_else(|| "this value".into(), |n| format!("`{n}`"));
+        self.describe_error(
+            ErrorKind::UnknownReceiver,
+            x.span,
+            format!("cannot {action} {subject}: its type is not known here"),
+            Some("annotate the parameter, for example `(p : Point) -> ...`".into()),
+        )
+    }
+
+    fn unbound(&mut self, name: &str, span: TextRange) -> ErrorKind {
+        let record = self.bindings.constructors.get(name);
+        let (message, help) = if record.is_some_and(data::Constructor::is_record) {
+            (
+                format!("expected a value, found struct `{name}`"),
+                Some(format!("construct it with `{name} {{ .. }}`").into()),
+            )
+        } else if self.bindings.data.contains_key(name) {
+            (format!("expected a value, found type `{name}`"), None)
+        } else {
+            let locals = self.env.iter().map(|(n, _, _)| n.as_str());
+            let globals = self.bindings.globals.keys().map(String::as_str);
+            let similar = similar_name(name, locals.chain(globals).filter(|n| !n.contains("::")));
+            (
+                format!("`{name}` is not in scope"),
+                similar.map(|n| format!("did you mean `{n}`?").into()),
+            )
+        };
+        self.describe_error(ErrorKind::UnboundVariable, span, message, help)
+    }
+
+    fn unknown_method(
+        &mut self,
+        owner: &str,
+        method: &str,
+        base: &Ty,
+        span: TextRange,
+    ) -> ErrorKind {
+        let path = format!("{owner}::{method}");
+        if let Some((_, None)) = self.bindings.methods.get(&path) {
+            return self.describe_error(
+                ErrorKind::UnknownMethod,
+                span,
+                format!("`{path}` has no `self` parameter"),
+                Some(format!("call it as `{path}(..)`").into()),
+            );
+        }
+        let prefix = format!("{owner}::");
+        let methods = self
+            .bindings
+            .methods
+            .iter()
+            .filter(|(_, (_, receiver))| receiver.is_some())
+            .filter_map(|(name, _)| name.strip_prefix(&prefix));
+        let help = if self.record_labels(owner).contains(&method.to_owned()) {
+            Some(format!("`{method}` is a field, not a method").into())
+        } else {
+            similar_name(method, methods).map(|m| format!("did you mean `{m}`?").into())
+        };
+        let message = format!("no method `{method}` on type `{}`", self.type_text(base));
+        self.describe_error(ErrorKind::UnknownMethod, span, message, help)
     }
 
     fn for_loop(&mut self, e: &Expr, loop_: &hir::ForLoop) -> Result<Ty, ErrorKind> {
@@ -1254,7 +1407,7 @@ impl Infer {
         };
         *self.type_slot(*element) = Some(item.clone());
         let scope = self.env.len();
-        self.pattern(pat, &item, source.span)?;
+        self.pattern(pat, &item)?;
         if self.witness(&[item], vec![vec![pat.clone()]]).is_some() {
             return self.fail(ErrorKind::RefutableBinding, source.span);
         }
@@ -1281,11 +1434,16 @@ impl Infer {
     fn infer_inner(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         let t = match &e.kind {
             ExprKind::Var(n) if n.contains("::") => {
-                let &(target, _) = self
-                    .bindings
-                    .methods
-                    .get(n)
-                    .ok_or(ErrorKind::UnknownMethod)?;
+                let Some(&(target, _)) = self.bindings.methods.get(n) else {
+                    let names = self.bindings.methods.keys().map(String::as_str);
+                    let help = similar_name(n, names).map(|m| format!("did you mean `{m}`?"));
+                    return Err(self.describe_error(
+                        ErrorKind::UnknownMethod,
+                        e.span,
+                        format!("unknown function `{n}`"),
+                        help.map(Into::into),
+                    ));
+                };
                 self.targets.insert(e.id, target);
                 self.bindings.globals[n].0.clone()
             }
@@ -1293,20 +1451,36 @@ impl Infer {
                 if let Some(i) = self.binding(n) {
                     self.env[i].1.clone()
                 } else {
-                    let (ty, target) = self
-                        .bindings
-                        .globals
-                        .get(n)
-                        .ok_or(ErrorKind::UnboundVariable)?;
+                    let Some((ty, target)) = self.bindings.globals.get(n).cloned() else {
+                        return Err(self.unbound(n, e.span));
+                    };
                     if let Some(index) = target {
-                        self.targets.insert(e.id, *index);
+                        self.targets.insert(e.id, index);
                     }
-                    ty.clone()
+                    ty
                 }
             }
             ExprKind::Bool(_) => Bool,
             ExprKind::Unit => Unit,
-            ExprKind::Integer { value: None, .. } => return Err(ErrorKind::IntegerOutOfRange),
+            ExprKind::Integer { value, suffix } if !value.is_some_and(fits_some_integer) => {
+                let message = match (value, suffix) {
+                    (Some(n), None) => format!("`{n}` does not fit any integer type"),
+                    (Some(n), Some(t)) => {
+                        self.error = Some(module::out_of_range(*n, *t, e.span));
+                        return Err(ErrorKind::IntegerOutOfRange);
+                    }
+                    (None, Some(t)) => {
+                        format!("integer literal is out of range for `{}`", t.name())
+                    }
+                    (None, None) => "integer literal does not fit any integer type".into(),
+                };
+                return Err(self.describe_error(
+                    ErrorKind::IntegerOutOfRange,
+                    e.span,
+                    message,
+                    None,
+                ));
+            }
             ExprKind::Integer {
                 suffix: Some(name), ..
             } => Integer(*name),
@@ -1381,7 +1555,7 @@ impl Infer {
                     .shared_referent(&ty)
                     .map_or(ty, |t| Ref(Mode::Shared, t));
                 let ty = self.project_base(x.unannotated().id, ty);
-                let (i, t) = self.field(&ty, field)?;
+                let (i, t) = self.field(&ty, field, x, e.span)?;
                 self.fields.insert(e.id, i);
                 t
             }
@@ -1392,17 +1566,33 @@ impl Infer {
                     (Ref(mode, inner), _) => ((**inner).clone(), Some(*mode)),
                     _ => (receiver.clone(), None),
                 };
-                let name = match &base {
-                    Named(n, _) => format!("{n}::{method}"),
-                    Meta(_) => return self.fail(ErrorKind::UnknownReceiver, args[0].span),
-                    _ => return self.fail(ErrorKind::UnknownMethod, *span),
+                let owner = match &base {
+                    Named(n, _) => n.clone(),
+                    Meta(_) => {
+                        return Err(
+                            self.unknown_receiver(&format!("call method `{method}` on"), &args[0])
+                        )
+                    }
+                    _ => String::new(),
                 };
+                let name = format!("{owner}::{method}");
                 let Some(&(target, Some(convention))) = self.bindings.methods.get(&name) else {
-                    return self.fail(ErrorKind::UnknownMethod, *span);
+                    return Err(self.unknown_method(&owner, method, &base, *span));
                 };
                 self.targets.insert(e.id, target);
                 let sig = self.open(self.bindings.globals[&name].0.clone(), None);
-                let (params, result) = self.parts(sig, args.len())?;
+                let (params, result) = match self.parts(sig.clone(), args.len()) {
+                    Err(ErrorKind::ArityMismatch) => {
+                        let Arr(params, _) = sig else { unreachable!() };
+                        return Err(self.arity_error(
+                            &format!("method `{method}`"),
+                            count(params.len() - 1, "argument"),
+                            args.len() - 1,
+                            e.span,
+                        ));
+                    }
+                    parts => parts?,
+                };
                 let x = args[0].unannotated();
                 let ty = match convention {
                     Receiver::Value => {
@@ -1457,7 +1647,7 @@ impl Infer {
             ExprKind::Match(x, arms) => self.match_expr(x, arms, e.span, None)?,
             ExprKind::App(f, xs) if self.direct_builtin(f, "len") => {
                 let [x] = xs.as_slice() else {
-                    return Err(ErrorKind::ArityMismatch);
+                    return Err(self.arity_error("`len`", count(1, "argument"), xs.len(), e.span));
                 };
                 let source = self.infer(x)?;
                 self.operation(
@@ -1485,9 +1675,27 @@ impl Infer {
                     t = arrow(vec![self.meta()], Unit);
                     *self.type_slot(f.id) = Some(t.clone());
                 }
-                let (args, res) = self.parts(t, xs.len()).inspect_err(|error| {
-                    if *error != ErrorKind::ArityMismatch {
-                        self.error = Some(module::diagnostic(*error, f.span));
+                let (args, res) = self.parts(t.clone(), xs.len()).map_err(|error| {
+                    let subject = variable_name(callee).map(|n| format!("`{n}`"));
+                    match (error, &t) {
+                        (ErrorKind::ArityMismatch, Arr(params, _)) => self.arity_error(
+                            subject.as_deref().unwrap_or("this function"),
+                            count(params.len(), "argument"),
+                            xs.len(),
+                            e.span,
+                        ),
+                        (ErrorKind::Mismatch, _) => {
+                            let message = format!(
+                                "cannot call {} of type `{}`",
+                                subject.as_deref().unwrap_or("a value"),
+                                self.type_text(&t)
+                            );
+                            self.describe_error(error, f.span, message, None)
+                        }
+                        _ => {
+                            self.error = Some(module::diagnostic(error, f.span));
+                            error
+                        }
                     }
                 })?;
                 if print {
@@ -1511,7 +1719,17 @@ impl Infer {
                     self.diverges = left && right;
                     self.join(vec![(yes_ty, left, yes.span), (no_ty, right, no.span)])?
                 } else {
-                    self.check(yes, &Unit)?;
+                    self.check(yes, &Unit).inspect_err(|_| {
+                        let tail = match &yes.kind {
+                            ExprKind::Block(_, Some(tail)) => tail.span,
+                            _ => yes.span,
+                        };
+                        if let Some(d) = self.error.as_mut().filter(|d| {
+                            d.kind == ErrorKind::Mismatch && d.span == tail && d.help.is_none()
+                        }) {
+                            d.help = Some("an `if` without `else` has type `()`".into());
+                        }
+                    })?;
                     self.diverges = before;
                     Unit
                 }
@@ -1596,109 +1814,45 @@ fn variable_name(e: &Expr) -> Option<&str> {
     }
 }
 
-fn tuple_text(args: &[Ty], names: &mut HashMap<usize, String>, bounds: &[Constraint]) -> String {
-    let items = args
-        .iter()
-        .map(|t| render(t, 0, names, bounds))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if args.len() == 1 {
-        format!("({items},)")
-    } else {
-        format!("({items})")
-    }
+fn fits_some_integer(n: i128) -> bool {
+    (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n)
 }
 
-fn render(t: &Ty, prec: u8, names: &mut HashMap<usize, String>, bounds: &[Constraint]) -> String {
-    let (s, p) = match t {
-        Ref(m, t) => (
-            format!(
-                "&{}{}",
-                if *m == Mode::Mut { "mut " } else { "" },
-                render(t, 2, names, bounds)
-            ),
-            3,
-        ),
-        Integer(name) => (name.name().into(), 3),
-        Unit => ("()".into(), 3),
-        Bool => ("bool".into(), 3),
-        Meta(_) => ("_".into(), 3),
-        Rigid(i) | Skolem { binder: i, .. } => {
-            let mut k = names.len();
-            let mut name = String::new();
-            loop {
-                name.insert(0, (b'a' + (k % 26) as u8) as char);
-                if k < 26 {
-                    break;
-                }
-                k = k / 26 - 1
-            }
-            (names.entry(*i).or_insert(name).clone(), 3)
-        }
-        Named(n, items) => {
-            let args = items
-                .iter()
-                .map(|t| render(t, 0, names, bounds))
-                .collect::<Vec<_>>();
-            (
-                if args.is_empty() {
-                    n.clone()
-                } else {
-                    format!("{n}<{}>", args.join(", "))
-                },
-                3,
-            )
-        }
-        Array { element, len } => (format!("[{}; {len}]", render(element, 0, names, bounds)), 3),
-        Tuple(items) => (tuple_text(items, names, bounds), 3),
-        Arr(args, b) => {
-            let domain = match args.as_slice() {
-                [arg @ (Tuple(_) | Unit)] => format!("({})", render(arg, 2, names, bounds)),
-                [arg] => render(arg, 2, names, bounds),
-                args => tuple_text(args, names, bounds),
-            };
-            (format!("{domain} -> {}", render(b, 1, names, bounds)), 1)
-        }
-        All(ids, b) => {
-            let body = render(b, 0, names, bounds);
-            let mut order = Vec::new();
-            b.any(&mut |x| {
-                if let Rigid(i) = x {
-                    if ids.contains(i) && !order.contains(i) {
-                        order.push(*i)
-                    }
-                }
-                false
-            });
-            for i in ids {
-                if !order.contains(i) {
-                    render(&Rigid(*i), 0, names, bounds);
-                    order.push(*i)
-                }
-            }
-            (
-                format!(
-                    "forall {}. {}",
-                    order
-                        .iter()
-                        .map(|i| if bounds[*i].numeric == Numeric::Comparable {
-                            format!("{}: Ord", names[i])
-                        } else {
-                            names[i].clone()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    body
-                ),
-                0,
-            )
-        }
-    };
-
-    if p < prec {
-        return format!("({s})");
+// The first occurrence of a captured name, where a capture diagnostic points.
+fn first_use(e: &Expr, name: &str) -> Option<TextRange> {
+    if variable_name(e) == Some(name) {
+        return Some(e.span);
     }
-    s
+    let mut found = None;
+    hir::visit_children(e, |child| {
+        if found.is_none() {
+            found = first_use(child, name);
+        }
+    });
+    found
+}
+
+// Suggests the borrow that turns the supplied argument into the expected view.
+fn view_help(src: &Ty, target: &Ty, e: Option<&Expr>) -> Option<Box<str>> {
+    let place = |e: &Expr| variable_name(e.unannotated()).map(str::to_owned);
+    let (mode, name) = match (src, target, e.map(|e| &e.unannotated().kind)) {
+        (Ref(Mode::Mut, a), Ref(Mode::Shared, b), _) if a == b => {
+            return Some("`&mut` becomes `&` only as a call argument or method receiver; call the method on the `&mut` view directly, or reborrow it with `&*`".into());
+        }
+        (Ref(Mode::Shared, a), Ref(Mode::Mut, b), Some(ExprKind::Borrow(Mode::Shared, x)))
+            if a == b =>
+        {
+            (Mode::Mut, place(x))
+        }
+        (a, Ref(mode, b), _) if a == b.as_ref() => (*mode, e.and_then(place)),
+        _ => return None,
+    };
+    let prefix = if mode == Mode::Mut { "&mut " } else { "&" };
+    Some(match name {
+        Some(name) => format!("pass `{prefix}{name}`").into(),
+        None if mode == Mode::Mut => "pass an exclusive view with `&mut`".into(),
+        None => "pass a shared view with `&`".into(),
+    })
 }
 
 impl Infer {
@@ -1734,16 +1888,7 @@ impl Infer {
                     "bool" => Some(Bool),
                     name => IntTy::from_suffix(name).map(Integer),
                 })
-                .ok_or_else(|| {
-                    self.error = Some(Diagnostic {
-                        kind: ErrorKind::UnknownType,
-                        message: format!("unknown type {n}"),
-                        span: *span,
-                        related: None,
-                        help: None,
-                    });
-                    ErrorKind::UnknownType
-                })?,
+                .ok_or_else(|| self.unknown_type(n, *span))?,
             Type::Array { element, len } => {
                 let t = self.resolve(element)?;
                 self.constrain(&t, Constraint::VIEW_FREE)?;
@@ -1780,10 +1925,13 @@ impl Infer {
         names
             .iter()
             .map(|n| {
-                let id = self.bindings.parameter(Constraint {
-                    view_free: true,
-                    ..Constraint::UNRESTRICTED
-                });
+                let id = self.bindings.parameter(
+                    Constraint {
+                        view_free: true,
+                        ..Constraint::UNRESTRICTED
+                    },
+                    n,
+                );
                 self.vars.push((n.clone(), id));
                 id
             })
@@ -1929,16 +2077,23 @@ impl Infer {
             let t = if poly { t } else { self.open(t, None) };
             self.sub(&t, &first)
                 .and_then(|()| self.sub(&first, &t))
-                .inspect_err(|kind| self.blame(*kind, span))?;
+                .inspect_err(|kind| self.blame_mismatch(*kind, span, &t, |_| first.clone()))?;
         }
         Ok(first)
     }
 
     // Keeps the first diagnostic, which comes from the innermost failing expression.
     fn blame(&mut self, kind: ErrorKind, span: TextRange) {
-        let d = self
-            .error
-            .get_or_insert_with(|| module::diagnostic(kind, span));
+        let escape = (kind == ErrorKind::SkolemEscape)
+            .then(|| self.escape_message.take())
+            .flatten();
+        let d = self.error.get_or_insert_with(|| {
+            let mut d = module::diagnostic(kind, span);
+            if let Some(message) = escape {
+                d.message = message;
+            }
+            d
+        });
         if kind == ErrorKind::LinearTypeArgument && d.related.is_none() {
             d.related = self
                 .linear_argument_site
@@ -1992,12 +2147,15 @@ impl Infer {
                 }
                 cx.bind(&hir::Bound(ExprId(params.0 .0 + i), n.clone()), ty, false);
             }
-            let cap = Constraint {
-                capture_site: Some(e.span),
-                ..Constraint::ANY
-            };
             for i in cx.captured_bindings.clone() {
-                cx.constrain(&cx.zonk(&cx.env[i].1), cap)?;
+                let (name, ty, _) = cx.env[i].clone();
+                let site = first_use(body, &name).unwrap_or(e.span);
+                let cap = Constraint {
+                    capture_site: Some(site),
+                    ..Constraint::ANY
+                };
+                cx.constrain(&cx.zonk(&ty), cap)?;
+                cx.captures.push((site, name, ty));
             }
             if let Some(expected) = expected {
                 cx.check(body, &expected)?;
@@ -2006,7 +2164,8 @@ impl Infer {
                 let inferred = cx.infer(body)?;
                 if cx.returned {
                     cx.sub(&inferred, &res).inspect_err(|kind| {
-                        cx.error = Some(module::diagnostic(*kind, body.span));
+                        cx.error = None;
+                        cx.blame_mismatch(*kind, body.span, &inferred, |_| res.clone());
                     })?;
                     Ok(res)
                 } else {
@@ -2071,7 +2230,7 @@ impl Infer {
                 }
                 Stmt::Destructure(p, span, v) => {
                     let ty = self.infer(v)?;
-                    self.pattern(p, &ty, *span)?;
+                    self.pattern(p, &ty)?;
                     if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
                         return self.fail(ErrorKind::RefutableBinding, *span);
                     }
@@ -2081,7 +2240,14 @@ impl Infer {
                     self.bind(n, ty, true);
                 }
                 Stmt::Store(place, value) => {
-                    let ty = self.infer_sigma(place)?;
+                    let ty = self.infer_sigma(place).inspect_err(|kind| {
+                        let d = self.error.as_mut();
+                        if let (ErrorKind::UnboundVariable, Some(n), Some(d)) =
+                            (kind, variable_name(place), d)
+                        {
+                            d.help = Some(format!("introduce it with `{n} = ...`").into());
+                        }
+                    })?;
                     self.require_place(place, Mode::Mut, ErrorKind::NotMutable, None)?;
                     self.check(value, &ty)?;
                 }

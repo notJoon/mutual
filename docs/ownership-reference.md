@@ -80,22 +80,26 @@ fn main() {
 
 | 진단 메시지 | 확인할 곳 |
 | --- | --- |
-| `read of an uninitialized local` | 변수를 읽는 줄까지 값을 한 번도 넣지 않고 도달하는 경로가 있는지 확인한다. |
-| `use of a possibly moved value` | `value moved here`가 가리키는 줄에서 변수 전체를 옮겼는지, 필드 하나를 옮겼는지 확인한다. |
+| ``use of `x` before it is assigned``, ``cannot assign to `t.0` before `t` is assigned`` | 변수를 읽는 줄까지 값을 한 번도 넣지 않고 도달하는 경로가 있는지 확인한다. 선언만 한 변수는 필드부터 채울 수 없다. |
+| ``use of moved value `x` `` | `value moved here`가 가리키는 줄에서 변수 전체를 옮겼는지, 필드 하나를 옮겼는지 확인한다. 일부 경로에서만 옮겼으면 `possibly`, 필드만 옮겼으면 `partially`가 붙는다. 노트가 이전 반복을 가리키면 다음 반복 전에 값을 다시 넣는다. |
+| ``cannot assign to `t.0` because `t` was moved`` | 변수 전체를 옮긴 뒤에는 필드가 아니라 변수 전체에 새 값을 저장한다. |
 | `closure capture requires a Copy value free of views` | 캡처한 변수가 복사 가능하고 뷰를 포함하지 않는지 확인한다. |
 | `cannot move or modify the match subject in a guard` | 가드에서 검사 대상의 값을 옮기거나 검사 대상과 겹치는 장소에 값을 저장했는지 확인한다. |
-| `cannot … while it is borrowed` | 충돌하는 접근 전에 기존 뷰의 마지막 사용이 끝났는지 확인한다. |
-| `cannot move out of a shared view` | 공유 뷰로는 복사할 수 있는 값만 꺼낸다. |
-| `cannot renew a borrow while its previous loan is live` | 다음 반복에서 같은 장소를 빌리기 전에 이전 뷰의 사용을 끝낸다. |
-| `view … was invalidated by a later use of its owner` | REPL에서 소유자에 접근한 뒤에는 뷰를 새로 빌린다. |
-| `returns a view of a local` | 반환값이나 REPL에 남는 값에 지역 변수의 뷰가 들어 있는지 확인한다. |
+| ``cannot … `x` while it is borrowed`` | 충돌하는 접근 전에 기존 뷰의 마지막 사용이 끝났는지 확인한다. 노트가 뷰를 만든 곳과 뒤에서 쓰는 곳을 가리킨다. 빌리는 접근이면 ``cannot borrow `x` as exclusive``처럼 뷰의 종류를 적는다. |
+| ``cannot … while the borrow from the previous iteration is still live`` | 다음 반복에서 같은 장소를 빌리기 전에 이전 반복의 뷰를 담은 변수의 사용을 끝낸다. |
+| ``cannot … while a pending argument borrows through it`` | 앞 인자가 이 장소를 거쳐 빌린 뒤 뒤 인자를 평가하는 동안 그 장소에 쓰거나 옮기는지 확인한다. |
+| ``cannot move `x` while it is reborrowed`` | 배타 뷰를 옮기기 전에 그 뷰에서 다시 빌린 뷰의 사용을 끝낸다. |
+| `` `x` goes out of scope while it is still borrowed`` | 블록 끝에서 사라지는 변수의 뷰를 블록 밖에서 쓰는지 확인한다. |
+| ``cannot move `*r` out of a shared view`` | 공유 뷰로는 복사할 수 있는 값만 꺼낸다. |
+| ``view `r` was invalidated by a later use of its owner`` | REPL에서 소유자에 접근한 뒤에는 뷰를 새로 빌린다. 노트가 소유자에 접근한 곳을 가리킨다. |
+| ``returns a view of local `x` `` | 반환값이나 REPL에 남는 값에 지역 변수의 뷰가 들어 있는지 확인한다. |
 | `cannot store a view through a view` | 뷰를 통해 저장할 값에 다른 뷰가 포함되는지 확인한다. |
-| `… must be refilled before this use or the view's last use` | 배타 뷰에서 옮긴 값을 다음 접근이나 뷰의 마지막 사용 전에 채운다. |
+| ``value moved out of `*r` is not put back`` | 배타 뷰에서 옮긴 값을 다음 접근이나 뷰의 마지막 사용 전에, 모든 경로에서 채운다. |
 | `cannot overwrite a linear value through a view` | 모든 경로에서 기존 선형 값을 먼저 옮긴 뒤 새 값을 저장한다. |
-| `cannot move a non-Copy value out of an indexed place` | 원소를 빌리거나 배열 전체를 소비하는 반복을 쓴다. |
+| `cannot move a non-Copy value out of an indexed place` | 원소를 빌리거나 배열 전체를 소비하는 반복이나 배열 패턴을 쓴다. |
 | `leaving the loop drops linear elements that were not consumed` | 선형 원소가 남을 수 있는 소비 반복에서 조기 탈출하는지 확인한다. |
-| `linear value is dropped without being consumed` | 해제되는 곳과 노트가 가리키는 곳 사이에서 값을 소비하는지 확인한다. |
-| `cannot move a field out of a linear value` | 필드 선택 대신 값 전체를 패턴으로 분해한다. |
+| ``linear value `t` is dropped without being consumed`` | 해제되는 곳과 노트가 가리키는 곳 사이의 모든 경로에서 값을 소비하는지 확인한다. |
+| ``cannot move `t.f` out of linear value `t` ``, ``cannot move out of `*r`: it points into linear value `t` `` | 필드 선택 대신 값 전체를 패턴으로 분해한다. |
 | `a linear value cannot instantiate a function type parameter` | 함수의 타입 변수에 선형 타입이 들어가는지 확인한다. 이 진단은 타입 오류다. |
 
 [아핀 예제](../mutual/tests/affine/)와 [선형 예제](../mutual/tests/linear/)에서 `-ok.mt`는 허용되는 코드, `-bad.mt`는 거부되는 코드다. [판정 쌍 테스트](../mutual/tests/verdict.rs)에서는 같은 규칙에 대해 성공할 때의 출력과 실패할 때의 진단을 함께 볼 수 있다.

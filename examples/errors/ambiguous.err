@@ -1,3 +1,4 @@
 examples/errors/ambiguous.mt:1:17: error[AmbiguousInteger]: integer type is ambiguous
 fn main() { x = 1 }
                 ^
+help: add a suffix such as `0u8`, or annotate the type, for example `(e : u8)`

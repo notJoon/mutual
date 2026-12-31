@@ -9,6 +9,7 @@ use std::{
     process::ExitCode,
 };
 use syntax::{LineIndex, TextRange};
+use unicode_width::UnicodeWidthChar;
 
 /// Check, run, or interactively evaluate Mutual code.
 #[derive(Parser)]
@@ -30,6 +31,19 @@ enum Mode {
     Repl,
 }
 
+/// Writes a line to stderr, ignoring write errors such as a closed pipe.
+macro_rules! stderr {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+pub(crate) use stderr;
+
+/// Returns the terminal columns `text` occupies, counting wide characters such as Hangul twice.
+fn display_width(text: &str) -> usize {
+    text.chars().map(|c| c.width().unwrap_or(1)).sum()
+}
+
 fn location(
     file: &Path,
     src: &str,
@@ -40,13 +54,16 @@ fn location(
 ) {
     let (line, col) = index.line_col(span.start());
     let source_line = index.line_text(line).unwrap();
-    let indent: String = index
-        .line_prefix(span.start())
-        .chars()
-        .map(|c| if c == '\t' { c } else { ' ' })
-        .collect();
-    let width = src[span].split('\n').next().unwrap().chars().count().max(1);
-    eprintln!(
+    let mut indent = String::new();
+    for c in index.line_prefix(span.start()).chars() {
+        if c == '\t' {
+            indent.push(c);
+            continue;
+        }
+        indent.extend(std::iter::repeat_n(' ', c.width().unwrap_or(1)));
+    }
+    let width = display_width(src[span].split('\n').next().unwrap()).max(1);
+    stderr!(
         "{}:{line}:{col}: {category}: {message}\n{}\n{}{}",
         file.display(),
         source_line,
@@ -76,13 +93,13 @@ fn render(file: &Path, src: &str, index: &LineIndex, e: &Diagnostic) -> u8 {
             &e.message,
         );
     } else {
-        eprintln!("{}: {category}[{kind}]: {}", file.display(), e.message);
+        stderr!("{}: {category}[{kind}]: {}", file.display(), e.message);
     }
-    if let Some((span, label)) = e.related {
-        location(file, src, index, span, "note", label);
+    for (span, label) in &e.notes {
+        location(file, src, index, *span, "note", label);
     }
-    if let Some(help) = e.help {
-        eprintln!("help: {help}");
+    if let Some(help) = &e.help {
+        stderr!("help: {help}");
     }
     code
 }
@@ -97,9 +114,10 @@ fn main() -> ExitCode {
         Mode::Check { file } | Mode::Run { file } | Mode::Highlight { file } => file,
         Mode::Repl => {
             return match repl::run() {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
                 Err(e) => {
-                    eprintln!("repl: {e}");
+                    stderr!("repl: {e}");
                     ExitCode::FAILURE
                 }
             }
@@ -110,7 +128,7 @@ fn main() -> ExitCode {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{}: error[Io]: {e}", path.display());
+            stderr!("{}: error[Io]: {e}", path.display());
             return ExitCode::from(1);
         }
     };
@@ -123,7 +141,7 @@ fn main() -> ExitCode {
             std::borrow::Cow::Borrowed(src.as_str())
         };
         if let Err(error) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-            eprintln!("{}: error[Io]: {error}", path.display());
+            stderr!("{}: error[Io]: {error}", path.display());
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
@@ -133,8 +151,11 @@ fn main() -> ExitCode {
     let checked = match check(&src) {
         Ok(p) => p,
         Err(errors) => {
-            for e in errors {
-                render(path, &src, &index, &e);
+            for e in &errors {
+                render(path, &src, &index, e);
+            }
+            if errors.len() > 1 {
+                stderr!("error: {} errors", errors.len());
             }
             return ExitCode::from(1);
         }

@@ -167,7 +167,7 @@ pub struct Diagnostic {
     /// Secondary source range and its explanatory label.
     pub related: Option<(TextRange, &'static str)>,
     /// Suggested correction, when available.
-    pub help: Option<&'static str>,
+    pub help: Option<Box<str>>,
 }
 
 /// Checks a module in a fresh [`Session`] and returns its expression types and function signatures.
@@ -203,7 +203,7 @@ impl Default for Session {
         let b = &mut entry.bindings;
         b.data.insert("Box".into(), (Grade::Affine, vec![false]));
         let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Ty, Ty)| {
-            let a = b.parameter(c);
+            let a = b.parameter(c, "a");
             let (arg, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
             let sig = All(vec![a], arrow(vec![arg], res).into());
             b.globals.insert(name.into(), (sig, None));
@@ -250,14 +250,20 @@ impl Session {
         if let Err(err) = cx.declarations(&module.data) {
             return Err(vec![err]);
         }
-        for (index, f) in module.functions.iter().enumerate() {
-            let index = self.functions + index;
+        for (position, f) in module.functions.iter().enumerate() {
+            let index = self.functions + position;
             let Some(result_type) = &f.result else {
                 bodies.push((f, Vec::new(), Vec::new(), None));
                 continue;
             };
             if checked.signatures.contains_key(&f.name) {
-                errors.push(diagnostic(ErrorKind::DuplicateFunction, f.name_span));
+                let mut d = diagnostic(ErrorKind::DuplicateFunction, f.name_span);
+                d.message = format!("function `{}` is defined more than once", f.name);
+                d.related = module.functions[..position]
+                    .iter()
+                    .find(|g| g.name == f.name)
+                    .map(|g| (g.name_span, "first defined here"));
+                errors.push(d);
                 continue;
             }
             let ids = cx.bind_types(&f.type_params);
@@ -321,6 +327,8 @@ impl Session {
             );
             cx.return_types.clear();
             cx.finish(body, f.body.span, &mut checked, &mut errors);
+            cx.describe_capture();
+            cx.captures.clear();
             for id in cx.recorded.drain(..) {
                 cx.types[id.0] = None;
             }
@@ -388,10 +396,29 @@ impl Session {
 
 impl Infer {
     fn take_errors(&mut self, mut errors: Vec<Diagnostic>) -> Result<(), Vec<Diagnostic>> {
-        if let (true, Some(s)) = (errors.is_empty(), self.capture_error.take()) {
-            errors.push(diagnostic(ErrorKind::NonCopyCapture, s));
+        self.describe_capture();
+        if let (true, Some(d)) = (errors.is_empty(), self.capture_diagnostic.take()) {
+            errors.push(d);
         }
         errors.is_empty().then_some(()).ok_or(errors)
+    }
+
+    // Names the captured variable while the solutions that determine its type are alive.
+    fn describe_capture(&mut self) {
+        let Some(site) = self.capture_error.take() else {
+            return;
+        };
+        let mut d = diagnostic(ErrorKind::NonCopyCapture, site);
+        if let Some((_, name, ty)) = self.captures.iter().rfind(|(s, _, _)| *s == site) {
+            let ty = self.zonk(ty);
+            let text = self.type_text(&ty);
+            d.message = if ty.holds_view() {
+                format!("closure captures `{name}`, whose type `{text}` holds a view")
+            } else {
+                format!("closure captures `{name}` of non-Copy type `{text}`")
+            };
+        }
+        self.capture_diagnostic.get_or_insert(d);
     }
 
     fn finish(
@@ -483,7 +510,7 @@ impl Infer {
                 if let Some(InferredType::Integer(ty)) = checked.type_at(*id) {
                     match integer::Integer::new(*ty, *value) {
                         Some(n) => *slot(&mut checked.literals, *id) = Some(n),
-                        None => errors.push(diagnostic(ErrorKind::IntegerOutOfRange, *span)),
+                        None => errors.push(out_of_range(*value, *ty, *span)),
                     }
                 }
             }
@@ -492,7 +519,7 @@ impl Infer {
         for (ty, n, span) in std::mem::take(&mut self.pattern_integers) {
             if let Integer(t) = self.zonk(&ty) {
                 if !t.bounds().contains(&n) {
-                    errors.push(diagnostic(ErrorKind::IntegerOutOfRange, span));
+                    errors.push(out_of_range(n, t, span));
                 }
             }
         }
@@ -506,10 +533,29 @@ impl Infer {
     }
 }
 
+pub(super) fn out_of_range(value: i128, ty: IntTy, span: TextRange) -> Diagnostic {
+    let bounds = ty.bounds();
+    Diagnostic {
+        message: format!(
+            "`{value}` is out of range for `{}` ({}..={})",
+            ty.name(),
+            bounds.start(),
+            bounds.end()
+        ),
+        ..diagnostic(ErrorKind::IntegerOutOfRange, span)
+    }
+}
+
 pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
     Diagnostic {
         related: None,
-        help: None,
+        help: match kind {
+            ErrorKind::AmbiguousInteger => Some(
+                "add a suffix such as `0u8`, or annotate the type, for example `(e : u8)`".into(),
+            ),
+            ErrorKind::BorrowedTemporary => Some("bind it to a local first".into()),
+            _ => None,
+        },
         message: match kind {
             ErrorKind::InvalidView => "view is not permitted in this type",
             ErrorKind::NonCopyCapture => "closure capture requires a Copy value free of views",
@@ -538,9 +584,7 @@ pub(super) fn diagnostic(kind: ErrorKind, span: TextRange) -> Diagnostic {
             ErrorKind::Mismatch => "incompatible types",
             ErrorKind::AmbiguousInteger => "integer type is ambiguous",
             ErrorKind::SharedReborrow => "cannot reborrow a shared view as exclusive",
-            ErrorKind::BorrowedTemporary => {
-                "cannot borrow a temporary value. Bind it to a local first"
-            }
+            ErrorKind::BorrowedTemporary => "cannot borrow a temporary value",
             ErrorKind::NotMutable => "assignment requires a mutable local",
             ErrorKind::BreakOutsideLoop => "break and continue require an enclosing loop",
             ErrorKind::UnboundVariable => "name is not in scope",

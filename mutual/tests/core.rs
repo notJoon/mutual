@@ -28,7 +28,7 @@ fn submission_errors_index_the_returned_user_source() {
         DiagnosticKind::Syntax(syntax::ErrorKind::NonAssociative { .. })
     ));
     let primary = error.span.unwrap();
-    let related = error.related.unwrap().0;
+    let related = error.notes[0].0;
     assert_eq!(usize::from(primary.start()), source.rfind('<').unwrap());
     assert_eq!(usize::from(related.start()), source.find('<').unwrap());
     assert_eq!(&source[primary], "<");
@@ -90,7 +90,7 @@ fn repl_keeps_a_linear_binding_until_consumed() {
     let err = submit("print(false); t = true").unwrap_err();
     let d = &err.diagnostics[0];
     assert_eq!(d.kind, DiagnosticKind::Ownership);
-    assert_eq!(&err.source[d.related.unwrap().0], "Tx { id: 8 }");
+    assert_eq!(&err.source[d.notes[0].0], "Tx { id: 8 }");
     submit("Tx { id } = t").unwrap();
     submit("t = true").unwrap();
     submit("print(id)").unwrap();
@@ -231,7 +231,7 @@ fn repl_shadowed_saved_slots_cannot_retain_local_views() {
         )
         .unwrap_err();
     assert_eq!(err.diagnostics[0].kind, DiagnosticKind::Ownership);
-    assert_eq!(err.diagnostics[0].message, "returns a view of a local");
+    assert_eq!(err.diagnostics[0].message, "returns a view of local `y`");
     assert!(submit(&mut repl, &mut out, "print(u)"));
     assert_eq!(out, b"(1,)\n");
 }

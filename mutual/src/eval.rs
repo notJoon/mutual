@@ -59,7 +59,13 @@ impl fmt::Display for RuntimeKind {
 #[cold]
 #[inline(never)]
 fn runtime(kind: RuntimeKind, span: TextRange) -> Diagnostic {
-    Diagnostic::new(DiagnosticKind::Runtime(kind), span, kind.to_string())
+    runtime_message(kind, span, kind.to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn runtime_message(kind: RuntimeKind, span: TextRange, message: String) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::Runtime(kind), span, message)
 }
 
 // Most lambdas capture few locals, so they share the closure's allocation.
@@ -903,10 +909,10 @@ fn final_target(ops: &[Op], start: u32, resolved: &mut [Option<u32>]) -> u32 {
 
 fn matches_pattern(value: &Value, p: &Pattern) -> bool {
     match (p, value) {
-        (Pattern::Any(_) | Pattern::Discard(..), _) | (Pattern::Unit, Value::Unit) => true,
-        (Pattern::Integer(n, _), Value::Integer(v)) => *n == v.value(),
-        (Pattern::Bool(b), Value::Bool(v)) => b == v,
-        (Pattern::Product(s, ps), Value::Product(v)) => {
+        (Pattern::Any(_) | Pattern::Discard(..), _) | (Pattern::Unit(_), Value::Unit) => true,
+        (Pattern::Integer(n, ..), Value::Integer(v)) => *n == v.value(),
+        (Pattern::Bool(b, _), Value::Bool(v)) => b == v,
+        (Pattern::Product(s, ps, _), Value::Product(v)) => {
             s == v.shape.as_ref() && ps.iter().zip(&v.fields).all(|(p, v)| matches_pattern(v, p))
         }
         _ => false,
@@ -1196,7 +1202,10 @@ impl Code {
             ($op:expr, $a:expr, $b:expr) => {
                 match arithmetic::binary($op, $a, $b) {
                     Ok(n) => Value::Integer(n),
-                    Err(kind) => fail!(kind, 0),
+                    Err(kind) => {
+                        let message = arithmetic::describe(kind, $op, $a, $b);
+                        return Err(runtime_message(kind, code.spans[pc - 1][0], message));
+                    }
                 }
             };
         }
@@ -1299,7 +1308,10 @@ impl Code {
                         fail!(RuntimeKind::InvalidValue, 0)
                     };
                     if n.value() < 0 || n.value() >= len as i128 {
-                        fail!(RuntimeKind::IndexOutOfBounds, 0);
+                        let message =
+                            format!("index {} is out of bounds for length {len}", n.value());
+                        let kind = RuntimeKind::IndexOutOfBounds;
+                        return Err(runtime_message(kind, code.spans[pc - 1][0], message));
                     }
                     set!(d, Value::Integer(*n));
                 }
@@ -1395,7 +1407,10 @@ impl Code {
                         (UnOp::Not, Value::Bool(v)) => Value::Bool(!v),
                         (UnOp::Neg, Value::Integer(n)) => match arithmetic::negate(*n) {
                             Ok(n) => Value::Integer(n),
-                            Err(kind) => fail!(kind, 0),
+                            Err(kind) => {
+                                let message = arithmetic::describe_negation(kind, *n);
+                                return Err(runtime_message(kind, code.spans[pc - 1][0], message));
+                            }
                         },
                         _ => fail!(RuntimeKind::InvalidValue, 0),
                     };
@@ -1618,7 +1633,7 @@ mod tests {
         let err = submit("n := 9; print(t)").unwrap_err();
         let d = &err.diagnostics[0];
         assert_eq!(d.kind, crate::DiagnosticKind::Ownership);
-        assert_eq!(&err.source[d.related.unwrap().0], "&mut n");
+        assert_eq!(&err.source[d.notes[0].0], "&mut n");
         assert!(submit("n := 9; 255u8 + 1").is_err());
         submit("n = false").unwrap();
         assert!(submit("*(t.0) := 7; 255u8 + 1").is_err());
@@ -1644,7 +1659,7 @@ mod tests {
         let diag = &err.diagnostics[0];
         assert_eq!(diag.kind, DiagnosticKind::Ownership);
         assert_eq!(&err.source[diag.span.unwrap()], "p");
-        let (site, label) = diag.related.unwrap();
+        let (site, label) = &diag.notes[0];
         assert_eq!(usize::from(site.start()), err.source.find("p.0").unwrap());
         assert_eq!(label, "value moved here");
         let err = session

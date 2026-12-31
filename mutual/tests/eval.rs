@@ -144,7 +144,7 @@ fn register_reads_keep_evaluation_order() {
 fn uninitialized_read_through_annotation_reports_the_local() {
     let src = "fn main() -> i32 { mut u: i32; 1 + (u : i32) }";
     let err = check(src).unwrap_err().remove(0);
-    assert_eq!(err.message, "read of an uninitialized local");
+    assert_eq!(err.message, "use of `u` before it is assigned");
     assert_eq!(
         (err.kind, &src[err.span.unwrap()]),
         (mutual::DiagnosticKind::Ownership, "u")
@@ -184,7 +184,7 @@ fn annotated_polymorphic_fields_and_iterators_use_the_instantiated_grade() {
 fn uninitialized_field_read_points_at_the_base_variable() {
     let src = "fn main() -> i32 { mut u: (i32, i32); (u : (i32, i32)).0 }";
     let err = check(src).unwrap_err().remove(0);
-    assert_eq!(err.message, "read of an uninitialized local");
+    assert_eq!(err.message, "use of `u` before it is assigned");
     assert_eq!(
         (err.kind, &src[err.span.unwrap()]),
         (mutual::DiagnosticKind::Ownership, "u")
