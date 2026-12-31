@@ -1,9 +1,11 @@
 fn even(n: u32) -> bool {
-    if n == 0 { true } else { odd(n - 1) }
+    if n == 0 { return true }
+    odd(n - 1)
 }
 
 fn odd(n: u32) -> bool {
-    if n == 0 { false } else { even(n - 1) }
+    if n == 0 { return false }
+    even(n - 1)
 }
 
 fn main() -> bool {
