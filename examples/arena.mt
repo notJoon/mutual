@@ -10,20 +10,18 @@ copy struct Slot { val: i32, gen: u32, live: bool, prev: Link, next: Link }
 struct List<b> { slots: [Slot; 4], head: Link, tail: Link, free: Link }
 
 fn with_list<r>(k: forall b. List<b> -> r) -> r {
-  k(List {
-    slots: [
-      Slot { val: 0, gen: 0, live: false, prev: Nil, next: At(1) },
-      Slot { val: 0, gen: 0, live: false, prev: Nil, next: At(2) },
-      Slot { val: 0, gen: 0, live: false, prev: Nil, next: At(3) },
-      Slot { val: 0, gen: 0, live: false, prev: Nil, next: Nil }
-    ],
-    head: Nil,
-    tail: Nil,
-    free: At(0)
-  })
+  k(List::new())
 }
 
 impl List<b> {
+  fn new() -> List<b> {
+    mut slots = [Slot { val: 0, gen: 0, live: false, prev: Nil, next: Nil }; 4]
+    for i in 0..3usize {
+      slots[i].next := At(i + 1)
+    }
+    List { slots: slots, head: Nil, tail: Nil, free: At(0) }
+  }
+
   fn contains(&self, id: Id<b>) -> bool {
     self.slots[id.i].live && self.slots[id.i].gen == id.gen
   }
