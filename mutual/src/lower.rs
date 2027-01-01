@@ -1469,7 +1469,8 @@ impl Cx {
     }
 
     // A local or `self` under field, `*`, and index projections whose indices are literals or
-    // such places themselves, so projecting it once per field reads the same place again.
+    // such places themselves, so projecting it once per field reads the same place again. A type
+    // annotation around a place is that place.
     fn is_place(&self, n: &Node) -> bool {
         let Ok(n) = ungroup(n.clone()) else {
             return false;
@@ -1483,7 +1484,7 @@ impl Cx {
                     && self.variant(&path(&n)).is_none()
                     && !path(&n).contains("::")
             }
-            FIELD => base(),
+            FIELD | ANNOTATION => base(),
             PREFIX => token == Some(STAR) && base(),
             INDEX => {
                 let index = last(&n).and_then(ungroup);

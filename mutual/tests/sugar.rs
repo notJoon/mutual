@@ -34,6 +34,14 @@ const PAIRS: &[Pair] = &[
         verdict: Prints("P { a: 2, b: true }\n"),
     },
     Pair {
+        name: "update from an annotated place",
+        program: "struct B { a: Box<u8>, b: Box<u8> }\n\
+                  fn main() { p = B { a: box(1u8), b: box(2u8) }; q = $; print(p.a); print(q) }",
+        sugar: "B { a: box(3u8), ..(p : B) }",
+        expansion: "B { a: box(3u8), b: (p : B).b }",
+        verdict: Prints("1\nB { a: 3, b: 2 }\n"),
+    },
+    Pair {
         name: "update from a temporary",
         program: "$RECORD fn main() { print($) }",
         sugar: "P { a: 2, ..mk() }",
@@ -121,6 +129,13 @@ const PAIRS: &[Pair] = &[
         program: "fn main() { mut a = [1u8, 2u8]; i = 1usize; $; print(a) }",
         sugar: "a[i] += 2",
         expansion: "a[i] := a[i] + 2",
+        verdict: Prints("[1, 4]\n"),
+    },
+    Pair {
+        name: "compound assignment with an annotated index",
+        program: "fn main() { mut a = [1u8, 2u8]; i = 1usize; $; print(a) }",
+        sugar: "a[(i : usize)] += 2",
+        expansion: "a[(i : usize)] := a[(i : usize)] + 2",
         verdict: Prints("[1, 4]\n"),
     },
     Pair {
