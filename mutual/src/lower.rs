@@ -116,6 +116,11 @@ impl Cx {
                 }
             }
         }
+        // Bodies are lowered only against declaration tables that describe every declaration.
+        if !errors.is_empty() {
+            self.locals = locals;
+            return Err(errors);
+        }
         for item in file.items() {
             match item {
                 ast::Item::Fn(f) => match function(f, self, None) {
@@ -254,7 +259,11 @@ impl Cx {
                             "bounds on `for<..>` binders are not supported yet",
                         ));
                     }
-                    names.push(name(binder)?);
+                    let var = name(binder.clone())?;
+                    if names.contains(&var) {
+                        return Err(duplicate_type_variable(&binder, &var));
+                    }
+                    names.push(var);
                 }
                 let scope = self.type_vars.len();
                 self.type_vars.extend_from_slice(&names);
@@ -302,10 +311,15 @@ fn generic(n: &Node, type_params: &mut Vec<String>, ord: &mut Vec<String>) -> Re
         name(n.clone())?
     };
     if type_params.contains(&param) {
-        return Err(unsupported(n));
+        return Err(duplicate_type_variable(n, &param));
     }
     type_params.push(param);
     Ok(())
+}
+
+fn duplicate_type_variable(n: &Node, var: &str) -> Diagnostic {
+    let message = format!("type variable `{var}` is declared more than once");
+    invalid(infer::ErrorKind::DuplicateConstructor, n, message)
 }
 
 fn borrow_mode(n: &Node) -> Result<Mode> {
@@ -894,6 +908,17 @@ impl Cx {
         let mut labels = Vec::new();
         let mut fields = Vec::new();
         let mut variants = Vec::new();
+        // The tables change only after the whole declaration is valid, so a rejected declaration
+        // leaves no constructor that lowering could reach without its type.
+        let mut names = Vec::new();
+        let mut declare = |label: String, at: &Node, shadowed: &HashMap<String, Shape>| {
+            if shadowed.contains_key(&label) || names.contains(&label) {
+                let message = format!("constructor `{label}` is defined more than once");
+                return Err(invalid(DuplicateConstructor, at, message));
+            }
+            names.push(label);
+            Ok(())
+        };
         for part in parts {
             match part.kind() {
                 GENERICS => {
@@ -919,17 +944,14 @@ impl Cx {
                         part.clone()
                     };
                     let label = name(head.clone())?;
-                    let internal = format!("{mark}{label}");
-                    variants.push(internal.clone());
-                    let shape = Shape::Variant(internal);
                     // FIXME: every variant name is put in module scope, as if each enum had an
                     // implicit `use E::*`, so variant names must be unique per module. With modules
                     // and `use`, keep variants under `E::` by default and bring them in with `use`
                     // (see ROADMAP "변형 이름과 prelude").
-                    if self.shapes.insert(label.clone(), shape.clone()).is_some() {
-                        let message = format!("constructor `{label}` is defined more than once");
-                        return Err(invalid(DuplicateConstructor, &head, message));
-                    }
+                    declare(label.clone(), &head, &self.shapes)?;
+                    let internal = format!("{mark}{label}");
+                    variants.push(internal.clone());
+                    let shape = Shape::Variant(internal);
                     constructors.push((
                         shape,
                         part.children()
@@ -941,14 +963,13 @@ impl Cx {
             }
         }
         if n.kind() == STRUCT {
-            let shape = Shape::Record(id.clone(), labels);
-            if self.shapes.insert(id.clone(), shape.clone()).is_some() {
-                let message = format!("constructor `{id}` is defined more than once");
-                return Err(invalid(DuplicateConstructor, &head, message));
-            }
-            constructors.push((shape, fields));
+            declare(id.clone(), &head, &self.shapes)?;
+            constructors.push((Shape::Record(id.clone(), labels), fields));
         } else {
             self.enums.insert(id.clone(), variants);
+        }
+        for (name, (shape, _)) in names.into_iter().zip(&constructors) {
+            self.shapes.insert(name, shape.clone());
         }
         if prelude {
             self.prelude_types
