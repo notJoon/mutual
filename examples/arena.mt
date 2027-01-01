@@ -1,5 +1,7 @@
 // Doubly linked list in an arena with branded, generation-checked handles.
-// The brand `b` is bound by `with_list`, so a handle cannot outlive its list or reach another list.
+// The brand `b` is bound by `with_list`, which prevents accidentally mixing handles between lists
+// or letting one escape. Fields are not private yet, so `Id { i: h.i, gen: h.gen }` can still forge
+// a handle for another list; ruling that out needs field privacy, which awaits modules.
 // A removed slot bumps its generation, so an old handle to it is detected instead of aliasing.
 
 copy struct Id<b> { i: usize, gen: u32 }
