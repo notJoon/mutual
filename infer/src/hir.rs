@@ -9,6 +9,12 @@ pub struct ExprId(
     pub usize,
 );
 
+/// Returns a declared name as source spells it. Prelude declarations start with `%`, which source
+/// names cannot contain, so a module can declare the same names without a collision.
+pub fn source_name(name: &str) -> &str {
+    name.strip_prefix('%').unwrap_or(name)
+}
+
 /// Identifies a unary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
@@ -237,10 +243,10 @@ impl Shape {
                             continue;
                         }
                         Shape::Variant(n) if values.is_empty() => {
-                            f.write_str(n)?;
+                            f.write_str(source_name(n))?;
                             continue;
                         }
-                        Shape::Record(n, _) | Shape::Variant(n) => f.write_str(n)?,
+                        Shape::Record(n, _) | Shape::Variant(n) => f.write_str(source_name(n))?,
                         Shape::Tuple | Shape::Array => {}
                     }
                     if matches!(shape, Shape::Record(..)) {

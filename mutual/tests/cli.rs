@@ -380,6 +380,20 @@ fn repl_preserves_primitive_types_when_a_later_type_shadows_them() {
 }
 
 #[test]
+fn repl_later_declarations_shadow_only_their_own_prelude_names() {
+    let output = repl(
+        b"x = Some(1u8)\nenum Level { None, Low }\nx\nSome(2u8)\nNone\n\
+        match x { Option::None -> 0u8, Some(v) -> v }\nenum Option<a> { A(a) }\nx\n",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Some(1)\nSome(2)\nNone\n1\nSome(1)\n");
+}
+
+#[test]
 fn repl_rejects_duplicate_functions_that_shadow_the_prelude() {
     let output = repl(b"fn box(x: u8) -> u8 { x }\nfn box(x: u8) -> u8 { 99 }\nbox(3)\n");
     assert!(String::from_utf8_lossy(&output.stderr).contains("DuplicateFunction"));

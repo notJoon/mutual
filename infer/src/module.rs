@@ -266,7 +266,8 @@ impl Session {
             };
             if checked.signatures.contains_key(&f.name) {
                 let mut d = diagnostic(ErrorKind::DuplicateFunction, f.name_span);
-                d.message = format!("function `{}` is defined more than once", f.name);
+                let name = hir::source_name(&f.name);
+                d.message = format!("function `{name}` is defined more than once");
                 d.related = module.functions[..position]
                     .iter()
                     .find(|g| g.name == f.name)

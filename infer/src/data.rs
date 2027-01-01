@@ -235,7 +235,7 @@ impl Infer {
     }
 
     pub(super) fn unknown_type(&mut self, name: &str, span: TextRange) -> ErrorKind {
-        let names = self.bindings.data.keys().map(String::as_str);
+        let names = self.bindings.data.keys().map(|n| hir::source_name(n));
         let help = similar_name(name, names).map(|n| format!("did you mean `{n}`?").into());
         self.describe_error(
             ErrorKind::UnknownType,
@@ -264,7 +264,8 @@ impl Infer {
         };
         if bounds.len() != args.len() {
             let message = format!(
-                "`{n}` expects {} but {} {} supplied",
+                "`{}` expects {} but {} {} supplied",
+                hir::source_name(n),
                 count(bounds.len(), "type argument"),
                 args.len(),
                 was(args.len())
@@ -361,7 +362,7 @@ impl Infer {
         };
         if fields.len() != args.len() {
             let subject = match shape {
-                Shape::Variant(n) | Shape::Record(n, _) => format!("`{n}`"),
+                Shape::Variant(n) | Shape::Record(n, _) => format!("`{}`", hir::source_name(n)),
                 _ => "this constructor".into(),
             };
             return Err(self.arity_error(
@@ -723,8 +724,12 @@ impl Infer {
                 Pattern::Unit(_) => "()".into(),
                 Pattern::Bool(b, _) => b.to_string(),
                 Pattern::Integer(n, ..) => n.to_string(),
-                Pattern::Product(Shape::Variant(n), ..) if count == 0 => n,
-                Pattern::Product(Shape::Variant(n), ..) => format!("{n}({})", parts.join(", ")),
+                Pattern::Product(Shape::Variant(n), ..) if count == 0 => {
+                    hir::source_name(&n).into()
+                }
+                Pattern::Product(Shape::Variant(n), ..) => {
+                    format!("{}({})", hir::source_name(&n), parts.join(", "))
+                }
                 Pattern::Product(Shape::Tuple, ..) => format!(
                     "({}{})",
                     parts.join(", "),

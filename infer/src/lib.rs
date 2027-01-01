@@ -1371,6 +1371,7 @@ impl Infer {
     ) -> ErrorKind {
         let path = format!("{owner}::{method}");
         if let Some((_, None)) = self.bindings.methods.get(&path) {
+            let path = hir::source_name(&path);
             return self.describe_error(
                 ErrorKind::UnknownMethod,
                 span,
@@ -1444,7 +1445,8 @@ impl Infer {
         let t = match &e.kind {
             ExprKind::Var(n) if n.contains("::") => {
                 let Some(&(target, _)) = self.bindings.methods.get(n) else {
-                    let names = self.bindings.methods.keys().map(String::as_str);
+                    let n = hir::source_name(n);
+                    let names = self.bindings.methods.keys().map(|m| hir::source_name(m));
                     let help = similar_name(n, names).map(|m| format!("did you mean `{m}`?"));
                     return Err(self.describe_error(
                         ErrorKind::UnknownMethod,

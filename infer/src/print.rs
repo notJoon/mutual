@@ -112,8 +112,11 @@ impl Printer<'_> {
             }
             Rigid(i) => (self.binder(Var::Bound(*i), *i), 3),
             Skolem { fresh, binder } => (self.binder(Var::Skolem(*fresh), *binder), 3),
-            Named(n, items) if items.is_empty() => (n.clone(), 3),
-            Named(n, items) => (format!("{n}<{}>", self.list(items)), 3),
+            Named(n, items) if items.is_empty() => (hir::source_name(n).to_owned(), 3),
+            Named(n, items) => {
+                let n = hir::source_name(n);
+                (format!("{n}<{}>", self.list(items)), 3)
+            }
             Array { element, len } => (format!("[{}; {len}]", self.render(element, 0)), 3),
             Tuple(items) => (self.tuple(items), 3),
             Arr(args, b) => {

@@ -52,21 +52,12 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
     Cx::default().declarations(root)
 }
 
-// Declared ahead of the first declarations unless they name `Option`, `None`, or `Some`.
+// Declared in an outer scope ahead of the first input. Its names start with `%`, so a module can
+// declare the same names, and each such declaration shadows only its own name.
 const PRELUDE: &str = "copy enum Option<a> { None, Some(a) }";
 
-// Returns whether a struct or enum declares a name that the prelude would also declare.
-fn shadows_prelude(n: &Node) -> bool {
-    n.children().any(|part| {
-        let head = match part.kind() {
-            ATOM => part,
-            APPLY => part.first_child().unwrap_or(part),
-            _ => return false,
-        };
-        ["Option", "None", "Some"]
-            .iter()
-            .any(|name| head.text() == *name)
-    })
+fn is_prelude(shape: &Shape) -> bool {
+    matches!(shape, Shape::Variant(n) if n.starts_with('%'))
 }
 
 #[derive(Clone, Default)]
@@ -80,8 +71,12 @@ pub(crate) struct Cx {
     enums: HashMap<String, Vec<String>>,
     // The `T::f` path of every method, recorded before any body is lowered.
     methods: HashSet<String>,
-    // Whether the prelude was declared or shadowed, which the first declarations decide.
-    prelude_decided: bool,
+    // Prelude type names that no declaration has shadowed, with their internal names.
+    prelude_types: HashMap<String, String>,
+    // Type variables in scope, which shadow the prelude.
+    type_vars: Vec<String>,
+    // Whether `prelude` has run, which happens once before the first input.
+    prelude_declared: bool,
 }
 
 impl Cx {
@@ -94,15 +89,18 @@ impl Cx {
         let mut functions = Vec::new();
         let mut errors = Vec::new();
         let locals = std::mem::take(&mut self.locals);
-        self.prelude_decided |= file.items().any(|item| match item {
-            ast::Item::Other(n) => matches!(n.kind(), STRUCT | ENUM) && shadows_prelude(&n),
-            ast::Item::Fn(_) => false,
-        });
         let mut data = Vec::from_iter(self.prelude());
         for item in file.items() {
             if let ast::Item::Other(n) = item {
                 if matches!(n.kind(), STRUCT | ENUM) {
-                    match self.data(&n) {
+                    self.shadow_prelude(&n);
+                }
+            }
+        }
+        for item in file.items() {
+            if let ast::Item::Other(n) = item {
+                if matches!(n.kind(), STRUCT | ENUM) {
+                    match self.data(&n, false) {
                         Ok(d) => data.push(d),
                         Err(e) => errors.push(e),
                     }
@@ -140,18 +138,58 @@ impl Cx {
         Err(errors)
     }
 
-    /// Declares the prelude the first time it is called, unless a declaration already shadowed it.
+    /// Declares the prelude the first time it is called.
     pub(crate) fn prelude(&mut self) -> Option<Data> {
-        if std::mem::replace(&mut self.prelude_decided, true) {
+        if std::mem::replace(&mut self.prelude_declared, true) {
             return None;
         }
         let root = syntax::parse_file(PRELUDE).syntax();
         let node = root.first_child()?;
-        Some(self.data(&node).expect("the prelude is well formed"))
+        Some(self.data(&node, true).expect("the prelude is well formed"))
+    }
+
+    // Hides each prelude name that a struct or enum declares, before any declaration is lowered,
+    // so the shadowing covers the whole input.
+    fn shadow_prelude(&mut self, n: &Node) {
+        let grade = |p: &Node| {
+            p.first_token()
+                .is_some_and(|t| matches!(t.kind(), COPY_KW | LINEAR_KW))
+        };
+        let mut parts = n.children().filter(|p| !grade(p));
+        let Some(head) = parts.next() else {
+            return;
+        };
+        let head = path(&head);
+        self.prelude_types.remove(&head);
+        let mut constructors = Vec::new();
+        if n.kind() == STRUCT {
+            constructors.push(head);
+        }
+        for part in parts {
+            match part.kind() {
+                ATOM => constructors.push(path(&part)),
+                APPLY => constructors.extend(part.first_child().map(|h| path(&h))),
+                _ => {}
+            }
+        }
+        for name in constructors {
+            if self.shapes.get(&name).is_some_and(is_prelude) {
+                self.shapes.remove(&name);
+            }
+        }
+    }
+
+    // Returns the declaration a type name refers to. A type variable shadows the prelude.
+    fn type_name(&self, name: &str) -> String {
+        match self.prelude_types.get(name) {
+            Some(id) if !self.type_vars.iter().any(|v| v == name) => id.clone(),
+            _ => name.to_owned(),
+        }
     }
 
     pub(crate) fn statements(&mut self, node: &Node) -> Result<Expr> {
         self.in_repl_body = true;
+        self.type_vars.clear();
         let Some(ast::Expr::Block(block)) = ast::Expr::cast(node.clone()) else {
             return Err(unsupported(node));
         };
@@ -159,17 +197,17 @@ impl Cx {
         Ok(self.expr(node.text_range(), kind))
     }
 
-    fn ty(&self, n: ast::Type) -> Result<Type> {
+    fn ty(&mut self, n: ast::Type) -> Result<Type> {
         let missing = || unsupported(n.syntax());
         Ok(match &n {
             ast::Type::Name(a) => {
                 let token = a.name().ok_or_else(missing)?;
-                Type::Name(token.to_string(), token.text_range())
+                Type::Name(self.type_name(token.text()), token.text_range())
             }
             ast::Type::Other(node) if node.kind() == APPLY => {
                 let head = node.first_child().ok_or_else(missing)?;
                 Type::Apply(
-                    name(head.clone())?,
+                    self.type_name(&name(head.clone())?),
                     head.text_range(),
                     node.children()
                         .skip(1)
@@ -216,13 +254,17 @@ impl Cx {
                     }
                     names.push(name(binder)?);
                 }
-                Type::Forall(names, self.ty(f.body().ok_or_else(missing)?)?.into())
+                let scope = self.type_vars.len();
+                self.type_vars.extend_from_slice(&names);
+                let body = self.ty(f.body().ok_or_else(missing)?);
+                self.type_vars.truncate(scope);
+                Type::Forall(names, body?.into())
             }
             _ => return Err(missing()),
         })
     }
 
-    fn node_ty(&self, n: Node) -> Result<Type> {
+    fn node_ty(&mut self, n: Node) -> Result<Type> {
         self.ty(ast::Type::cast(n.clone()).ok_or_else(|| unsupported(&n))?)
     }
 
@@ -284,6 +326,7 @@ fn function(
     for n in f.generics() {
         generic(&n, &mut type_params, &mut ord)?;
     }
+    cx.type_vars.clone_from(&type_params);
     let mut receiver = None;
     let mut params = Vec::new();
     for group in f.params() {
@@ -827,8 +870,10 @@ impl Cx {
         self.locals.extend(names.into_iter().map(str::to_owned));
     }
 
-    fn data(&mut self, n: &Node) -> Result<Data> {
+    fn data(&mut self, n: &Node, prelude: bool) -> Result<Data> {
         use infer::ErrorKind::*;
+        self.type_vars.clear();
+        let mark = if prelude { "%" } else { "" };
         let mut parts = n.children().peekable();
         let grade = match parts.peek().and_then(Node::first_token).map(|t| t.kind()) {
             Some(COPY_KW) => (parts.next(), infer::Grade::Copy).1,
@@ -836,7 +881,7 @@ impl Cx {
             _ => infer::Grade::Affine,
         };
         let head = parts.next().ok_or_else(|| unsupported(n))?;
-        let id = name(head.clone())?;
+        let id = format!("{mark}{}", name(head.clone())?);
         if self.data_params.contains_key(&id) || id == "Box" {
             let message = format!("type `{id}` is defined more than once");
             return Err(invalid(DuplicateConstructor, &head, message));
@@ -853,6 +898,7 @@ impl Cx {
                     for param in part.children() {
                         generic(&param, &mut params, &mut ord)?;
                     }
+                    self.type_vars.clone_from(&params);
                 }
                 CONSTRAINT => {
                     let field = first(&part)?;
@@ -871,8 +917,9 @@ impl Cx {
                         part.clone()
                     };
                     let label = name(head.clone())?;
-                    variants.push(label.clone());
-                    let shape = Shape::Variant(label.clone());
+                    let internal = format!("{mark}{label}");
+                    variants.push(internal.clone());
+                    let shape = Shape::Variant(internal);
                     if self.shapes.insert(label.clone(), shape.clone()).is_some() {
                         let message = format!("constructor `{label}` is defined more than once");
                         return Err(invalid(DuplicateConstructor, &head, message));
@@ -897,6 +944,10 @@ impl Cx {
         } else {
             self.enums.insert(id.clone(), variants);
         }
+        if prelude {
+            self.prelude_types
+                .insert(source_name(&id).to_owned(), id.clone());
+        }
         self.data_params
             .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
         Ok(Data {
@@ -910,6 +961,7 @@ impl Cx {
     }
 
     fn methods(&mut self, n: &Node, functions: &mut Vec<Function>) -> Result<()> {
+        self.type_vars.clear();
         let owner = self.node_ty(first(n)?)?;
         let mut vars = Vec::new();
         let id = match &owner {
@@ -961,6 +1013,7 @@ impl Cx {
     // Records each method's `T::f` path so a path can name a method declared later. A method and
     // a variant of the same enum cannot share a name, so `T::name` is never ambiguous.
     fn method_paths(&mut self, n: &Node) -> Result<()> {
+        self.type_vars.clear();
         // `methods` reports an unsupported target.
         let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = self.node_ty(first(n)?).ok()
         else {
@@ -975,7 +1028,8 @@ impl Cx {
                 continue;
             };
             let variants = self.enums.get(&owner);
-            if variants.is_some_and(|vs| vs.iter().any(|v| v == fname.text())) {
+            if variants.is_some_and(|vs| vs.iter().any(|v| source_name(v) == fname.text())) {
+                let owner = source_name(&owner);
                 let message = format!("enum `{owner}` already has a variant `{fname}`");
                 let mut d = Diagnostic::new(
                     DiagnosticKind::Type(infer::ErrorKind::DuplicateConstructor),
@@ -996,7 +1050,11 @@ impl Cx {
     fn name_expr(&self, n: &Node) -> Result<ExprKind> {
         Ok(match self.constructor(n)? {
             Some(shape) => ExprKind::Make(shape, Vec::new()),
-            None => ExprKind::Var(path(n)),
+            // The head of a `T::f` path names a type, which may be the prelude's.
+            None => ExprKind::Var(match path(n).split_once("::") {
+                Some((owner, rest)) => format!("{}::{rest}", self.type_name(owner)),
+                None => path(n),
+            }),
         })
     }
 
@@ -1023,44 +1081,47 @@ impl Cx {
             }
             return Ok(None);
         };
-        if let Some(variants) = self.enums.get(owner) {
-            if variants.iter().any(|v| v == item) {
-                return Ok(Some(Shape::Variant(item.to_owned())));
-            }
+        let id = self.type_name(owner);
+        let variants = self.enums.get(&id).map_or(&[][..], Vec::as_slice);
+        if let Some(v) = variants.iter().find(|v| source_name(v) == item) {
+            return Ok(Some(Shape::Variant(v.clone())));
         }
-        if !in_pattern && self.methods.contains(&p) {
+        if !in_pattern && self.methods.contains(&format!("{id}::{item}")) {
             return Ok(None);
         }
         // Variants are compared by name. Methods are compared by path, as the checker does, and
         // only expressions suggest one because a pattern cannot name a method.
-        let prefix = format!("{owner}::");
+        let prefix = format!("{id}::");
         let method = || {
-            let paths = self.methods.iter().map(String::as_str);
-            infer::similar_name(&p, paths.filter(|m| !in_pattern && m.starts_with(&prefix)))
+            let paths = self.methods.iter().filter(|_| !in_pattern);
+            let paths: Vec<_> = paths
+                .filter_map(|m| Some(format!("{owner}::{}", m.strip_prefix(&prefix)?)))
+                .collect();
+            infer::similar_name(&p, paths.iter().map(String::as_str)).map(str::to_owned)
         };
         let did_you_mean = |path: String| format!("did you mean `{path}`?");
-        let (kind, message, help) = if let Some(variants) = self.enums.get(owner) {
-            let variant = infer::similar_name(item, variants.iter().map(String::as_str));
+        let (kind, message, help) = if self.enums.contains_key(&id) {
+            let variant = infer::similar_name(item, variants.iter().map(|v| source_name(v)));
             let help = variant
                 .map(|v| format!("{owner}::{v}"))
-                .or_else(|| method().map(str::to_owned))
+                .or_else(method)
                 .map(did_you_mean);
             (
                 UnboundVariable,
                 format!("enum `{owner}` has no variant `{item}`"),
                 help,
             )
-        } else if self.data_params.contains_key(owner) && in_pattern {
+        } else if self.data_params.contains_key(&id) && in_pattern {
             let help = format!("match it with `{owner} {{ .. }}`");
             (
                 UnboundVariable,
                 format!("`{owner}` is a struct, not an enum"),
                 Some(help),
             )
-        } else if self.data_params.contains_key(owner) {
+        } else if self.data_params.contains_key(&id) {
             let help = method().map_or_else(
                 || format!("construct it with `{owner} {{ .. }}`"),
-                |m| did_you_mean(m.to_owned()),
+                did_you_mean,
             );
             (
                 UnknownMethod,
@@ -1073,7 +1134,7 @@ impl Cx {
             }
             (UnknownType, format!("`{owner}` is not an enum"), None)
         } else {
-            let names = self.data_params.keys().map(String::as_str);
+            let names = self.data_params.keys().map(|n| source_name(n));
             let help = infer::similar_name(owner, names).map(|n| did_you_mean(n.to_owned()));
             (UnknownType, format!("unknown type `{owner}`"), help)
         };
