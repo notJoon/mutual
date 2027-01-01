@@ -510,8 +510,8 @@ impl Store {
         Expr::cast(self.0.first_child()?)
     }
 
-    /// Returns the operator of a compound assignment such as `+=`, or `None` for `:=`.
-    pub fn op(&self) -> Option<SyntaxKind> {
+    /// Returns the operator of a compound assignment such as `+=`, or `None` for a plain `:=`.
+    pub fn compound_op(&self) -> Option<SyntaxKind> {
         tokens(&self.0)
             .map(|t| t.kind())
             .find(|&kind| kind != COLON_EQ)

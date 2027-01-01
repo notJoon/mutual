@@ -143,7 +143,9 @@ impl Parser<'_> {
                         span: self.tokens[checkpoint.cursor.i]
                             .span
                             .cover(self.tokens[self.pos.prev].span),
-                        ..self.error(ErrorKind::InvalidPlace)
+                        ..self.error(ErrorKind::InvalidPlace {
+                            op: compound.unwrap_or(COLON_EQ),
+                        })
                     });
                 }
                 if let Some(op) = compound {

@@ -104,7 +104,7 @@ fn grammar_boundaries() {
     ] {
         let src = body(src);
         let error = &parse(&src).errors[0];
-        assert_eq!(error.kind, ErrorKind::InvalidPlace);
+        assert!(matches!(error.kind, ErrorKind::InvalidPlace { .. }));
         assert_eq!(&src[error.span], place);
     }
 }
@@ -369,6 +369,16 @@ fn diagnostic_guidance() {
         (
             "fn f() { 1 := 2 }",
             Some("`:=` needs a variable, field, index, or `*` place"),
+            None,
+        ),
+        (
+            "fn f() { 1 += 2 }",
+            Some("`+=` needs a variable, field, index, or `*` place"),
+            None,
+        ),
+        (
+            "fn f() { 1 <<= 2 }",
+            Some("`<<=` needs a variable, field, index, or `*` place"),
             None,
         ),
         (

@@ -484,7 +484,7 @@ fn store(s: &ast::Store, cx: &mut Cx) -> Result<Stmt> {
     let missing = || unsupported(s.syntax());
     let place = s.place().ok_or_else(missing)?;
     let value = s.value().ok_or_else(missing)?;
-    let Some(op) = s.op() else {
+    let Some(op) = s.compound_op() else {
         return Ok(Stmt::Store(expr(place, cx)?, expr(value, cx)?));
     };
     if !cx.is_place(place.syntax()) {
