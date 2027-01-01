@@ -510,6 +510,13 @@ impl Store {
         Expr::cast(self.0.first_child()?)
     }
 
+    /// Returns the operator of a compound assignment such as `+=`, or `None` for `:=`.
+    pub fn op(&self) -> Option<SyntaxKind> {
+        tokens(&self.0)
+            .map(|t| t.kind())
+            .find(|&kind| kind != COLON_EQ)
+    }
+
     /// Returns the value node.
     pub fn value(&self) -> Option<Expr> {
         Expr::cast(self.0.children().nth(1)?)

@@ -35,6 +35,7 @@ accepts! {
     nary: "fn apply(f: (i32, i32) -> i32) -> i32 { (f : (i32, i32) -> i32)(1, 2) }
            fn main() -> i32 { apply((x, y) -> x + y) }" => ["main": "() -> i32"],
     max: "fn f() -> u8 { 255u8 }" => ["f": "() -> u8"],
+    compound_assignment: "fn f(r: &mut u8, a: &mut [u8; 2]) { *r += 1; a[1] <<= *r }",
     min: "fn f() -> i8 { -128i8 }" => ["f": "() -> i8"],
     tuple_arg: "fn f(g: ((i32, i32)) -> bool, p: (i32, i32)) -> bool { g(p) }" => ["f": "(((i32, i32)) -> bool, (i32, i32)) -> bool"],
     builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
@@ -121,6 +122,7 @@ rejects! {
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
     bound: "fn f<a: Eq>() {}" => Lower(LowerKind::Unsupported), "a: Eq",
+    compound_assignment_index_call: "fn i() -> usize { 0 }\nfn f() { mut a = [1u8]; a[i()] += 1 }" => Lower(LowerKind::Unsupported), "a[i()]",
     arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => Type(ArityMismatch), "add(1)",
     too_big: "fn f() -> u8 { 300 }" => Type(IntegerOutOfRange), "300",
     suffix_range: "fn f() { print(256u8) }" => Type(IntegerOutOfRange), "256u8",

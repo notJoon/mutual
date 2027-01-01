@@ -211,6 +211,16 @@ kinds! {
         AMP_AMP => "&&",
         LT_LT => "<<",
         GT_GT => ">>",
+        PLUS_EQ => "+=",
+        MINUS_EQ => "-=",
+        STAR_EQ => "*=",
+        SLASH_EQ => "/=",
+        PERCENT_EQ => "%=",
+        AMP_EQ => "&=",
+        PIPE_EQ => "|=",
+        CARET_EQ => "^=",
+        LT_LT_EQ => "<<=",
+        GT_GT_EQ => ">>=",
     }
 }
 

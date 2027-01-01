@@ -133,8 +133,6 @@ pub enum Construct {
     Const,
     /// Reports a `use` declaration.
     Use,
-    /// Reports an operator such as `+=`.
-    CompoundAssignment,
     /// Reports `++`.
     Increment,
     /// Reports a literal such as `1.5`.
@@ -153,7 +151,6 @@ impl fmt::Display for Construct {
             Self::Let => "bindings are written without `let`",
             Self::Const => "`const` items are not supported",
             Self::Use => "`use` declarations are not supported",
-            Self::CompoundAssignment => "compound assignment is not supported",
             Self::Increment => "increment operators are not supported",
             Self::Float => "floating-point literals are not supported",
             Self::Char => "character literals are not supported",
@@ -285,9 +282,7 @@ impl Error {
             ErrorKind::Unsupported(Construct::Let) => {
                 "write `x = 1`, or `mut x = 1` for a mutable binding"
             }
-            ErrorKind::Unsupported(Construct::CompoundAssignment | Construct::Increment) => {
-                "write `x := x + 1`"
-            }
+            ErrorKind::Unsupported(Construct::Increment) => "write `x += 1`",
             ErrorKind::Unsupported(Construct::BlockComment) => "use `//` line comments",
             _ => return None,
         })

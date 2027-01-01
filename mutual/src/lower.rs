@@ -346,12 +346,43 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     Ok(ExprKind::Block(stmts, tail))
 }
 
+// Lowers `p op= e` to `p := p op e`, which evaluates `p` twice, so its indices must be free of
+// side effects.
 fn store(s: &ast::Store, cx: &mut Cx) -> Result<Stmt> {
     let missing = || unsupported(s.syntax());
-    Ok(Stmt::Store(
-        expr(s.place().ok_or_else(missing)?, cx)?,
-        expr(s.value().ok_or_else(missing)?, cx)?,
-    ))
+    let place = s.place().ok_or_else(missing)?;
+    let value = s.value().ok_or_else(missing)?;
+    let Some(op) = s.op() else {
+        return Ok(Stmt::Store(expr(place, cx)?, expr(value, cx)?));
+    };
+    if !cx.is_place(place.syntax()) {
+        let mut d = Diagnostic::new(
+            DiagnosticKind::Lower(LowerKind::Unsupported),
+            place.syntax().text_range(),
+            "compound assignment needs a place without side effects in its indices",
+        );
+        d.help = Some("bind the index to a name first, as in `i = f(); a[i] += 1`".into());
+        return Err(d);
+    }
+    let op = match op {
+        PLUS_EQ => ArithOp::Add,
+        MINUS_EQ => ArithOp::Sub,
+        STAR_EQ => ArithOp::Mul,
+        SLASH_EQ => ArithOp::Div,
+        PERCENT_EQ => ArithOp::Rem,
+        AMP_EQ => ArithOp::BitAnd,
+        PIPE_EQ => ArithOp::BitOr,
+        CARET_EQ => ArithOp::BitXor,
+        LT_LT_EQ => ArithOp::Shl,
+        GT_GT_EQ => ArithOp::Shr,
+        _ => return Err(missing()),
+    };
+    let target = expr(place.clone(), cx)?;
+    let current = expr(place, cx)?;
+    let value = expr(value, cx)?;
+    let span = s.syntax().text_range();
+    let sum = ExprKind::Binary(BinOp::Arith(op), current.into(), value.into());
+    Ok(Stmt::Store(target, cx.expr(span, sum)))
 }
 
 fn match_arm(

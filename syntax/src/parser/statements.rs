@@ -131,7 +131,8 @@ impl Parser<'_> {
                     let _ = self.ty();
                     return Err(error.hint("annotate a binding as in `x: i32 = 1`"));
                 }
-                if self.kind() != COLON_EQ {
+                let compound = self.compound();
+                if self.kind() != COLON_EQ && compound.is_none() {
                     return Ok(());
                 }
                 if !place {
@@ -142,7 +143,12 @@ impl Parser<'_> {
                         ..self.error(ErrorKind::InvalidPlace)
                     });
                 }
-                self.bump();
+                match compound {
+                    Some(op) => self.glue(op),
+                    None => {
+                        self.bump();
+                    }
+                }
                 self.expr()?;
                 STORE
             }

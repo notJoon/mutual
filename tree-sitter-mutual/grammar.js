@@ -36,7 +36,7 @@ module.exports = grammar({
     block: $ => seq('{', separated($, $._statement), '}'),
     _statement: $ => choice($.binding, $.assignment, $._expr, $.return_statement, 'break', 'continue'),
     binding: $ => seq(choice($._expr, seq('mut', $.identifier)), optional(seq(':', $._type)), '=', $._expr),
-    _store: $ => seq($._expr, ':=', $._expr),
+    _store: $ => seq($._expr, choice(':=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='), $._expr),
     assignment: $ => choice($._store, seq('mut', $.identifier, ':', $._type)),
     return_statement: $ => prec.right(seq('return', optional($._expr))),
     _expr: $ => choice($.lambda, $._operand),
