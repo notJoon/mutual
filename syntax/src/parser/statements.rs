@@ -181,10 +181,11 @@ impl Parser<'_> {
             } else if self.eat(L_BRACE) {
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
-                    if p.kind() == DOT_DOT {
-                        return p.expected(IDENT).map_err(|e| {
-                            e.with_hint(Some("`..base` is only allowed in struct literals"))
-                        });
+                    if p.eat(DOT_DOT) {
+                        p.finish(field, REST);
+                        return p.record_end(
+                            "`..` must end the pattern, with no base or trailing comma",
+                        );
                     }
                     p.name_atom()?;
                     if p.eat(COLON) {

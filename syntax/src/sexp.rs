@@ -47,7 +47,7 @@ pub fn sexp(node: &SyntaxNode) -> String {
         IMPL => "impl",
         TRAIT => "trait",
         RECORD => "record",
-        BASE => "..",
+        BASE | REST => "..",
         STRUCT => "struct",
         ENUM => "enum",
         FOR_TYPE | FOR => "for",

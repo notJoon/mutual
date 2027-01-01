@@ -19,7 +19,7 @@ impl List<b> {
     for i in 0..3usize {
       slots[i].next := At(i + 1)
     }
-    List { slots: slots, head: Nil, tail: Nil, free: At(0) }
+    List { slots, head: Nil, tail: Nil, free: At(0) }
   }
 
   fn contains(&self, id: Id<b>) -> bool {
@@ -53,7 +53,7 @@ impl List<b> {
       }
     }
     self.tail := At(i)
-    Id { i: i, gen: self.slots[i].gen }
+    Id { i, gen: self.slots[i].gen }
   }
 
   fn push_front(&mut self, v: i32) -> Id<b> {
@@ -66,7 +66,7 @@ impl List<b> {
       }
     }
     self.head := At(i)
-    Id { i: i, gen: self.slots[i].gen }
+    Id { i, gen: self.slots[i].gen }
   }
 
   // Unlinks the node in O(1) and returns its value.

@@ -81,6 +81,7 @@ kinds! {
         TRAIT => "Represents a trait declaration.",
         RECORD => "Represents a struct literal or record pattern.",
         BASE => "Represents the `..base` that supplies the unlisted fields of a struct literal.",
+        REST => "Represents the `..` that discards the unlisted fields of a record pattern.",
         STRUCT => "Represents a structure declaration.",
         ENUM => "Represents an enumeration declaration.",
         FOR_TYPE => "Represents the target of an implementation.",

@@ -194,17 +194,14 @@ impl Parser<'_> {
         Ok(place)
     }
 
-    // `..base` closes a struct literal, so not even a trailing comma may follow it.
-    fn record_base_end(&mut self) -> Result {
+    // `..base` closes a struct literal and `..` a record pattern, so not even a trailing comma
+    // may follow them.
+    pub(super) fn record_end(&mut self, hint: &'static str) -> Result {
         self.eat(NEWLINE);
         if self.kind() == R_BRACE || self.implicit_close(R_BRACE) {
             return Ok(());
         }
-        self.expected(R_BRACE).map_err(|e| {
-            e.with_hint(Some(
-                "`..base` must be the last element, with no trailing comma",
-            ))
-        })
+        self.expected(R_BRACE).map_err(|e| e.with_hint(Some(hint)))
     }
 
     fn array(&mut self) -> Result<SyntaxKind> {
@@ -242,13 +239,18 @@ impl Parser<'_> {
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
                     if p.eat(DOT_DOT) {
-                        p.expr()?;
+                        let hint =
+                            (p.kind() == R_BRACE).then_some("write the base, as in `..base`");
+                        p.expr().map_err(|e| e.with_hint(hint))?;
                         p.finish(field, BASE);
-                        return p.record_base_end();
+                        return p.record_end(
+                            "`..base` must be the last element, with no trailing comma",
+                        );
                     }
                     p.name_atom()?;
-                    p.need(COLON)?;
-                    p.expr()?;
+                    if p.eat(COLON) {
+                        p.expr()?;
+                    }
                     p.finish(field, CONSTRAINT);
                     Ok(())
                 })?;

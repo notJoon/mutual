@@ -907,7 +907,18 @@ impl Cx {
             TUPLE => product(self, Shape::Tuple, 0),
             RECORD => {
                 let (shape, fields) = self.record_fields(n)?;
-                let mut patterns = vec![Pattern::Any(None); fields.len()];
+                let Shape::Record(_, labels) = &shape else {
+                    unreachable!()
+                };
+                // `..` discards the unlisted fields as if each were written `_`.
+                let rest = n.children().find(|c| c.kind() == REST);
+                let mut patterns = Vec::with_capacity(labels.len());
+                for _ in labels {
+                    patterns.push(match &rest {
+                        Some(rest) => Pattern::Discard(self.id(), rest.text_range()),
+                        None => Pattern::Any(None),
+                    });
+                }
                 for (i, field) in fields {
                     patterns[i] = match field.children().nth(1) {
                         Some(p) => self.pattern(&p)?,
@@ -994,7 +1005,7 @@ impl Cx {
         let mut seen = vec![false; labels.len()];
         let mut base = false;
         for node in n.children().skip(1) {
-            if node.kind() == BASE {
+            if matches!(node.kind(), BASE | REST) {
                 base = true;
                 continue;
             }

@@ -487,7 +487,7 @@ fn record_literals_in_control_flow_heads() {
     check("while p {}", "(while p (block))");
     check("for i in p {}", "(for i p (block))");
     check("match p { _ -> () }", "(match p (arm _ ()))");
-    for src in ["if p == P { x: 1 } {}", "f(x: 1)", "P { x }"] {
+    for src in ["if p == P { x: 1 } {}", "f(x: 1)"] {
         assert!(parse(&body(src)).into_result().is_err(), "{src}");
     }
 }
