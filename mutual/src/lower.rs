@@ -91,11 +91,7 @@ impl Cx {
         let locals = std::mem::take(&mut self.locals);
         let mut data = Vec::from_iter(self.prelude());
         for item in file.items() {
-            if let ast::Item::Other(n) = item {
-                if matches!(n.kind(), STRUCT | ENUM) {
-                    self.shadow_prelude(&n);
-                }
-            }
+            self.shadow_prelude(&item);
         }
         for item in file.items() {
             if let ast::Item::Other(n) = item {
@@ -155,29 +151,36 @@ impl Cx {
         Some(self.data(&node, true).expect("the prelude is well formed"))
     }
 
-    // Hides each prelude name that a struct or enum declares, before any declaration is lowered,
-    // so the shadowing covers the whole input.
-    fn shadow_prelude(&mut self, n: &Node) {
-        let grade = |p: &Node| {
-            p.first_token()
-                .is_some_and(|t| matches!(t.kind(), COPY_KW | LINEAR_KW))
-        };
-        let mut parts = n.children().filter(|p| !grade(p));
-        let Some(head) = parts.next() else {
-            return;
-        };
-        let head = path(&head);
-        self.prelude_types.remove(&head);
+    // Hides each prelude name that an item declares, before any declaration is lowered, so the
+    // shadowing covers the whole input. A function shadows a prelude constructor, and a struct
+    // or enum shadows a prelude type and constructors.
+    fn shadow_prelude(&mut self, item: &ast::Item) {
         let mut constructors = Vec::new();
-        if n.kind() == STRUCT {
-            constructors.push(head);
-        }
-        for part in parts {
-            match part.kind() {
-                ATOM => constructors.push(path(&part)),
-                APPLY => constructors.extend(part.first_child().map(|h| path(&h))),
-                _ => {}
+        match item {
+            ast::Item::Fn(f) => constructors.extend(f.name().map(|n| n.to_string())),
+            ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {
+                let grade = |p: &Node| {
+                    p.first_token()
+                        .is_some_and(|t| matches!(t.kind(), COPY_KW | LINEAR_KW))
+                };
+                let mut parts = n.children().filter(|p| !grade(p));
+                let Some(head) = parts.next() else {
+                    return;
+                };
+                let head = path(&head);
+                self.prelude_types.remove(&head);
+                if n.kind() == STRUCT {
+                    constructors.push(head);
+                }
+                for part in parts {
+                    match part.kind() {
+                        ATOM => constructors.push(path(&part)),
+                        APPLY => constructors.extend(part.first_child().map(|h| path(&h))),
+                        _ => {}
+                    }
+                }
             }
+            ast::Item::Other(_) => {}
         }
         for name in constructors {
             if self.shapes.get(&name).is_some_and(is_prelude) {
@@ -987,9 +990,20 @@ impl Cx {
         })
     }
 
+    // Resolves the target of an `impl`, whose arguments are type variables that shadow the
+    // prelude as a function's type parameters do.
+    fn impl_target(&mut self, n: &Node) -> Result<Type> {
+        let target = first(n)?;
+        self.type_vars = target
+            .children()
+            .skip(1)
+            .filter_map(|arg| name(arg).ok())
+            .collect();
+        self.node_ty(target)
+    }
+
     fn methods(&mut self, n: &Node, functions: &mut Vec<Function>) -> Result<()> {
-        self.type_vars.clear();
-        let owner = self.node_ty(first(n)?)?;
+        let owner = self.impl_target(n)?;
         let mut vars = Vec::new();
         let id = match &owner {
             Type::Name(id, _) => id,
@@ -1040,10 +1054,8 @@ impl Cx {
     // Records each method's `T::f` path so a path can name a method declared later. A method and
     // a variant of the same enum cannot share a name, so `T::name` is never ambiguous.
     fn method_paths(&mut self, n: &Node) -> Result<()> {
-        self.type_vars.clear();
         // `methods` reports an unsupported target.
-        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = self.node_ty(first(n)?).ok()
-        else {
+        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = self.impl_target(n).ok() else {
             return Ok(());
         };
         for method in n.children().skip(1) {
