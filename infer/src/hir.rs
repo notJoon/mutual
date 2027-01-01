@@ -9,19 +9,44 @@ pub struct ExprId(
     pub usize,
 );
 
-/// Returns a declared name as source spells it. Prelude declarations start with `%`, which source
-/// names cannot contain, so a module can declare the same names without a collision.
-// FIXME: internal names are a `%` spelling convention that every message must undo, and lowering
-// uses the same convention for hidden locals. A typed marker would leave the printer as the one
-// place that maps them. Until then, `mutual/tests/robust.rs` checks every corpus diagnostic.
-pub fn source_name(name: &str) -> &str {
-    name.strip_prefix('%').unwrap_or(name)
+/// A declared type or constructor name with the scope that declares it. The prelude is an outer
+/// scope, so a module can declare the same name, and its declaration shadows the prelude's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name {
+    /// The name as source spells it.
+    pub text: String,
+    /// Whether the prelude declares it.
+    pub prelude: bool,
 }
 
-/// Reports whether `name` is internal, which is a prelude declaration or a hidden local that
-/// lowering introduces. Source cannot spell such a name.
-pub fn is_internal(name: &str) -> bool {
-    name.starts_with('%')
+impl Name {
+    /// Names a module declaration.
+    pub fn module(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            prelude: false,
+        }
+    }
+
+    /// Names a prelude declaration.
+    pub fn prelude(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            prelude: true,
+        }
+    }
+
+    /// Names the built-in `Box`, which no declaration can shadow.
+    pub fn boxed() -> Self {
+        Self::module("Box")
+    }
+}
+
+/// Writes the name as source spells it.
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// Identifies a unary operator.
@@ -133,6 +158,9 @@ pub enum Type {
     Hole(ExprId),
     /// A nominal type name, its source range, and arguments that must contain no `for<..>`.
     Apply(String, TextRange, Vec<Type>),
+    /// The type of field `.1` of record `.0` under the type arguments `.2`, as the record
+    /// declares it, whatever the names in it mean where the field type is used.
+    Field(Box<Name>, usize, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
     /// A fixed-length array.
@@ -175,6 +203,7 @@ impl Type {
         match self {
             Type::Ref(m, t, span) => Type::Ref(*m, t.map(f).into(), *span),
             Type::Apply(n, span, ts) => Type::Apply(n.clone(), *span, all(ts, f)),
+            Type::Field(n, i, ts) => Type::Field(n.clone(), *i, all(ts, f)),
             Type::Tuple(ts) => Type::Tuple(all(ts, f)),
             Type::Array { element, len } => Type::Array {
                 element: element.map(f).into(),
@@ -193,7 +222,9 @@ impl Type {
             return answer;
         }
         match self {
-            Type::Apply(_, _, ts) | Type::Tuple(ts) => ts.iter().any(|t| t.any(p)),
+            Type::Apply(_, _, ts) | Type::Field(_, _, ts) | Type::Tuple(ts) => {
+                ts.iter().any(|t| t.any(p))
+            }
             Type::Arrow(ps, r) => ps.iter().any(|t| t.any(p)) || r.any(p),
             Type::Ref(_, t, _) | Type::Array { element: t, .. } | Type::Forall(_, t) => t.any(p),
             Type::Unit | Type::Name(..) | Type::Hole(_) => false,
@@ -235,9 +266,9 @@ pub enum Shape {
     /// A fixed-length array in index order.
     Array,
     /// A named record with ordered field labels.
-    Record(String, Vec<String>),
+    Record(Name, Vec<String>),
     /// A tagged enum payload.
-    Variant(String),
+    Variant(Name),
     /// A box containing one value.
     Box,
 }
@@ -286,10 +317,10 @@ impl Shape {
                             continue;
                         }
                         Shape::Variant(n) if values.is_empty() => {
-                            f.write_str(source_name(n))?;
+                            f.write_str(&n.text)?;
                             continue;
                         }
-                        Shape::Record(n, _) | Shape::Variant(n) => f.write_str(source_name(n))?,
+                        Shape::Record(n, _) | Shape::Variant(n) => f.write_str(&n.text)?,
                         Shape::Tuple | Shape::Array => {}
                     }
                     if matches!(shape, Shape::Record(..)) {
@@ -330,7 +361,7 @@ impl Shape {
 #[derive(Debug, Clone)]
 pub struct Data {
     /// Declared type name.
-    pub name: String,
+    pub name: Name,
     /// Source location of the name.
     pub span: TextRange,
     /// Declared minimum grade (`copy` -> `Copy`, default -> `Affine`, `linear` -> `Linear`).
@@ -443,8 +474,10 @@ pub struct Module {
 pub struct Function {
     /// The source range of the function name.
     pub name_span: TextRange,
-    /// The declared function name.
+    /// The declared function name, written `T::f` for a method.
     pub name: String,
+    /// The type that declares the function as a method.
+    pub owner: Option<Name>,
     /// Declared `pub`, so callers judge it by its signature.
     pub public: bool,
     /// Type parameters in declaration order.
@@ -522,7 +555,7 @@ macro_rules! visit_children {
             E::Block(stmts, tail) => {
                 for stmt in stmts {
                     match stmt {
-                        Stmt::Bind(_, _, x) | Stmt::Destructure(_, _, x) | Stmt::Expr(x) => $visit(x),
+                        Stmt::Bind(_, _, x) | Stmt::Destructure(_, _, _, x) | Stmt::Expr(x) => $visit(x),
                         Stmt::Store(place, value) => {
                             $visit(place);
                             $visit(value);
@@ -656,14 +689,26 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
 }
 
+/// How a statement binds its names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// Source names that keep their value.
+    Immutable,
+    /// A source name that can be reassigned.
+    Mutable,
+    /// Names that lowering introduces and source cannot spell. They keep their value, and
+    /// diagnostics describe them as temporaries.
+    Hidden,
+}
+
 #[derive(Debug, Clone)]
 /// A statement in a block.
 pub enum Stmt {
-    /// Binds a name to an initializer. A true flag shares one instantiation across uses of the
-    /// mutable local. An immutable local preserves the initializer's declared quantifiers.
-    Bind(Bound<String>, bool, Expr),
-    /// Destructures an irrefutable pattern.
-    Destructure(Pattern, TextRange, Expr),
+    /// Binds a name to an initializer. A mutable local shares one instantiation across its uses.
+    /// Any other local preserves the initializer's declared quantifiers.
+    Bind(Bound<String>, Binding, Expr),
+    /// Destructures an irrefutable pattern into immutable or hidden names.
+    Destructure(Pattern, TextRange, Binding, Expr),
     /// Declares a mutable local whose assignments must satisfy the full type, including any `for<..>`.
     Declare(Bound<String>, Type),
     /// Writes to a local or projected place.
@@ -715,7 +760,7 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                             visit(value, bound, names, outer);
                             bound.push(n);
                         }
-                        Stmt::Destructure(p, _, v) => {
+                        Stmt::Destructure(p, _, _, v) => {
                             visit(v, bound, names, outer);
                             p.bindings(bound);
                         }

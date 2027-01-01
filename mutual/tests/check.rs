@@ -553,6 +553,14 @@ fn mismatches_name_both_types() {
         "view",
         Some("`*`"),
     );
+    // A shadowed prelude type is qualified even when the module's type does not appear.
+    says(
+        "struct Option { v: u8 }\nfn f() -> u8 { Some(1u8) }",
+        Type(Mismatch),
+        "Some(1u8)",
+        "expected `u8`, found `prelude::Option<_>`",
+        None,
+    );
 }
 
 #[test]

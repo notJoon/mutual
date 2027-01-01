@@ -7,11 +7,11 @@ pub(super) struct Constructor {
     shape: Shape,
     params: Vec<usize>,
     pub(super) fields: Vec<Ty>,
-    owner: String,
+    pub(super) owner: Name,
 }
 
 impl Constructor {
-    fn fields(&self, args: &[Ty]) -> Vec<Ty> {
+    pub(super) fn fields(&self, args: &[Ty]) -> Vec<Ty> {
         let replacements = self
             .params
             .iter()
@@ -26,57 +26,70 @@ impl Constructor {
     }
 }
 
-enum Inline<'a> {
-    Nominal(&'a str, TextRange),
+enum Inline {
+    Nominal(Name, TextRange),
     Parameter(usize),
+}
+
+// The declaration a type name in a declaration refers to: the module's, or else the prelude's.
+fn declared(known: &HashMap<Name, DataInfo>, n: &str) -> Name {
+    let module = Name::module(n);
+    if known.contains_key(&module) {
+        return module;
+    }
+    Name::prelude(n)
 }
 
 // A nominal argument contributes to size only if its corresponding parameter is stored inline.
 fn inline_names<'a>(
     t: &'a Type,
-    used: &HashMap<String, HashSet<usize>>,
+    known: &HashMap<Name, DataInfo>,
+    used: &HashMap<Name, HashSet<usize>>,
     scope: &mut Vec<&'a str>,
-    names: &mut Vec<Inline<'a>>,
+    names: &mut Vec<Inline>,
 ) {
     match t {
         Type::Name(n, s) => match scope.iter().rposition(|p| *p == n) {
             Some(i) => names.push(Inline::Parameter(i)),
-            None => names.push(Inline::Nominal(n, *s)),
+            None => names.push(Inline::Nominal(declared(known, n), *s)),
         },
         Type::Apply(n, s, args) => {
+            let n = declared(known, n);
+            let indices = used.get(&n);
             names.push(Inline::Nominal(n, *s));
-            if let Some(indices) = used.get(n) {
+            if let Some(indices) = indices {
                 for (i, a) in args.iter().enumerate() {
                     if indices.contains(&i) {
-                        inline_names(a, used, scope, names);
+                        inline_names(a, known, used, scope, names);
                     }
                 }
             }
         }
         Type::Array { element, len } => {
             if *len != 0 {
-                inline_names(element, used, scope, names);
+                inline_names(element, known, used, scope, names);
             }
         }
         Type::Tuple(ts) => {
             for t in ts {
-                inline_names(t, used, scope, names);
+                inline_names(t, known, used, scope, names);
             }
         }
         Type::Forall(params, body) => {
             let start = scope.len();
             scope.extend(params.iter().map(String::as_str));
-            inline_names(body, used, scope, names);
+            inline_names(body, known, used, scope, names);
             scope.truncate(start);
         }
-        Type::Ref(..) | Type::Unit | Type::Hole(_) | Type::Arrow(..) => {}
+        Type::Ref(..) | Type::Unit | Type::Hole(_) | Type::Arrow(..) | Type::Field(..) => {}
     }
 }
 
 // A cycle implies infinite size only through inline fields, including those of later declarations.
 fn finite_layouts(
     data: &[Data],
-    used: &mut HashMap<String, HashSet<usize>>,
+    known: &HashMap<Name, DataInfo>,
+    used: &mut HashMap<Name, HashSet<usize>>,
 ) -> Result<(), Diagnostic> {
     let mut edges = HashMap::new();
     loop {
@@ -86,7 +99,7 @@ fn finite_layouts(
             let mut names = Vec::new();
             for (_, fields) in &d.constructors {
                 for t in fields {
-                    inline_names(t, used, &mut scope, &mut names);
+                    inline_names(t, known, used, &mut scope, &mut names);
                 }
             }
             let mut dependencies = Vec::new();
@@ -99,7 +112,7 @@ fn finite_layouts(
                     Inline::Parameter(_) => {}
                 }
             }
-            edges.insert(d.name.as_str(), dependencies);
+            edges.insert(&d.name, dependencies);
         }
         if !changed {
             break;
@@ -107,17 +120,18 @@ fn finite_layouts(
     }
 
     fn visit<'a>(
-        n: &'a str,
-        edges: &HashMap<&str, Vec<(&'a str, TextRange)>>,
-        visiting: &mut HashSet<&'a str>,
-        done: &mut HashSet<&'a str>,
+        n: &'a Name,
+        edges: &'a HashMap<&Name, Vec<(Name, TextRange)>>,
+        visiting: &mut HashSet<&'a Name>,
+        done: &mut HashSet<&'a Name>,
     ) -> Result<(), Diagnostic> {
         if done.contains(n) {
             return Ok(());
         }
         visiting.insert(n);
         if let Some(next) = edges.get(n) {
-            for &(m, span) in next {
+            for (m, span) in next {
+                let span = *span;
                 if visiting.contains(m) {
                     return Err(module::diagnostic(ErrorKind::RecursiveType, span));
                 }
@@ -137,8 +151,8 @@ fn finite_layouts(
 
 #[derive(Default)]
 struct Inhabitance {
-    active: HashSet<(String, Vec<bool>)>,
-    known: HashMap<(String, Vec<bool>), bool>,
+    active: HashSet<(Name, Vec<bool>)>,
+    known: HashMap<(Name, Vec<bool>), bool>,
     cycle_hits: usize,
 }
 
@@ -226,7 +240,7 @@ impl Infer {
             }
             self.bindings.data.get_mut(&d.name).unwrap().grade = Grade::Linear;
         }
-        finite_layouts(data, &mut self.bindings.inline_params)
+        finite_layouts(data, &self.bindings.data, &mut self.bindings.inline_params)
     }
 
     // Whether a linear declaration occurs in `t`, under arrows too, skipping the arguments of
@@ -254,7 +268,7 @@ impl Infer {
     }
 
     pub(super) fn unknown_type(&mut self, name: &str, span: TextRange) -> ErrorKind {
-        let names = self.bindings.data.keys().map(|n| hir::source_name(n));
+        let names = self.bindings.data.keys().map(|n| n.text.as_str());
         let help = similar_name(name, names).map(|n| format!("did you mean `{n}`?").into());
         self.describe_error(
             ErrorKind::UnknownType,
@@ -264,7 +278,7 @@ impl Infer {
         )
     }
 
-    pub(super) fn record_labels(&self, owner: &str) -> &[String] {
+    pub(super) fn record_labels(&self, owner: &Name) -> &[String] {
         match self.bindings.constructors.get(owner).map(|c| &c.shape) {
             Some(Shape::Record(_, labels)) => labels,
             _ => &[],
@@ -278,16 +292,14 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some(DataInfo {
-            ordered: bounds, ..
-        }) = self.bindings.data.get(n)
-        else {
+        let Some(name) = self.type_named(n) else {
             return Err(self.unknown_type(n, s));
         };
+        let bounds = &self.bindings.data[&name].ordered;
         if bounds.len() != args.len() {
             let message = format!(
                 "`{}` expects {} but {} {} supplied",
-                hir::source_name(n),
+                self.type_name(&name),
                 count(bounds.len(), "type argument"),
                 args.len(),
                 was(args.len())
@@ -301,16 +313,16 @@ impl Infer {
             if t.contains_forall() {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
-            if self.bindings.data[n].ordered[i] {
+            if self.bindings.data[&name].ordered[i] {
                 self.constrain(&t, Constraint::COMPARABLE)?;
             }
             types.push(t);
         }
-        Ok(Named(n.into(), types))
+        Ok(Named(name, types))
     }
 
     // Each constructor use gets its own monotype arguments, as in instDataCon (§7.4).
-    pub(super) fn constructor(&mut self, n: &str) -> (Vec<Ty>, Ty) {
+    pub(super) fn constructor(&mut self, n: &Name) -> (Vec<Ty>, Ty) {
         let params = self.bindings.constructors[n].params.clone();
         let args = params
             .iter()
@@ -378,13 +390,15 @@ impl Infer {
             }
             Shape::Box => {
                 let field = self.meta();
-                (vec![field.clone()], Named("Box".into(), vec![field]))
+                (vec![field.clone()], Named(Name::boxed(), vec![field]))
             }
             Shape::Record(n, _) | Shape::Variant(n) => self.constructor(n),
         };
         if fields.len() != args.len() {
             let subject = match shape {
-                Shape::Variant(n) | Shape::Record(n, _) => format!("`{}`", hir::source_name(n)),
+                Shape::Variant(n) | Shape::Record(n, _) => {
+                    format!("`{}`", self.constructor_name(n))
+                }
                 _ => "this constructor".into(),
             };
             return Err(self.arity_error(
@@ -463,7 +477,7 @@ impl Infer {
             self.blame(kind, span);
             return kind;
         }
-        let mut printer = self.printer().distinguishing(&[t, pattern]);
+        let mut printer = self.printer();
         let expected = printer.text(t);
         let found = printer.text(pattern);
         let message =
@@ -516,7 +530,7 @@ impl Infer {
                     };
                     let message = format!(
                         "`{}` has {} but the pattern `{p}` has {}",
-                        hir::source_name(n),
+                        self.constructor_name(n),
                         count(fields.len(), "field"),
                         ps.len()
                     );
@@ -577,7 +591,7 @@ impl Infer {
     // Revisiting the same application on one path cannot produce a finite value.
     fn inhabited(&self, t: &Ty, vars: &[(usize, bool)], search: &mut Inhabitance) -> bool {
         match t {
-            Named(n, args) if n == "Box" => self.inhabited(&args[0], vars, search),
+            Named(n, args) if *n == Name::boxed() => self.inhabited(&args[0], vars, search),
             Named(n, args) => {
                 let args = args
                     .iter()
@@ -626,23 +640,11 @@ impl Infer {
         }
     }
 
-    // Writes a variant pattern with its rendered payload as source writes it in this scope. A
-    // prelude variant whose name a declaration shadows is qualified by its enum, as in
-    // `Option::None`, and is written `_` when a declaration shadows that enum too.
-    fn variant_text(&self, n: &str, payload: &[String]) -> String {
-        let source = hir::source_name(n);
-        let b = &self.bindings;
-        let shadowed = hir::is_internal(n)
-            && (b.constructors.contains_key(source) || b.globals.contains_key(source));
-        let name = match b.constructors.get(n).filter(|_| shadowed) {
-            None => source.to_owned(),
-            Some(c) => {
-                let owner = hir::source_name(&c.owner);
-                if b.data.contains_key(owner) {
-                    return "_".into();
-                }
-                format!("{owner}::{source}")
-            }
+    // Writes a variant pattern with its rendered payload as source writes it in this scope, or
+    // `_` where no path reaches the variant.
+    fn variant_text(&self, n: &Name, payload: &[String]) -> String {
+        let Some(name) = self.constructor_path(n) else {
+            return "_".into();
         };
         if payload.is_empty() {
             return name;
@@ -686,7 +688,7 @@ impl Infer {
                 ))
             }
             Tuple(ts) => heads.push((Pattern::Product(Shape::Tuple, vec![], none), ts)),
-            Named(n, args) if n != "Box" => {
+            Named(n, args) if n != Name::boxed() => {
                 let mut cs = self
                     .bindings
                     .constructors
@@ -694,7 +696,7 @@ impl Infer {
                     .filter(|c| c.owner == n)
                     .collect::<Vec<_>>();
                 cs.sort_by_key(|c| match &c.shape {
-                    Shape::Variant(n) | Shape::Record(n, _) => n.as_str(),
+                    Shape::Variant(n) | Shape::Record(n, _) => n.text.as_str(),
                     _ => "",
                 });
                 for c in cs {
@@ -781,7 +783,7 @@ impl Infer {
                 Pattern::Product(Shape::Box, ..) => unreachable!(),
                 Pattern::Product(Shape::Record(n, ls), ..) => {
                     let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));
-                    let n = hir::source_name(&n);
+                    let n = self.constructor_name(&n);
                     format!("{n} {{ {} }}", s.collect::<Vec<_>>().join(", "))
                 }
             };

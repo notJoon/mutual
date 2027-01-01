@@ -212,10 +212,10 @@ impl Default for Session {
             ordered: vec![false],
             stored: vec![true],
         };
-        b.data.insert("Box".into(), info);
+        b.data.insert(Name::boxed(), info);
         let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Vec<Ty>, Ty)| {
             let a = b.parameter(c, "a");
-            let (args, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
+            let (args, res) = f(Rigid(a), Named(Name::boxed(), vec![Rigid(a)]));
             let sig = All(vec![a], arrow(args, res).into());
             b.globals.insert(name.into(), (sig, None));
         };
@@ -268,13 +268,16 @@ impl Session {
                 bodies.push((f, Vec::new(), Vec::new(), None));
                 continue;
             };
-            if checked.signatures.contains_key(&f.name) {
+            let duplicate = match &f.owner {
+                Some(owner) => (cx.bindings.methods).contains_key(&(owner.clone(), f.name.clone())),
+                None => checked.signatures.contains_key(&f.name),
+            };
+            if duplicate {
                 let mut d = diagnostic(ErrorKind::DuplicateFunction, f.name_span);
-                let name = hir::source_name(&f.name);
-                d.message = format!("function `{name}` is defined more than once");
+                d.message = format!("function `{}` is defined more than once", f.name);
                 d.related = module.functions[..position]
                     .iter()
-                    .find(|g| g.name == f.name)
+                    .find(|g| g.name == f.name && g.owner == f.owner)
                     .map(|g| (g.name_span, "first defined here"));
                 errors.push(d);
                 continue;
@@ -300,14 +303,17 @@ impl Session {
                     ty = All(ids, ty.into());
                 }
                 checked.signatures.insert(f.name.clone(), cx.type_text(&ty));
-                if f.name.contains("::") {
-                    cx.bindings
-                        .methods
-                        .insert(f.name.clone(), (index, f.receiver));
+                match &f.owner {
+                    Some(owner) => {
+                        let key = (owner.clone(), f.name.clone());
+                        cx.bindings.methods.insert(key, (ty, index, f.receiver));
+                    }
+                    None => {
+                        cx.bindings
+                            .globals
+                            .insert(f.name.clone(), (ty, Some(index)));
+                    }
                 }
-                cx.bindings
-                    .globals
-                    .insert(f.name.clone(), (ty, Some(index)));
                 Ok((params, result))
             })();
 
@@ -354,10 +360,9 @@ impl Session {
 
         cx.take_errors(errors)?;
         debug_assert!(
-            cx.bindings
-                .globals
-                .values()
-                .all(|(ty, _)| !ty.any(&mut |t| matches!(t, Meta(_))))
+            (cx.bindings.globals.values().map(|(ty, _)| ty))
+                .chain(cx.bindings.methods.values().map(|(ty, _, _)| ty))
+                .all(|ty| !ty.any(&mut |t| matches!(t, Meta(_))))
                 && cx.bindings.constructors.values().all(|c| c
                     .fields
                     .iter()

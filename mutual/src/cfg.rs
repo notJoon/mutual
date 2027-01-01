@@ -20,6 +20,8 @@ type Binding = Bound<String>;
 pub(crate) struct Local {
     /// The binding name, or `None` for a temporary.
     pub name: Option<String>,
+    /// Bound to a name that lowering introduced, so diagnostics describe it as a temporary.
+    pub hidden: bool,
     /// May hold a non-scalar value, so dropping the local must clear its register.
     pub closure: bool,
     /// Ownership grade after inference.
@@ -39,6 +41,7 @@ pub(crate) struct Local {
 pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved: bool) -> Local {
     Local {
         name: n.map(Into::into),
+        hidden: false,
         closure: closure(t.type_at(s)),
         grade: t.grade(s),
         type_id: Some(s),
@@ -274,14 +277,12 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
-    /// Writes a place as source syntax, or returns `None` for a temporary or an index whose value
-    /// is unknown. A view followed by a field or index is written as the automatic dereference.
-    /// Lowering names its hidden locals with `%`, so they count as temporaries here.
+    /// Writes a place as source syntax, or returns `None` for a temporary, including a hidden
+    /// local, or an index whose value is unknown. A view followed by a field or index is written
+    /// as the automatic dereference.
     pub fn name(&self, p: &Place) -> Option<String> {
-        let mut name = self.locals[p.0 as usize].name.clone()?;
-        if infer::hir::is_internal(&name) {
-            return None;
-        }
+        let local = &self.locals[p.0 as usize];
+        let mut name = local.name.clone().filter(|_| !local.hidden)?;
         let mut derefs = 0;
         for (i, proj) in p.1.iter().enumerate() {
             match proj {
@@ -1158,10 +1159,12 @@ impl Builder<'_> {
     fn stmt(&mut self, s: &Stmt, saved: bool) {
         let first = self.names.len();
         let span = match s {
-            Stmt::Bind(n, _, e) => {
+            Stmt::Bind(n, binding, e) => {
                 let id = self.alloc(local(self.types, None, n.0, false, saved));
                 self.expr(e, Some(id));
-                self.graph.locals[id as usize].name = Some(n.1.clone());
+                let local = &mut self.graph.locals[id as usize];
+                local.name = Some(n.1.clone());
+                local.hidden = *binding == hir::Binding::Hidden;
                 self.names.push((n.clone(), Place(id, vec![])));
                 e.span
             }
@@ -1170,9 +1173,13 @@ impl Builder<'_> {
                 self.assign(id, Uninit, TextRange::default());
                 self.graph.entry_span
             }
-            Stmt::Destructure(p, span, e) => {
+            Stmt::Destructure(p, span, binding, e) => {
                 let (pos, src) = (self.live.len(), self.temp(e));
+                let bound = self.graph.locals.len();
                 self.bind_value(p, src, *span, saved);
+                for local in &mut self.graph.locals[bound..] {
+                    local.hidden = *binding == hir::Binding::Hidden;
+                }
                 self.step(Drop(src), *span);
                 self.live.remove(pos);
                 *span

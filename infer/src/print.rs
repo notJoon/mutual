@@ -16,8 +16,6 @@ pub(crate) struct Printer<'a> {
     names: HashMap<Var, String>,
     // Unconstrained metas print as `_` unless the diagnostic needs to relate them.
     name_metas: bool,
-    // Prelude types printed as `prelude::T` because a declaration of the same name also appears.
-    qualified: Vec<String>,
 }
 
 impl Infer {
@@ -26,8 +24,48 @@ impl Infer {
             cx: self,
             names: HashMap::new(),
             name_metas: false,
-            qualified: Vec::new(),
         }
+    }
+
+    // Whether the module declares a type named `text`, shadowing a prelude type of that name.
+    fn shadows_type(&self, text: &str) -> bool {
+        self.bindings.data.contains_key(&Name::module(text))
+    }
+
+    // Whether the module declares a constructor or function named `text`, shadowing a prelude
+    // constructor of that name.
+    fn shadows_constructor(&self, text: &str) -> bool {
+        self.bindings.constructors.contains_key(&Name::module(text))
+            || self.bindings.globals.contains_key(text)
+    }
+
+    /// Writes a declared type name for a diagnostic. A prelude type that the module shadows is
+    /// written `prelude::T`, so it never prints like the module's type.
+    pub(crate) fn type_name(&self, n: &Name) -> String {
+        if n.prelude && self.shadows_type(&n.text) {
+            return format!("prelude::{n}");
+        }
+        n.text.clone()
+    }
+
+    /// Writes a constructor as source in this scope writes it: a prelude constructor that the
+    /// module shadows is qualified by its enum, as in `Option::None`. Returns `None` when the
+    /// module shadows that enum too, so no path reaches the constructor.
+    pub(crate) fn constructor_path(&self, n: &Name) -> Option<String> {
+        if !n.prelude || !self.shadows_constructor(&n.text) {
+            return Some(n.text.clone());
+        }
+        let owner = &self.bindings.constructors[n].owner;
+        (!self.shadows_type(&owner.text)).then(|| format!("{owner}::{n}"))
+    }
+
+    /// Writes a constructor for a diagnostic, qualifying it by its enum's printed name when no
+    /// source path reaches it.
+    pub(crate) fn constructor_name(&self, n: &Name) -> String {
+        self.constructor_path(n).unwrap_or_else(|| {
+            let owner = &self.bindings.constructors[n].owner;
+            format!("{}::{n}", self.type_name(owner))
+        })
     }
 
     pub(crate) fn type_text(&self, ty: &Ty) -> String {
@@ -45,26 +83,6 @@ impl Infer {
 impl Printer<'_> {
     pub(crate) fn naming_metas(mut self) -> Self {
         self.name_metas = true;
-        self
-    }
-
-    /// Qualifies a prelude type as `prelude::T` wherever a declaration named `T` also occurs in
-    /// `types`, so the types of one diagnostic never print alike.
-    pub(crate) fn distinguishing(mut self, types: &[&Ty]) -> Self {
-        let mut names = Vec::new();
-        for ty in types {
-            self.cx.zonk(ty).any(&mut |t| {
-                if let Named(n, _) = t {
-                    names.push(n.clone());
-                }
-                false
-            });
-        }
-        self.qualified = names
-            .iter()
-            .filter(|n| hir::is_internal(n) && names.iter().any(|m| m == hir::source_name(n)))
-            .cloned()
-            .collect();
         self
     }
 
@@ -136,12 +154,7 @@ impl Printer<'_> {
             Rigid(i) => (self.binder(Var::Bound(*i), *i), 3),
             Skolem { fresh, binder } => (self.binder(Var::Skolem(*fresh), *binder), 3),
             Named(n, items) => {
-                let source = hir::source_name(n);
-                let mut name = if self.qualified.contains(n) {
-                    format!("prelude::{source}")
-                } else {
-                    source.to_owned()
-                };
+                let mut name = self.cx.type_name(n);
                 if !items.is_empty() {
                     name.push('<');
                     name.push_str(&self.list(items));
