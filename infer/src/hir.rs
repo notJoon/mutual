@@ -120,9 +120,11 @@ pub enum Type {
     Ref(Mode, Box<Type>, TextRange),
     /// The empty tuple type.
     Unit,
-    /// A type name and its source location. Lowering writes `_`, which no source type can
-    /// spell, for a type left to inference.
+    /// A type name and its source location.
     Name(String, TextRange),
+    /// A type left to inference, which no source type can spell. Holes with the same id stand
+    /// for one type within a function body.
+    Hole(ExprId),
     /// A nominal type name, its source range, and arguments that must contain no `for<..>`.
     Apply(String, TextRange, Vec<Type>),
     /// An ordered tuple of component types.
@@ -150,7 +152,7 @@ impl Type {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Type::Ref(_, t, _) => t.mentions(name),
-            Type::Unit => false,
+            Type::Unit | Type::Hole(_) => false,
             Type::Name(n, _) => n == name,
             Type::Apply(n, _, ts) => n == name || ts.iter().any(|t| t.mentions(name)),
             Type::Tuple(ts) => ts.iter().any(|t| t.mentions(name)),

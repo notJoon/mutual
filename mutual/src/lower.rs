@@ -63,6 +63,8 @@ fn is_prelude(shape: &Shape) -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct Cx {
     data_params: HashMap<String, Vec<bool>>,
+    // The type parameters and field types of each struct.
+    records: HashMap<String, (Vec<String>, Vec<Type>)>,
     shapes: HashMap<String, Shape>,
     in_repl_body: bool,
     next: usize,
@@ -877,6 +879,36 @@ fn path(n: &Node) -> String {
         .collect()
 }
 
+// Replaces the type parameters of a declared field type with `args` at a use site. A name bound
+// by an inner `for<..>` stays, and any other name becomes `Apply`, so it means the declared type
+// even where the use site has a type variable of the same name.
+fn instantiate(t: &Type, params: &[String], args: &[Type], bound: &[String]) -> Type {
+    let go = |t: &Type| instantiate(t, params, args, bound);
+    match t {
+        Type::Name(n, _) if bound.contains(n) || Type::is_primitive(n) => t.clone(),
+        Type::Name(n, span) => match params.iter().position(|p| p == n) {
+            Some(i) => args[i].clone(),
+            None => Type::Apply(n.clone(), *span, Vec::new()),
+        },
+        Type::Apply(n, span, ts) => Type::Apply(n.clone(), *span, ts.iter().map(go).collect()),
+        Type::Ref(m, t, span) => Type::Ref(*m, go(t).into(), *span),
+        Type::Tuple(ts) => Type::Tuple(ts.iter().map(go).collect()),
+        Type::Array { element, len } => Type::Array {
+            element: go(element).into(),
+            len: *len,
+        },
+        Type::Arrow(ps, r) => Type::Arrow(ps.iter().map(go).collect(), go(r).into()),
+        Type::Forall(names, body) => {
+            let inner = [bound, names].concat();
+            Type::Forall(
+                names.clone(),
+                instantiate(body, params, args, &inner).into(),
+            )
+        }
+        Type::Unit | Type::Hole(_) => t.clone(),
+    }
+}
+
 fn invalid(kind: infer::ErrorKind, n: &Node, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Type(kind), n.text_range(), message)
 }
@@ -967,6 +999,8 @@ impl Cx {
         }
         if n.kind() == STRUCT {
             declare(id.clone(), &head, &self.shapes)?;
+            self.records
+                .insert(id.clone(), (params.clone(), fields.clone()));
             constructors.push((Shape::Record(id.clone(), labels), fields));
         } else {
             self.enums.insert(id.clone(), variants);
@@ -1368,22 +1402,18 @@ impl Cx {
     // Lowers `S { listed, ..base }` after the listed fields evaluate in source order. A place
     // base gives up only its unlisted fields, each projected as `base.field`. Any other base is
     // destructured with `_` for the listed fields, so it is evaluated once and the fields it
-    // loses are released. Both forms annotate `base` with `S` so it cannot be another struct.
+    // loses are released. The literal and `base` share one annotation, so the result has the
+    // type of `base`, type arguments included.
     fn update(&mut self, shape: Shape, args: Vec<(usize, Expr)>, n: &Node) -> Result<ExprKind> {
         let Shape::Record(record, labels) = &shape else {
             unreachable!()
         };
         let span = n.text_range();
         let base = ungroup(first(n)?)?;
-        let holes = self.data_params[record].len();
-        let ty = match holes {
-            0 => Type::Name(record.clone(), span),
-            _ => Type::Apply(
-                record.clone(),
-                span,
-                vec![Type::Name("_".into(), span); holes],
-            ),
-        };
+        let (params, field_types) = self.records[record].clone();
+        let holes: Vec<_> = params.iter().map(|_| Type::Hole(self.id())).collect();
+        // `Apply` names the struct even where a type variable has the same name.
+        let ty = Type::Apply(record.clone(), span, holes.clone());
         let missing: Vec<_> = (0..labels.len())
             .filter(|i| args.iter().all(|(j, _)| j != i))
             .collect();
@@ -1396,19 +1426,24 @@ impl Cx {
                 let field = ExprKind::Field(value.into(), labels[i].clone());
                 args.push((i, self.expr(span, field)));
             }
-            return Ok(ExprKind::Make(shape, args));
+            let make = self.expr(span, ExprKind::Make(shape, args));
+            return Ok(ExprKind::Ann(make.into(), ty));
         }
-        // Names that start with `%` cannot be written, so the temporaries shadow nothing.
+        // Names that start with `%` cannot be written, so the temporaries shadow nothing. Each
+        // listed value is checked against its field type before it is stored, as a literal
+        // field would be.
         let hidden = |i: usize| format!("%{}", labels[i]);
         let mut stmts = Vec::new();
         let mut fields = Vec::new();
         for (i, value) in args {
             let value_span = value.span;
+            let field_ty = instantiate(&field_types[i], &params, &holes, &[]);
+            let value = self.expr(value_span, ExprKind::Ann(value.into(), field_ty));
             stmts.push(Stmt::Bind(Bound(self.id(), hidden(i)), false, value));
             fields.push((i, self.expr(value_span, ExprKind::Var(hidden(i)))));
         }
         let value = node_expr(base, self)?;
-        let value = self.expr(span, ExprKind::Ann(value.into(), ty));
+        let value = self.expr(span, ExprKind::Ann(value.into(), ty.clone()));
         if place {
             let view = self.expr(span, ExprKind::Borrow(Mode::Shared, value.into()));
             stmts.push(Stmt::Expr(view));
@@ -1429,6 +1464,7 @@ impl Cx {
             stmts.push(Stmt::Destructure(pattern, span, value));
         }
         let make = self.expr(span, ExprKind::Make(shape, fields));
+        let make = self.expr(span, ExprKind::Ann(make.into(), ty));
         Ok(ExprKind::Block(stmts, Some(make.into())))
     }
 

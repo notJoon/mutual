@@ -214,20 +214,21 @@ fn confusing(text: &str) -> Option<&'static str> {
 /// Diagnostics speak in source names and never print two types alike.
 #[test]
 fn diagnostics_use_source_names() {
-    let mut failures = Vec::new();
+    // Each confusing text once, with the first input that produced it.
+    let mut failures: Vec<(String, String)> = Vec::new();
     for (label, source) in corpus() {
         for d in diagnostics(&source).unwrap_or_default() {
-            if let Some(why) = confusing(&d.text) {
-                failures.push(format!("{label}: the diagnostic {why}: {}", d.text));
+            let Some(why) = confusing(&d.text) else {
+                continue;
+            };
+            if failures.iter().all(|(text, _)| *text != d.text) {
+                let failure = format!("{label}: the diagnostic {why}: {}", d.text);
+                failures.push((d.text, failure));
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} confusing diagnostics, first:\n{}",
-        failures.len(),
-        failures[0]
-    );
+    let failures: Vec<_> = failures.into_iter().map(|(_, f)| f).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A missing pattern means the value it names in its match, so adding it as an arm removes that

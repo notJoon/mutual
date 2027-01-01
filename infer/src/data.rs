@@ -69,7 +69,7 @@ fn inline_names<'a>(
             inline_names(body, used, scope, names);
             scope.truncate(start);
         }
-        Type::Ref(..) | Type::Unit | Type::Arrow(..) => {}
+        Type::Ref(..) | Type::Unit | Type::Hole(_) | Type::Arrow(..) => {}
     }
 }
 

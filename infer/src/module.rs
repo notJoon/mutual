@@ -345,6 +345,7 @@ impl Session {
             cx.first_id += cx.solutions.len();
             cx.constraints.clear();
             cx.solutions.clear();
+            cx.holes.clear();
         }
 
         cx.take_errors(errors)?;

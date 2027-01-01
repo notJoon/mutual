@@ -488,6 +488,8 @@ struct Infer {
     adjustments: HashMap<ExprId, Adjustment>,
     array_lengths: HashMap<ExprId, usize>,
     fields: HashMap<ExprId, usize>,
+    // The type each annotation hole stands for in the current body.
+    holes: HashMap<ExprId, Ty>,
     print_by_value: HashMap<ExprId, bool>,
     panics: std::collections::HashSet<ExprId>,
     pattern_integers: Vec<(Ty, i128, TextRange)>,
@@ -1888,7 +1890,14 @@ impl Infer {
             }
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
-            Type::Name(n, _) if n == "_" => self.meta(),
+            Type::Hole(id) => match self.holes.get(id) {
+                Some(t) => self.zonk(t),
+                None => {
+                    let t = self.meta();
+                    self.holes.insert(*id, t.clone());
+                    t
+                }
+            },
             Type::Name(n, span)
                 if self.bound_type(n).is_none() && self.bindings.data.contains_key(n) =>
             {
