@@ -144,6 +144,7 @@ rejects! {
         fn f() { g = id((x -> x : for<b> b -> b)); print(g(1u8)); print(g(true)) }" => Type(Mismatch), "true",
     declared_mut_keeps_polymorphic_type: "fn f() { mut g: for<a> a -> a; g := x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     annotated_mut_keeps_polymorphic_type_on_store: "fn f() { mut g = (x -> x : for<a> a -> a); g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
+    annotated_mut_binding_keeps_polymorphic_type: "fn f() { mut g: for<a> a -> a = x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
     rank_three_wrong_result: "fn f(h: ((for<a> a -> a) -> i32) -> bool) -> bool {
         h(g -> { t = g(1i32); g(true) })

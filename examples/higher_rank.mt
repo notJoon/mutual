@@ -5,6 +5,6 @@ fn apply(f: for<a> a -> a) -> bool {
 
 fn main() -> bool {
     // 같은 함수를 두 타입에서 호출한다.
-    same = (x -> x : for<a> a -> a)
+    same: for<a> a -> a = x -> x
     apply(same)
 }

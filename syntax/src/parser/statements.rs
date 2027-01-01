@@ -66,12 +66,11 @@ impl Parser<'_> {
         let checkpoint = self.checkpoint();
         if self.eat(MUT_KW) {
             self.name_atom()?;
-            let kind = if self.eat(COLON) {
+            let annotated = self.eat(COLON);
+            if annotated {
                 self.ty()?;
-                if self.kind() == EQ {
-                    let error = self.unexpected(Expected::StatementEnd);
-                    return Err(error.hint("annotate the value, as in `mut x = (1 : i32)`"));
-                }
+            }
+            let kind = if annotated && self.kind() != EQ {
                 MUT_DECL
             } else {
                 self.need(EQ)?;
@@ -84,11 +83,12 @@ impl Parser<'_> {
         let binding_candidate = match self.kind() {
             L_PAREN | L_BRACK => true,
             MINUS => self.next() == INTEGER,
-            IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
-            token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
+            IDENT => matches!(self.next(), EQ | COLON | COLON_COLON | L_PAREN | L_BRACE),
+            token => (token == UNDERSCORE || self.literal()) && matches!(self.next(), EQ | COLON),
         };
         if binding_candidate {
-            if self.pattern().is_ok() && self.eat(EQ) {
+            let annotation = |p: &mut Self| !p.eat(COLON) || p.ty().is_ok();
+            if self.pattern().is_ok() && annotation(self) && self.eat(EQ) {
                 self.expr()?;
                 self.finish(checkpoint.event, BIND);
                 return Ok(());
@@ -129,7 +129,7 @@ impl Parser<'_> {
                     let error = self.unexpected(Expected::StatementEnd);
                     self.bump();
                     let _ = self.ty();
-                    return Err(error.hint("annotate the value, as in `x = (1 : i32)`"));
+                    return Err(error.hint("annotate a binding as in `x: i32 = 1`"));
                 }
                 if self.kind() != COLON_EQ {
                     return Ok(());

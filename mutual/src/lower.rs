@@ -311,7 +311,11 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
         let stmt = match statement {
             ast::Statement::Bind(s) => {
                 let n = ungroup(s.pattern().ok_or_else(missing)?)?;
-                let value = expr(s.value().ok_or_else(missing)?, cx)?;
+                let mut value = expr(s.value().ok_or_else(missing)?, cx)?;
+                if let Some(ty) = s.ty() {
+                    let ty = cx.ty(ty)?;
+                    value = cx.expr(value.span, ExprKind::Ann(value.into(), ty));
+                }
                 match cx.pattern(&n)? {
                     Pattern::Any(Some(name)) => Stmt::Bind(name, s.is_mutable(), value),
                     p => {

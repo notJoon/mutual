@@ -438,6 +438,10 @@
           "named": true
         },
         {
+          "type": "arrow_type",
+          "named": true
+        },
+        {
           "type": "binary",
           "named": true
         },
@@ -455,6 +459,10 @@
         },
         {
           "type": "field_expression",
+          "named": true
+        },
+        {
+          "type": "forall_type",
           "named": true
         },
         {
@@ -507,6 +515,14 @@
         },
         {
           "type": "tuple",
+          "named": true
+        },
+        {
+          "type": "tuple_type",
+          "named": true
+        },
+        {
+          "type": "type_name",
           "named": true
         }
       ]

@@ -310,9 +310,17 @@ impl Binding {
         self.0.first_child()
     }
 
+    /// Returns the annotated type in `x: T = e`.
+    pub fn ty(&self) -> Option<Type> {
+        let mut children = self.0.children();
+        let ty = children.nth(1)?;
+        children.next()?;
+        Type::cast(ty)
+    }
+
     /// Returns the value node.
     pub fn value(&self) -> Option<Expr> {
-        Expr::cast(self.0.children().nth(1)?)
+        Expr::cast(self.0.last_child()?)
     }
 }
 
