@@ -111,7 +111,8 @@ pub enum Type {
     Ref(Mode, Box<Type>, TextRange),
     /// The empty tuple type.
     Unit,
-    /// A type name and its source location.
+    /// A type name and its source location. Lowering writes `_`, which no source type can
+    /// spell, for a type left to inference.
     Name(String, TextRange),
     /// A nominal type name, its source range, and arguments that must contain no `forall`.
     Apply(String, TextRange, Vec<Type>),

@@ -194,6 +194,19 @@ impl Parser<'_> {
         Ok(place)
     }
 
+    // `..base` closes a struct literal, so not even a trailing comma may follow it.
+    fn record_base_end(&mut self) -> Result {
+        self.eat(NEWLINE);
+        if self.kind() == R_BRACE || self.implicit_close(R_BRACE) {
+            return Ok(());
+        }
+        self.expected(R_BRACE).map_err(|e| {
+            e.with_hint(Some(
+                "`..base` must be the last element, with no trailing comma",
+            ))
+        })
+    }
+
     fn array(&mut self) -> Result<SyntaxKind> {
         self.need(L_BRACK)?;
         if self.eat(R_BRACK) {
@@ -228,6 +241,11 @@ impl Parser<'_> {
                 }
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
+                    if p.eat(DOT_DOT) {
+                        p.expr()?;
+                        p.finish(field, BASE);
+                        return p.record_base_end();
+                    }
                     p.name_atom()?;
                     p.need(COLON)?;
                     p.expr()?;

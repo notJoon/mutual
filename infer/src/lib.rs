@@ -1886,6 +1886,7 @@ impl Infer {
             }
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
+            Type::Name(n, _) if n == "_" => self.meta(),
             Type::Name(n, span)
                 if self.bound_type(n).is_none() && self.bindings.data.contains_key(n) =>
             {

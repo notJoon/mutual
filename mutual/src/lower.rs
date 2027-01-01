@@ -978,7 +978,12 @@ impl Cx {
         };
         let mut args = Vec::new();
         let mut seen = vec![false; labels.len()];
+        let mut base = false;
         for node in n.children().skip(1) {
+            if node.kind() == BASE {
+                base = true;
+                continue;
+            }
             let field = first(&node)?;
             let label = name(field.clone())?;
             let Some(i) = labels.iter().position(|n| n == &label) else {
@@ -994,7 +999,7 @@ impl Cx {
             }
             args.push((i, node));
         }
-        if args.len() != labels.len() {
+        if !base && args.len() != labels.len() {
             let missing = labels
                 .iter()
                 .zip(&seen)
@@ -1017,10 +1022,108 @@ impl Cx {
 
     fn record(&mut self, n: &Node) -> Result<ExprKind> {
         let (shape, fields) = self.record_fields(n)?;
-        fields
+        let args = fields
             .into_iter()
             .map(|(i, f)| Ok((i, node_expr(last(&f)?, self)?)))
-            .collect::<Result<_>>()
-            .map(|args| ExprKind::Make(shape, args))
+            .collect::<Result<_>>()?;
+        match n.children().find(|c| c.kind() == BASE) {
+            Some(base) => self.update(shape, args, &base),
+            None => Ok(ExprKind::Make(shape, args)),
+        }
+    }
+
+    // Lowers `S { listed, ..base }` after the listed fields evaluate in source order. A place
+    // base gives up only its unlisted fields, each projected as `base.field`. Any other base is
+    // destructured with `_` for the listed fields, so it is evaluated once and the fields it
+    // loses are released. Both forms annotate `base` with `S` so it cannot be another struct.
+    fn update(&mut self, shape: Shape, args: Vec<(usize, Expr)>, n: &Node) -> Result<ExprKind> {
+        let Shape::Record(record, labels) = &shape else {
+            unreachable!()
+        };
+        let span = n.text_range();
+        let base = ungroup(first(n)?)?;
+        let holes = self.data_params[record].len();
+        let ty = match holes {
+            0 => Type::Name(record.clone(), span),
+            _ => Type::Apply(
+                record.clone(),
+                span,
+                vec![Type::Name("_".into(), span); holes],
+            ),
+        };
+        let missing: Vec<_> = (0..labels.len())
+            .filter(|i| args.iter().all(|(j, _)| j != i))
+            .collect();
+        let place = self.is_place(&base);
+        if place && !missing.is_empty() {
+            let mut args = args;
+            for i in missing {
+                let value = node_expr(base.clone(), self)?;
+                let value = self.expr(span, ExprKind::Ann(value.into(), ty.clone()));
+                let field = ExprKind::Field(value.into(), labels[i].clone());
+                args.push((i, self.expr(span, field)));
+            }
+            return Ok(ExprKind::Make(shape, args));
+        }
+        // Names that start with `%` cannot be written, so the temporaries shadow nothing.
+        let hidden = |i: usize| format!("%{}", labels[i]);
+        let mut stmts = Vec::new();
+        let mut fields = Vec::new();
+        for (i, value) in args {
+            let value_span = value.span;
+            stmts.push(Stmt::Bind(Bound(self.id(), hidden(i)), false, value));
+            fields.push((i, self.expr(value_span, ExprKind::Var(hidden(i)))));
+        }
+        let value = node_expr(base, self)?;
+        let value = self.expr(span, ExprKind::Ann(value.into(), ty));
+        if place {
+            let view = self.expr(span, ExprKind::Borrow(Mode::Shared, value.into()));
+            stmts.push(Stmt::Expr(view));
+        } else {
+            let mut patterns = Vec::with_capacity(labels.len());
+            for i in 0..labels.len() {
+                let id = self.id();
+                patterns.push(if missing.contains(&i) {
+                    Pattern::Any(Some(Bound(id, hidden(i))))
+                } else {
+                    Pattern::Discard(id, span)
+                });
+            }
+            for &i in &missing {
+                fields.push((i, self.expr(span, ExprKind::Var(hidden(i)))));
+            }
+            let pattern = Pattern::Product(shape.clone(), patterns, span);
+            stmts.push(Stmt::Destructure(pattern, span, value));
+        }
+        let make = self.expr(span, ExprKind::Make(shape, fields));
+        Ok(ExprKind::Block(stmts, Some(make.into())))
+    }
+
+    // A local or `self` under field, `*`, and index projections whose indices are literals or
+    // such places themselves, so projecting it once per field reads the same place again.
+    fn is_place(&self, n: &Node) -> bool {
+        let Ok(n) = ungroup(n.clone()) else {
+            return false;
+        };
+        let token = n.first_token().map(|t| t.kind());
+        let base = || first(&n).is_ok_and(|b| self.is_place(&b));
+        match n.kind() {
+            ATOM if token == Some(SELF_KW) => true,
+            ATOM => {
+                token == Some(IDENT)
+                    && self.variant(&path(&n)).is_none()
+                    && !path(&n).contains("::")
+            }
+            FIELD => base(),
+            PREFIX => token == Some(STAR) && base(),
+            INDEX => {
+                let index = last(&n).and_then(ungroup);
+                let literal = |i: &Node| {
+                    i.kind() == ATOM && i.first_token().is_some_and(|t| t.kind() == INTEGER)
+                };
+                index.is_ok_and(|i| literal(&i) || self.is_place(&i)) && base()
+            }
+            _ => false,
+        }
     }
 }

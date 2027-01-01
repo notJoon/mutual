@@ -181,6 +181,11 @@ impl Parser<'_> {
             } else if self.eat(L_BRACE) {
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
+                    if p.kind() == DOT_DOT {
+                        return p.expected(IDENT).map_err(|e| {
+                            e.with_hint(Some("`..base` is only allowed in struct literals"))
+                        });
+                    }
                     p.name_atom()?;
                     if p.eat(COLON) {
                         p.pattern()?;

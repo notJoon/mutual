@@ -37,10 +37,7 @@ impl List<b> {
       Nil -> panic()
       At(i) -> {
         self.free := self.slots[i].next
-        self.slots[i].val := v
-        self.slots[i].live := true
-        self.slots[i].prev := Nil
-        self.slots[i].next := Nil
+        self.slots[i] := Slot { val: v, live: true, prev: Nil, next: Nil, ..self.slots[i] }
         i
       }
     }
