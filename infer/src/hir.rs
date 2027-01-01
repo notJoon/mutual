@@ -11,6 +11,9 @@ pub struct ExprId(
 
 /// Returns a declared name as source spells it. Prelude declarations start with `%`, which source
 /// names cannot contain, so a module can declare the same names without a collision.
+// FIXME: internal names are a `%` spelling convention that every message must undo, and lowering
+// uses the same convention for hidden locals. A typed marker would leave the printer as the one
+// place that maps them. Until then, `mutual/tests/robust.rs` checks every corpus diagnostic.
 pub fn source_name(name: &str) -> &str {
     name.strip_prefix('%').unwrap_or(name)
 }

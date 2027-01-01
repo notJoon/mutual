@@ -843,7 +843,7 @@ impl Infer {
         } else {
             (&target, &src)
         };
-        let mut printer = self.printer().naming_metas();
+        let mut printer = self.printer().naming_metas().distinguishing(&[var, ty]);
         let message = format!(
             "infinite type: `{}` would have to equal `{}`",
             printer.text(var),
@@ -1096,7 +1096,7 @@ impl Infer {
         e: Option<&Expr>,
     ) -> ErrorKind {
         let (src, target) = (self.zonk(src), self.zonk(target));
-        let mut printer = self.printer();
+        let mut printer = self.printer().distinguishing(&[&src, &target]);
         let expected = printer.text(&target);
         let found = printer.text(&src);
         let bound = match target {

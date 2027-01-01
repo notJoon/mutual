@@ -71,7 +71,7 @@
 - REPL은 `:`로 시작하는 줄을 명령으로 처리하고 `:help`를 제공합니다. 파이프로 입력한 세션은 입력이 하나라도 실패하면 종료 코드 1로 끝납니다.
 - 배열 길이에 `usize` 접미사를 쓸 수 있습니다.
 - 어떤 필드에도 나타나지 않는 팬텀 타입 매개변수는 자료 타입의 등급에 영향을 주지 않습니다. `copy struct Id<b> { i: usize }`는 `b`와 관계없이 복사되므로, 랭크 2 타입으로 브랜드를 붙인 핸들을 여러 번 쓸 수 있습니다([아레나 예제](examples/arena.mt)).
-- 프렐류드의 `Option`, `None`, `Some`은 바깥 범위에 있어 모듈의 선언은 같은 이름만 가립니다. 함수 `fn Some(..)`은 변형 `Some`을, `impl W<Option>`의 타입 변수는 타입 `Option`을 가립니다. `enum Level { None, Low }`를 선언해도 `Some`과 `Option<a>`를 쓸 수 있고, 가려진 `None`은 `Option::None`으로 씁니다. REPL도 첫 입력부터 프렐류드를 두며, 이후 입력의 선언이 파일과 같이 이름별로 가립니다.
+- 프렐류드의 `Option`, `None`, `Some`은 바깥 범위에 있어 모듈의 선언은 같은 이름만 가립니다. 함수 `fn Some(..)`은 변형 `Some`을, `impl W<Option>`의 타입 변수는 타입 `Option`을 가립니다. `enum Level { None, Low }`를 선언해도 `Some`과 `Option<a>`를 쓸 수 있고, 가려진 `None`은 `Option::None`으로 쓰며, 빠진 패턴 예시도 그렇게 표시합니다. 같은 이름의 두 `Option`이 한 진단에 함께 나오면 프렐류드 쪽을 `prelude::Option`으로 표시합니다. REPL도 첫 입력부터 프렐류드를 두며, 이후 입력의 선언이 파일과 같이 이름별로 가립니다.
 - 다형 타입은 `forall a b. T` 대신 `for<a, b> T`로 씁니다. 바인더 목록은 함수 제네릭과 같은 문법이며, 진단과 REPL도 타입을 `for<a> a -> a`처럼 표시합니다. `forall`은 이제 일반 이름입니다.
 
 ### Fixed

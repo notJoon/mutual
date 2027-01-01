@@ -441,7 +441,7 @@ impl Infer {
             self.blame(kind, span);
             return kind;
         }
-        let mut printer = self.printer();
+        let mut printer = self.printer().distinguishing(&[t, pattern]);
         let expected = printer.text(t);
         let found = printer.text(pattern);
         let message =
@@ -493,7 +493,8 @@ impl Infer {
                         unreachable!("tuple and array patterns fix their own length")
                     };
                     let message = format!(
-                        "`{n}` has {} but the pattern `{p}` has {}",
+                        "`{}` has {} but the pattern `{p}` has {}",
+                        hir::source_name(n),
                         count(fields.len(), "field"),
                         ps.len()
                     );
@@ -601,6 +602,21 @@ impl Infer {
             Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, search)),
             _ => true,
         }
+    }
+
+    // Names a variant as source writes it in this scope. A prelude variant whose name a
+    // declaration shadows is qualified by its enum, as in `Option::None`, and is `None` when a
+    // declaration shadows that enum too.
+    fn variant_text(&self, n: &str) -> Option<String> {
+        let source = hir::source_name(n);
+        let b = &self.bindings;
+        let shadowed =
+            source != n && (b.constructors.contains_key(source) || b.globals.contains_key(source));
+        let Some(c) = b.constructors.get(n).filter(|_| shadowed) else {
+            return Some(source.to_owned());
+        };
+        let owner = hir::source_name(&c.owner);
+        (!b.data.contains_key(owner)).then(|| format!("{owner}::{source}"))
     }
 
     // A witness describes an inhabited combination of values missed by every unguarded row.
@@ -724,12 +740,11 @@ impl Infer {
                 Pattern::Unit(_) => "()".into(),
                 Pattern::Bool(b, _) => b.to_string(),
                 Pattern::Integer(n, ..) => n.to_string(),
-                Pattern::Product(Shape::Variant(n), ..) if count == 0 => {
-                    hir::source_name(&n).into()
-                }
-                Pattern::Product(Shape::Variant(n), ..) => {
-                    format!("{}({})", hir::source_name(&n), parts.join(", "))
-                }
+                Pattern::Product(Shape::Variant(n), ..) => match self.variant_text(&n) {
+                    None => "_".into(),
+                    Some(v) if count == 0 => v,
+                    Some(v) => format!("{v}({})", parts.join(", ")),
+                },
                 Pattern::Product(Shape::Tuple, ..) => format!(
                     "({}{})",
                     parts.join(", "),
@@ -739,6 +754,7 @@ impl Infer {
                 Pattern::Product(Shape::Box, ..) => unreachable!(),
                 Pattern::Product(Shape::Record(n, ls), ..) => {
                     let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));
+                    let n = hir::source_name(&n);
                     format!("{n} {{ {} }}", s.collect::<Vec<_>>().join(", "))
                 }
             };

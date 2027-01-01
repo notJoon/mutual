@@ -1,8 +1,8 @@
 //! Guards that run every `.mt` file in the repository, and mutations of each that declare
 //! colliding names, through the checker in file and REPL `:load` modes.
-use mutual::{check, ReplSession};
+use mutual::{check, DiagnosticKind, ReplSession};
 use std::{cell::Cell, fs, panic, path::Path, sync::Once};
-use syntax::SyntaxKind::*;
+use syntax::{SyntaxKind::*, TextRange};
 
 /// Every `.mt` file under `examples/` and `mutual/tests/`, with its path.
 fn sources() -> Vec<(String, String)> {
@@ -119,35 +119,45 @@ fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
-/// Checks `source` as a file and as a REPL `:load`, returning every rendered diagnostic, or the
-/// message of a panic.
-fn diagnostics(source: &str) -> Result<Vec<String>, String> {
+/// A rendered diagnostic, with its message, notes, and help on separate lines.
+struct Rendered {
+    // Whether it came from file mode rather than a REPL `:load`.
+    file: bool,
+    span: Option<TextRange>,
+    nonexhaustive: bool,
+    text: String,
+}
+
+fn render(file: bool, d: mutual::Diagnostic) -> Rendered {
+    let mut text = d.message;
+    for (_, note) in d.notes {
+        text += &format!("\nnote: {note}");
+    }
+    if let Some(help) = d.help {
+        text += &format!("\nhelp: {help}");
+    }
+    Rendered {
+        file,
+        span: d.span,
+        nonexhaustive: d.kind == DiagnosticKind::Type(infer::ErrorKind::NonExhaustive),
+        text,
+    }
+}
+
+/// Checks `source` as a file and as a REPL `:load`, returning every diagnostic, or the message
+/// of a panic.
+fn diagnostics(source: &str) -> Result<Vec<Rendered>, String> {
     catch(|| {
-        let render = |d: mutual::Diagnostic| {
-            let mut text = d.message;
-            for (_, note) in d.notes {
-                text += &format!("\nnote: {note}");
-            }
-            if let Some(help) = d.help {
-                text += &format!("\nhelp: {help}");
-            }
-            text
-        };
-        let mut out: Vec<String> = check(source)
+        let mut out: Vec<_> = check(source)
             .err()
             .into_iter()
             .flatten()
-            .map(render)
+            .map(|d| render(true, d))
             .collect();
         if let Ok(tree) = syntax::parse_file(source).into_result() {
             let rejected = ReplSession::default().submit(tree, &mut std::io::sink());
-            out.extend(
-                rejected
-                    .err()
-                    .into_iter()
-                    .flat_map(|r| r.diagnostics)
-                    .map(render),
-            );
+            let errors = rejected.err().into_iter().flat_map(|r| r.diagnostics);
+            out.extend(errors.map(|d| render(false, d)));
         }
         out
     })
@@ -180,5 +190,79 @@ fn no_input_makes_the_checker_panic() {
         "{} panics, first:\n{}",
         failures.len(),
         failures[0]
+    );
+}
+
+/// Returns why a diagnostic text would confuse a reader: it spells an internal name, which
+/// starts with `%`, or it prints two different types alike, as in ``expected `T`, found `T` ``.
+fn confusing(text: &str) -> Option<&'static str> {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' && chars.peek().is_some_and(|n| n.is_alphabetic() || *n == '_') {
+            return Some("spells an internal name");
+        }
+    }
+    let quoted = |text: &str, prefix: &str| {
+        let rest = &text[text.find(prefix)? + prefix.len()..];
+        Some(rest[..rest.find('`')?].to_owned())
+    };
+    let expected = quoted(text, "expected `")?;
+    let found = quoted(text, "found `")?;
+    (expected == found).then_some("prints two types alike")
+}
+
+/// Diagnostics speak in source names and never print two types alike.
+#[test]
+fn diagnostics_use_source_names() {
+    let mut failures = Vec::new();
+    for (label, source) in corpus() {
+        for d in diagnostics(&source).unwrap_or_default() {
+            if let Some(why) = confusing(&d.text) {
+                failures.push(format!("{label}: the diagnostic {why}: {}", d.text));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} confusing diagnostics, first:\n{}",
+        failures.len(),
+        failures[0]
+    );
+}
+
+/// A missing pattern means the value it names in its match, so adding it as an arm removes that
+/// report rather than naming another type's variant.
+#[test]
+fn missing_patterns_name_the_missing_value() {
+    let mut failures = Vec::new();
+    for (label, source) in corpus() {
+        for d in diagnostics(&source).unwrap_or_default() {
+            let (true, true, Some(span)) = (d.file, d.nonexhaustive, d.span) else {
+                continue;
+            };
+            let witness = d.text.lines().next().unwrap();
+            let witness = witness.strip_prefix("missing pattern: ").unwrap();
+            let close = usize::from(span.start()) + source[span].rfind('}').unwrap();
+            let arm = format!("\n{witness} -> panic()\n");
+            let patched = format!("{}{arm}{}", &source[..close], &source[close..]);
+            let added = TextRange::at((close as u32).into(), (arm.len() as u32).into());
+            let again = diagnostics(&patched).unwrap_or_default();
+            let bad = again.iter().filter(|e| e.file).find(|e| {
+                e.span.is_some_and(|s| s.intersect(added).is_some())
+                    || e.nonexhaustive && e.span == Some(span) && e.text == d.text
+            });
+            if let Some(e) = bad {
+                failures.push(format!(
+                    "{label}: adding the arm `{witness}` gives: {}\n---\n{patched}\n---",
+                    e.text
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} misleading witnesses:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }
