@@ -295,7 +295,14 @@ impl Ty {
             Ref(Mode::Shared, _) | Integer(_) | Bool | Unit | Arr(..) => return Grade::Copy,
             Array { element, .. } => return element.grade(bindings, meta),
             Tuple(ts) => (Grade::Copy, ts),
-            Named(n, ts) => (bindings.data[n].0, ts),
+            Named(n, ts) => {
+                let (base, _, stored) = &bindings.data[n];
+                return ts
+                    .iter()
+                    .zip(stored)
+                    .filter(|&(_, &s)| s)
+                    .fold(*base, |g, (t, _)| g.max(t.grade(bindings, meta)));
+            }
             // Source forall binders already have their unrestricted bound in the context.
             All(_, t) => return t.grade(bindings, meta),
             Rigid(i) | Skolem { binder: i, .. } => return bindings.parameters[*i].usage,
@@ -412,7 +419,8 @@ struct Bindings {
     parameters: Vec<Constraint>,
     /// Declared name of each type binder, parallel to `parameters`.
     names: Vec<String>,
-    data: HashMap<String, (Grade, Vec<bool>)>,
+    /// Declared grade, comparable parameters, and parameters that some field mentions.
+    data: HashMap<String, (Grade, Vec<bool>, Vec<bool>)>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,

@@ -207,7 +207,8 @@ impl Default for Session {
     fn default() -> Self {
         let mut entry = Infer::default();
         let b = &mut entry.bindings;
-        b.data.insert("Box".into(), (Grade::Affine, vec![false]));
+        b.data
+            .insert("Box".into(), (Grade::Affine, vec![false], vec![true]));
         let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Vec<Ty>, Ty)| {
             let a = b.parameter(c, "a");
             let (args, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));

@@ -135,6 +135,20 @@ impl Type {
     pub fn is_primitive(name: &str) -> bool {
         name == "bool" || crate::IntTy::from_suffix(name).is_some()
     }
+
+    /// Reports whether the type spells `name` anywhere, including under a binder that shadows it.
+    pub fn mentions(&self, name: &str) -> bool {
+        match self {
+            Type::Ref(_, t, _) => t.mentions(name),
+            Type::Unit => false,
+            Type::Name(n, _) => n == name,
+            Type::Apply(n, _, ts) => n == name || ts.iter().any(|t| t.mentions(name)),
+            Type::Tuple(ts) => ts.iter().any(|t| t.mentions(name)),
+            Type::Array { element, .. } => element.mentions(name),
+            Type::Arrow(ps, r) => ps.iter().any(|t| t.mentions(name)) || r.mentions(name),
+            Type::Forall(_, t) => t.mentions(name),
+        }
+    }
 }
 
 /// Polymorphic functions available in the prelude.

@@ -49,6 +49,7 @@ fn golden() {
         "poly_return",
         "poly_data",
         "dlist",
+        "arena",
         "parity",
         "errors/overflow",
         "errors/poly_overflow",

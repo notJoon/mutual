@@ -146,7 +146,20 @@ impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
         for d in data {
             let bounds = d.params.iter().map(|p| d.ord.contains(p)).collect();
-            self.bindings.data.insert(d.name.clone(), (d.grade, bounds));
+            // A parameter no field mentions holds no value, so it does not affect the grade.
+            let stored = d
+                .params
+                .iter()
+                .map(|p| {
+                    d.constructors
+                        .iter()
+                        .flat_map(|(_, f)| f)
+                        .any(|t| t.mentions(p))
+                })
+                .collect();
+            self.bindings
+                .data
+                .insert(d.name.clone(), (d.grade, bounds, stored));
         }
         for d in data {
             let ids = self.bind_types(&d.params);
@@ -246,7 +259,7 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some((_, bounds)) = self.bindings.data.get(n) else {
+        let Some((_, bounds, _)) = self.bindings.data.get(n) else {
             return Err(self.unknown_type(n, s));
         };
         if bounds.len() != args.len() {
