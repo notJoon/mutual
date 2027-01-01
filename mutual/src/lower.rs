@@ -139,6 +139,8 @@ impl Cx {
     }
 
     /// Declares the prelude the first time it is called.
+    // FIXME: the prelude is a fixed source string declared in lowering. Once `use` exists, make it
+    // an implicit lowest-priority import (see ROADMAP "변형 이름과 prelude").
     pub(crate) fn prelude(&mut self) -> Option<Data> {
         if std::mem::replace(&mut self.prelude_declared, true) {
             return None;
@@ -920,6 +922,10 @@ impl Cx {
                     let internal = format!("{mark}{label}");
                     variants.push(internal.clone());
                     let shape = Shape::Variant(internal);
+                    // FIXME: every variant name is put in module scope, as if each enum had an
+                    // implicit `use E::*`, so variant names must be unique per module. With modules
+                    // and `use`, keep variants under `E::` by default and bring them in with `use`
+                    // (see ROADMAP "변형 이름과 prelude").
                     if self.shapes.insert(label.clone(), shape.clone()).is_some() {
                         let message = format!("constructor `{label}` is defined more than once");
                         return Err(invalid(DuplicateConstructor, &head, message));
