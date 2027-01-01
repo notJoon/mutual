@@ -1136,7 +1136,7 @@
           "named": true
         },
         {
-          "type": "identifier",
+          "type": "generics",
           "named": true
         },
         {
@@ -2819,10 +2819,6 @@
   },
   {
     "type": "for",
-    "named": false
-  },
-  {
-    "type": "forall",
     "named": false
   },
   {

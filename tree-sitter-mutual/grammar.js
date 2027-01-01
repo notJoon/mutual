@@ -31,7 +31,7 @@ module.exports = grammar({
       seq(choice('dyn', 'fn'), '(', $._type, ')')),
     type_name: $ => prec.right(seq($.path, optional(seq('<', list($._type), '>')))),
     tuple_type: $ => seq('(', list($._type), ')'),
-    forall_type: $ => prec.right(seq('forall', repeat1($.identifier), '.', $._type)),
+    forall_type: $ => prec.right(seq('for', $.generics, $._type)),
     arrow_type: $ => prec.right(1, seq(optional(choice('mut', 'once')), $._type, '->', $._type)),
     block: $ => seq('{', separated($, $._statement), '}'),
     _statement: $ => choice($.binding, $.assignment, $._expr, $.return_statement, 'break', 'continue'),

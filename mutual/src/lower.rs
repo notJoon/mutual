@@ -159,7 +159,17 @@ impl Cx {
                 Type::Arrow(args, self.ty(arrow.codomain().ok_or_else(missing)?)?.into())
             }
             ast::Type::Forall(f) => {
-                let names = f.names().map(name).collect::<Result<Vec<_>>>()?;
+                let mut names = Vec::new();
+                for binder in f.binders() {
+                    if binder.kind() == CONSTRAINT {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::Lower(LowerKind::Unsupported),
+                            binder.text_range(),
+                            "bounds on `for<..>` binders are not supported yet",
+                        ));
+                    }
+                    names.push(name(binder)?);
+                }
                 Type::Forall(names, self.ty(f.body().ok_or_else(missing)?)?.into())
             }
             _ => return Err(missing()),

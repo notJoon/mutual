@@ -180,7 +180,7 @@ fn arms_and_uninitialized_binding() {
 
 #[test]
 fn items_types_and_expressions() {
-    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: forall a b. a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T { x: x, y: y }, [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
+    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: for<a, b> a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T { x: x, y: y }, [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn excessive_nesting_reports_an_error() {
         format!("{}0{}", "(".repeat(n), ")".repeat(n)),
         format!("{}0", "x -> ".repeat(n)),
         format!("(0 : {}u8)", "u8 -> ".repeat(n)),
-        format!("(0 : {}u8)", "forall a. ".repeat(n)),
+        format!("(0 : {}u8)", "for<a> ".repeat(n)),
         format!("f{}", "(true)".repeat(n)),
     ] {
         let src = format!("fn f() {{ {body} }}");
@@ -473,7 +473,7 @@ fn nesting_diagnostic_covers_the_flattened_subtree() {
 
 #[test]
 fn quantified_function_wrappers() {
-    for ty in ["fn(forall a. a -> a)", "dyn(forall a. a -> a)"] {
+    for ty in ["fn(for<a> a -> a)", "dyn(for<a> a -> a)"] {
         parse(&format!("fn f(p: {ty}) {{}}")).into_result().unwrap();
     }
 }

@@ -85,7 +85,7 @@ fn closes(open: SyntaxKind, close: SyntaxKind) -> bool {
 fn reserved(s: SyntaxKind) -> bool {
     matches!(
         s,
-        FROM_KW | USE_KW | WHERE_KW | IN_KW | OUT_KW | ONCE_KW | FORALL_KW | DYN_KW
+        FROM_KW | USE_KW | WHERE_KW | IN_KW | OUT_KW | ONCE_KW | DYN_KW
     )
 }
 

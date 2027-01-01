@@ -526,11 +526,10 @@ impl Forall {
         Type::cast(self.0.last_child()?)
     }
 
-    /// Iterates over the declared names.
-    pub fn names(&self) -> impl Iterator<Item = SyntaxNode> {
-        let last = self.0.last_child();
-        self.0
-            .children()
-            .take_while(move |n| Some(n) != last.as_ref())
+    /// Iterates over the binders, each a name or a name with a bound.
+    pub fn binders(&self) -> impl Iterator<Item = SyntaxNode> {
+        child(&self.0, GENERICS)
+            .into_iter()
+            .flat_map(|n| n.children())
     }
 }

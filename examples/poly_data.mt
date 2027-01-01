@@ -1,6 +1,6 @@
-struct W { f: forall a. a -> a }
+struct W { f: for<a> a -> a }
 
-enum E { P(forall a. a -> a) }
+enum E { P(for<a> a -> a) }
 
 fn main() -> bool {
     // 필드와 payload에 담긴 다형 함수를 두 타입에서 호출한다.

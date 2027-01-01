@@ -9,7 +9,7 @@ copy struct Slot { val: i32, gen: u32, live: bool, prev: Link, next: Link }
 
 struct List<b> { slots: [Slot; 4], head: Link, tail: Link, free: Link }
 
-fn with_list<r>(k: forall b. List<b> -> r) -> r {
+fn with_list<r>(k: for<b> List<b> -> r) -> r {
   k(List::new())
 }
 

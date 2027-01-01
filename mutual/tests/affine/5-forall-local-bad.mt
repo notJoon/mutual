@@ -9,7 +9,7 @@ fn use_m(x: M<bool>) {
     print(x)
 }
 
-fn f(x: forall a. M<a>) {
+fn f(x: for<a> M<a>) {
     use_m(x)
     use_m(x)
 }

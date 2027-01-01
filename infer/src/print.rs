@@ -150,8 +150,8 @@ impl Printer<'_> {
                         name
                     })
                     .collect::<Vec<_>>()
-                    .join(" ");
-                (format!("forall {binders}. {}", self.render(b, 0)), 0)
+                    .join(", ");
+                (format!("for<{binders}> {}", self.render(b, 0)), 0)
             }
         };
         if p < prec {

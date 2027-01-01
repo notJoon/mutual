@@ -114,7 +114,7 @@ pub enum Type {
     /// A type name and its source location. Lowering writes `_`, which no source type can
     /// spell, for a type left to inference.
     Name(String, TextRange),
-    /// A nominal type name, its source range, and arguments that must contain no `forall`.
+    /// A nominal type name, its source range, and arguments that must contain no `for<..>`.
     Apply(String, TextRange, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
@@ -615,7 +615,7 @@ pub enum Stmt {
     Bind(Bound<String>, bool, Expr),
     /// Destructures an irrefutable pattern.
     Destructure(Pattern, TextRange, Expr),
-    /// Declares a mutable local whose assignments must satisfy the full type, including any `forall`.
+    /// Declares a mutable local whose assignments must satisfy the full type, including any `for<..>`.
     Declare(Bound<String>, Type),
     /// Writes to a local or projected place.
     Store(Expr, Expr),

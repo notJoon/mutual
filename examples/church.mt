@@ -1,10 +1,10 @@
 fn zero<a>(s: a -> a, z: a) -> a { z }
 
-fn succ(n: forall a. (a -> a, a) -> a) -> forall a. (a -> a, a) -> a {
+fn succ(n: for<a> (a -> a, a) -> a) -> for<a> (a -> a, a) -> a {
     (s, z) -> s(n(s, z))
 }
 
-fn add(m, n: forall a. (a -> a, a) -> a) -> forall a. (a -> a, a) -> a {
+fn add(m, n: for<a> (a -> a, a) -> a) -> for<a> (a -> a, a) -> a {
     (s, z) -> m(s, n(s, z))
 }
 

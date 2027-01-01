@@ -1,6 +1,6 @@
 fn id<a>(x: a) -> a { x }
 
-fn make() -> forall a. a -> a {
+fn make() -> for<a> a -> a {
     x -> x
 }
 

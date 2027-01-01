@@ -6,7 +6,7 @@ copy enum M<a> {
 }
 
 struct H {
-    v: forall a. M<a>
+    v: for<a> M<a>
 }
 
 fn use_m(x: M<bool>) {

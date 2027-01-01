@@ -24,13 +24,13 @@ accepts! {
     parity: "fn even(n: u8) -> bool { if n == 0 { true } else { odd(n - 1) } }
              fn odd(n: u8) -> bool { if n == 0 { false } else { even(n - 1) } }" => ["even": "u8 -> bool", "odd": "u8 -> bool"],
     generic: "fn id<a>(x: a) -> a { x }
-              fn main() { print(id(1u8)); print(id(true)) }" => ["id": "forall a. a -> a", "main": "() -> ()"],
-    higher_rank: "fn both(f: forall a. a -> a) -> bool { x = f(1i32); f(true) }" => ["both": "(forall a. a -> a) -> bool"],
+              fn main() { print(id(1u8)); print(id(true)) }" => ["id": "for<a> a -> a", "main": "() -> ()"],
+    higher_rank: "fn both(f: for<a> a -> a) -> bool { x = f(1i32); f(true) }" => ["both": "(for<a> a -> a) -> bool"],
     lambda: "fn twice(f: i32 -> i32, x: i32) -> i32 { f(f(x)) }
              fn main() -> i32 { twice(y -> y + 1, 3) }" => ["twice": "(i32 -> i32, i32) -> i32", "main": "() -> i32"],
     sum: "fn sum(n: u32) -> u32 { mut s = 0; mut i = 0; while i < n { i := i + 1; s := s + i }; s }" => ["sum": "u32 -> u32"],
     early_return: "fn f(b: bool) -> u16 { if b { return 1 }; return 2 }" => ["f": "bool -> u16"],
-    local_annotation: "fn main() { id = (x -> x : forall a. a -> a); print(id(true)); print(id(1u8)) }" => ["main": "() -> ()"],
+    local_annotation: "fn main() { id = (x -> x : for<a> a -> a); print(id(true)); print(id(1u8)) }" => ["main": "() -> ()"],
     shadow: "fn f() -> bool { mut x: u8; x := 2; x = true; x }" => ["f": "() -> bool"],
     nary: "fn apply(f: (i32, i32) -> i32) -> i32 { (f : (i32, i32) -> i32)(1, 2) }
            fn main() -> i32 { apply((x, y) -> x + y) }" => ["main": "() -> i32"],
@@ -39,34 +39,34 @@ accepts! {
     tuple_arg: "fn f(g: ((i32, i32)) -> bool, p: (i32, i32)) -> bool { g(p) }" => ["f": "(((i32, i32)) -> bool, (i32, i32)) -> bool"],
     builtin_shadow: "fn id<u8>(x: u8) -> u8 { x }\nfn f() -> bool { id(true) }",
     int_id: "fn f() -> i32 { (x -> x : i32 -> i32)(1) }",
-    pass_id: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+    pass_id: "fn g(f: for<a> a -> a) -> i32 { f(1) }
               fn test() -> i32 { g(x -> x) }",
     specialize: "fn id<a>(x: a) -> a { x }
                  fn g(f: i32 -> i32) -> i32 { f(1) }
                  fn test() -> i32 { g(id) }",
-    deep: "fn test(f: forall a. i32 -> a -> a) -> bool {
-        g = (f : i32 -> forall b. b -> b); g(0)(false)
+    deep: "fn test(f: for<a> i32 -> a -> a) -> bool {
+        g = (f : i32 -> for<b> b -> b); g(0)(false)
     }",
-    deep_reverse: "fn test(f: i32 -> forall a. a -> a) -> bool {
-        g = (f : forall b. i32 -> b -> b); g(0)(false)
+    deep_reverse: "fn test(f: i32 -> for<a> a -> a) -> bool {
+        g = (f : for<b> i32 -> b -> b); g(0)(false)
     }",
-    meta_split: "fn f() { split = x -> (x : (forall a. a -> a) -> i32);
-                          use_it = (split : ((bool -> bool) -> i32) -> (forall b. b -> b) -> i32) }",
-    forall_association: "fn f() { g = (x -> y -> y : forall a b. a -> b -> b); print(g(1u8)(true)) }",
+    meta_split: "fn f() { split = x -> (x : (for<a> a -> a) -> i32);
+                          use_it = (split : ((bool -> bool) -> i32) -> (for<b> b -> b) -> i32) }",
+    forall_association: "fn f() { g = (x -> y -> y : for<a, b> a -> b -> b); print(g(1u8)(true)) }",
     parentheses: "fn f() { g = (x -> x(1) : (i32 -> bool) -> bool) }",
-    annotated_argument_contravariance: "fn f() { g = ((x: i32 -> i32) -> x(1) : (forall a. a -> a) -> i32) }",
+    annotated_argument_contravariance: "fn f() { g = ((x: i32 -> i32) -> x(1) : (for<a> a -> a) -> i32) }",
     restore_shadowed_binding: "fn f() -> bool { x = true; y = (x -> x)(1i32); x }",
-    rank_three: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+    rank_three: "fn f(h: ((for<a> a -> a) -> i32) -> bool) -> bool {
         h(g -> { t = g(true); g(1i32) })
     }",
-    instantiate_between_arguments: "fn f(g: i32 -> forall a. a -> a) -> bool { g(0)(true) }",
+    instantiate_between_arguments: "fn f(g: i32 -> for<a> a -> a) -> bool { g(0)(true) }",
     diverging_loop: "fn main() -> i32 { loop { return 1 } }",
     unreachable_break: "fn f() -> bool { loop { loop { break }; continue; break } }",
-    binding_keeps_returned_scheme: "fn mk() -> forall a. a -> a { x -> x }
+    binding_keeps_returned_scheme: "fn mk() -> for<a> a -> a { x -> x }
         fn f() { g = mk(); print(g(1u8)); print(g(true)) }",
     annotation_recovers_scheme: "fn id<a>(x: a) -> a { x }
-        fn f() { g = (id((x -> x : forall b. b -> b)) : forall b. b -> b); print(g(1u8)); print(g(true)) }",
-    tuple_subsumption: "fn pass(p: (forall a. a -> a, bool)) -> (forall b. b -> b, bool) { p }",
+        fn f() { g = (id((x -> x : for<b> b -> b)) : for<b> b -> b); print(g(1u8)); print(g(true)) }",
+    tuple_subsumption: "fn pass(p: (for<a> a -> a, bool)) -> (for<b> b -> b, bool) { p }",
 }
 
 macro_rules! rejects {
@@ -117,7 +117,7 @@ rejects! {
     range_without_start: "fn f() { for _ in ..3 {} }" => Lower(LowerKind::Unsupported), "..3",
     range_without_bounds: "fn f() { for _ in .. {} }" => Lower(LowerKind::Unsupported), "..",
     trait_decl: "trait S { }" => Lower(LowerKind::Unsupported), "trait S { }",
-    escape: "fn f() { g = x -> (y -> x : forall a. a -> a) }" => Type(SkolemEscape), "y -> x",
+    escape: "fn f() { g = x -> (y -> x : for<a> a -> a) }" => Type(SkolemEscape), "y -> x",
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
     bound: "fn f<a: Eq>() {}" => Lower(LowerKind::Unsupported), "a: Eq",
@@ -131,21 +131,21 @@ rejects! {
     unknown_suffix: "fn f() { print(1foo) }" => Lower(LowerKind::InvalidSuffix), "1foo",
     double_reference: "fn f(p: &&u8) {}" => Type(InvalidView), "&&u8",
     mono: "fn f() { h = g -> { x = g(1i32); g(true) } }" => Type(Mismatch),
-    bad_annotation: "fn f() { id = (x -> 1i32 : forall a. a -> a) }" => Type(Mismatch),
-    pass_constant: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+    bad_annotation: "fn f() { id = (x -> 1i32 : for<a> a -> a) }" => Type(Mismatch),
+    pass_constant: "fn g(f: for<a> a -> a) -> i32 { f(1) }
                     fn test() -> i32 { g(x -> 1i32) }" => Type(Mismatch),
-    overgeneralize: "fn g(f: forall a. a -> a) -> i32 { f(1) }
+    overgeneralize: "fn g(f: for<a> a -> a) -> i32 { f(1) }
                      fn test() -> i32 { id = (x -> x : i32 -> i32); g(id) }" => Type(Mismatch),
     occurs: "fn f() { g = x -> x(x) }" => Type(OccursCheck),
-    polymorphic_meta_rejected: "fn test(f: (((forall a. a -> a) -> i32) -> i32) -> i32) -> i32 {
-        f((x -> x : forall b. b -> b))
+    polymorphic_meta_rejected: "fn test(f: (((for<a> a -> a) -> i32) -> i32) -> i32) -> i32 {
+        f((x -> x : for<b> b -> b))
     }" => Type(SkolemEscape),
     predicative_instantiation: "fn id<a>(x: a) -> a { x }
-        fn f() { g = id((x -> x : forall b. b -> b)); print(g(1u8)); print(g(true)) }" => Type(Mismatch), "true",
-    declared_mut_keeps_polymorphic_type: "fn f() { mut g: forall a. a -> a; g := x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
-    annotated_mut_keeps_polymorphic_type_on_store: "fn f() { mut g = (x -> x : forall a. a -> a); g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
+        fn f() { g = id((x -> x : for<b> b -> b)); print(g(1u8)); print(g(true)) }" => Type(Mismatch), "true",
+    declared_mut_keeps_polymorphic_type: "fn f() { mut g: for<a> a -> a; g := x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
+    annotated_mut_keeps_polymorphic_type_on_store: "fn f() { mut g = (x -> x : for<a> a -> a); g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
-    rank_three_wrong_result: "fn f(h: ((forall a. a -> a) -> i32) -> bool) -> bool {
+    rank_three_wrong_result: "fn f(h: ((for<a> a -> a) -> i32) -> bool) -> bool {
         h(g -> { t = g(1i32); g(true) })
     }" => Type(Mismatch),
     while_condition_break_falls_through: "fn f() -> bool { while { break } {}; }" => Type(Mismatch),
@@ -172,7 +172,7 @@ fn duplicate_function_points_to_second_name() {
 fn type_at_records_checked_expressions_and_quantified_lambda() {
     use infer::InferredType::{All, Bool, Var};
     let src =
-        "fn main() -> bool { id = (x -> x : forall a. a -> a); if true { false } else { true } }";
+        "fn main() -> bool { id = (x -> x : for<a> a -> a); if true { false } else { true } }";
     let checked = check(src).unwrap();
     use infer::hir::{
         ExprKind::{Block, If},
@@ -304,22 +304,22 @@ accepts! {
 }
 
 rejects! {
-    recursive_quantified_payload: "enum R { End, More(forall a. R) }" => Type(RecursiveType), "R",
+    recursive_quantified_payload: "enum R { End, More(for<a> R) }" => Type(RecursiveType), "R",
     recursive_applied_head: "struct R<R> { next: R<R> }" => Type(RecursiveType),
 }
 
 accepts! {
-    quantified_parameter_shadows_record: "struct R { x: forall R. R }",
+    quantified_parameter_shadows_record: "struct R { x: for<R> R }",
 }
 
 accepts! {
-    tuple_with_polymorphic_function: "fn pair() -> (forall a. a -> a, bool) { (x -> x, true) }
+    tuple_with_polymorphic_function: "fn pair() -> (for<a> a -> a, bool) { (x -> x, true) }
         fn both() { t = pair(); print(t.0(1u8)); print(t.0(true)) }",
 }
 
 accepts! {
     impossible_quantified_payload: "enum Void {}
-        enum E { NoVoid(forall a. Void), NoValue(forall a. a), Yes }
+        enum E { NoVoid(for<a> Void), NoValue(for<a> a), Yes }
         fn f(e: E) { match e { Yes -> () } }",
 }
 
@@ -339,7 +339,7 @@ fn exhaustiveness_handles_shared_payload_types() {
 }
 
 rejects! {
-    capture_constructor_fields: "struct S<t> { v: t, g: (forall b. b -> (b, t), bool) }
+    capture_constructor_fields: "struct S<t> { v: t, g: (for<b> b -> (b, t), bool) }
 
 fn main() {
   s0 = S { v: (), g: (x -> (x, ()), true) }
@@ -356,7 +356,7 @@ fn main() {
   }
   f(s0.g)
 }" => Type(SkolemEscape),
-    capture_function_result: "fn wrap<t>(x: t) -> (forall a. a -> (a, t), bool) { (y -> (y, x), true) }
+    capture_function_result: "fn wrap<t>(x: t) -> (for<a> a -> (a, t), bool) { (y -> (y, x), true) }
 
 fn same<t>(p: t, q: t) -> () { () }
 
@@ -380,7 +380,7 @@ fn main() {
 rejects! {
     predicative_tuple_instantiation: "fn id<a>(x: a) -> a { x }
 
-        fn pair() -> (forall a. a -> a, bool) { (x -> x, true) }
+        fn pair() -> (for<a> a -> a, bool) { (x -> x, true) }
 
         fn main() { t = id(pair()); print(t.0(1u8)); print(t.0(true)) }" => Type(Mismatch), "true",
 }
@@ -388,14 +388,14 @@ rejects! {
 accepts! {
     predicative_tuple_order: "fn two<a>(x: a, y: a) -> a { x }
 
-        fn pair() -> (forall a. a -> a, bool) { (x -> x, true) }
+        fn pair() -> (for<a> a -> a, bool) { (x -> x, true) }
 
         fn mono() -> (i32 -> i32, bool) { (x -> x, true) }
 
         fn first() { t = two(pair(), mono()) }
 
         fn second() { t = two(mono(), pair()) }",
-    predicative_tuple_patterns: "fn pair() -> (forall a. a -> a, bool) { (x -> x, true) }
+    predicative_tuple_patterns: "fn pair() -> (for<a> a -> a, bool) { (x -> x, true) }
 
         fn destructure() { (f, _) = pair(); print(f(1u8)); print(f(true)) }
 
@@ -404,23 +404,23 @@ accepts! {
 
 rejects! {
     skolem_escape_through_return: "fn main() { f = () -> {
-        h = ({ g = x -> x; if true { return g }; g } : forall a. a -> a); loop {}
+        h = ({ g = x -> x; if true { return g }; g } : for<a> a -> a); loop {}
     } }" => Type(SkolemEscape),
 }
 
 rejects! {
-    nominal_arg_box: "fn f(x: Box<forall a. a -> a>) -> Box<forall a. a -> a> { x }" => Type(PolymorphicTypeArgument),
+    nominal_arg_box: "fn f(x: Box<for<a> a -> a>) -> Box<for<a> a -> a> { x }" => Type(PolymorphicTypeArgument),
     nominal_arg_record: "struct S<t> { v: t }
 
-        fn f(x: S<forall a. a -> a>) -> S<forall a. a -> a> { x }" => Type(PolymorphicTypeArgument),
-    nominal_arg_unbox: "fn f(b: Box<forall a. a -> a>) { g = unbox(b); print(g(1u8)); print(g(true)) }
+        fn f(x: S<for<a> a -> a>) -> S<for<a> a -> a> { x }" => Type(PolymorphicTypeArgument),
+    nominal_arg_unbox: "fn f(b: Box<for<a> a -> a>) { g = unbox(b); print(g(1u8)); print(g(true)) }
 
         fn main() {}" => Type(PolymorphicTypeArgument),
-    nominal_arg_higher_rank: "fn f(x: Box<(forall a. a -> a) -> i32>) {}" => Type(PolymorphicTypeArgument),
+    nominal_arg_higher_rank: "fn f(x: Box<(for<a> a -> a) -> i32>) {}" => Type(PolymorphicTypeArgument),
 }
 
 accepts! {
-    tuple_infers_higher_rank_component: "fn hr(f: forall a. a -> a) -> i32 { f(1) }
+    tuple_infers_higher_rank_component: "fn hr(f: for<a> a -> a) -> i32 { f(1) }
 
         fn main() { t = (hr, 1i32); print(t.0(x -> x)) }",
 }
@@ -435,7 +435,7 @@ accepts! {
     sigma_match_branches: "fn id<a>(x: a) -> a { x }
 
         fn main() { g = match true { true -> id, false -> id }; print(g(1u8)); print(g(true)) }",
-    sigma_higher_rank_branches: "fn hr(f: forall a. a -> a) -> i32 { f(1) }
+    sigma_higher_rank_branches: "fn hr(f: for<a> a -> a) -> i32 { f(1) }
 
         fn main() { a = if true { hr } else { hr }; b = match true { _ -> hr } }",
 }
@@ -479,7 +479,7 @@ accepts! {
         fn inc(x: i32) -> i32 { x + 1 }
 
         fn main() { mut g = id; g := inc; print(g(1i32)) }",
-    annotated_mut_keeps_polymorphic_type: "fn main() { mut g = (x -> x : forall a. a -> a); print(g(1u8)); print(g(true)); g := y -> y }",
+    annotated_mut_keeps_polymorphic_type: "fn main() { mut g = (x -> x : for<a> a -> a); print(g(1u8)); print(g(true)); g := y -> y }",
 }
 
 rejects! {
@@ -594,16 +594,16 @@ fn iterating_an_unknown_or_non_array_value_lists_what_can_be_iterated() {
 fn a_polymorphic_use_of_an_unannotated_parameter_asks_for_an_annotation() {
     for (src, ty) in [
         (
-            "fn app(t: (forall a. a -> a, u8)) -> u8 { t.1 }\nfn main() { k = t -> app(t) }",
-            "(forall a. a -> a, u8)",
+            "fn app(t: (for<a> a -> a, u8)) -> u8 { t.1 }\nfn main() { k = t -> app(t) }",
+            "(for<a> a -> a, u8)",
         ),
         (
-            "fn app(f: forall a. a -> a) -> u8 { f(7u8) }\nfn main() { k = f -> app(f) }",
-            "forall a. a -> a",
+            "fn app(f: for<a> a -> a) -> u8 { f(7u8) }\nfn main() { k = f -> app(f) }",
+            "for<a> a -> a",
         ),
         (
-            "fn app<b>(t: (forall a. a -> a, b)) -> b { t.1 }\nfn main() { k = t -> app(t) }",
-            "forall a. a -> a",
+            "fn app<b>(t: (for<a> a -> a, b)) -> b { t.1 }\nfn main() { k = t -> app(t) }",
+            "for<a> a -> a",
         ),
     ] {
         let mark = if src.contains("app(f)") { "f" } else { "t" };
@@ -696,7 +696,7 @@ fn overflowing_array_lengths_report_integer_out_of_range() {
 
 #[test]
 fn deferred_argument_cannot_leak_a_skolem_into_an_outer_parameter() {
-    let src = "fn poly(f: forall a. (a -> a) -> ()) {}
+    let src = "fn poly(f: for<a> (a -> a) -> ()) {}
         fn main() { bad = y -> poly(x -> { k = t -> (); k(y); k(x) }) }";
     assert_eq!(check(src).unwrap_err()[0].kind, Type(SkolemEscape));
 }

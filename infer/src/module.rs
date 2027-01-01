@@ -126,7 +126,7 @@ impl Checked {
     /// Returns the ownership grade of an expression, binding, or [`Pattern::Discard`] wildcard.
     ///
     /// Primitives and function types (`->`) are [`Grade::Copy`]. Tuples and nominal types combine
-    /// their declaration grade with the maximum grade of their type arguments. A `forall` binding
+    /// their declaration grade with the maximum grade of their type arguments. A `for<..>` binding
     /// takes the grade of its body with its binders treated as unrestricted ([`Grade::Affine`]),
     /// whereas a field read or call uses the instantiated grade at that use site. An unsolved
     /// metavariable counts as `Copy` when constrained by a closure capture and `Affine` otherwise.

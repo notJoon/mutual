@@ -151,7 +151,6 @@ kinds! {
         FROM_KW => "from",
         USE_KW => "use",
         WHERE_KW => "where",
-        FORALL_KW => "forall",
         ONCE_KW => "once",
         DYN_KW => "dyn",
         RETURN_KW => "return",

@@ -35,7 +35,10 @@ impl Ty {
             },
             Self::Var(x) => format!("a{x}"),
             Self::Arrow(a, b) => format!("({} -> {})", a.render(lang), b.render(lang)),
-            Self::Forall(x, t) => format!("(forall a{x}. {})", t.render(lang)),
+            Self::Forall(x, t) => match lang {
+                Oracle => format!("(forall a{x}. {})", t.render(lang)),
+                Mutual => format!("(for<a{x}> {})", t.render(lang)),
+            },
         }
     }
 

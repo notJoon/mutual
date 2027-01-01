@@ -1532,7 +1532,7 @@ fn linear_grades_reach_locals() {
     let p = crate::check(
         "linear struct Tx { id: u32 }
          copy struct Wrap<a> { v: a }
-         fn f(p: forall a. (a -> a, Tx), w: Wrap<Box<Tx>>, a: forall a. (a, bool)) {
+         fn f(p: for<a> (a -> a, Tx), w: Wrap<Box<Tx>>, a: for<a> (a, bool)) {
              (_, Tx { id: n }) = p; print(n); Wrap { v } = w; Tx { id } = unbox(v); print(id)
          }",
     )
