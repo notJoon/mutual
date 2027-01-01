@@ -55,33 +55,41 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
     Cx::default().declarations(root)
 }
 
-// Declared in an outer scope ahead of the first input. Its names start with `%`, so a module can
-// declare the same names, and each such declaration shadows only its own name.
+// Declared in the prelude scope ahead of the first input. A module declaration of the same name
+// shadows only that name.
 const PRELUDE: &str = "copy enum Option<a> { None, Some(a) }";
 
-fn is_prelude(shape: &Shape) -> bool {
-    matches!(shape, Shape::Variant(n) if is_internal(n))
+// The declarations of one scope, keyed by source name.
+#[derive(Clone, Default)]
+struct Scope {
+    types: HashMap<String, TypeDecl>,
+    constructors: HashMap<String, Shape>,
+    // Function names, which shadow an outer constructor of the same name.
+    functions: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct TypeDecl {
+    name: Name,
+    // Whether each type parameter is ordered.
+    ordered: Vec<bool>,
+    // The variants of an enum in declaration order, or `None` for a struct.
+    variants: Option<Vec<Name>>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Cx {
-    data_params: HashMap<String, Vec<bool>>,
-    // The type parameters and field types of each struct.
-    records: HashMap<String, (Vec<String>, Vec<Type>)>,
-    shapes: HashMap<String, Shape>,
+    // Declared once before the first input and unchanged after.
+    prelude: Scope,
+    // A name declared here shadows the prelude's declaration of it.
+    module: Scope,
     in_repl_body: bool,
     next: usize,
     locals: Vec<String>,
-    // The variant names of each enum in declaration order.
-    enums: HashMap<String, Vec<String>>,
-    // The `T::f` path of every method, recorded before any body is lowered.
-    methods: HashSet<String>,
-    // Prelude type names that no declaration has shadowed, with their internal names.
-    prelude_types: HashMap<String, String>,
-    // Type variables in scope, which shadow the prelude.
-    type_vars: Vec<String>,
-    // Whether `prelude` has run, which happens once before the first input.
-    prelude_declared: bool,
+    // The owner and `T::f` path of every method, recorded before any body is lowered.
+    methods: HashSet<(Name, String)>,
+    // The type parameters of the function being lowered, which shadow the prelude in paths.
+    type_params: Vec<String>,
 }
 
 impl Cx {
@@ -90,13 +98,19 @@ impl Cx {
         root: &Node,
     ) -> std::result::Result<Module, Vec<Diagnostic>> {
         self.in_repl_body = false;
+        self.type_params.clear();
         let file = ast::SourceFile::cast(root.clone()).ok_or_else(|| vec![unsupported(root)])?;
         let mut functions = Vec::new();
         let mut errors = Vec::new();
         let locals = std::mem::take(&mut self.locals);
         let mut data = Vec::from_iter(self.prelude());
+        // Every function of the input shadows the prelude before any body is lowered.
         for item in file.items() {
-            self.shadow_prelude(&item);
+            if let ast::Item::Fn(f) = item {
+                self.module
+                    .functions
+                    .extend(f.name().map(|n| n.to_string()));
+            }
         }
         for item in file.items() {
             if let ast::Item::Other(n) = item {
@@ -154,7 +168,7 @@ impl Cx {
     // FIXME: the prelude is a fixed source string declared in lowering. Once `use` exists, make it
     // an implicit lowest-priority import (see ROADMAP "변형 이름과 prelude").
     pub(crate) fn prelude(&mut self) -> Option<Data> {
-        if std::mem::replace(&mut self.prelude_declared, true) {
+        if !self.prelude.types.is_empty() {
             return None;
         }
         let root = syntax::parse_file(PRELUDE).syntax();
@@ -162,44 +176,44 @@ impl Cx {
         Some(self.data(&node, true).expect("the prelude is well formed"))
     }
 
-    // Hides each prelude name that an item declares, before any declaration is lowered, so the
-    // shadowing covers the whole input. A function shadows a prelude constructor, and a struct
-    // or enum shadows a prelude type and constructors.
-    fn shadow_prelude(&mut self, item: &ast::Item) {
-        let mut constructors = Vec::new();
-        match item {
-            ast::Item::Fn(f) => constructors.extend(f.name().map(|n| n.to_string())),
-            ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {
-                let (_, Some(head), parts) = data_parts(n) else {
-                    return;
-                };
-                let head = path(&head);
-                self.prelude_types.remove(&head);
-                if n.kind() == STRUCT {
-                    constructors.push(head);
-                }
-                constructors.extend(parts.filter_map(|p| variant_head(&p)).map(|h| path(&h)));
-            }
-            ast::Item::Other(_) => {}
+    fn scope(&self, prelude: bool) -> &Scope {
+        if prelude {
+            return &self.prelude;
         }
-        for name in constructors {
-            if self.shapes.get(&name).is_some_and(is_prelude) {
-                self.shapes.remove(&name);
-            }
-        }
+        &self.module
     }
 
-    // Returns the declaration a type name refers to. A type variable shadows the prelude.
-    fn type_name(&self, name: &str) -> String {
-        match self.prelude_types.get(name) {
-            Some(id) if !self.type_vars.iter().any(|v| v == name) => id.clone(),
-            _ => name.to_owned(),
+    fn decl(&self, name: &Name) -> &TypeDecl {
+        &self.scope(name.prelude).types[&name.text]
+    }
+
+    // Returns the type a path head names: the module's, or else the prelude's unless a type
+    // parameter of the enclosing function has that name.
+    fn type_decl(&self, text: &str) -> Option<&TypeDecl> {
+        if let Some(decl) = self.module.types.get(text) {
+            return Some(decl);
         }
+        if self.type_params.iter().any(|p| p == text) {
+            return None;
+        }
+        self.prelude.types.get(text)
+    }
+
+    // Returns the constructor a name refers to: the module's, or else the prelude's unless a
+    // module function has that name.
+    fn constructor_named(&self, text: &str) -> Option<&Shape> {
+        if let Some(shape) = self.module.constructors.get(text) {
+            return Some(shape);
+        }
+        if self.module.functions.contains(text) {
+            return None;
+        }
+        self.prelude.constructors.get(text)
     }
 
     pub(crate) fn statements(&mut self, node: &Node) -> Result<Expr> {
         self.in_repl_body = true;
-        self.type_vars.clear();
+        self.type_params.clear();
         let Some(ast::Expr::Block(block)) = ast::Expr::cast(node.clone()) else {
             return Err(unsupported(node));
         };
@@ -212,12 +226,12 @@ impl Cx {
         Ok(match &n {
             ast::Type::Name(a) => {
                 let token = a.name().ok_or_else(missing)?;
-                Type::Name(self.type_name(token.text()), token.text_range())
+                Type::Name(token.text().to_owned(), token.text_range())
             }
             ast::Type::Other(node) if node.kind() == APPLY => {
                 let head = node.first_child().ok_or_else(missing)?;
                 Type::Apply(
-                    self.type_name(&name(head.clone())?),
+                    name(head.clone())?,
                     head.text_range(),
                     node.children()
                         .skip(1)
@@ -267,11 +281,7 @@ impl Cx {
                     }
                     names.push(var);
                 }
-                let scope = self.type_vars.len();
-                self.type_vars.extend_from_slice(&names);
-                let body = self.ty(f.body().ok_or_else(missing)?);
-                self.type_vars.truncate(scope);
-                Type::Forall(names, body?.into())
+                Type::Forall(names, self.ty(f.body().ok_or_else(missing)?)?.into())
             }
             _ => return Err(missing()),
         })
@@ -360,7 +370,7 @@ fn borrow_mode(n: &Node) -> Result<Mode> {
 fn function(
     f: ast::FnDef,
     cx: &mut Cx,
-    owner: Option<(&Type, &[String], &str)>,
+    owner: Option<(&Type, &[String], &Name)>,
 ) -> Result<Function> {
     let missing = || unsupported(f.syntax());
     let fname = f.name().ok_or_else(missing)?;
@@ -369,7 +379,7 @@ fn function(
     for n in f.generics() {
         generic(&n, &mut type_params, &mut ord)?;
     }
-    cx.type_vars.clone_from(&type_params);
+    cx.type_params.clone_from(&type_params);
     let mut receiver = None;
     let mut params = Vec::new();
     for group in f.params() {
@@ -417,6 +427,7 @@ fn function(
             Some((_, _, id)) => format!("{id}::{fname}"),
             None => fname.to_string(),
         },
+        owner: owner.map(|(_, _, id)| id.clone()),
         public: f.is_public(),
         receiver,
         ord,
@@ -449,10 +460,13 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
                     value = cx.expr(value.span, ExprKind::Ann(value.into(), ty));
                 }
                 match cx.pattern(&n)? {
-                    Pattern::Any(Some(name)) => Stmt::Bind(name, s.is_mutable(), value),
+                    Pattern::Any(Some(name)) if s.is_mutable() => {
+                        Stmt::Bind(name, Binding::Mutable, value)
+                    }
+                    Pattern::Any(Some(name)) => Stmt::Bind(name, Binding::Immutable, value),
                     p => {
                         cx.declare(&p);
-                        Stmt::Destructure(p, n.text_range(), value)
+                        Stmt::Destructure(p, n.text_range(), Binding::Immutable, value)
                     }
                 }
             }
@@ -922,23 +936,10 @@ fn split_qualified(p: &str) -> Option<(&str, &str)> {
     p.split_once("::").filter(|(_, item)| !item.contains("::"))
 }
 
-// Replaces the type parameters of a declared field type with `args` at a use site. A name bound
-// by an inner `for<..>` stays, and any other name becomes `Apply`, so it means the declared type
-// even where the use site has a type variable of the same name.
-fn instantiate(t: &Type, params: &[String], args: &[Type], bound: &[String]) -> Type {
-    t.map(&mut |t| match t {
-        Type::Name(n, _) if bound.contains(n) || Type::is_primitive(n) => Some(t.clone()),
-        Type::Name(n, span) => Some(match params.iter().position(|p| p == n) {
-            Some(i) => args[i].clone(),
-            None => Type::Apply(n.clone(), *span, Vec::new()),
-        }),
-        Type::Forall(names, body) => {
-            let inner = [bound, names].concat();
-            let body = instantiate(body, params, args, &inner);
-            Some(Type::Forall(names.clone(), body.into()))
-        }
-        _ => None,
-    })
+fn enum_variant(decl: &TypeDecl, item: &str) -> Option<Shape> {
+    let variants = decl.variants.as_ref()?;
+    let v = variants.iter().find(|v| v.text == item)?;
+    Some(Shape::Variant(v.clone()))
 }
 
 fn invalid(kind: infer::ErrorKind, n: &Node, message: impl Into<String>) -> Diagnostic {
@@ -959,15 +960,14 @@ impl Cx {
 
     fn data(&mut self, n: &Node, prelude: bool) -> Result<Data> {
         use infer::ErrorKind::*;
-        self.type_vars.clear();
-        let mark = if prelude { "%" } else { "" };
         let (grade, head, parts) = data_parts(n);
         let head = head.ok_or_else(|| unsupported(n))?;
-        let id = format!("{mark}{}", name(head.clone())?);
-        if self.data_params.contains_key(&id) || id == "Box" {
-            let message = format!("type `{id}` is defined more than once");
+        let text = name(head.clone())?;
+        if self.scope(prelude).types.contains_key(&text) || text == "Box" {
+            let message = format!("type `{text}` is defined more than once");
             return Err(invalid(DuplicateConstructor, &head, message));
         }
+        let id = Name { text, prelude };
         let mut params = Vec::new();
         let mut ord = Vec::new();
         let mut constructors = Vec::new();
@@ -975,10 +975,11 @@ impl Cx {
         let mut fields = Vec::new();
         let mut variants = Vec::new();
         // The tables change only after the whole declaration is valid, so a rejected declaration
-        // leaves no constructor that lowering could reach without its type.
+        // leaves no constructor that lowering could reach without its type. A name clashes only
+        // with the declarations of its own scope.
         let mut names = Vec::new();
-        let mut declare = |label: String, at: &Node, shadowed: &HashMap<String, Shape>| {
-            if shadowed.contains_key(&label) || names.contains(&label) {
+        let mut declare = |label: String, at: &Node, declared: &Scope| {
+            if declared.constructors.contains_key(&label) || names.contains(&label) {
                 let message = format!("constructor `{label}` is defined more than once");
                 return Err(invalid(DuplicateConstructor, at, message));
             }
@@ -991,7 +992,6 @@ impl Cx {
                     for param in part.children() {
                         generic(&param, &mut params, &mut ord)?;
                     }
-                    self.type_vars.clone_from(&params);
                 }
                 CONSTRAINT => {
                     let field = first(&part)?;
@@ -1010,12 +1010,14 @@ impl Cx {
                     // implicit `use E::*`, so variant names must be unique per module. With modules
                     // and `use`, keep variants under `E::` by default and bring them in with `use`
                     // (see ROADMAP "변형 이름과 prelude").
-                    declare(label.clone(), &head, &self.shapes)?;
-                    let internal = format!("{mark}{label}");
-                    variants.push(internal.clone());
-                    let shape = Shape::Variant(internal);
+                    declare(label.clone(), &head, self.scope(prelude))?;
+                    let variant = Name {
+                        text: label,
+                        prelude,
+                    };
+                    variants.push(variant.clone());
                     constructors.push((
-                        shape,
+                        Shape::Variant(variant),
                         part.children()
                             .skip(1)
                             .map(|n| self.node_ty(n))
@@ -1024,23 +1026,27 @@ impl Cx {
                 }
             }
         }
-        if n.kind() == STRUCT {
-            declare(id.clone(), &head, &self.shapes)?;
-            self.records
-                .insert(id.clone(), (params.clone(), fields.clone()));
+        let variants = if n.kind() == STRUCT {
+            declare(id.text.clone(), &head, self.scope(prelude))?;
             constructors.push((Shape::Record(id.clone(), labels), fields));
+            None
         } else {
-            self.enums.insert(id.clone(), variants);
-        }
+            Some(variants)
+        };
+        let scope = if prelude {
+            &mut self.prelude
+        } else {
+            &mut self.module
+        };
         for (name, (shape, _)) in names.into_iter().zip(&constructors) {
-            self.shapes.insert(name, shape.clone());
+            scope.constructors.insert(name, shape.clone());
         }
-        if prelude {
-            self.prelude_types
-                .insert(source_name(&id).to_owned(), id.clone());
-        }
-        self.data_params
-            .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
+        let decl = TypeDecl {
+            name: id.clone(),
+            ordered: params.iter().map(|p| ord.contains(p)).collect(),
+            variants,
+        };
+        scope.types.insert(id.text.clone(), decl);
         Ok(Data {
             grade,
             name: id,
@@ -1051,49 +1057,50 @@ impl Cx {
         })
     }
 
-    // Resolves the target of an `impl`, whose arguments are type variables that shadow the
-    // prelude as a function's type parameters do.
-    fn impl_target(&mut self, n: &Node) -> Result<Type> {
-        let target = first(n)?;
-        self.type_vars = target
-            .children()
-            .skip(1)
-            .filter_map(|arg| name(arg).ok())
-            .collect();
-        self.node_ty(target)
+    // Resolves the target of an `impl` and the type it names. Its arguments are type variables,
+    // which shadow the prelude as a function's type parameters do.
+    fn impl_target(&mut self, n: &Node) -> Result<(Type, Option<Name>)> {
+        let target = self.node_ty(first(n)?)?;
+        let owner = match &target {
+            Type::Name(id, _) | Type::Apply(id, ..) => self.type_decl(id).map(|d| d.name.clone()),
+            _ => None,
+        };
+        Ok((target, owner))
     }
 
     fn methods(
         &mut self,
         n: &Node,
-        target: Result<Type>,
+        target: Result<(Type, Option<Name>)>,
         functions: &mut Vec<Function>,
     ) -> Result<()> {
-        let owner = target?;
+        let (target, id) = target?;
         let mut vars = Vec::new();
-        let id = match &owner {
-            Type::Name(id, _) => id,
-            Type::Apply(id, _, args) => {
-                for arg in args {
-                    let Type::Name(var, _) = arg else {
-                        return Err(unsupported(n));
-                    };
-                    if vars.contains(var)
-                        || self.data_params.contains_key(var)
-                        || Type::is_primitive(var)
-                        || var == "Box"
-                    {
-                        return Err(unsupported(n));
-                    }
-                    vars.push(var.clone());
-                }
-                id
-            }
+        let (span, args) = match target {
+            Type::Name(_, span) => (span, Vec::new()),
+            Type::Apply(_, span, args) => (span, args),
             _ => return Err(unsupported(n)),
         };
-        let Some(params) = self.data_params.get(id) else {
+        for arg in &args {
+            let Type::Name(var, _) = arg else {
+                return Err(unsupported(n));
+            };
+            if vars.contains(var)
+                || self.module.types.contains_key(var)
+                || Type::is_primitive(var)
+                || var == "Box"
+            {
+                return Err(unsupported(n));
+            }
+            vars.push(var.clone());
+        }
+        let Some(id) = id else {
             return Err(unsupported(n));
         };
+        // The head names the type it resolved to before the impl's type parameters, which may
+        // share its name, enter scope.
+        let owner = Type::Declared(id.clone().into(), span, args);
+        let params = &self.decl(&id).ordered;
         if params.len() != vars.len() || n.children().any(|v| v.kind() == FOR_TYPE) {
             return Err(unsupported(n));
         }
@@ -1105,7 +1112,7 @@ impl Cx {
             .collect();
         for method in n.children().skip(1) {
             let f = ast::FnDef::cast(member(&method)?).ok_or_else(|| unsupported(&method))?;
-            let mut method = function(f, self, Some((&owner, &vars, id)))?;
+            let mut method = function(f, self, Some((&owner, &vars, &id)))?;
             method.ord.extend_from_slice(&bounds);
             functions.push(method);
         }
@@ -1114,37 +1121,34 @@ impl Cx {
 
     // Records each method's `T::f` path so a path can name a method declared later. A method and
     // a variant of the same enum cannot share a name, so `T::name` is never ambiguous.
-    fn method_paths(&mut self, n: &Node, target: Option<&Type>) -> Result<()> {
-        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = target else {
+    fn method_paths(&mut self, n: &Node, target: Option<&(Type, Option<Name>)>) -> Result<()> {
+        let Some((_, Some(owner))) = target else {
             return Ok(());
         };
         for method in n.children().skip(1) {
             let Some(fname) = ast::FnDef::cast(member(&method)?).and_then(|f| f.name()) else {
                 continue;
             };
-            let variants = self.enums.get(owner);
-            if variants.is_some_and(|vs| vs.iter().any(|v| source_name(v) == fname.text())) {
-                let owner = source_name(owner);
+            let variants = self.decl(owner).variants.as_deref().unwrap_or_default();
+            if variants.iter().any(|v| v.text == fname.text()) {
                 let message = format!("enum `{owner}` already has a variant `{fname}`");
                 let kind = infer::ErrorKind::DuplicateConstructor;
                 let help = format!("rename the method, since `{owner}::{fname}` names the variant");
                 return Err(invalid_at(kind, fname.text_range(), message).help(help));
             }
-            self.methods.insert(format!("{owner}::{fname}"));
+            self.methods
+                .insert((owner.clone(), format!("{owner}::{fname}")));
         }
         Ok(())
     }
 
-    /// Lowers a name or path that is not called.
+    /// Lowers a name or path that is not called. The checker resolves the head of a `T::f`
+    /// path as it resolves a type name.
     fn name_expr(&self, n: &Node) -> Result<ExprKind> {
         let p = path(n);
         Ok(match self.constructor(n, &p)? {
             Some(shape) => ExprKind::Make(shape, Vec::new()),
-            // The head of a `T::f` path names a type, which may be the prelude's.
-            None => ExprKind::Var(match p.split_once("::") {
-                Some((owner, rest)) => format!("{}::{rest}", self.type_name(owner)),
-                None => p,
-            }),
+            None => ExprKind::Var(p),
         })
     }
 
@@ -1163,59 +1167,52 @@ impl Cx {
         let Some((owner, item)) = split_qualified(p) else {
             return Ok(None);
         };
-        let id = self.type_name(owner);
-        if let Some(shape) = self.enum_variant(&id, item) {
+        let decl = self.type_decl(owner);
+        if let Some(shape) = decl.and_then(|d| enum_variant(d, item)) {
             return Ok(Some(shape));
         }
         let builtin = Type::is_primitive(owner) || owner == "Box";
-        if self.methods.contains(&format!("{id}::{item}"))
-            || builtin && !self.data_params.contains_key(&id)
-        {
+        let method = decl.is_some_and(|d| self.methods.contains(&(d.name.clone(), p.to_owned())));
+        if method || builtin && decl.is_none() {
             return Ok(None);
         }
-        Err(self.no_variant(n, p, owner, item, &id, false))
+        Err(self.no_variant(n, p, owner, item, decl, false))
     }
 
     /// Resolves the pattern path `T::name` to a variant of enum `T`.
     fn qualified_pattern(&self, n: &Node, p: &str) -> Result<Shape> {
         let (owner, item) = split_qualified(p).ok_or_else(|| unsupported(n))?;
-        let id = self.type_name(owner);
-        self.enum_variant(&id, item)
-            .ok_or_else(|| self.no_variant(n, p, owner, item, &id, true))
+        let decl = self.type_decl(owner);
+        decl.and_then(|d| enum_variant(d, item))
+            .ok_or_else(|| self.no_variant(n, p, owner, item, decl, true))
     }
 
-    fn enum_variant(&self, id: &str, item: &str) -> Option<Shape> {
-        let variants = self.enums.get(id)?;
-        let v = variants.iter().find(|v| source_name(v) == item)?;
-        Some(Shape::Variant(v.clone()))
-    }
-
-    // Explains why `owner::item`, whose owner resolves to `id`, names no variant.
+    // Explains why `owner::item`, whose owner resolves to `decl`, names no variant.
     fn no_variant(
         &self,
         n: &Node,
         p: &str,
         owner: &str,
         item: &str,
-        id: &str,
+        decl: Option<&TypeDecl>,
         in_pattern: bool,
     ) -> Diagnostic {
         use infer::ErrorKind::*;
         // Variants are compared by name. Methods are compared by path, as the checker does, and
         // only expressions suggest one because a pattern cannot name a method.
-        let prefix = format!("{id}::");
         let method = || {
             if in_pattern {
                 return None;
             }
             let paths: Vec<_> = (self.methods.iter())
-                .filter_map(|m| Some(format!("{owner}::{}", m.strip_prefix(&prefix)?)))
+                .filter(|(o, _)| decl.is_some_and(|d| d.name == *o))
+                .filter_map(|(_, m)| Some(format!("{owner}::{}", m.split_once("::")?.1)))
                 .collect();
             infer::similar_name(p, paths.iter().map(String::as_str)).map(str::to_owned)
         };
         let did_you_mean = |path: String| format!("did you mean `{path}`?");
-        let (kind, message, help) = if let Some(variants) = self.enums.get(id) {
-            let variant = infer::similar_name(item, variants.iter().map(|v| source_name(v)));
+        let (kind, message, help) = if let Some(variants) = decl.and_then(|d| d.variants.as_ref()) {
+            let variant = infer::similar_name(item, variants.iter().map(|v| v.text.as_str()));
             let help = variant
                 .map(|v| format!("{owner}::{v}"))
                 .or_else(method)
@@ -1225,7 +1222,7 @@ impl Cx {
                 format!("enum `{owner}` has no variant `{item}`"),
                 help,
             )
-        } else if self.data_params.contains_key(id) {
+        } else if decl.is_some() {
             if in_pattern {
                 let help = format!("match it with `{owner} {{ .. }}`");
                 (
@@ -1247,8 +1244,9 @@ impl Cx {
         } else if Type::is_primitive(owner) || owner == "Box" {
             (UnknownType, format!("`{owner}` is not an enum"), None)
         } else {
-            let names = self.data_params.keys().map(|n| source_name(n));
-            let help = infer::similar_name(owner, names).map(|n| did_you_mean(n.to_owned()));
+            let names = (self.module.types.keys()).chain(self.prelude.types.keys());
+            let help = infer::similar_name(owner, names.map(String::as_str))
+                .map(|n| did_you_mean(n.to_owned()));
             (UnknownType, format!("unknown type `{owner}`"), help)
         };
         let d = invalid(kind, n, message);
@@ -1259,7 +1257,7 @@ impl Cx {
     }
 
     fn variant(&self, name: &str) -> Option<&Shape> {
-        self.shapes.get(name).filter(|shape| {
+        self.constructor_named(name).filter(|shape| {
             matches!(shape, Shape::Variant(_)) && !self.locals.iter().any(|local| local == name)
         })
     }
@@ -1306,7 +1304,7 @@ impl Cx {
                     return product(self, shape, 1);
                 }
                 let id = name(head)?;
-                match self.shapes.get(&id).cloned() {
+                match self.constructor_named(&id).cloned() {
                     Some(shape @ Shape::Variant(_)) => product(self, shape, 1),
                     Some(_) => {
                         let message = format!("`{id}` is a struct, not an enum variant");
@@ -1353,7 +1351,7 @@ impl Cx {
                             return product(self, shape, 0);
                         }
                         let id = name(n.clone())?;
-                        match self.shapes.get(&id) {
+                        match self.constructor_named(&id) {
                             Some(shape @ Shape::Variant(_)) => product(self, shape.clone(), 0),
                             _ => Ok(Pattern::Any(Some(Bound(self.id(), id)))),
                         }
@@ -1369,7 +1367,7 @@ impl Cx {
         use infer::ErrorKind::*;
         let head = first(n)?;
         let id = path(&head);
-        let (record_name, labels) = match self.shapes.get(&id).cloned() {
+        let (record_name, labels) = match self.constructor_named(&id).cloned() {
             Some(Shape::Record(record_name, labels)) => (record_name, labels),
             Some(_) => {
                 let message = format!("`{id}` is an enum variant, not a struct");
@@ -1443,18 +1441,18 @@ impl Cx {
     // Lowers `S { listed, ..base }` after the listed fields evaluate in source order. A place
     // base gives up only its unlisted fields, each projected as `base.field`. Any other base is
     // destructured with `_` for the listed fields, so it is evaluated once and the fields it
-    // loses are released. The literal and `base` share one annotation, so the result has the
-    // type of `base`, type arguments included.
+    // loses are released. The whole update and `base` share one annotation, so the result has
+    // the type of `base`, type arguments included, and an expected type reaches the listed fields.
     fn update(&mut self, shape: Shape, args: Vec<(usize, Expr)>, n: &Node) -> Result<ExprKind> {
         let Shape::Record(record, labels) = &shape else {
             unreachable!()
         };
         let span = n.text_range();
         let base = ungroup(first(n)?)?;
-        let arity = self.records[record].0.len();
+        let arity = self.decl(record).ordered.len();
         let holes: Vec<_> = (0..arity).map(|_| Type::Hole(self.id())).collect();
         // `Apply` names the struct even where a type variable has the same name.
-        let ty = Type::Apply(record.clone(), span, holes.clone());
+        let ty = Type::Apply(record.text.clone(), span, holes.clone());
         let missing: Vec<_> = (0..labels.len())
             .filter(|i| args.iter().all(|(j, _)| j != i))
             .collect();
@@ -1470,7 +1468,7 @@ impl Cx {
             let make = self.expr(span, ExprKind::Make(shape, args));
             return Ok(ExprKind::Ann(make.into(), ty));
         }
-        // Names that start with `%` cannot be written, so the temporaries shadow nothing. Each
+        // Source cannot spell a name with `%`, so the hidden temporaries shadow nothing. Each
         // listed value is checked against its field type before it is stored, as a literal
         // field would be.
         let hidden = |i: usize| format!("%{}", labels[i]);
@@ -1478,10 +1476,13 @@ impl Cx {
         let mut fields = Vec::new();
         for (i, value) in args {
             let value_span = value.span;
-            let (params, field_types) = &self.records[record];
-            let field_ty = instantiate(&field_types[i], params, &holes, &[]);
+            let field_ty = Type::Field(record.clone().into(), i, holes.clone());
             let value = self.expr(value_span, ExprKind::Ann(value.into(), field_ty));
-            stmts.push(Stmt::Bind(Bound(self.id(), hidden(i)), false, value));
+            stmts.push(Stmt::Bind(
+                Bound(self.id(), hidden(i)),
+                Binding::Hidden,
+                value,
+            ));
             fields.push((i, self.expr(value_span, ExprKind::Var(hidden(i)))));
         }
         let value = node_expr(base, self)?;
@@ -1503,11 +1504,11 @@ impl Cx {
                 fields.push((i, self.expr(span, ExprKind::Var(hidden(i)))));
             }
             let pattern = Pattern::Product(shape.clone(), patterns, span);
-            stmts.push(Stmt::Destructure(pattern, span, value));
+            stmts.push(Stmt::Destructure(pattern, span, Binding::Hidden, value));
         }
         let make = self.expr(span, ExprKind::Make(shape, fields));
-        let make = self.expr(span, ExprKind::Ann(make.into(), ty));
-        Ok(ExprKind::Block(stmts, Some(make.into())))
+        let block = self.expr(span, ExprKind::Block(stmts, Some(make.into())));
+        Ok(ExprKind::Ann(block.into(), ty))
     }
 
     // A local or `self` under field, `*`, and index projections whose indices are literals or

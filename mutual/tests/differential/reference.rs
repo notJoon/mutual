@@ -374,7 +374,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.expr(e);
                 }
                 Stmt::Declare(n, _) => frame.env.push((n, None)),
-                Stmt::Destructure(p, span, e) => {
+                Stmt::Destructure(p, span, _, e) => {
                     frame.push(Task::Destructure(p), *span);
                     frame.expr(e);
                 }

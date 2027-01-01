@@ -1,6 +1,9 @@
 mod common;
 
-use infer::{hir::ExprKind, InferredType, IntTy};
+use infer::{
+    hir::{ExprKind, Name},
+    InferredType, IntTy,
+};
 use mutual::{check, eval_submission, DiagnosticKind, EntryKind};
 
 #[test]
@@ -14,6 +17,30 @@ fn literal_type_by_expression_id() {
         Some(&InferredType::Integer(IntTy::U16))
     );
     assert_eq!(program.literal(tail.id).unwrap().value(), 42);
+}
+
+#[test]
+fn prelude_declarations_keep_their_source_names() {
+    let program =
+        check("impl Option<a> { fn f(self) -> u8 { 1 } }\nfn g() -> Option<u8> { Some(1u8) }")
+            .unwrap();
+    assert_eq!(
+        program.signature("Option::f"),
+        Some("for<a> Option<a> -> u8")
+    );
+    let g = program
+        .module()
+        .functions
+        .iter()
+        .find(|f| f.name == "g")
+        .unwrap();
+    let ExprKind::Block(_, Some(tail)) = &g.body.kind else {
+        panic!("expected a tail")
+    };
+    let Some(InferredType::Named(name, _)) = program.type_at(tail.id) else {
+        panic!("expected a nominal type")
+    };
+    assert_eq!(name, &Name::prelude("Option"));
 }
 
 #[test]

@@ -35,16 +35,17 @@
 //! let span = TextRange::default();
 //! let module = Module {
 //!     data: vec![Data {
-//!         name: "Tx".into(),
+//!         name: Name::module("Tx"),
 //!         span,
 //!         grade: Grade::Linear,
 //!         params: vec![],
 //!         ord: vec![],
-//!         constructors: vec![(Shape::Record("Tx".into(), vec![]), vec![])],
+//!         constructors: vec![(Shape::Record(Name::module("Tx"), vec![]), vec![])],
 //!     }],
 //!     functions: vec![Function {
 //!         name_span: span,
 //!         name: "open".into(),
+//!         owner: None,
 //!         public: false,
 //!         type_params: vec![],
 //!         ord: vec![],
@@ -54,7 +55,7 @@
 //!         body: Expr {
 //!             id: ExprId(1),
 //!             span,
-//!             kind: ExprKind::Make(Shape::Record("Tx".into(), vec![]), vec![]),
+//!             kind: ExprKind::Make(Shape::Record(Name::module("Tx"), vec![]), vec![]),
 //!         },
 //!     }],
 //! };
@@ -69,7 +70,7 @@ mod module;
 mod print;
 /// Access mode of a view.
 pub use hir::Mode;
-use hir::{Arm, Pattern, Receiver, Shape};
+use hir::{Arm, Name, Pattern, Receiver, Shape};
 use hir::{BinOp, Expr, ExprId, ExprKind, Stmt, Type, UnOp};
 pub use integer::IntTy;
 pub use module::{check_module, Checked, Diagnostic, Referent, Session};
@@ -159,7 +160,7 @@ enum Ty {
     Meta(usize),
     Rigid(usize),
     Skolem { fresh: usize, binder: usize },
-    Named(String, Vec<Ty>),
+    Named(Name, Vec<Ty>),
     Tuple(Vec<Ty>),
     Array { element: Box<Ty>, len: usize },
     Arr(Vec<Ty>, Box<Ty>),
@@ -191,7 +192,7 @@ pub enum InferredType {
     /// A quantified type variable identified by its binder.
     Var(usize),
     /// A nominal type with its type arguments.
-    Named(String, Vec<Self>),
+    Named(Name, Vec<Self>),
     /// An ordered tuple of types.
     Tuple(Vec<Self>),
     /// A fixed-length homogeneous array.
@@ -414,6 +415,21 @@ impl Constraint {
     }
 }
 
+/// A local in scope while checking a body.
+#[derive(Clone)]
+struct Local {
+    name: String,
+    ty: Ty,
+    binding: hir::Binding,
+}
+
+impl Local {
+    /// The name a diagnostic may print, which a hidden temporary lacks.
+    fn source_name(&self) -> Option<&str> {
+        (self.binding != hir::Binding::Hidden).then_some(&self.name)
+    }
+}
+
 /// What inference needs of a declared type beyond its constructors.
 #[derive(Clone)]
 struct DataInfo {
@@ -424,17 +440,20 @@ struct DataInfo {
     stored: Vec<bool>,
 }
 
+// Declarations live in the prelude or the module scope, as their `Name` records. A source name
+// means the module's declaration, and the prelude's only when the module declares none.
 #[derive(Clone, Default)]
 struct Bindings {
     parameters: Vec<Constraint>,
     /// Declared name of each type binder, parallel to `parameters`.
     names: Vec<String>,
-    data: HashMap<String, DataInfo>,
-    inline_params: HashMap<String, std::collections::HashSet<usize>>,
+    data: HashMap<Name, DataInfo>,
+    inline_params: HashMap<Name, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,
-    constructors: HashMap<String, data::Constructor>,
-    methods: HashMap<String, (usize, Option<Receiver>)>,
+    constructors: HashMap<Name, data::Constructor>,
+    // Each method by its owner and `T::f` path, with its signature, index, and receiver.
+    methods: HashMap<(Name, String), (Ty, usize, Option<Receiver>)>,
 }
 
 impl Bindings {
@@ -504,7 +523,7 @@ struct Infer {
     pattern_integers: Vec<(Ty, i128, TextRange)>,
     first_id: usize,
     solutions: Vec<Option<Ty>>,
-    env: Vec<(String, Ty, bool)>,
+    env: Vec<Local>,
     vars: Vec<(String, usize)>,
     constraints: Vec<Constraint>,
     capture_error: Option<TextRange>,
@@ -543,13 +562,17 @@ impl Infer {
         slot
     }
 
-    fn bind(&mut self, hir::Bound(id, name): &hir::Bound<String>, ty: Ty, mutable: bool) {
+    fn bind(&mut self, hir::Bound(id, name): &hir::Bound<String>, ty: Ty, binding: hir::Binding) {
         *self.type_slot(*id) = Some(ty.clone());
-        self.env.push((name.clone(), ty, mutable));
+        self.env.push(Local {
+            name: name.clone(),
+            ty,
+            binding,
+        });
     }
 
     fn binding(&self, name: &str) -> Option<usize> {
-        self.env.iter().rposition(|(k, _, _)| k == name)
+        self.env.iter().rposition(|l| l.name == name)
     }
 
     // Consecutive IDs give each variable the same offset in the solution and constraint vectors.
@@ -707,7 +730,7 @@ impl Infer {
         let escaped = self
             .env
             .iter()
-            .map(|(n, t, _)| (Some(n), t))
+            .map(|l| (l.source_name(), &l.ty))
             .chain(self.return_types.iter().map(|t| (None, t)))
             .chain(roots.iter().map(|t| (None, *t)))
             .find_map(|(name, t)| {
@@ -800,6 +823,17 @@ impl Infer {
             ExprKind::Block(stmts, tail) => {
                 self.block(stmts, tail.as_deref(), Some((&target, e.span)))?;
             }
+            // A struct update names its struct with holes for the type arguments. Relating it to
+            // the expected type first lets that type reach the listed fields, as the expected
+            // type of a literal does.
+            ExprKind::Ann(inner, annotation) if annotation.any(&mut hole) => {
+                let ty = self.resolve(annotation)?;
+                self.sub(&ty, &target).map_err(|kind| match kind {
+                    ErrorKind::Mismatch => self.expression_mismatch(e.span, &ty, t, Some(e)),
+                    _ => kind,
+                })?;
+                self.check(inner, &ty)?;
+            }
             ExprKind::If(c, a, Some(b)) => {
                 self.check(c, &Bool)?;
                 let before = self.diverges;
@@ -854,7 +888,7 @@ impl Infer {
         } else {
             (&target, &src)
         };
-        let mut printer = self.printer().naming_metas().distinguishing(&[var, ty]);
+        let mut printer = self.printer().naming_metas();
         let message = format!(
             "infinite type: `{}` would have to equal `{}`",
             printer.text(var),
@@ -921,7 +955,10 @@ impl Infer {
                 ExprKind::Var(n) => {
                     let binding = self.binding(n);
                     let captured = binding.is_some_and(|i| self.captured_bindings.contains(&i));
-                    if binding.is_some_and(|i| mode == Mode::Shared || self.env[i].2 && !captured) {
+                    if binding.is_some_and(|i| {
+                        mode == Mode::Shared
+                            || self.env[i].binding == hir::Binding::Mutable && !captured
+                    }) {
                         break None;
                     }
                     let (message, help) = match binding {
@@ -963,7 +1000,7 @@ impl Infer {
         for (x, param) in xs.iter().zip(params) {
             let binding = match (&x.kind, &x.unannotated().kind) {
                 (ExprKind::Ann(..), ExprKind::Var(_)) => Some(self.infer(x)?),
-                (ExprKind::Var(n), _) => self.binding(n).map(|i| self.zonk(&self.env[i].1)),
+                (ExprKind::Var(n), _) => self.binding(n).map(|i| self.zonk(&self.env[i].ty)),
                 _ => None,
             };
             args.push((x, param, binding));
@@ -1107,7 +1144,7 @@ impl Infer {
         e: Option<&Expr>,
     ) -> ErrorKind {
         let (src, target) = (self.zonk(src), self.zonk(target));
-        let mut printer = self.printer().distinguishing(&[&src, &target]);
+        let mut printer = self.printer();
         let expected = printer.text(&target);
         let found = printer.text(&src);
         let bound = match target {
@@ -1353,18 +1390,19 @@ impl Infer {
     }
 
     fn unbound(&mut self, name: &str, span: TextRange) -> ErrorKind {
-        let record = self.bindings.constructors.get(name);
+        let declared = Name::module(name);
+        let record = self.bindings.constructors.get(&declared);
         let (message, help) = if record.is_some_and(data::Constructor::is_record) {
             (
                 format!("expected a value, found struct `{name}`"),
                 Some(format!("construct it with `{name} {{ .. }}`").into()),
             )
-        } else if self.bindings.data.contains_key(name) {
+        } else if self.bound_type(name).is_some() || self.type_named(name).is_some() {
             (format!("expected a value, found type `{name}`"), None)
         } else {
-            let locals = self.env.iter().map(|(n, _, _)| n.as_str());
+            let locals = self.env.iter().filter_map(Local::source_name);
             let globals = self.bindings.globals.keys().map(String::as_str);
-            let similar = similar_name(name, locals.chain(globals).filter(|n| !n.contains("::")));
+            let similar = similar_name(name, locals.chain(globals));
             (
                 format!("`{name}` is not in scope"),
                 similar.map(|n| format!("did you mean `{n}`?").into()),
@@ -1375,29 +1413,30 @@ impl Infer {
 
     fn unknown_method(
         &mut self,
-        owner: &str,
+        owner: Option<&Name>,
         method: &str,
         base: &Ty,
         span: TextRange,
     ) -> ErrorKind {
-        let path = format!("{owner}::{method}");
-        if let Some((_, None)) = self.bindings.methods.get(&path) {
-            let path = hir::source_name(&path);
-            return self.describe_error(
-                ErrorKind::UnknownMethod,
-                span,
-                format!("`{path}` has no `self` parameter"),
-                Some(format!("call it as `{path}(..)`").into()),
-            );
+        let path = owner.map(|owner| format!("{owner}::{method}"));
+        if let (Some(owner), Some(path)) = (owner, &path) {
+            if let Some((_, _, None)) = self.bindings.methods.get(&(owner.clone(), path.clone())) {
+                return self.describe_error(
+                    ErrorKind::UnknownMethod,
+                    span,
+                    format!("`{path}` has no `self` parameter"),
+                    Some(format!("call it as `{path}(..)`").into()),
+                );
+            }
         }
-        let prefix = format!("{owner}::");
         let methods = self
             .bindings
             .methods
             .iter()
-            .filter(|(_, (_, receiver))| receiver.is_some())
-            .filter_map(|(name, _)| name.strip_prefix(&prefix));
-        let help = if self.record_labels(owner).contains(&method.to_owned()) {
+            .filter(|((o, _), (_, _, receiver))| Some(o) == owner && receiver.is_some())
+            .filter_map(|((_, path), _)| Some(path.split_once("::")?.1));
+        let labels = owner.map_or(&[][..], |owner| self.record_labels(owner));
+        let help = if labels.contains(&method.to_owned()) {
             Some(format!("`{method}` is a field, not a method").into())
         } else {
             similar_name(method, methods).map(|m| format!("did you mean `{m}`?").into())
@@ -1455,9 +1494,12 @@ impl Infer {
     fn infer_inner(&mut self, e: &Expr) -> Result<Ty, ErrorKind> {
         let t = match &e.kind {
             ExprKind::Var(n) if n.contains("::") => {
-                let Some(&(target, _)) = self.bindings.methods.get(n) else {
-                    let n = hir::source_name(n);
-                    let names = self.bindings.methods.keys().map(|m| hir::source_name(m));
+                let owner = n
+                    .split_once("::")
+                    .and_then(|(owner, _)| self.type_named(owner));
+                let method = owner.and_then(|owner| self.bindings.methods.get(&(owner, n.clone())));
+                let Some((ty, target, _)) = method.cloned() else {
+                    let names = self.bindings.methods.keys().map(|(_, path)| path.as_str());
                     let help = similar_name(n, names).map(|m| format!("did you mean `{m}`?"));
                     return Err(self.describe_error(
                         ErrorKind::UnknownMethod,
@@ -1467,11 +1509,11 @@ impl Infer {
                     ));
                 };
                 self.targets.insert(e.id, target);
-                self.bindings.globals[n].0.clone()
+                ty
             }
             ExprKind::Var(n) => {
                 if let Some(i) = self.binding(n) {
-                    self.env[i].1.clone()
+                    self.env[i].ty.clone()
                 } else {
                     let Some((ty, target)) = self.bindings.globals.get(n).cloned() else {
                         return Err(self.unbound(n, e.span));
@@ -1589,20 +1631,23 @@ impl Infer {
                     _ => (receiver.clone(), None),
                 };
                 let owner = match &base {
-                    Named(n, _) => n.clone(),
+                    Named(n, _) => Some(n.clone()),
                     Meta(_) => {
                         return Err(
                             self.unknown_receiver(&format!("call method `{method}` on"), &args[0])
                         )
                     }
-                    _ => String::new(),
+                    _ => None,
                 };
-                let name = format!("{owner}::{method}");
-                let Some(&(target, Some(convention))) = self.bindings.methods.get(&name) else {
-                    return Err(self.unknown_method(&owner, method, &base, *span));
+                let found = owner.as_ref().and_then(|owner| {
+                    let key = (owner.clone(), format!("{owner}::{method}"));
+                    self.bindings.methods.get(&key).cloned()
+                });
+                let Some((sig, target, Some(convention))) = found else {
+                    return Err(self.unknown_method(owner.as_ref(), method, &base, *span));
                 };
                 self.targets.insert(e.id, target);
-                let sig = self.open(self.bindings.globals[&name].0.clone(), None);
+                let sig = self.open(sig, None);
                 let (params, result) = match self.parts(sig.clone(), args.len()) {
                     Err(ErrorKind::ArityMismatch) => {
                         let Arr(params, _) = sig else { unreachable!() };
@@ -1833,6 +1878,10 @@ impl Infer {
     }
 }
 
+fn hole(t: &hir::Type) -> Option<bool> {
+    matches!(t, hir::Type::Hole(_)).then_some(true)
+}
+
 fn variable_name(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Var(name) => Some(name),
@@ -1890,6 +1939,18 @@ impl Infer {
             .map(|(_, id)| *id)
     }
 
+    // Returns the declared type a source name refers to: the module's, or else the prelude's
+    // unless a type variable of that name is in scope.
+    fn type_named(&self, text: &str) -> Option<Name> {
+        let module = Name::module(text);
+        if self.bindings.data.contains_key(&module) {
+            return Some(module);
+        }
+        let prelude = Name::prelude(text);
+        (self.bound_type(text).is_none() && self.bindings.data.contains_key(&prelude))
+            .then_some(prelude)
+    }
+
     fn resolve(&mut self, ty: &Type) -> Result<Ty, ErrorKind> {
         Ok(match ty {
             Type::Ref(m, t, span) => {
@@ -1899,6 +1960,14 @@ impl Infer {
             }
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
+            Type::Declared(n, span, args) => self.declared((**n).clone(), *span, args)?,
+            Type::Field(record, i, args) => {
+                let args = args
+                    .iter()
+                    .map(|t| self.resolve(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.bindings.constructors[&**record].fields(&args)[*i].clone()
+            }
             Type::Hole(id) => match self.holes.get(id) {
                 Some(t) => self.zonk(t),
                 None => {
@@ -1907,9 +1976,7 @@ impl Infer {
                     t
                 }
             },
-            Type::Name(n, span)
-                if self.bound_type(n).is_none() && self.bindings.data.contains_key(n) =>
-            {
+            Type::Name(n, span) if self.bound_type(n).is_none() && self.type_named(n).is_some() => {
                 self.nominal(n, *span, &[])?
             }
             Type::Name(n, span) => self
@@ -2179,10 +2246,14 @@ impl Infer {
                 if ann.is_none() && matches!(cx.zonk(&ty), Meta(_)) {
                     cx.unannotated_params.push(cx.env.len());
                 }
-                cx.bind(&hir::Bound(ExprId(params.0 .0 + i), n.clone()), ty, false);
+                cx.bind(
+                    &hir::Bound(ExprId(params.0 .0 + i), n.clone()),
+                    ty,
+                    hir::Binding::Immutable,
+                );
             }
             for i in cx.captured_bindings.clone() {
-                let (name, ty, _) = cx.env[i].clone();
+                let Local { name, ty, .. } = cx.env[i].clone();
                 let site = first_use(body, &name).unwrap_or(e.span);
                 let cap = Constraint {
                     capture_site: Some(site),
@@ -2209,7 +2280,7 @@ impl Infer {
         })();
         self.unannotated_params
             .truncate(self.unannotated_params.partition_point(|&i| i < start));
-        let param_tys = self.env.drain(start..).map(|(_, t, _)| t).collect();
+        let param_tys = self.env.drain(start..).map(|l| l.ty).collect();
         self.captured_bindings = captured_bindings;
         self.diverges = diverges;
         self.returned = returned;
@@ -2251,27 +2322,32 @@ impl Infer {
     ) -> Result<Ty, ErrorKind> {
         for stmt in stmts {
             match stmt {
-                Stmt::Bind(n, mutable, e) => {
+                Stmt::Bind(n, binding, e) => {
+                    let mutable = *binding == hir::Binding::Mutable;
                     // A `mut` slot is polymorphic only when its type is written down.
                     // `mut x = (e : T)` gives the slot type T, the same as declaring `mut x: T` and assigning e.
                     // Any other initializer is instantiated, so all uses share one monotype.
-                    let ty = if *mutable && !matches!(e.kind, ExprKind::Ann(..)) {
+                    let ty = if mutable && !matches!(e.kind, ExprKind::Ann(..)) {
                         self.infer(e)?
                     } else {
                         self.infer_sigma(e)?
                     };
-                    self.bind(n, ty, *mutable);
+                    self.bind(n, ty, *binding);
                 }
-                Stmt::Destructure(p, span, v) => {
+                Stmt::Destructure(p, span, binding, v) => {
                     let ty = self.infer(v)?;
+                    let start = self.env.len();
                     self.pattern(p, &ty)?;
+                    for local in &mut self.env[start..] {
+                        local.binding = *binding;
+                    }
                     if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
                         return self.fail(ErrorKind::RefutableBinding, *span);
                     }
                 }
                 Stmt::Declare(n, annotation) => {
                     let ty = self.resolve(annotation)?;
-                    self.bind(n, ty, true);
+                    self.bind(n, ty, hir::Binding::Mutable);
                 }
                 Stmt::Store(place, value) => {
                     let ty = self.infer_sigma(place).inspect_err(|kind| {
