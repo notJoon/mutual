@@ -296,12 +296,12 @@ impl Ty {
             Array { element, .. } => return element.grade(bindings, meta),
             Tuple(ts) => (Grade::Copy, ts),
             Named(n, ts) => {
-                let (base, _, stored) = &bindings.data[n];
+                let info = &bindings.data[n];
                 return ts
                     .iter()
-                    .zip(stored)
+                    .zip(&info.stored)
                     .filter(|&(_, &s)| s)
-                    .fold(*base, |g, (t, _)| g.max(t.grade(bindings, meta)));
+                    .fold(info.grade, |g, (t, _)| g.max(t.grade(bindings, meta)));
             }
             // Source `for<..>` binders already have their unrestricted bound in the context.
             All(_, t) => return t.grade(bindings, meta),
@@ -414,13 +414,22 @@ impl Constraint {
     }
 }
 
+/// What inference needs of a declared type beyond its constructors.
+#[derive(Clone)]
+struct DataInfo {
+    grade: Grade,
+    /// Whether each parameter must be comparable.
+    ordered: Vec<bool>,
+    /// Whether some field mentions each parameter.
+    stored: Vec<bool>,
+}
+
 #[derive(Clone, Default)]
 struct Bindings {
     parameters: Vec<Constraint>,
     /// Declared name of each type binder, parallel to `parameters`.
     names: Vec<String>,
-    /// Declared grade, comparable parameters, and parameters that some field mentions.
-    data: HashMap<String, (Grade, Vec<bool>, Vec<bool>)>,
+    data: HashMap<String, DataInfo>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,

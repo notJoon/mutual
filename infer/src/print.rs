@@ -62,10 +62,7 @@ impl Printer<'_> {
         }
         self.qualified = names
             .iter()
-            .filter(|n| {
-                let source = hir::source_name(n);
-                source != n.as_str() && names.iter().any(|m| m == source)
-            })
+            .filter(|n| hir::is_internal(n) && names.iter().any(|m| m == hir::source_name(n)))
             .cloned()
             .collect();
         self
@@ -139,15 +136,18 @@ impl Printer<'_> {
             Rigid(i) => (self.binder(Var::Bound(*i), *i), 3),
             Skolem { fresh, binder } => (self.binder(Var::Skolem(*fresh), *binder), 3),
             Named(n, items) => {
-                let mut name = hir::source_name(n).to_owned();
-                if self.qualified.contains(n) {
-                    name = format!("prelude::{name}");
-                }
-                if items.is_empty() {
-                    (name, 3)
+                let source = hir::source_name(n);
+                let mut name = if self.qualified.contains(n) {
+                    format!("prelude::{source}")
                 } else {
-                    (format!("{name}<{}>", self.list(items)), 3)
+                    source.to_owned()
+                };
+                if !items.is_empty() {
+                    name.push('<');
+                    name.push_str(&self.list(items));
+                    name.push('>');
                 }
+                (name, 3)
             }
             Array { element, len } => (format!("[{}; {len}]", self.render(element, 0)), 3),
             Tuple(items) => (self.tuple(items), 3),

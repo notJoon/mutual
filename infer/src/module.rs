@@ -207,8 +207,12 @@ impl Default for Session {
     fn default() -> Self {
         let mut entry = Infer::default();
         let b = &mut entry.bindings;
-        b.data
-            .insert("Box".into(), (Grade::Affine, vec![false], vec![true]));
+        let info = DataInfo {
+            grade: Grade::Affine,
+            ordered: vec![false],
+            stored: vec![true],
+        };
+        b.data.insert("Box".into(), info);
         let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Vec<Ty>, Ty)| {
             let a = b.parameter(c, "a");
             let (args, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));

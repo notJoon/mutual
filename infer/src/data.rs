@@ -145,7 +145,7 @@ struct Inhabitance {
 impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
         for d in data {
-            let bounds = d.params.iter().map(|p| d.ord.contains(p)).collect();
+            let ordered = d.params.iter().map(|p| d.ord.contains(p)).collect();
             // A parameter no field mentions holds no value, so it does not affect the grade.
             let stored = d
                 .params
@@ -157,13 +157,16 @@ impl Infer {
                         .any(|t| t.mentions(p))
                 })
                 .collect();
-            self.bindings
-                .data
-                .insert(d.name.clone(), (d.grade, bounds, stored));
+            let info = DataInfo {
+                grade: d.grade,
+                ordered,
+                stored,
+            };
+            self.bindings.data.insert(d.name.clone(), info);
         }
         for d in data {
             let ids = self.bind_types(&d.params);
-            for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].1) {
+            for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].ordered) {
                 let mut c = [Constraint::VIEW_FREE, Constraint::COMPARABLE][usize::from(ord)];
                 if d.grade == Grade::Copy {
                     c.usage = Grade::Copy;
@@ -209,7 +212,7 @@ impl Infer {
         // Generic `Affine` wrappers with fixed linear fields promote to `Linear`. Non-generic
         // declarations also scan inside `->` (`Grade::Copy`) so hidden linear mentions are caught.
         while let Some(d) = data.iter().find(|d| {
-            self.bindings.data[&d.name].0 != Grade::Linear
+            self.bindings.data[&d.name].grade != Grade::Linear
                 && self.bindings.constructors.values().any(|c| {
                     c.owner == d.name
                         && c.fields.iter().any(|t| {
@@ -221,7 +224,7 @@ impl Infer {
             if d.params.is_empty() {
                 return Err(module::diagnostic(ErrorKind::LinearField, d.span));
             }
-            self.bindings.data.get_mut(&d.name).unwrap().0 = Grade::Linear;
+            self.bindings.data.get_mut(&d.name).unwrap().grade = Grade::Linear;
         }
         finite_layouts(data, &mut self.bindings.inline_params)
     }
@@ -231,11 +234,11 @@ impl Infer {
     fn holds_linear(&self, t: &Ty) -> bool {
         match t {
             Named(n, args) => {
-                let (grade, _, stored) = &self.bindings.data[n];
-                *grade == Grade::Linear
+                let info = &self.bindings.data[n];
+                info.grade == Grade::Linear
                     || args
                         .iter()
-                        .zip(stored)
+                        .zip(&info.stored)
                         .any(|(a, &s)| s && self.holds_linear(a))
             }
             Tuple(ts) => ts.iter().any(|t| self.holds_linear(t)),
@@ -275,7 +278,10 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some((_, bounds, _)) = self.bindings.data.get(n) else {
+        let Some(DataInfo {
+            ordered: bounds, ..
+        }) = self.bindings.data.get(n)
+        else {
             return Err(self.unknown_type(n, s));
         };
         if bounds.len() != args.len() {
@@ -295,7 +301,7 @@ impl Infer {
             if t.contains_forall() {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
-            if self.bindings.data[n].1[i] {
+            if self.bindings.data[n].ordered[i] {
                 self.constrain(&t, Constraint::COMPARABLE)?;
             }
             types.push(t);
@@ -620,19 +626,28 @@ impl Infer {
         }
     }
 
-    // Names a variant as source writes it in this scope. A prelude variant whose name a
-    // declaration shadows is qualified by its enum, as in `Option::None`, and is `None` when a
-    // declaration shadows that enum too.
-    fn variant_text(&self, n: &str) -> Option<String> {
+    // Writes a variant pattern with its rendered payload as source writes it in this scope. A
+    // prelude variant whose name a declaration shadows is qualified by its enum, as in
+    // `Option::None`, and is written `_` when a declaration shadows that enum too.
+    fn variant_text(&self, n: &str, payload: &[String]) -> String {
         let source = hir::source_name(n);
         let b = &self.bindings;
-        let shadowed =
-            source != n && (b.constructors.contains_key(source) || b.globals.contains_key(source));
-        let Some(c) = b.constructors.get(n).filter(|_| shadowed) else {
-            return Some(source.to_owned());
+        let shadowed = hir::is_internal(n)
+            && (b.constructors.contains_key(source) || b.globals.contains_key(source));
+        let name = match b.constructors.get(n).filter(|_| shadowed) {
+            None => source.to_owned(),
+            Some(c) => {
+                let owner = hir::source_name(&c.owner);
+                if b.data.contains_key(owner) {
+                    return "_".into();
+                }
+                format!("{owner}::{source}")
+            }
         };
-        let owner = hir::source_name(&c.owner);
-        (!b.data.contains_key(owner)).then(|| format!("{owner}::{source}"))
+        if payload.is_empty() {
+            return name;
+        }
+        format!("{name}({})", payload.join(", "))
     }
 
     // A witness describes an inhabited combination of values missed by every unguarded row.
@@ -756,11 +771,7 @@ impl Infer {
                 Pattern::Unit(_) => "()".into(),
                 Pattern::Bool(b, _) => b.to_string(),
                 Pattern::Integer(n, ..) => n.to_string(),
-                Pattern::Product(Shape::Variant(n), ..) => match self.variant_text(&n) {
-                    None => "_".into(),
-                    Some(v) if count == 0 => v,
-                    Some(v) => format!("{v}({})", parts.join(", ")),
-                },
+                Pattern::Product(Shape::Variant(n), ..) => self.variant_text(&n, &parts),
                 Pattern::Product(Shape::Tuple, ..) => format!(
                     "({}{})",
                     parts.join(", "),
