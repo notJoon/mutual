@@ -382,8 +382,23 @@ impl ReplSession {
             self.infer = infer;
             return Ok(false);
         }
+        // A session that starts with statements declares the prelude first.
+        let mut declared = None;
+        if let Some(prelude) = self.lower.prelude() {
+            let mut infer = self.infer.clone();
+            let module = Module {
+                functions: Vec::new(),
+                data: vec![prelude],
+            };
+            infer.declarations(&module).map_err(type_errors)?;
+            declared = Some(infer);
+        }
         let mut body = self.lower.statements(&tree).map_err(|e| vec![e])?;
-        let infer = self.infer.with_statements(&body).map_err(type_errors)?;
+        let infer = declared
+            .as_ref()
+            .unwrap_or(&self.infer)
+            .with_statements(&body)
+            .map_err(type_errors)?;
         strip_annotations(&mut body);
         let echo = self
             .vm

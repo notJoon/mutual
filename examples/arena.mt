@@ -1,13 +1,12 @@
 // Doubly linked list in an arena with branded, generation-checked handles.
 // The brand `b` is bound by `with_list`, so a handle cannot outlive its list or reach another list.
 // A removed slot bumps its generation, so an old handle to it is detected instead of aliasing.
-copy enum Link { Nil, At(usize) }
 
 copy struct Id<b> { i: usize, gen: u32 }
 
-copy struct Slot { val: i32, gen: u32, live: bool, prev: Link, next: Link }
+copy struct Slot { val: i32, gen: u32, live: bool, prev: Option<usize>, next: Option<usize> }
 
-struct List<b> { slots: [Slot; 4], head: Link, tail: Link, free: Link }
+struct List<b> { slots: [Slot; 4], head: Option<usize>, tail: Option<usize>, free: Option<usize> }
 
 fn with_list<r>(k: for<b> List<b> -> r) -> r {
   k(List::new())
@@ -15,11 +14,11 @@ fn with_list<r>(k: for<b> List<b> -> r) -> r {
 
 impl List<b> {
   fn new() -> List<b> {
-    mut slots = [Slot { val: 0, gen: 0, live: false, prev: Nil, next: Nil }; 4]
+    mut slots = [Slot { val: 0, gen: 0, live: false, prev: None, next: None }; 4]
     for i in 0..3usize {
-      slots[i].next := At(i + 1)
+      slots[i].next := Some(i + 1)
     }
-    List { slots, head: Nil, tail: Nil, free: At(0) }
+    List { slots, head: None, tail: None, free: Some(0) }
   }
 
   fn contains(&self, id: Id<b>) -> bool {
@@ -34,10 +33,10 @@ impl List<b> {
 
   fn alloc(&mut self, v: i32) -> usize {
     match self.free {
-      Nil -> panic()
-      At(i) -> {
+      None -> panic()
+      Some(i) -> {
         self.free := self.slots[i].next
-        self.slots[i] := Slot { val: v, live: true, prev: Nil, next: Nil, ..self.slots[i] }
+        self.slots[i] := Slot { val: v, live: true, prev: None, next: None, ..self.slots[i] }
         i
       }
     }
@@ -46,26 +45,26 @@ impl List<b> {
   fn push_back(&mut self, v: i32) -> Id<b> {
     i = self.alloc(v)
     match self.tail {
-      Nil -> self.head := At(i)
-      At(t) -> {
-        self.slots[t].next := At(i)
-        self.slots[i].prev := At(t)
+      None -> self.head := Some(i)
+      Some(t) -> {
+        self.slots[t].next := Some(i)
+        self.slots[i].prev := Some(t)
       }
     }
-    self.tail := At(i)
+    self.tail := Some(i)
     Id { i, gen: self.slots[i].gen }
   }
 
   fn push_front(&mut self, v: i32) -> Id<b> {
     i = self.alloc(v)
     match self.head {
-      Nil -> self.tail := At(i)
-      At(h) -> {
-        self.slots[h].prev := At(i)
-        self.slots[i].next := At(h)
+      None -> self.tail := Some(i)
+      Some(h) -> {
+        self.slots[h].prev := Some(i)
+        self.slots[i].next := Some(h)
       }
     }
-    self.head := At(i)
+    self.head := Some(i)
     Id { i, gen: self.slots[i].gen }
   }
 
@@ -74,23 +73,23 @@ impl List<b> {
     v = self.get(id)
     s = self.slots[id.i]
     match s.prev {
-      Nil -> self.head := s.next
-      At(p) -> self.slots[p].next := s.next
+      None -> self.head := s.next
+      Some(p) -> self.slots[p].next := s.next
     }
     match s.next {
-      Nil -> self.tail := s.prev
-      At(q) -> self.slots[q].prev := s.prev
+      None -> self.tail := s.prev
+      Some(q) -> self.slots[q].prev := s.prev
     }
     self.slots[id.i].live := false
     self.slots[id.i].gen := s.gen + 1
     self.slots[id.i].next := self.free
-    self.free := At(id.i)
+    self.free := Some(id.i)
     v
   }
 
   fn print_forward(&self) {
     mut cur = self.head
-    while let At(i) = cur {
+    while let Some(i) = cur {
       print(self.slots[i].val)
       cur := self.slots[i].next
     }
@@ -98,7 +97,7 @@ impl List<b> {
 
   fn print_backward(&self) {
     mut cur = self.tail
-    while let At(i) = cur {
+    while let Some(i) = cur {
       print(self.slots[i].val)
       cur := self.slots[i].prev
     }

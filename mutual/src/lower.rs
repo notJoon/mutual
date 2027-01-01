@@ -52,6 +52,23 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
     Cx::default().declarations(root)
 }
 
+// Declared ahead of the first declarations unless they name `Option`, `None`, or `Some`.
+const PRELUDE: &str = "copy enum Option<a> { None, Some(a) }";
+
+// Returns whether a struct or enum declares a name that the prelude would also declare.
+fn shadows_prelude(n: &Node) -> bool {
+    n.children().any(|part| {
+        let head = match part.kind() {
+            ATOM => part,
+            APPLY => part.first_child().unwrap_or(part),
+            _ => return false,
+        };
+        ["Option", "None", "Some"]
+            .iter()
+            .any(|name| head.text() == *name)
+    })
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Cx {
     data_params: HashMap<String, Vec<bool>>,
@@ -59,6 +76,8 @@ pub(crate) struct Cx {
     in_repl_body: bool,
     next: usize,
     locals: Vec<String>,
+    // Whether the prelude was declared or shadowed, which the first declarations decide.
+    prelude_decided: bool,
 }
 
 impl Cx {
@@ -71,7 +90,11 @@ impl Cx {
         let mut functions = Vec::new();
         let mut errors = Vec::new();
         let locals = std::mem::take(&mut self.locals);
-        let mut data = Vec::new();
+        self.prelude_decided |= file.items().any(|item| match item {
+            ast::Item::Other(n) => matches!(n.kind(), STRUCT | ENUM) && shadows_prelude(&n),
+            ast::Item::Fn(_) => false,
+        });
+        let mut data = Vec::from_iter(self.prelude());
         for item in file.items() {
             if let ast::Item::Other(n) = item {
                 if matches!(n.kind(), STRUCT | ENUM) {
@@ -102,6 +125,16 @@ impl Cx {
             return Ok(Module { functions, data });
         }
         Err(errors)
+    }
+
+    /// Declares the prelude the first time it is called, unless a declaration already shadowed it.
+    pub(crate) fn prelude(&mut self) -> Option<Data> {
+        if std::mem::replace(&mut self.prelude_decided, true) {
+            return None;
+        }
+        let root = syntax::parse_file(PRELUDE).syntax();
+        let node = root.first_child()?;
+        Some(self.data(&node).expect("the prelude is well formed"))
     }
 
     pub(crate) fn statements(&mut self, node: &Node) -> Result<Expr> {
