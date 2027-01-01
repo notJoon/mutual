@@ -146,11 +146,10 @@ impl Parser<'_> {
                         ..self.error(ErrorKind::InvalidPlace)
                     });
                 }
-                match compound {
-                    Some(op) => self.glue(op),
-                    None => {
-                        self.bump();
-                    }
+                if let Some(op) = compound {
+                    self.glue(op);
+                } else {
+                    self.bump();
                 }
                 self.expr()?;
                 STORE
