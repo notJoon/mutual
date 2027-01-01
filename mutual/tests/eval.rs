@@ -166,7 +166,8 @@ fn argument_annotation_can_determine_the_reborrowed_view_type() {
 
 #[test]
 fn annotated_polymorphic_fields_and_iterators_use_the_instantiated_grade() {
-    let src = "copy struct M<a> { flag: bool }
+    // `value` stores `a`, so the grade of `M<a>` depends on its argument.
+    let src = "copy struct M<a> { flag: bool, value: Option<a> }
         struct H { x: for<a> M<a> }
         fn take(x: M<bool>) { print(x.flag) }
         fn f(h: H, xs: for<a> [M<a>; 1]) {
@@ -174,7 +175,9 @@ fn annotated_polymorphic_fields_and_iterators_use_the_instantiated_grade() {
             take(h.x)
             for x in (xs : for<a> [M<a>; 1]) { take(x) }
         }
-        fn main() { f(H { x: M { flag: true } }, [M { flag: false }]) }";
+        fn main() {
+            f(H { x: M { flag: true, value: None } }, [M { flag: false, value: None }])
+        }";
     let mut out = Vec::new();
     eval(&check(src).unwrap(), &mut out).unwrap();
     assert_eq!(out, b"true\ntrue\nfalse\n");
