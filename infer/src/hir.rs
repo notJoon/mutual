@@ -148,7 +148,8 @@ impl Type {
         name == "bool" || crate::IntTy::from_suffix(name).is_some()
     }
 
-    /// Reports whether the type spells `name` anywhere, including under a binder that shadows it.
+    /// Reports whether the type refers to the type variable `name`. An inner `for<..>` that binds
+    /// the same name hides it.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Type::Ref(_, t, _) => t.mentions(name),
@@ -158,7 +159,7 @@ impl Type {
             Type::Tuple(ts) => ts.iter().any(|t| t.mentions(name)),
             Type::Array { element, .. } => element.mentions(name),
             Type::Arrow(ps, r) => ps.iter().any(|t| t.mentions(name)) || r.mentions(name),
-            Type::Forall(_, t) => t.mentions(name),
+            Type::Forall(names, t) => !names.iter().any(|n| n == name) && t.mentions(name),
         }
     }
 }

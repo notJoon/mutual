@@ -214,10 +214,7 @@ impl Infer {
                     c.owner == d.name
                         && c.fields.iter().any(|t| {
                             self.grade(t) == Grade::Linear
-                                || d.params.is_empty()
-                                    && t.any(&mut |p| {
-                                        matches!(p, Named(n, _) if self.bindings.data[n].0 == Grade::Linear)
-                                    })
+                                || d.params.is_empty() && self.holds_linear(t)
                         })
                 })
         }) {
@@ -227,6 +224,25 @@ impl Infer {
             self.bindings.data.get_mut(&d.name).unwrap().0 = Grade::Linear;
         }
         finite_layouts(data, &mut self.bindings.inline_params)
+    }
+
+    // Whether a linear declaration occurs in `t`, under arrows too, skipping the arguments of
+    // phantom parameters, which hold no value.
+    fn holds_linear(&self, t: &Ty) -> bool {
+        match t {
+            Named(n, args) => {
+                let (grade, _, stored) = &self.bindings.data[n];
+                *grade == Grade::Linear
+                    || args
+                        .iter()
+                        .zip(stored)
+                        .any(|(a, &s)| s && self.holds_linear(a))
+            }
+            Tuple(ts) => ts.iter().any(|t| self.holds_linear(t)),
+            Arr(ps, r) => ps.iter().any(|t| self.holds_linear(t)) || self.holds_linear(r),
+            Array { element: t, .. } | Ref(_, t) | All(_, t) => self.holds_linear(t),
+            _ => false,
+        }
     }
 
     pub(super) fn fail<T>(&mut self, kind: ErrorKind, span: TextRange) -> Result<T, ErrorKind> {
