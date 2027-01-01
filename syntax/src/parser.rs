@@ -601,7 +601,8 @@ impl<'a> Parser<'a> {
         self.list(GT, element)
     }
 
-    // Grouping preserves the inner expression's place or function-type property.
+    // Grouping and a type annotation preserve the inner expression's place or function-type
+    // property.
     fn tuple(
         &mut self,
         annotation: bool,
@@ -618,7 +619,7 @@ impl<'a> Parser<'a> {
             self.ty()?;
             self.need(R_PAREN)?;
             self.finish(start, ANNOTATION);
-            return Ok(false);
+            return Ok(first);
         }
         if self.eat(COMMA) {
             self.list(R_PAREN, |p| element(p).map(drop))?;

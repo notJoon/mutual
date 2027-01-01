@@ -166,6 +166,27 @@ const PAIRS: &[Pair] = &[
         verdict: Prints("0\n[1, 4]\n"),
     },
     Pair {
+        name: "compound assignment to an annotated place",
+        program: "fn main() { mut x = 1i32; $; print(x) }",
+        sugar: "(x : i32) += 1",
+        expansion: "x := x + 1",
+        verdict: Prints("2\n"),
+    },
+    Pair {
+        name: "compound assignment to a field of an annotated place",
+        program: "$RECORD fn main() { mut p = mk(); $; print(p) }",
+        sugar: "(p : P).a += 1",
+        expansion: "p.a := p.a + 1",
+        verdict: Prints("P { a: 2, b: true }\n"),
+    },
+    Pair {
+        name: "store to a field of an annotated place",
+        program: "$RECORD fn main() { mut p = mk(); $; print(p) }",
+        sugar: "(p : P).a := 2",
+        expansion: "p.a := 2",
+        verdict: Prints("P { a: 2, b: true }\n"),
+    },
+    Pair {
         name: "compound assignment that overflows",
         program: "fn main() { mut x = 255u8; $; print(x) }",
         sugar: "x += 1",
