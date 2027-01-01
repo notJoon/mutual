@@ -566,7 +566,7 @@ macro_rules! visit_children {
                 for stmt in stmts {
                     match stmt {
                         Stmt::Bind(_, _, x) | Stmt::Destructure(_, _, _, x) | Stmt::Expr(x) => $visit(x),
-                        Stmt::Store(place, value) => {
+                        Stmt::Store(place, _, value) => {
                             $visit(place);
                             $visit(value);
                         }
@@ -721,8 +721,9 @@ pub enum Stmt {
     Destructure(Pattern, TextRange, Binding, Expr),
     /// Declares a mutable local whose assignments must satisfy the full type, including any `for<..>`.
     Declare(Bound<String>, Type),
-    /// Writes to a local or projected place.
-    Store(Expr, Expr),
+    /// Writes to a local or projected place. A compound assignment `p op= e` carries its operator
+    /// and the statement's range, evaluates the place once, and stores `p op e`.
+    Store(Expr, Option<(ArithOp, TextRange)>, Expr),
     /// Evaluates an expression for its effects.
     Expr(Expr),
 }
@@ -775,7 +776,7 @@ pub fn free_vars(outer: &[String], params: &[(String, Option<Type>)], body: &Exp
                             p.bindings(bound);
                         }
                         Stmt::Declare(n, _) => bound.push(n),
-                        Stmt::Store(place, value) => {
+                        Stmt::Store(place, _, value) => {
                             visit(place, bound, names, outer);
                             visit(value, bound, names, outer);
                         }

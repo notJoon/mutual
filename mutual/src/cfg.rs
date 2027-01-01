@@ -5,7 +5,8 @@
 //! ownership bookkeeping beyond clearing moved whole-local registers.
 use crate::RuntimeKind;
 use infer::hir::{
-    self, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params, Pattern, Stmt,
+    self, ArithOp, Arm, BinOp, Bound, Builtin, Expr, ExprId, ExprKind as E, LogicOp, Params,
+    Pattern, Stmt,
 };
 use infer::{integer::Integer, Adjustment, Checked, Grade, InferredType as T, Mode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1156,6 +1157,31 @@ impl Builder<'_> {
         self.step(Unpack { root, fields }, span);
     }
 
+    // Applies a compound assignment's operator to the place's current value and `e`, as the
+    // binary expression `p op e` spanning the statement would.
+    fn compound(
+        &mut self,
+        place: ExprId,
+        mut current: Operand,
+        op: ArithOp,
+        e: &Expr,
+        span: TextRange,
+    ) -> Operand {
+        let sum = self.slot(place);
+        let mark = self.live.len();
+        // Read the place before evaluating an operand that could write it.
+        if self.needs_evaluation(e, false) {
+            let id = self.slot(place);
+            let at = current.1;
+            self.assign(id, Use(current), at);
+            current = read_id(id, at);
+        }
+        let value = self.operand(e, false, true);
+        self.assign(sum, Binary(BinOp::Arith(op), current, value), span);
+        self.leave(mark, span);
+        read_id(sum, span)
+    }
+
     fn stmt(&mut self, s: &Stmt, saved: bool) {
         let first = self.names.len();
         let span = match s {
@@ -1184,10 +1210,15 @@ impl Builder<'_> {
                 self.live.remove(pos);
                 *span
             }
-            Stmt::Store(v, e) => {
+            Stmt::Store(v, op, e) => {
                 let mark = self.live.len();
-                let (p, _) = self.place(v);
-                let input = self.operand(e, false, true);
+                let (p, span) = self.place(v);
+                let input = match op {
+                    Some((op, at)) => {
+                        self.compound(v.id, Operand(Read(p.clone()), span), *op, e, *at)
+                    }
+                    None => self.operand(e, false, true),
+                };
                 self.step(
                     Assign {
                         dst: p,

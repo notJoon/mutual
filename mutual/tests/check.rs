@@ -122,7 +122,6 @@ rejects! {
     syntax_error: "fn f() { @ }" => Syntax(syntax::ErrorKind::InvalidToken), "@",
     mono_local: "fn f() { id = x -> x; print(id(true)); print(id(1u8)) }" => Type(Mismatch), "1u8",
     bound: "fn f<a: Eq>() {}" => Lower(LowerKind::Unsupported), "a: Eq",
-    compound_assignment_index_call: "fn i() -> usize { 0 }\nfn f() { mut a = [1u8]; a[i()] += 1 }" => Lower(LowerKind::Unsupported), "a[i()]",
     arity: "fn add(x, y: i32) -> i32 { x + y }\nfn f() -> i32 { add(1) }" => Type(ArityMismatch), "add(1)",
     too_big: "fn f() -> u8 { 300 }" => Type(IntegerOutOfRange), "300",
     suffix_range: "fn f() { print(256u8) }" => Type(IntegerOutOfRange), "256u8",
