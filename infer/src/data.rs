@@ -55,15 +55,10 @@ fn inline_names<'a>(
         },
         Type::Apply(n, s, args) => {
             let n = declared(known, n);
-            let indices = used.get(&n);
-            names.push(Inline::Nominal(n, *s));
-            if let Some(indices) = indices {
-                for (i, a) in args.iter().enumerate() {
-                    if indices.contains(&i) {
-                        inline_names(a, known, used, scope, names);
-                    }
-                }
-            }
+            inline_arguments(n, *s, args, known, used, scope, names);
+        }
+        Type::Declared(n, s, args) => {
+            inline_arguments((**n).clone(), *s, args, known, used, scope, names);
         }
         Type::Array { element, len } => {
             if *len != 0 {
@@ -82,6 +77,26 @@ fn inline_names<'a>(
             scope.truncate(start);
         }
         Type::Ref(..) | Type::Unit | Type::Hole(_) | Type::Arrow(..) | Type::Field(..) => {}
+    }
+}
+
+fn inline_arguments<'a>(
+    n: Name,
+    s: TextRange,
+    args: &'a [Type],
+    known: &HashMap<Name, DataInfo>,
+    used: &HashMap<Name, HashSet<usize>>,
+    scope: &mut Vec<&'a str>,
+    names: &mut Vec<Inline>,
+) {
+    let indices = used.get(&n);
+    names.push(Inline::Nominal(n, s));
+    if let Some(indices) = indices {
+        for (i, a) in args.iter().enumerate() {
+            if indices.contains(&i) {
+                inline_names(a, known, used, scope, names);
+            }
+        }
     }
 }
 
@@ -295,6 +310,15 @@ impl Infer {
         let Some(name) = self.type_named(n) else {
             return Err(self.unknown_type(n, s));
         };
+        self.declared(name, s, args)
+    }
+
+    pub(super) fn declared(
+        &mut self,
+        name: Name,
+        s: TextRange,
+        args: &[Type],
+    ) -> Result<Ty, ErrorKind> {
         let bounds = &self.bindings.data[&name].ordered;
         if bounds.len() != args.len() {
             let message = format!(

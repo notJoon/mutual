@@ -1397,7 +1397,7 @@ impl Infer {
                 format!("expected a value, found struct `{name}`"),
                 Some(format!("construct it with `{name} {{ .. }}`").into()),
             )
-        } else if self.bindings.data.contains_key(&declared) {
+        } else if self.bound_type(name).is_some() || self.type_named(name).is_some() {
             (format!("expected a value, found type `{name}`"), None)
         } else {
             let locals = self.env.iter().filter_map(Local::source_name);
@@ -1960,6 +1960,7 @@ impl Infer {
             }
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
+            Type::Declared(n, span, args) => self.declared((**n).clone(), *span, args)?,
             Type::Field(record, i, args) => {
                 let args = args
                     .iter()

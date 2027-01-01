@@ -27,9 +27,10 @@ impl Infer {
         }
     }
 
-    // Whether the module declares a type named `text`, shadowing a prelude type of that name.
+    // Whether a type variable in scope or a module type is named `text`, shadowing a prelude
+    // type of that name.
     fn shadows_type(&self, text: &str) -> bool {
-        self.bindings.data.contains_key(&Name::module(text))
+        self.bound_type(text).is_some() || self.bindings.data.contains_key(&Name::module(text))
     }
 
     // Whether the module declares a constructor or function named `text`, shadowing a prelude

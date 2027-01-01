@@ -17,7 +17,7 @@ struct Kind {
     shadows_value: bool,
 }
 
-const KINDS: [Kind; 7] = [
+const KINDS: [Kind; 8] = [
     Kind {
         name: "fn",
         declaration: "fn {}(x: u8) -> u8 { x + 1 }",
@@ -75,6 +75,43 @@ const KINDS: [Kind; 7] = [
         shadows_type: false,
         shadows_value: false,
     },
+    Kind {
+        name: "impl type parameter of the prelude type",
+        declaration:
+            "impl Option<{}> { fn zz(self, d: {}) -> {} { match self { Some(v) -> v, _ -> d } } }",
+        usage: "print(Some(3u8).zz(1u8))",
+        output: "3",
+        shadows_type: false,
+        shadows_value: false,
+    },
+];
+
+/// Diagnostics inside a function whose type parameter `{}` is named like each prelude name. Each
+/// row lists, per name of `PRELUDE` in order, a text that a diagnostic must contain.
+const UNDER_TYPE_PARAMETER: [(&str, &str, [&str; 3]); 3] = [
+    (
+        "missing pattern",
+        "enum Level { None, Low }\nfn zz<{}>(x: {}) -> u8 { match Some(1u8) { Some(v) -> v } }",
+        [
+            "missing pattern: _",
+            "missing pattern: Option::None",
+            "missing pattern: Option::None",
+        ],
+    ),
+    (
+        "mismatch",
+        "fn zz<{}>(x: {}) -> {} { Some(1u8) }",
+        [
+            "expected `Option`, found `prelude::Option<_>`",
+            "expected `Some`, found `Option<_>`",
+            "expected `None`, found `Option<_>`",
+        ],
+    ),
+    (
+        "type in value position",
+        "fn zz<{}>(x: {}) -> u8 { y = Option; 1 }",
+        ["expected a value, found type `Option`"; 3],
+    ),
 ];
 
 /// Statements that use prelude names, with their output and the names each depends on.
@@ -151,6 +188,26 @@ fn a_declaration_shadows_only_its_own_prelude_name() {
                         "{} `{name}` ({mode}):\n{declaration}\n{}\nexpected {expected:?}, found {found:?}",
                         kind.name,
                         statements.join("\n")
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn a_type_parameter_shadows_the_prelude_type_in_diagnostics() {
+    let mut failures = Vec::new();
+    for (row, declaration, texts) in UNDER_TYPE_PARAMETER {
+        for (name, text) in PRELUDE.into_iter().zip(texts) {
+            let declaration = declaration.replace("{}", name);
+            let statements = ["print(0u8)".to_owned()];
+            for (mode, run) in [("file", file as fn(&_, &_) -> _), ("repl", repl)] {
+                let found = run(&declaration, &statements);
+                if !found.as_ref().is_err_and(|e| e.contains(text)) {
+                    failures.push(format!(
+                        "{row} `{name}` ({mode}):\n{declaration}\nexpected {text:?}, found {found:?}"
                     ));
                 }
             }

@@ -1074,30 +1074,32 @@ impl Cx {
         target: Result<(Type, Option<Name>)>,
         functions: &mut Vec<Function>,
     ) -> Result<()> {
-        let (owner, id) = target?;
+        let (target, id) = target?;
         let mut vars = Vec::new();
-        match &owner {
-            Type::Name(..) => {}
-            Type::Apply(_, _, args) => {
-                for arg in args {
-                    let Type::Name(var, _) = arg else {
-                        return Err(unsupported(n));
-                    };
-                    if vars.contains(var)
-                        || self.module.types.contains_key(var)
-                        || Type::is_primitive(var)
-                        || var == "Box"
-                    {
-                        return Err(unsupported(n));
-                    }
-                    vars.push(var.clone());
-                }
-            }
+        let (span, args) = match target {
+            Type::Name(_, span) => (span, Vec::new()),
+            Type::Apply(_, span, args) => (span, args),
             _ => return Err(unsupported(n)),
+        };
+        for arg in &args {
+            let Type::Name(var, _) = arg else {
+                return Err(unsupported(n));
+            };
+            if vars.contains(var)
+                || self.module.types.contains_key(var)
+                || Type::is_primitive(var)
+                || var == "Box"
+            {
+                return Err(unsupported(n));
+            }
+            vars.push(var.clone());
         }
         let Some(id) = id else {
             return Err(unsupported(n));
         };
+        // The head names the type it resolved to before the impl's type parameters, which may
+        // share its name, enter scope.
+        let owner = Type::Declared(id.clone().into(), span, args);
         let params = &self.decl(&id).ordered;
         if params.len() != vars.len() || n.children().any(|v| v.kind() == FOR_TYPE) {
             return Err(unsupported(n));

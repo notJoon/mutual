@@ -158,6 +158,11 @@ pub enum Type {
     Hole(ExprId),
     /// A nominal type name, its source range, and arguments that must contain no `for<..>`.
     Apply(String, TextRange, Vec<Type>),
+    /// A declared type that lowering already resolved, as an `impl` head is before the impl's
+    /// type parameters enter scope, with its source range and arguments. Only lowering
+    /// produces it.
+    #[doc(hidden)]
+    Declared(Box<Name>, TextRange, Vec<Type>),
     /// The type of field `.1` of record `.0` under the type arguments `.2`, as the record
     /// declares it, whatever the names in it mean where the field type is used.
     Field(Box<Name>, usize, Vec<Type>),
@@ -203,6 +208,7 @@ impl Type {
         match self {
             Type::Ref(m, t, span) => Type::Ref(*m, t.map(f).into(), *span),
             Type::Apply(n, span, ts) => Type::Apply(n.clone(), *span, all(ts, f)),
+            Type::Declared(n, span, ts) => Type::Declared(n.clone(), *span, all(ts, f)),
             Type::Field(n, i, ts) => Type::Field(n.clone(), *i, all(ts, f)),
             Type::Tuple(ts) => Type::Tuple(all(ts, f)),
             Type::Array { element, len } => Type::Array {
@@ -222,9 +228,10 @@ impl Type {
             return answer;
         }
         match self {
-            Type::Apply(_, _, ts) | Type::Field(_, _, ts) | Type::Tuple(ts) => {
-                ts.iter().any(|t| t.any(p))
-            }
+            Type::Apply(_, _, ts)
+            | Type::Declared(_, _, ts)
+            | Type::Field(_, _, ts)
+            | Type::Tuple(ts) => ts.iter().any(|t| t.any(p)),
             Type::Arrow(ps, r) => ps.iter().any(|t| t.any(p)) || r.any(p),
             Type::Ref(_, t, _) | Type::Array { element: t, .. } | Type::Forall(_, t) => t.any(p),
             Type::Unit | Type::Name(..) | Type::Hole(_) => false,
