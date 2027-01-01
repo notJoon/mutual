@@ -333,7 +333,11 @@ impl Session {
             cx.diverges = false;
             cx.vars = vars;
             for (i, (n, ty, _)) in params.into_iter().enumerate() {
-                cx.bind(&hir::Bound(ExprId(f.params.0 .0 + i), n), ty, false);
+                cx.bind(
+                    &hir::Bound(ExprId(f.params.0 .0 + i), n),
+                    ty,
+                    hir::Binding::Immutable,
+                );
             }
             cx.return_types.extend(result.clone());
             let body = match result {

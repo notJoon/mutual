@@ -415,6 +415,21 @@ impl Constraint {
     }
 }
 
+/// A local in scope while checking a body.
+#[derive(Clone)]
+struct Local {
+    name: String,
+    ty: Ty,
+    binding: hir::Binding,
+}
+
+impl Local {
+    /// The name a diagnostic may print, which a hidden temporary lacks.
+    fn source_name(&self) -> Option<&str> {
+        (self.binding != hir::Binding::Hidden).then_some(&self.name)
+    }
+}
+
 /// What inference needs of a declared type beyond its constructors.
 #[derive(Clone)]
 struct DataInfo {
@@ -508,7 +523,7 @@ struct Infer {
     pattern_integers: Vec<(Ty, i128, TextRange)>,
     first_id: usize,
     solutions: Vec<Option<Ty>>,
-    env: Vec<(String, Ty, bool)>,
+    env: Vec<Local>,
     vars: Vec<(String, usize)>,
     constraints: Vec<Constraint>,
     capture_error: Option<TextRange>,
@@ -547,13 +562,17 @@ impl Infer {
         slot
     }
 
-    fn bind(&mut self, hir::Bound(id, name): &hir::Bound<String>, ty: Ty, mutable: bool) {
+    fn bind(&mut self, hir::Bound(id, name): &hir::Bound<String>, ty: Ty, binding: hir::Binding) {
         *self.type_slot(*id) = Some(ty.clone());
-        self.env.push((name.clone(), ty, mutable));
+        self.env.push(Local {
+            name: name.clone(),
+            ty,
+            binding,
+        });
     }
 
     fn binding(&self, name: &str) -> Option<usize> {
-        self.env.iter().rposition(|(k, _, _)| k == name)
+        self.env.iter().rposition(|l| l.name == name)
     }
 
     // Consecutive IDs give each variable the same offset in the solution and constraint vectors.
@@ -711,7 +730,7 @@ impl Infer {
         let escaped = self
             .env
             .iter()
-            .map(|(n, t, _)| (Some(n), t))
+            .map(|l| (l.source_name(), &l.ty))
             .chain(self.return_types.iter().map(|t| (None, t)))
             .chain(roots.iter().map(|t| (None, *t)))
             .find_map(|(name, t)| {
@@ -925,7 +944,10 @@ impl Infer {
                 ExprKind::Var(n) => {
                     let binding = self.binding(n);
                     let captured = binding.is_some_and(|i| self.captured_bindings.contains(&i));
-                    if binding.is_some_and(|i| mode == Mode::Shared || self.env[i].2 && !captured) {
+                    if binding.is_some_and(|i| {
+                        mode == Mode::Shared
+                            || self.env[i].binding == hir::Binding::Mutable && !captured
+                    }) {
                         break None;
                     }
                     let (message, help) = match binding {
@@ -967,7 +989,7 @@ impl Infer {
         for (x, param) in xs.iter().zip(params) {
             let binding = match (&x.kind, &x.unannotated().kind) {
                 (ExprKind::Ann(..), ExprKind::Var(_)) => Some(self.infer(x)?),
-                (ExprKind::Var(n), _) => self.binding(n).map(|i| self.zonk(&self.env[i].1)),
+                (ExprKind::Var(n), _) => self.binding(n).map(|i| self.zonk(&self.env[i].ty)),
                 _ => None,
             };
             args.push((x, param, binding));
@@ -1367,7 +1389,7 @@ impl Infer {
         } else if self.bindings.data.contains_key(&declared) {
             (format!("expected a value, found type `{name}`"), None)
         } else {
-            let locals = self.env.iter().map(|(n, _, _)| n.as_str());
+            let locals = self.env.iter().filter_map(Local::source_name);
             let globals = self.bindings.globals.keys().map(String::as_str);
             let similar = similar_name(name, locals.chain(globals));
             (
@@ -1480,7 +1502,7 @@ impl Infer {
             }
             ExprKind::Var(n) => {
                 if let Some(i) = self.binding(n) {
-                    self.env[i].1.clone()
+                    self.env[i].ty.clone()
                 } else {
                     let Some((ty, target)) = self.bindings.globals.get(n).cloned() else {
                         return Err(self.unbound(n, e.span));
@@ -2208,10 +2230,14 @@ impl Infer {
                 if ann.is_none() && matches!(cx.zonk(&ty), Meta(_)) {
                     cx.unannotated_params.push(cx.env.len());
                 }
-                cx.bind(&hir::Bound(ExprId(params.0 .0 + i), n.clone()), ty, false);
+                cx.bind(
+                    &hir::Bound(ExprId(params.0 .0 + i), n.clone()),
+                    ty,
+                    hir::Binding::Immutable,
+                );
             }
             for i in cx.captured_bindings.clone() {
-                let (name, ty, _) = cx.env[i].clone();
+                let Local { name, ty, .. } = cx.env[i].clone();
                 let site = first_use(body, &name).unwrap_or(e.span);
                 let cap = Constraint {
                     capture_site: Some(site),
@@ -2238,7 +2264,7 @@ impl Infer {
         })();
         self.unannotated_params
             .truncate(self.unannotated_params.partition_point(|&i| i < start));
-        let param_tys = self.env.drain(start..).map(|(_, t, _)| t).collect();
+        let param_tys = self.env.drain(start..).map(|l| l.ty).collect();
         self.captured_bindings = captured_bindings;
         self.diverges = diverges;
         self.returned = returned;
@@ -2290,18 +2316,22 @@ impl Infer {
                     } else {
                         self.infer_sigma(e)?
                     };
-                    self.bind(n, ty, mutable);
+                    self.bind(n, ty, *binding);
                 }
-                Stmt::Destructure(p, span, _, v) => {
+                Stmt::Destructure(p, span, binding, v) => {
                     let ty = self.infer(v)?;
+                    let start = self.env.len();
                     self.pattern(p, &ty)?;
+                    for local in &mut self.env[start..] {
+                        local.binding = *binding;
+                    }
                     if self.witness(&[ty], vec![vec![p.clone()]]).is_some() {
                         return self.fail(ErrorKind::RefutableBinding, *span);
                     }
                 }
                 Stmt::Declare(n, annotation) => {
                     let ty = self.resolve(annotation)?;
-                    self.bind(n, ty, true);
+                    self.bind(n, ty, hir::Binding::Mutable);
                 }
                 Stmt::Store(place, value) => {
                     let ty = self.infer_sigma(place).inspect_err(|kind| {

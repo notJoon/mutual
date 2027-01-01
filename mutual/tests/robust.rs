@@ -79,7 +79,41 @@ fn mutations(source: &str) -> Vec<String> {
     for item in items {
         out.push(format!("{source}\n{item}"));
     }
+    out.extend(update_mutations(source));
     out
+}
+
+/// For each struct update with two listed fields, the second field reads the first by its
+/// label, and the base becomes a temporary. The label names no local, whatever lowering binds.
+fn update_mutations(source: &str) -> Vec<String> {
+    let root = syntax::parse_file(source).syntax();
+    let mut out = Vec::new();
+    for record in root.descendants().filter(|n| n.kind() == RECORD) {
+        let Some(base) = record.children().find(|n| n.kind() == BASE) else {
+            continue;
+        };
+        let fields: Vec<_> = record
+            .children()
+            .filter(|n| n.kind() == CONSTRAINT)
+            .collect();
+        let [first, second, ..] = &fields[..] else {
+            continue;
+        };
+        let label = |n: &syntax::SyntaxNode| n.first_token().map(|t| t.text().to_owned());
+        let (Some(first), Some(second)) = (label(first), label(second)) else {
+            continue;
+        };
+        let value = &base.text().to_string()[2..];
+        let mut mutant = source.to_owned();
+        mutant.replace_range(range(base.text_range()), &format!("..{{ {value} }}"));
+        mutant.replace_range(range(fields[1].text_range()), &format!("{second}: {first}"));
+        out.push(mutant);
+    }
+    out
+}
+
+fn range(r: TextRange) -> std::ops::Range<usize> {
+    r.start().into()..r.end().into()
 }
 
 thread_local! {

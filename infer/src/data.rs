@@ -489,7 +489,7 @@ impl Infer {
         match p {
             Pattern::Any(n) => {
                 if let Some(n) = n {
-                    self.bind(n, t.clone(), false);
+                    self.bind(n, t.clone(), hir::Binding::Immutable);
                 }
             }
             Pattern::Discard(id, _) => *self.type_slot(*id) = Some(t.clone()),
