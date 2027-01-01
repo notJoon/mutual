@@ -7,3 +7,7 @@ name = "Mutual"
 [[lean_exe]]
 name = "search"
 root = "Search"
+
+[[lean_exe]]
+name = "formation"
+root = "FormationSearch"
