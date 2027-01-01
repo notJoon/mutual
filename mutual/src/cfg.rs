@@ -276,8 +276,12 @@ pub(crate) struct Graph {
 impl Graph {
     /// Writes a place as source syntax, or returns `None` for a temporary or an index whose value
     /// is unknown. A view followed by a field or index is written as the automatic dereference.
+    /// Lowering names its hidden locals with `%`, so they count as temporaries here.
     pub fn name(&self, p: &Place) -> Option<String> {
         let mut name = self.locals[p.0 as usize].name.clone()?;
+        if infer::hir::is_internal(&name) {
+            return None;
+        }
         let mut derefs = 0;
         for (i, proj) in p.1.iter().enumerate() {
             match proj {
@@ -1528,7 +1532,7 @@ fn linear_grades_reach_locals() {
     let p = crate::check(
         "linear struct Tx { id: u32 }
          copy struct Wrap<a> { v: a }
-         fn f(p: forall a. (a -> a, Tx), w: Wrap<Box<Tx>>, a: forall a. (a, bool)) {
+         fn f(p: for<a> (a -> a, Tx), w: Wrap<Box<Tx>>, a: for<a> (a, bool)) {
              (_, Tx { id: n }) = p; print(n); Wrap { v } = w; Tx { id } = unbox(v); print(id)
          }",
     )

@@ -66,16 +66,14 @@ impl Parser<'_> {
         let mut place = !missing_start && self.prefix(before_body)?;
         let mut previous = None;
         while let Some((op, prec)) = self.operator() {
-            if prec < min {
+            if prec < min || self.compound().is_some() {
                 break;
             }
-            self.reject_assignment_operator(op)?;
+            self.reject_increment(op)?;
             let mut span = self.tokens[self.pos.i].span;
             if matches!(op, LT_LT | GT_GT | AMP_AMP) {
-                self.trivia();
-                self.pos.i += 1;
-                span = span.cover(self.tokens[self.pos.i].span);
-                self.consume(op, Event::Glue(op));
+                span = span.cover(self.tokens[self.pos.i + 1].span);
+                self.glue(op);
             } else {
                 self.bump();
             }
@@ -123,25 +121,17 @@ impl Parser<'_> {
         Ok(place)
     }
 
-    // Rejects `+=` and `++`, which would otherwise surface as a missing operand.
-    fn reject_assignment_operator(&self, op: SyntaxKind) -> Result {
-        let width = if matches!(op, LT_LT | GT_GT | AMP_AMP) {
-            2
-        } else {
-            1
-        };
-        let next = &self.tokens[self.pos.i + width];
-        let arithmetic = matches!(
-            op,
-            PLUS | MINUS | STAR | SLASH | PERCENT | AMP | PIPE | CARET | LT_LT | GT_GT
-        );
-        let construct = match (op, next.kind) {
-            (PLUS, PLUS) => Construct::Increment,
-            (_, EQ) if arithmetic => Construct::CompoundAssignment,
-            _ => return Ok(()),
-        };
+    // Rejects `++`, which would otherwise surface as a missing operand.
+    fn reject_increment(&self, op: SyntaxKind) -> Result {
+        let next = &self.tokens[self.pos.i + 1];
+        if (op, next.kind) != (PLUS, PLUS) {
+            return Ok(());
+        }
         let span = self.tokens[self.pos.i].span.cover(next.span);
-        Err(Error::new(ErrorKind::Unsupported(construct), span))
+        Err(Error::new(
+            ErrorKind::Unsupported(Construct::Increment),
+            span,
+        ))
     }
 
     fn prefix(&mut self, before_body: bool) -> Result<bool> {
@@ -194,6 +184,16 @@ impl Parser<'_> {
         Ok(place)
     }
 
+    // `..base` closes a struct literal and `..` a record pattern, so not even a trailing comma
+    // may follow them.
+    pub(super) fn record_end(&mut self, hint: &'static str) -> Result {
+        self.eat(NEWLINE);
+        if self.kind() == R_BRACE || self.implicit_close(R_BRACE) {
+            return Ok(());
+        }
+        self.expected(R_BRACE).map_err(|e| e.with_hint(Some(hint)))
+    }
+
     fn array(&mut self) -> Result<SyntaxKind> {
         self.need(L_BRACK)?;
         if self.eat(R_BRACK) {
@@ -228,9 +228,19 @@ impl Parser<'_> {
                 }
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
+                    if p.eat(DOT_DOT) {
+                        let hint =
+                            (p.kind() == R_BRACE).then_some("write the base, as in `..base`");
+                        p.expr().map_err(|e| e.with_hint(hint))?;
+                        p.finish(field, BASE);
+                        return p.record_end(
+                            "`..base` must be the last element, with no trailing comma",
+                        );
+                    }
                     p.name_atom()?;
-                    p.need(COLON)?;
-                    p.expr()?;
+                    if p.eat(COLON) {
+                        p.expr()?;
+                    }
                     p.finish(field, CONSTRAINT);
                     Ok(())
                 })?;

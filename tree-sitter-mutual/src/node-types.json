@@ -438,6 +438,10 @@
           "named": true
         },
         {
+          "type": "arrow_type",
+          "named": true
+        },
+        {
           "type": "binary",
           "named": true
         },
@@ -455,6 +459,10 @@
         },
         {
           "type": "field_expression",
+          "named": true
+        },
+        {
+          "type": "forall_type",
           "named": true
         },
         {
@@ -507,6 +515,14 @@
         },
         {
           "type": "tuple",
+          "named": true
+        },
+        {
+          "type": "tuple_type",
+          "named": true
+        },
+        {
+          "type": "type_name",
           "named": true
         }
       ]
@@ -638,6 +654,10 @@
           },
           {
             "type": "-",
+            "named": false
+          },
+          {
+            "type": "..",
             "named": false
           },
           {
@@ -1136,7 +1156,7 @@
           "named": true
         },
         {
-          "type": "identifier",
+          "type": "generics",
           "named": true
         },
         {
@@ -1970,6 +1990,97 @@
         {
           "type": "path",
           "named": true
+        },
+        {
+          "type": "record_base",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "record_base",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "array",
+          "named": true
+        },
+        {
+          "type": "binary",
+          "named": true
+        },
+        {
+          "type": "block",
+          "named": true
+        },
+        {
+          "type": "boolean",
+          "named": true
+        },
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "field_expression",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "if_expression",
+          "named": true
+        },
+        {
+          "type": "index",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "lambda",
+          "named": true
+        },
+        {
+          "type": "let_condition",
+          "named": true
+        },
+        {
+          "type": "match_expression",
+          "named": true
+        },
+        {
+          "type": "path",
+          "named": true
+        },
+        {
+          "type": "prefix",
+          "named": true
+        },
+        {
+          "type": "record",
+          "named": true
+        },
+        {
+          "type": "specialization",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        },
+        {
+          "type": "tuple",
+          "named": true
         }
       ]
     }
@@ -2554,11 +2665,19 @@
     "named": false
   },
   {
+    "type": "%=",
+    "named": false
+  },
+  {
     "type": "&",
     "named": false
   },
   {
     "type": "&&",
+    "named": false
+  },
+  {
+    "type": "&=",
     "named": false
   },
   {
@@ -2578,11 +2697,19 @@
     "named": false
   },
   {
+    "type": "*=",
+    "named": false
+  },
+  {
     "type": "+",
     "named": false
   },
   {
     "type": "+%",
+    "named": false
+  },
+  {
+    "type": "+=",
     "named": false
   },
   {
@@ -2599,6 +2726,10 @@
   },
   {
     "type": "-%",
+    "named": false
+  },
+  {
+    "type": "-=",
     "named": false
   },
   {
@@ -2619,6 +2750,10 @@
   },
   {
     "type": "/",
+    "named": false
+  },
+  {
+    "type": "/=",
     "named": false
   },
   {
@@ -2646,6 +2781,10 @@
     "named": false
   },
   {
+    "type": "<<=",
+    "named": false
+  },
+  {
     "type": "<=",
     "named": false
   },
@@ -2670,6 +2809,10 @@
     "named": false
   },
   {
+    "type": ">>=",
+    "named": false
+  },
+  {
     "type": "?",
     "named": false
   },
@@ -2683,6 +2826,10 @@
   },
   {
     "type": "^",
+    "named": false
+  },
+  {
+    "type": "^=",
     "named": false
   },
   {
@@ -2728,10 +2875,6 @@
   },
   {
     "type": "for",
-    "named": false
-  },
-  {
-    "type": "forall",
     "named": false
   },
   {
@@ -2844,6 +2987,10 @@
   },
   {
     "type": "|",
+    "named": false
+  },
+  {
+    "type": "|=",
     "named": false
   },
   {

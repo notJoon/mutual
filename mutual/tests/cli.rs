@@ -49,6 +49,7 @@ fn golden() {
         "poly_return",
         "poly_data",
         "dlist",
+        "arena",
         "parity",
         "errors/overflow",
         "errors/poly_overflow",
@@ -256,15 +257,30 @@ fn pipe_output_appears_while_the_program_runs() {
     assert_eq!(first_line(child, stdout, file).as_deref(), Some("true\n"));
 }
 
+#[cfg(unix)]
+fn closed_stdout() -> Stdio {
+    // On macOS, `std::io::pipe` sets `FD_CLOEXEC` after `pipe`, so a sibling test spawning a
+    // child can inherit the reader and keep the pipe open. Shutting down the write end of a
+    // socket pair makes the first write fail with `BrokenPipe` regardless of inherited fds.
+    let (_reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    std::os::fd::OwnedFd::from(writer).into()
+}
+
+#[cfg(not(unix))]
+fn closed_stdout() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
 #[test]
 fn closed_pipe_reports_the_first_print_location() {
     let file = std::env::temp_dir().join(format!("mutual-closed-pipe-{}.mt", std::process::id()));
     fs::write(&file, "fn main() { print(1u8); print(2u8) }").unwrap();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
     let o = mutual()
         .args(["run", file.to_str().unwrap()])
-        .stdout(writer)
+        .stdout(closed_stdout())
         .output()
         .unwrap();
     fs::remove_file(file).unwrap();
@@ -376,6 +392,20 @@ fn repl_preserves_primitive_types_when_a_later_type_shadows_them() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"true\n");
+}
+
+#[test]
+fn repl_later_declarations_shadow_only_their_own_prelude_names() {
+    let output = repl(
+        b"x = Some(1u8)\nenum Level { None, Low }\nx\nSome(2u8)\nNone\n\
+        match x { Option::None -> 0u8, Some(v) -> v }\nenum Option<a> { A(a) }\nx\n",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Some(1)\nSome(2)\nNone\n1\nSome(1)\n");
 }
 
 #[test]

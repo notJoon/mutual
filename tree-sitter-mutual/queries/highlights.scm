@@ -4,7 +4,7 @@
 (boolean) @constant.builtin
 
 ["import" "pub" "fn" "struct" "enum" "impl" "for" "trait" "copy" "linear"
- "view" "mut" "out" "from" "use" "where" "forall" "once" "dyn" "return"
+ "view" "mut" "out" "from" "use" "where" "once" "dyn" "return"
  "break" "continue" "if" "else" "match" "in" "while" "loop" "unsafe"] @keyword
 (let_condition "let" @keyword)
 "self" @variable.builtin
@@ -25,4 +25,5 @@
 (struct_definition (constraint (identifier) @property))
 
 ["=" ":=" "->" "+" "-" "*" "/" "%" "+%" "-%" "*%" "+|" "-|" "==" "!=" "<"
- "<=" ">" ">=" "&&" "||" "&" "|" "^" "<<" ">>" "!" "?" ".."] @operator
+ "<=" ">" ">=" "&&" "||" "&" "|" "^" "<<" ">>" "!" "?" ".." "+=" "-=" "*="
+ "/=" "%=" "&=" "|=" "^=" "<<=" ">>="] @operator

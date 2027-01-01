@@ -7,11 +7,10 @@ impl Parser<'_> {
 
     fn ty_inner(&mut self) -> Result<bool> {
         let start = self.mark();
-        if self.eat(FORALL_KW) {
-            self.name_atom()?;
-            while !self.eat(DOT) {
-                self.name_atom()?;
-            }
+        if self.eat(FOR_KW) {
+            let generics = self.mark();
+            self.angles(Self::maybe_typed_name)?;
+            self.finish(generics, GENERICS);
             let function = self.ty()?;
             self.finish(start, FORALL);
             return Ok(function);
@@ -81,6 +80,10 @@ impl Parser<'_> {
                 if self.kind() != IDENT {
                     return self.expected(Expected::Type);
                 }
+                if self.old_forall() {
+                    let error = self.unexpected(Expected::Type);
+                    return Err(error.hint("write `for<a> T` to quantify a type"));
+                }
                 self.path()?;
                 if self.kind() != LT {
                     return Ok(false);
@@ -91,5 +94,20 @@ impl Parser<'_> {
         };
         self.finish(start, kind);
         Ok(false)
+    }
+
+    // Recognizes the removed `forall a b. T` form so its error can suggest `for<a, b> T`.
+    fn old_forall(&self) -> bool {
+        if self.text() != "forall" {
+            return false;
+        }
+        let mut rest = self.tokens[self.pos.i + 1..]
+            .iter()
+            .filter(|t| !t.kind.is_trivia())
+            .map(|t| t.kind);
+        if rest.next() != Some(IDENT) {
+            return false;
+        }
+        rest.find(|&kind| kind != IDENT) == Some(DOT)
     }
 }

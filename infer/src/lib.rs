@@ -6,17 +6,17 @@
 //!
 //! Arbitrary-rank polymorphism and structural grades ([`Grade`]) interact under these rules:
 //! - Polymorphism comes only from annotations. Local bindings never acquire new quantifiers
-//!   through inference. An immutable local keeps any declared `forall` in its initializer's type.
+//!   through inference. An immutable local keeps any declared `for<..>` in its initializer's type.
 //! - A `mut` binding inferred from an initializer shares one instantiation across all uses.
 //!   An explicit declaration or an annotated initializer keeps its annotated type.
 //! - Instantiation is predicative. Type variables take only monotypes, which contain no
-//!   `forall`. The same holds for nominal type arguments, including the argument of `Box`.
+//!   `for<..>`. The same holds for nominal type arguments, including the argument of `Box`.
 //! - In inference mode, `if` and `match` stay polymorphic only when every branch is.
 //!   Mixed branches are instantiated and joined as monotypes.
 //! - Grades are ordered [`Grade::Copy`] < [`Grade::Affine`] < [`Grade::Linear`], defaulting to
 //!   `Affine`. Primitives and functions (`->`) are `Copy`, so higher-order functions may be
 //!   called repeatedly; tuples and nominal types propagate the maximum grade of their arguments.
-//! - Function, `forall`, and `impl` type parameters are unrestricted (`<= Affine`): they never
+//! - Function, `for<..>`, and `impl` type parameters are unrestricted (`<= Affine`): they never
 //!   assume `Copy` and reject linear arguments with [`ErrorKind::LinearTypeArgument`]. Nominal
 //!   data parameters (including `Box` via `box`/`unbox`) accept `Linear` arguments.
 //! - Shared views are `Copy`, exclusive views are `Affine`. Both are excluded from ordinary data
@@ -90,11 +90,11 @@ pub enum ErrorKind {
     /// A field or variant payload of a `copy` declaration fails the structural Copy check
     /// even with the declaration's own type parameters assumed Copy.
     NonCopyField,
-    /// A non-generic declaration mentions a linear type (including inside `forall` or `->`)
+    /// A non-generic declaration mentions a linear type (including inside `for<..>` or `->`)
     /// without declaring itself `linear`. Generic `Affine` declarations instead propagate
     /// linearity from their arguments or promote their base grade when a field is always linear.
     LinearField,
-    /// A linear type was supplied to an unrestricted function, `forall`, or `impl` type parameter.
+    /// A linear type was supplied to an unrestricted function, `for<..>`, or `impl` type parameter.
     /// When the parameter has a source declaration, [`Diagnostic::related`] points to it.
     LinearTypeArgument,
     /// A closure captures a view or a value whose type is not [`Grade::Copy`]. Reported after type checking
@@ -275,7 +275,7 @@ impl Ty {
     }
 
     fn subst(&self, replacements: &HashMap<usize, Ty>) -> Ty {
-        // An inner forall owns its bound IDs, so substitution leaves those occurrences intact.
+        // An inner `for<..>` owns its bound IDs, so substitution leaves those occurrences intact.
         self.map(&mut |t| match t {
             Rigid(id) => replacements.get(id).cloned(),
             All(ids, body) if ids.iter().any(|id| replacements.contains_key(id)) => {
@@ -295,8 +295,15 @@ impl Ty {
             Ref(Mode::Shared, _) | Integer(_) | Bool | Unit | Arr(..) => return Grade::Copy,
             Array { element, .. } => return element.grade(bindings, meta),
             Tuple(ts) => (Grade::Copy, ts),
-            Named(n, ts) => (bindings.data[n].0, ts),
-            // Source forall binders already have their unrestricted bound in the context.
+            Named(n, ts) => {
+                let info = &bindings.data[n];
+                return ts
+                    .iter()
+                    .zip(&info.stored)
+                    .filter(|&(_, &s)| s)
+                    .fold(info.grade, |g, (t, _)| g.max(t.grade(bindings, meta)));
+            }
+            // Source `for<..>` binders already have their unrestricted bound in the context.
             All(_, t) => return t.grade(bindings, meta),
             Rigid(i) | Skolem { binder: i, .. } => return bindings.parameters[*i].usage,
             Meta(i) => return meta(*i),
@@ -407,12 +414,22 @@ impl Constraint {
     }
 }
 
+/// What inference needs of a declared type beyond its constructors.
+#[derive(Clone)]
+struct DataInfo {
+    grade: Grade,
+    /// Whether each parameter must be comparable.
+    ordered: Vec<bool>,
+    /// Whether some field mentions each parameter.
+    stored: Vec<bool>,
+}
+
 #[derive(Clone, Default)]
 struct Bindings {
     parameters: Vec<Constraint>,
     /// Declared name of each type binder, parallel to `parameters`.
     names: Vec<String>,
-    data: HashMap<String, (Grade, Vec<bool>)>,
+    data: HashMap<String, DataInfo>,
     inline_params: HashMap<String, std::collections::HashSet<usize>>,
     // Global signatures are closed, so they live outside the local inference environment.
     globals: HashMap<String, (Ty, Option<usize>)>,
@@ -480,6 +497,8 @@ struct Infer {
     adjustments: HashMap<ExprId, Adjustment>,
     array_lengths: HashMap<ExprId, usize>,
     fields: HashMap<ExprId, usize>,
+    // The type each annotation hole stands for in the current body.
+    holes: HashMap<ExprId, Ty>,
     print_by_value: HashMap<ExprId, bool>,
     panics: std::collections::HashSet<ExprId>,
     pattern_integers: Vec<(Ty, i128, TextRange)>,
@@ -592,7 +611,7 @@ impl Infer {
         }
     }
 
-    // Predicative unification rejects forall anywhere in either type, so its verdict is independent of constraint order (§5.7).
+    // Predicative unification rejects `for<..>` anywhere in either type, so its verdict is independent of constraint order (§5.7).
     fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), ErrorKind> {
         let (a, b) = (self.zonk(a), self.zonk(b));
         if a.contains_forall() || b.contains_forall() {
@@ -835,7 +854,7 @@ impl Infer {
         } else {
             (&target, &src)
         };
-        let mut printer = self.printer().naming_metas();
+        let mut printer = self.printer().naming_metas().distinguishing(&[var, ty]);
         let message = format!(
             "infinite type: `{}` would have to equal `{}`",
             printer.text(var),
@@ -1088,7 +1107,7 @@ impl Infer {
         e: Option<&Expr>,
     ) -> ErrorKind {
         let (src, target) = (self.zonk(src), self.zonk(target));
-        let mut printer = self.printer();
+        let mut printer = self.printer().distinguishing(&[&src, &target]);
         let expected = printer.text(&target);
         let found = printer.text(&src);
         let bound = match target {
@@ -1363,6 +1382,7 @@ impl Infer {
     ) -> ErrorKind {
         let path = format!("{owner}::{method}");
         if let Some((_, None)) = self.bindings.methods.get(&path) {
+            let path = hir::source_name(&path);
             return self.describe_error(
                 ErrorKind::UnknownMethod,
                 span,
@@ -1436,7 +1456,8 @@ impl Infer {
         let t = match &e.kind {
             ExprKind::Var(n) if n.contains("::") => {
                 let Some(&(target, _)) = self.bindings.methods.get(n) else {
-                    let names = self.bindings.methods.keys().map(String::as_str);
+                    let n = hir::source_name(n);
+                    let names = self.bindings.methods.keys().map(|m| hir::source_name(m));
                     let help = similar_name(n, names).map(|m| format!("did you mean `{m}`?"));
                     return Err(self.describe_error(
                         ErrorKind::UnknownMethod,
@@ -1878,6 +1899,14 @@ impl Infer {
             }
             Type::Unit => Unit,
             Type::Apply(n, span, args) => self.nominal(n, *span, args)?,
+            Type::Hole(id) => match self.holes.get(id) {
+                Some(t) => self.zonk(t),
+                None => {
+                    let t = self.meta();
+                    self.holes.insert(*id, t.clone());
+                    t
+                }
+            },
             Type::Name(n, span)
                 if self.bound_type(n).is_none() && self.bindings.data.contains_key(n) =>
             {
@@ -2060,7 +2089,7 @@ impl Infer {
     }
 
     // Joins `if` and `match` branches in inference mode (§7.1). The result is a polytype only
-    // when every branch has a top level `forall`. Otherwise all branches are instantiated.
+    // when every branch has a top level `for<..>`. Otherwise all branches are instantiated.
     // Either way every branch must be equivalent to the first under `sub` in both directions,
     // so the verdict does not depend on branch order. A diverged branch whose type is an
     // unconstrained meta is skipped. A constrained one, such as an integer literal, still joins.

@@ -66,12 +66,11 @@ impl Parser<'_> {
         let checkpoint = self.checkpoint();
         if self.eat(MUT_KW) {
             self.name_atom()?;
-            let kind = if self.eat(COLON) {
+            let annotated = self.eat(COLON);
+            if annotated {
                 self.ty()?;
-                if self.kind() == EQ {
-                    let error = self.unexpected(Expected::StatementEnd);
-                    return Err(error.hint("annotate the value, as in `mut x = (1 : i32)`"));
-                }
+            }
+            let kind = if annotated && self.kind() != EQ {
                 MUT_DECL
             } else {
                 self.need(EQ)?;
@@ -84,17 +83,21 @@ impl Parser<'_> {
         let binding_candidate = match self.kind() {
             L_PAREN | L_BRACK => true,
             MINUS => self.next() == INTEGER,
-            IDENT => matches!(self.next(), EQ | COLON_COLON | L_PAREN | L_BRACE),
-            token => (token == UNDERSCORE || self.literal()) && self.next() == EQ,
+            IDENT => matches!(self.next(), EQ | COLON | COLON_COLON | L_PAREN | L_BRACE),
+            token => (token == UNDERSCORE || self.literal()) && matches!(self.next(), EQ | COLON),
         };
-        if binding_candidate {
-            if self.pattern().is_ok() && self.eat(EQ) {
+        if binding_candidate && self.pattern().is_ok() {
+            // After `pattern :` only a type can follow, so its own error is the one to report.
+            if self.eat(COLON) {
+                self.ty()?;
+            }
+            if self.eat(EQ) {
                 self.expr()?;
                 self.finish(checkpoint.event, BIND);
                 return Ok(());
             }
-            self.rewind(checkpoint);
         }
+        self.rewind(checkpoint);
         self.statement_body(checkpoint, false)
     }
 
@@ -129,9 +132,10 @@ impl Parser<'_> {
                     let error = self.unexpected(Expected::StatementEnd);
                     self.bump();
                     let _ = self.ty();
-                    return Err(error.hint("annotate the value, as in `x = (1 : i32)`"));
+                    return Err(error.hint("annotate a binding as in `x: i32 = 1`"));
                 }
-                if self.kind() != COLON_EQ {
+                let compound = self.compound();
+                if self.kind() != COLON_EQ && compound.is_none() {
                     return Ok(());
                 }
                 if !place {
@@ -139,10 +143,16 @@ impl Parser<'_> {
                         span: self.tokens[checkpoint.cursor.i]
                             .span
                             .cover(self.tokens[self.pos.prev].span),
-                        ..self.error(ErrorKind::InvalidPlace)
+                        ..self.error(ErrorKind::InvalidPlace {
+                            op: compound.unwrap_or(COLON_EQ),
+                        })
                     });
                 }
-                self.bump();
+                if let Some(op) = compound {
+                    self.glue(op);
+                } else {
+                    self.bump();
+                }
                 self.expr()?;
                 STORE
             }
@@ -181,6 +191,12 @@ impl Parser<'_> {
             } else if self.eat(L_BRACE) {
                 self.list(R_BRACE, |p| {
                     let field = p.mark();
+                    if p.eat(DOT_DOT) {
+                        p.finish(field, REST);
+                        return p.record_end(
+                            "`..` must end the pattern, with no base or trailing comma",
+                        );
+                    }
                     p.name_atom()?;
                     if p.eat(COLON) {
                         p.pattern()?;

@@ -69,7 +69,7 @@ fn inline_names<'a>(
             inline_names(body, used, scope, names);
             scope.truncate(start);
         }
-        Type::Ref(..) | Type::Unit | Type::Arrow(..) => {}
+        Type::Ref(..) | Type::Unit | Type::Hole(_) | Type::Arrow(..) => {}
     }
 }
 
@@ -145,12 +145,28 @@ struct Inhabitance {
 impl Infer {
     pub(super) fn declarations(&mut self, data: &[Data]) -> Result<(), Diagnostic> {
         for d in data {
-            let bounds = d.params.iter().map(|p| d.ord.contains(p)).collect();
-            self.bindings.data.insert(d.name.clone(), (d.grade, bounds));
+            let ordered = d.params.iter().map(|p| d.ord.contains(p)).collect();
+            // A parameter no field mentions holds no value, so it does not affect the grade.
+            let stored = d
+                .params
+                .iter()
+                .map(|p| {
+                    d.constructors
+                        .iter()
+                        .flat_map(|(_, f)| f)
+                        .any(|t| t.mentions(p))
+                })
+                .collect();
+            let info = DataInfo {
+                grade: d.grade,
+                ordered,
+                stored,
+            };
+            self.bindings.data.insert(d.name.clone(), info);
         }
         for d in data {
             let ids = self.bind_types(&d.params);
-            for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].1) {
+            for (&id, &ord) in ids.iter().zip(&self.bindings.data[&d.name].ordered) {
                 let mut c = [Constraint::VIEW_FREE, Constraint::COMPARABLE][usize::from(ord)];
                 if d.grade == Grade::Copy {
                     c.usage = Grade::Copy;
@@ -196,24 +212,40 @@ impl Infer {
         // Generic `Affine` wrappers with fixed linear fields promote to `Linear`. Non-generic
         // declarations also scan inside `->` (`Grade::Copy`) so hidden linear mentions are caught.
         while let Some(d) = data.iter().find(|d| {
-            self.bindings.data[&d.name].0 != Grade::Linear
+            self.bindings.data[&d.name].grade != Grade::Linear
                 && self.bindings.constructors.values().any(|c| {
                     c.owner == d.name
                         && c.fields.iter().any(|t| {
                             self.grade(t) == Grade::Linear
-                                || d.params.is_empty()
-                                    && t.any(&mut |p| {
-                                        matches!(p, Named(n, _) if self.bindings.data[n].0 == Grade::Linear)
-                                    })
+                                || d.params.is_empty() && self.holds_linear(t)
                         })
                 })
         }) {
             if d.params.is_empty() {
                 return Err(module::diagnostic(ErrorKind::LinearField, d.span));
             }
-            self.bindings.data.get_mut(&d.name).unwrap().0 = Grade::Linear;
+            self.bindings.data.get_mut(&d.name).unwrap().grade = Grade::Linear;
         }
         finite_layouts(data, &mut self.bindings.inline_params)
+    }
+
+    // Whether a linear declaration occurs in `t`, under arrows too, skipping the arguments of
+    // phantom parameters, which hold no value.
+    fn holds_linear(&self, t: &Ty) -> bool {
+        match t {
+            Named(n, args) => {
+                let info = &self.bindings.data[n];
+                info.grade == Grade::Linear
+                    || args
+                        .iter()
+                        .zip(&info.stored)
+                        .any(|(a, &s)| s && self.holds_linear(a))
+            }
+            Tuple(ts) => ts.iter().any(|t| self.holds_linear(t)),
+            Arr(ps, r) => ps.iter().any(|t| self.holds_linear(t)) || self.holds_linear(r),
+            Array { element: t, .. } | Ref(_, t) | All(_, t) => self.holds_linear(t),
+            _ => false,
+        }
     }
 
     pub(super) fn fail<T>(&mut self, kind: ErrorKind, span: TextRange) -> Result<T, ErrorKind> {
@@ -222,7 +254,7 @@ impl Infer {
     }
 
     pub(super) fn unknown_type(&mut self, name: &str, span: TextRange) -> ErrorKind {
-        let names = self.bindings.data.keys().map(String::as_str);
+        let names = self.bindings.data.keys().map(|n| hir::source_name(n));
         let help = similar_name(name, names).map(|n| format!("did you mean `{n}`?").into());
         self.describe_error(
             ErrorKind::UnknownType,
@@ -246,12 +278,16 @@ impl Infer {
         s: TextRange,
         args: &[Type],
     ) -> Result<Ty, ErrorKind> {
-        let Some((_, bounds)) = self.bindings.data.get(n) else {
+        let Some(DataInfo {
+            ordered: bounds, ..
+        }) = self.bindings.data.get(n)
+        else {
             return Err(self.unknown_type(n, s));
         };
         if bounds.len() != args.len() {
             let message = format!(
-                "`{n}` expects {} but {} {} supplied",
+                "`{}` expects {} but {} {} supplied",
+                hir::source_name(n),
                 count(bounds.len(), "type argument"),
                 args.len(),
                 was(args.len())
@@ -265,7 +301,7 @@ impl Infer {
             if t.contains_forall() {
                 return self.fail(ErrorKind::PolymorphicTypeArgument, s);
             }
-            if self.bindings.data[n].1[i] {
+            if self.bindings.data[n].ordered[i] {
                 self.constrain(&t, Constraint::COMPARABLE)?;
             }
             types.push(t);
@@ -348,7 +384,7 @@ impl Infer {
         };
         if fields.len() != args.len() {
             let subject = match shape {
-                Shape::Variant(n) | Shape::Record(n, _) => format!("`{n}`"),
+                Shape::Variant(n) | Shape::Record(n, _) => format!("`{}`", hir::source_name(n)),
                 _ => "this constructor".into(),
             };
             return Err(self.arity_error(
@@ -427,7 +463,7 @@ impl Infer {
             self.blame(kind, span);
             return kind;
         }
-        let mut printer = self.printer();
+        let mut printer = self.printer().distinguishing(&[t, pattern]);
         let expected = printer.text(t);
         let found = printer.text(pattern);
         let message =
@@ -479,7 +515,8 @@ impl Infer {
                         unreachable!("tuple and array patterns fix their own length")
                     };
                     let message = format!(
-                        "`{n}` has {} but the pattern `{p}` has {}",
+                        "`{}` has {} but the pattern `{p}` has {}",
+                        hir::source_name(n),
                         count(fields.len(), "field"),
                         ps.len()
                     );
@@ -587,6 +624,30 @@ impl Infer {
             Tuple(ts) => ts.iter().all(|t| self.inhabited(t, vars, search)),
             _ => true,
         }
+    }
+
+    // Writes a variant pattern with its rendered payload as source writes it in this scope. A
+    // prelude variant whose name a declaration shadows is qualified by its enum, as in
+    // `Option::None`, and is written `_` when a declaration shadows that enum too.
+    fn variant_text(&self, n: &str, payload: &[String]) -> String {
+        let source = hir::source_name(n);
+        let b = &self.bindings;
+        let shadowed = hir::is_internal(n)
+            && (b.constructors.contains_key(source) || b.globals.contains_key(source));
+        let name = match b.constructors.get(n).filter(|_| shadowed) {
+            None => source.to_owned(),
+            Some(c) => {
+                let owner = hir::source_name(&c.owner);
+                if b.data.contains_key(owner) {
+                    return "_".into();
+                }
+                format!("{owner}::{source}")
+            }
+        };
+        if payload.is_empty() {
+            return name;
+        }
+        format!("{name}({})", payload.join(", "))
     }
 
     // A witness describes an inhabited combination of values missed by every unguarded row.
@@ -710,8 +771,7 @@ impl Infer {
                 Pattern::Unit(_) => "()".into(),
                 Pattern::Bool(b, _) => b.to_string(),
                 Pattern::Integer(n, ..) => n.to_string(),
-                Pattern::Product(Shape::Variant(n), ..) if count == 0 => n,
-                Pattern::Product(Shape::Variant(n), ..) => format!("{n}({})", parts.join(", ")),
+                Pattern::Product(Shape::Variant(n), ..) => self.variant_text(&n, &parts),
                 Pattern::Product(Shape::Tuple, ..) => format!(
                     "({}{})",
                     parts.join(", "),
@@ -721,6 +781,7 @@ impl Infer {
                 Pattern::Product(Shape::Box, ..) => unreachable!(),
                 Pattern::Product(Shape::Record(n, ls), ..) => {
                     let s = ls.iter().zip(parts).map(|(l, p)| format!("{l}: {p}"));
+                    let n = hir::source_name(&n);
                     format!("{n} {{ {} }}", s.collect::<Vec<_>>().join(", "))
                 }
             };

@@ -310,9 +310,17 @@ impl Binding {
         self.0.first_child()
     }
 
+    /// Returns the annotated type in `x: T = e`.
+    pub fn ty(&self) -> Option<Type> {
+        let mut children = self.0.children();
+        let ty = children.nth(1)?;
+        children.next()?;
+        Type::cast(ty)
+    }
+
     /// Returns the value node.
     pub fn value(&self) -> Option<Expr> {
-        Expr::cast(self.0.children().nth(1)?)
+        Expr::cast(self.0.last_child()?)
     }
 }
 
@@ -502,6 +510,13 @@ impl Store {
         Expr::cast(self.0.first_child()?)
     }
 
+    /// Returns the operator of a compound assignment such as `+=`, or `None` for a plain `:=`.
+    pub fn compound_op(&self) -> Option<SyntaxKind> {
+        tokens(&self.0)
+            .map(|t| t.kind())
+            .find(|&kind| kind != COLON_EQ)
+    }
+
     /// Returns the value node.
     pub fn value(&self) -> Option<Expr> {
         Expr::cast(self.0.children().nth(1)?)
@@ -526,11 +541,10 @@ impl Forall {
         Type::cast(self.0.last_child()?)
     }
 
-    /// Iterates over the declared names.
-    pub fn names(&self) -> impl Iterator<Item = SyntaxNode> {
-        let last = self.0.last_child();
-        self.0
-            .children()
-            .take_while(move |n| Some(n) != last.as_ref())
+    /// Iterates over the binders, each a name or a name with a bound.
+    pub fn binders(&self) -> impl Iterator<Item = SyntaxNode> {
+        child(&self.0, GENERICS)
+            .into_iter()
+            .flat_map(|n| n.children())
     }
 }

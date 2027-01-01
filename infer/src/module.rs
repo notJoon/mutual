@@ -126,7 +126,7 @@ impl Checked {
     /// Returns the ownership grade of an expression, binding, or [`Pattern::Discard`] wildcard.
     ///
     /// Primitives and function types (`->`) are [`Grade::Copy`]. Tuples and nominal types combine
-    /// their declaration grade with the maximum grade of their type arguments. A `forall` binding
+    /// their declaration grade with the maximum grade of their type arguments. A `for<..>` binding
     /// takes the grade of its body with its binders treated as unrestricted ([`Grade::Affine`]),
     /// whereas a field read or call uses the instantiated grade at that use site. An unsolved
     /// metavariable counts as `Copy` when constrained by a closure capture and `Affine` otherwise.
@@ -207,7 +207,12 @@ impl Default for Session {
     fn default() -> Self {
         let mut entry = Infer::default();
         let b = &mut entry.bindings;
-        b.data.insert("Box".into(), (Grade::Affine, vec![false]));
+        let info = DataInfo {
+            grade: Grade::Affine,
+            ordered: vec![false],
+            stored: vec![true],
+        };
+        b.data.insert("Box".into(), info);
         let mut def = |name: &str, c, f: fn(Ty, Ty) -> (Vec<Ty>, Ty)| {
             let a = b.parameter(c, "a");
             let (args, res) = f(Rigid(a), Named("Box".into(), vec![Rigid(a)]));
@@ -265,7 +270,8 @@ impl Session {
             };
             if checked.signatures.contains_key(&f.name) {
                 let mut d = diagnostic(ErrorKind::DuplicateFunction, f.name_span);
-                d.message = format!("function `{}` is defined more than once", f.name);
+                let name = hir::source_name(&f.name);
+                d.message = format!("function `{name}` is defined more than once");
                 d.related = module.functions[..position]
                     .iter()
                     .find(|g| g.name == f.name)
@@ -343,6 +349,7 @@ impl Session {
             cx.first_id += cx.solutions.len();
             cx.constraints.clear();
             cx.solutions.clear();
+            cx.holes.clear();
         }
 
         cx.take_errors(errors)?;

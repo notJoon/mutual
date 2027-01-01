@@ -133,8 +133,6 @@ pub enum Construct {
     Const,
     /// Reports a `use` declaration.
     Use,
-    /// Reports an operator such as `+=`.
-    CompoundAssignment,
     /// Reports `++`.
     Increment,
     /// Reports a literal such as `1.5`.
@@ -153,7 +151,6 @@ impl fmt::Display for Construct {
             Self::Let => "bindings are written without `let`",
             Self::Const => "`const` items are not supported",
             Self::Use => "`use` declarations are not supported",
-            Self::CompoundAssignment => "compound assignment is not supported",
             Self::Increment => "increment operators are not supported",
             Self::Float => "floating-point literals are not supported",
             Self::Char => "character literals are not supported",
@@ -199,7 +196,10 @@ pub enum ErrorKind {
         second: SyntaxKind,
     },
     /// Reports an invalid assignment target.
-    InvalidPlace,
+    InvalidPlace {
+        /// Identifies the assignment operator, `:=` or a compound one.
+        op: SyntaxKind,
+    },
     /// Reports a statement outside a function.
     TopLevelStatement,
     /// Reports an item declared inside a function body.
@@ -279,15 +279,13 @@ impl Error {
             ErrorKind::NonAssociative { .. } | ErrorKind::MixedBitwise { .. } => {
                 "use parentheses to group the operators"
             }
-            ErrorKind::InvalidPlace => "`:=` needs a variable, field, index, or `*` place",
+            ErrorKind::InvalidPlace { op } => place_help(op),
             ErrorKind::NestingLimit => "split the code with intermediate bindings or functions",
             ErrorKind::ItemInFunction => "move the declaration out of the function",
             ErrorKind::Unsupported(Construct::Let) => {
                 "write `x = 1`, or `mut x = 1` for a mutable binding"
             }
-            ErrorKind::Unsupported(Construct::CompoundAssignment | Construct::Increment) => {
-                "write `x := x + 1`"
-            }
+            ErrorKind::Unsupported(Construct::Increment) => "write `x += 1`",
             ErrorKind::Unsupported(Construct::BlockComment) => "use `//` line comments",
             _ => return None,
         })
@@ -303,6 +301,34 @@ impl Error {
             _ => None,
         }
     }
+}
+
+macro_rules! place_help {
+    ($op:expr, $($kind:ident => $spelling:literal),+ $(,)?) => {
+        match $op {
+            $(SyntaxKind::$kind => concat!(
+                "`", $spelling, "` needs a variable, field, index, or `*` place"
+            ),)+
+            _ => "assignment needs a variable, field, index, or `*` place",
+        }
+    };
+}
+
+fn place_help(op: SyntaxKind) -> &'static str {
+    place_help!(
+        op,
+        COLON_EQ => ":=",
+        PLUS_EQ => "+=",
+        MINUS_EQ => "-=",
+        STAR_EQ => "*=",
+        SLASH_EQ => "/=",
+        PERCENT_EQ => "%=",
+        AMP_EQ => "&=",
+        PIPE_EQ => "|=",
+        CARET_EQ => "^=",
+        LT_LT_EQ => "<<=",
+        GT_GT_EQ => ">>=",
+    )
 }
 
 fn spelling(kind: SyntaxKind) -> &'static str {
@@ -344,7 +370,7 @@ impl fmt::Display for Error {
                 "nesting exceeds the limit of {} levels",
                 crate::NESTING_LIMIT
             ),
-            InvalidPlace => f.write_str("invalid assignment place"),
+            InvalidPlace { .. } => f.write_str("invalid assignment place"),
             TopLevelStatement => f.write_str("statements must be inside a function"),
             ItemInFunction => f.write_str("items cannot be declared inside a function"),
             Keyword { keyword } => write!(f, "`{}` is a keyword", spelling(*keyword)),

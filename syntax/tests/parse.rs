@@ -1,5 +1,5 @@
 use syntax::{
-    parse_file, sexp, ErrorKind, Expected, LineIndex, ParseOutput, SyntaxKind, TextRange,
+    parse_file, sexp, ErrorKind, Expected, LineIndex, ParseOutput, SyntaxKind, TextRange, TextSize,
 };
 
 fn range(start: usize, end: usize) -> TextRange {
@@ -104,7 +104,7 @@ fn grammar_boundaries() {
     ] {
         let src = body(src);
         let error = &parse(&src).errors[0];
-        assert_eq!(error.kind, ErrorKind::InvalidPlace);
+        assert!(matches!(error.kind, ErrorKind::InvalidPlace { .. }));
         assert_eq!(&src[error.span], place);
     }
 }
@@ -180,7 +180,7 @@ fn arms_and_uninitialized_binding() {
 
 #[test]
 fn items_types_and_expressions() {
-    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: forall a b. a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T { x: x, y: y }, [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
+    parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: for<a, b> a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T { x: x, y: y }, [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
 }
 
 #[test]
@@ -324,12 +324,42 @@ fn keyword_in_argument_preserves_enclosing_function() {
     }
 }
 
+/// A bad type in a binding annotation gets the same error as in the `mut` form, rather than one
+/// about the `:` before it.
+#[test]
+fn binding_annotations_report_their_type_errors() {
+    for ty in [
+        "forall a. a -> a",
+        "S<_>",
+        "[u8; n]",
+        "(u8, bool",
+        "Box<>",
+        "mut u8",
+        "for<a> ",
+        "u8 ->",
+    ] {
+        let plain = &parse(&body(&format!("x: {ty} = e"))).errors[0];
+        let mutable = &parse(&body(&format!("mut x: {ty} = e"))).errors[0];
+        assert_eq!(
+            (
+                plain.to_string(),
+                plain.help(),
+                plain.span + TextSize::from(4)
+            ),
+            (mutable.to_string(), mutable.help(), mutable.span),
+            "{ty}"
+        );
+    }
+}
+
 #[test]
 fn comparison_after_generic_close() {
     check("g::<T>==x", "(== (specialize g T) x)");
     check("g::<F<G<T>>>==x", "(== (specialize g (F (G T))) x)");
     check("g::<T>>=x", "(>= (specialize g T) x)");
     check("a>=b", "(>= a b)");
+    check("x: Box<u8>= e", "(bind x (Box u8) e)");
+    check("x: F<G<u8>>= e", "(bind x (F (G u8)) e)");
 }
 
 #[test]
@@ -339,6 +369,16 @@ fn diagnostic_guidance() {
         (
             "fn f() { 1 := 2 }",
             Some("`:=` needs a variable, field, index, or `*` place"),
+            None,
+        ),
+        (
+            "fn f() { 1 += 2 }",
+            Some("`+=` needs a variable, field, index, or `*` place"),
+            None,
+        ),
+        (
+            "fn f() { 1 <<= 2 }",
+            Some("`<<=` needs a variable, field, index, or `*` place"),
             None,
         ),
         (
@@ -417,7 +457,7 @@ fn excessive_nesting_reports_an_error() {
         format!("{}0{}", "(".repeat(n), ")".repeat(n)),
         format!("{}0", "x -> ".repeat(n)),
         format!("(0 : {}u8)", "u8 -> ".repeat(n)),
-        format!("(0 : {}u8)", "forall a. ".repeat(n)),
+        format!("(0 : {}u8)", "for<a> ".repeat(n)),
         format!("f{}", "(true)".repeat(n)),
     ] {
         let src = format!("fn f() {{ {body} }}");
@@ -473,7 +513,7 @@ fn nesting_diagnostic_covers_the_flattened_subtree() {
 
 #[test]
 fn quantified_function_wrappers() {
-    for ty in ["fn(forall a. a -> a)", "dyn(forall a. a -> a)"] {
+    for ty in ["fn(for<a> a -> a)", "dyn(for<a> a -> a)"] {
         parse(&format!("fn f(p: {ty}) {{}}")).into_result().unwrap();
     }
 }
@@ -487,7 +527,7 @@ fn record_literals_in_control_flow_heads() {
     check("while p {}", "(while p (block))");
     check("for i in p {}", "(for i p (block))");
     check("match p { _ -> () }", "(match p (arm _ ()))");
-    for src in ["if p == P { x: 1 } {}", "f(x: 1)", "P { x }"] {
+    for src in ["if p == P { x: 1 } {}", "f(x: 1)"] {
         assert!(parse(&body(src)).into_result().is_err(), "{src}");
     }
 }

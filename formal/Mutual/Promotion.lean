@@ -10,7 +10,7 @@ def initial : LinearSet := fun i => (declAt env i).grade == .linear
 
 def forced (s : LinearSet) (i : Nat) : Bool :=
   let d := declAt env i
-  d.fields.any (mentions s (d.arity == 0) (fun _ => false))
+  d.fields.any (mentions (storedAt env) s (d.arity == 0) (fun _ => false))
 
 def insertLinear (s : LinearSet) (i : Nat) : LinearSet := fun j => j == i || s j
 
@@ -33,8 +33,9 @@ decreasing_by
 
 def Included (s t : LinearSet) : Prop := ∀ i, s i = true → t i = true
 
-private theorem mentions_mono (h : Included s u) (deep : Bool) (ctx : Fin n → Bool) (t : Ty n) :
-    mentions s deep ctx t = true → mentions u deep ctx t = true := by
+private theorem mentions_mono (h : Included s u) (stored : Nat → Nat → Bool) (deep : Bool)
+    (ctx : Fin n → Bool) (t : Ty n) :
+    mentions stored s deep ctx t = true → mentions stored u deep ctx t = true := by
   unfold Included at h
   induction t <;> simp_all [mentions, List.any_eq_true]
   all_goals grind
@@ -42,7 +43,7 @@ private theorem mentions_mono (h : Included s u) (deep : Bool) (ctx : Fin n → 
 private theorem forced_mono (h : Included s u) (i : Nat) :
     forced env s i = true → forced env u i = true := by
   simp only [forced, List.any_eq_true]
-  exact fun ⟨t, hm, ht⟩ => ⟨t, hm, mentions_mono h _ _ t ht⟩
+  exact fun ⟨t, hm, ht⟩ => ⟨t, hm, mentions_mono h _ _ _ t ht⟩
 
 /-- A permissible fixed point keeps the initial linear heads, adds only generic
     members of this group, and leaves no declaration requiring action. -/
@@ -131,7 +132,7 @@ theorem forced_not_copy_fields (s : LinearSet) (hs : Included s (nonCopy env))
     ∃ t ∈ (declAt env i).fields, (info env (fun _ => copyDataParam) t).grade ≠ .copy := by
   obtain ⟨t, ht, hm⟩ := List.any_eq_true.mp hf
   refine ⟨t, ht, fun hc => ?_⟩
-  have hit := mentions_mono hs _ _ t hm
+  have hit := mentions_mono hs _ _ _ t hm
   have shallow : ((declAt env i).arity == 0) = false := by simpa using hg
   rw [shallow, copy_excludes env _ t (nonCopy env) (fun _ => false)
       (by simp [nonCopy]) (by simp) hc] at hit

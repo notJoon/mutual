@@ -5,7 +5,8 @@ import Mutual.Grades
 open Mutual.Grades
 
 private def env : Env :=
-  [⟨.linear, 0, []⟩, ⟨.copy, 1, [.var 0]⟩, ⟨.affine, 1, [.var 0]⟩, ⟨.linear, 1, [.var 0]⟩]
+  [⟨.linear, 0, []⟩, ⟨.copy, 1, [.var 0]⟩, ⟨.affine, 1, [.var 0]⟩, ⟨.linear, 1, [.var 0]⟩,
+    ⟨.copy, 1, []⟩]
 
 private def types (n : Nat) : Nat → List (Ty n)
   | 0 => [.unit, .int, .bool, .nominal 0 Fin.elim0] ++ (List.finRange n).map Ty.var
@@ -13,7 +14,7 @@ private def types (n : Nat) : Nat → List (Ty n)
     let xs := types n d
     types n 0 ++ xs.flatMap (fun a =>
       [.box a, .shared a, .exclusive a] ++
-      [1, 2, 3].map (fun id => .nominal id (fun _ : Fin 1 => a)) ++
+      [1, 2, 3, 4].map (fun id => .nominal id (fun _ : Fin 1 => a)) ++
       xs.flatMap fun b => [.pair a b, .arrow a b]) ++ (types (n+1) d).map Ty.all
 
 private def constraints : List Constraint :=

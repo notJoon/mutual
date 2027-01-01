@@ -16,6 +16,8 @@ pub(crate) struct Printer<'a> {
     names: HashMap<Var, String>,
     // Unconstrained metas print as `_` unless the diagnostic needs to relate them.
     name_metas: bool,
+    // Prelude types printed as `prelude::T` because a declaration of the same name also appears.
+    qualified: Vec<String>,
 }
 
 impl Infer {
@@ -24,6 +26,7 @@ impl Infer {
             cx: self,
             names: HashMap::new(),
             name_metas: false,
+            qualified: Vec::new(),
         }
     }
 
@@ -42,6 +45,26 @@ impl Infer {
 impl Printer<'_> {
     pub(crate) fn naming_metas(mut self) -> Self {
         self.name_metas = true;
+        self
+    }
+
+    /// Qualifies a prelude type as `prelude::T` wherever a declaration named `T` also occurs in
+    /// `types`, so the types of one diagnostic never print alike.
+    pub(crate) fn distinguishing(mut self, types: &[&Ty]) -> Self {
+        let mut names = Vec::new();
+        for ty in types {
+            self.cx.zonk(ty).any(&mut |t| {
+                if let Named(n, _) = t {
+                    names.push(n.clone());
+                }
+                false
+            });
+        }
+        self.qualified = names
+            .iter()
+            .filter(|n| hir::is_internal(n) && names.iter().any(|m| m == hir::source_name(n)))
+            .cloned()
+            .collect();
         self
     }
 
@@ -112,8 +135,20 @@ impl Printer<'_> {
             }
             Rigid(i) => (self.binder(Var::Bound(*i), *i), 3),
             Skolem { fresh, binder } => (self.binder(Var::Skolem(*fresh), *binder), 3),
-            Named(n, items) if items.is_empty() => (n.clone(), 3),
-            Named(n, items) => (format!("{n}<{}>", self.list(items)), 3),
+            Named(n, items) => {
+                let source = hir::source_name(n);
+                let mut name = if self.qualified.contains(n) {
+                    format!("prelude::{source}")
+                } else {
+                    source.to_owned()
+                };
+                if !items.is_empty() {
+                    name.push('<');
+                    name.push_str(&self.list(items));
+                    name.push('>');
+                }
+                (name, 3)
+            }
             Array { element, len } => (format!("[{}; {len}]", self.render(element, 0)), 3),
             Tuple(items) => (self.tuple(items), 3),
             Arr(args, b) => {
@@ -150,8 +185,8 @@ impl Printer<'_> {
                         name
                     })
                     .collect::<Vec<_>>()
-                    .join(" ");
-                (format!("forall {binders}. {}", self.render(b, 0)), 0)
+                    .join(", ");
+                (format!("for<{binders}> {}", self.render(b, 0)), 0)
             }
         };
         if p < prec {

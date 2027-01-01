@@ -25,7 +25,7 @@ pair!(copy_record,
     "copy struct Q { b: Box<i32> }" => DiagnosticKind::Type(NonCopyField), "Copy fields");
 
 pair!(quantified_capture,
-    "fn get(p: forall a. (a -> a, u8)) -> u8 { f = () -> p.1; f() }
+    "fn get(p: for<a> (a -> a, u8)) -> u8 { f = () -> p.1; f() }
      fn main() { print(get((x -> x, 7u8))) }" => "7\n",
     "fn main() { b = box(1i32); f = () -> b }" => DiagnosticKind::Ownership, "Copy");
 
@@ -187,9 +187,9 @@ pair!(copy_linear_field,
     tx!("copy struct C { t: Tx }") => DiagnosticKind::Type(NonCopyField), "Copy fields");
 
 pair!(quantified_linear_field,
-    tx!("linear struct W { f: forall a. a -> Tx }
+    tx!("linear struct W { f: for<a> a -> Tx }
          fn main() { W { f } = W { f: x -> Tx { id: 9 } }; Tx { id } = f(true); print(id) }") => "9\n",
-    tx!("struct W { f: forall a. a -> Tx }") => DiagnosticKind::Type(LinearField), "linear declaration");
+    tx!("struct W { f: for<a> a -> Tx }") => DiagnosticKind::Type(LinearField), "linear declaration");
 
 pair!(linear_method_argument,
     "struct W<a> { t: a }
@@ -212,9 +212,9 @@ pair!(deferred_structural_bound,
          fn main() { f = x -> id((W { v: box(x) },)); f(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
 
 pair!(rankn_usage_bound,
-    "fn run(f: forall a. a -> a) -> bool { f(true) }
+    "fn run(f: for<a> a -> a) -> bool { f(true) }
      fn main() { print(run(x -> x)) }" => "true\n",
-    tx!("fn run(f: forall a. a -> a) -> Tx { f(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
+    tx!("fn run(f: for<a> a -> a) -> Tx { f(Tx { id: 1 }) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
 
 pair!(linear_transaction,
     include_str!("linear/transaction-ok.mt") => "7\n7\n",

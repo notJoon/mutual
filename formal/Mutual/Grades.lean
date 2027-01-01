@@ -75,6 +75,27 @@ abbrev Context (n : Nat) := Fin n → Constraint
 
 def extend (head : α) (tail : Fin n → α) : Fin (n+1) → α := Fin.cases head tail
 
+/-- Owned components stop at a loan or function signature. For a syntactic
+    occurrence check, also descend through their types. An argument at a position
+    `stored` rejects holds no value and is skipped. -/
+def mentions (stored : Nat → Nat → Bool) (heads : Nat → Bool) (deep : Bool) (vars : Fin n → Bool) :
+    Ty n → Bool
+  | .unit | .bool | .int => false
+  | .var i => vars i
+  | .shared a | .exclusive a => deep && mentions stored heads deep vars a
+  | .arrow a b =>
+    deep && (mentions stored heads deep vars a || mentions stored heads deep vars b)
+  | .pair a b => mentions stored heads deep vars a || mentions stored heads deep vars b
+  | .box a => mentions stored heads deep vars a
+  | .all a => mentions stored heads deep (extend false vars) a
+  | .nominal id args =>
+    heads id || (List.finRange _).any fun i => stored id i && mentions stored heads deep vars (args i)
+
+/-- Whether some field mentions parameter `i` anywhere, as `Type::mentions` in Rust.
+    A parameter no field mentions is phantom. -/
+def Decl.stored (d : Decl) (i : Nat) : Bool :=
+  d.fields.any (mentions (fun _ _ => true) (fun _ => false) true (·.val == i))
+
 /-- The information needed from a component when checking its enclosing type. -/
 structure Info where
   grade : Grade
@@ -90,6 +111,9 @@ def Grade.joinAll (base : Grade) (grades : Fin k → Grade) :=
 
 variable (env : Env)
 
+def storedAt (id i : Nat) : Bool := (declAt env id).stored i
+
+/-- Phantom arguments do not affect the grade of a nominal type. -/
 def analyze (ctx : Fin n → Info) : Ty n → Info
   | .unit | .bool => { grade := .copy, numeric := .comparable }
   | .int => { grade := .copy, numeric := .integer }
@@ -106,7 +130,8 @@ def analyze (ctx : Fin n → Info) : Ty n → Info
   | .nominal id (arity := k) args =>
     let xs := fun i => analyze ctx (args i)
     let decl := env[id]?
-    { grade := (declAt env id).grade.joinAll (fun i => (xs i).grade),
+    { grade := (declAt env id).grade.joinAll
+        (fun i => if storedAt env id i then (xs i).grade else .copy),
       viewFree := (List.finRange k).all fun i => (xs i).viewFree,
       formed := decl.any (·.arity == k) &&
         (List.finRange k).all fun i => (xs i).formed && (xs i).viewFree }
@@ -141,20 +166,8 @@ def viewOccurs (stored : Bool) : Ty n → Bool
 
 abbrev hasView (t : Ty n) := viewOccurs false t
 
-/-- Owned components stop at a loan or function signature. For a syntactic
-    occurrence check, also descend through their types. -/
-def mentions (heads : Nat → Bool) (deep : Bool) (vars : Fin n → Bool) : Ty n → Bool
-  | .unit | .bool | .int => false
-  | .var i => vars i
-  | .shared a | .exclusive a => deep && mentions heads deep vars a
-  | .arrow a b => deep && (mentions heads deep vars a || mentions heads deep vars b)
-  | .pair a b => mentions heads deep vars a || mentions heads deep vars b
-  | .box a => mentions heads deep vars a
-  | .all a => mentions heads deep (extend false vars) a
-  | .nominal id args => heads id || (List.finRange _).any fun i => mentions heads deep vars (args i)
-
 def linearPart (deep : Bool) (ctx : Context n) :=
-  mentions (fun i => (declAt env i).grade == .linear) deep (fun i => (ctx i).bound == .linear)
+  mentions (storedAt env) (fun i => (declAt env i).grade == .linear) deep (fun i => (ctx i).bound == .linear)
 
 def fieldOk (ctx : Context n) (t : Ty n) : Bool :=
   let x := info env ctx t
@@ -237,7 +250,7 @@ theorem copy_excludes (ctx : Fin n → Info) (t : Ty n)
     (heads : Nat → Bool) (vars : Fin n → Bool)
     (hn : ∀ i, heads i → (declAt env i).grade ≠ .copy)
     (hv : ∀ i, vars i → (ctx i).grade ≠ .copy)
-    (hc : (analyze env ctx t).grade = .copy) : mentions heads false vars t = false := by
+    (hc : (analyze env ctx t).grade = .copy) : mentions (storedAt env) heads false vars t = false := by
   induction t <;> simp_all [analyze, mentions, ← le_copy, Grade.join_le, Grade.joinAll_le]
   case all body ih => exact ih _ _ (Fin.cases (by simp [extend]) hv) hc
   all_goals grind
@@ -272,7 +285,7 @@ private theorem join_mono {a b c d : Grade} (h : a ≤ b) (k : c ≤ d) : a.join
   cases a <;> cases b <;> cases c <;> cases d <;> first | decide | contradiction
 
 /-- Free indices whose grade contributes to this type. -/
-def readsGrade (t : Ty n) (i : Fin n) := mentions (fun _ => false) false (· == i) t
+def readsGrade (t : Ty n) (i : Fin n) := mentions (storedAt env) (fun _ => false) false (· == i) t
 
 private theorem reads_succ (i : Fin n) :
     (fun j : Fin (n+1) => j == i.succ) = extend false (· == i) := by
@@ -281,17 +294,21 @@ private theorem reads_succ (i : Fin n) :
     (fun k => Bool.eq_iff_iff.mpr (by simp [extend])) j
 
 private theorem grade_mono_read (a b : Fin n → Info) (t : Ty n)
-    (h : ∀ i, readsGrade t i = true → (a i).grade ≤ (b i).grade) :
+    (h : ∀ i, readsGrade env t i = true → (a i).grade ≤ (b i).grade) :
     (analyze env a t).grade ≤ (analyze env b t).grade := by
   induction t <;> simp only [analyze]
   case pair _ _ ha hb =>
     exact join_mono (ha _ _ fun i hi => h i (by simp [readsGrade, mentions] at hi ⊢; simp [hi]))
       (hb _ _ fun i hi => h i (by simp [readsGrade, mentions] at hi ⊢; simp [hi]))
-  case nominal _ args ih =>
+  case nominal id args ih =>
     apply List.foldl_rel (r := fun a b : Grade => a ≤ b) (Nat.le_refl _)
     intro j _ x y hxy
-    apply join_mono hxy (ih j _ _ ?_)
-    exact fun i hi => h i (by simpa [readsGrade, mentions] using Exists.intro j hi)
+    refine join_mono hxy ?_
+    dsimp only
+    split
+    · apply ih j
+      exact fun i hi => h i (by simpa [readsGrade, mentions] using Exists.intro j ⟨‹_›, hi⟩)
+    · exact Nat.le_refl _
   case box _ ih => exact join_mono (Nat.le_refl _) (ih _ _ h)
   case var i => exact h i (by simp [readsGrade, mentions])
   case all _ ih =>
@@ -431,10 +448,10 @@ theorem repl_subst_grade (ctx : Context k) (ms : Fin n → Meta)
 /-- Grade projection of constrain on a zonked RHS with pending metas. Each visited
     component inherits the tighter usage limit, including Copy from capture_site. -/
 def propagate (limit : Grade) (pending : Fin n → Grade) (t : Ty n) (i : Fin n) : Grade :=
-  if readsGrade t i && decide (limit ≤ pending i) then limit else pending i
+  if readsGrade env t i && decide (limit ≤ pending i) then limit else pending i
 
 theorem propagate_le (limit : Grade) (pending : Fin n → Grade) (t : Ty n) (i : Fin n) :
-    propagate limit pending t i ≤ pending i := by
+    propagate env limit pending t i ≤ pending i := by
   unfold propagate
   split <;> first | exact Nat.le_refl _ | simp_all
 
@@ -443,7 +460,7 @@ def gradeWith (g : Fin n → Grade) (t : Ty n) : Grade :=
 
 def solveOpen (limit : Grade) (pending : Fin n → Grade) (t : Ty n) :
     Option (Fin n → Grade) :=
-  let next := propagate limit pending t
+  let next := propagate env limit pending t
   if gradeWith env (provisional ∘ next) t ≤ limit then some next else none
 
 /-- Each eventual assignment respecting the forwarded limits respects the parent
@@ -463,9 +480,9 @@ theorem solveOpen_grade (limit : Grade) (pending actual : Fin n → Grade) (t : 
     refine Nat.le_trans ?_ passed
     apply grade_mono_read
     intro i hr
-    have eq : provisional (propagate limit pending t i) = propagate limit pending t i := by
+    have eq : provisional (propagate env limit pending t i) = propagate env limit pending t i := by
       cases hp : pending i <;> simp [propagate, hr, hl, hp] <;> decide
-    change actual i ≤ provisional (propagate limit pending t i)
+    change actual i ≤ provisional (propagate env limit pending t i)
     simpa only [eq] using ha i
 
 /-! Concrete ROADMAP decisions. Declaration 0 is Tx, declaration 1 is a Copy wrapper. -/
@@ -478,5 +495,13 @@ theorem copy_with_linear_occurrence :
     (closedGrade (.shared tx) = .copy ∧ linearPart exampleEnv true Fin.elim0 (.shared tx) = true) ∧
     (closedGrade (.arrow tx .unit) = .copy ∧
       linearPart exampleEnv true Fin.elim0 (.arrow tx .unit) = true) := by decide
+
+/-- A phantom parameter does not affect the grade, as in `copy struct Id<b> { i: usize }`
+    branding a handle with the linear `Tx`. A stored parameter still does. -/
+theorem phantom_grade :
+    let env : Env := [⟨.linear, 0, []⟩, ⟨.copy, 1, [.int]⟩, ⟨.copy, 1, [.var 0]⟩]
+    let at_tx (id : Nat) : Ty 0 := .nominal id fun _ : Fin 1 => tx
+    declOk env (declAt env 1) ∧ (info env Fin.elim0 (at_tx 1)).grade = .copy ∧
+      (info env Fin.elim0 (at_tx 2)).grade = .linear := by decide
 
 end Mutual.Grades

@@ -85,7 +85,7 @@ fn closes(open: SyntaxKind, close: SyntaxKind) -> bool {
 fn reserved(s: SyntaxKind) -> bool {
     matches!(
         s,
-        FROM_KW | USE_KW | WHERE_KW | IN_KW | OUT_KW | ONCE_KW | FORALL_KW | DYN_KW
+        FROM_KW | USE_KW | WHERE_KW | IN_KW | OUT_KW | ONCE_KW | DYN_KW
     )
 }
 
@@ -268,7 +268,36 @@ impl<'a> Parser<'a> {
                 return (EQ, token.span.cover(next.span), "=>");
             }
         }
+        if let Some(op) = self.compound() {
+            let span = token.span.cover(self.tokens[self.pos.i + 1].span);
+            return (op, span, op.spelling().unwrap());
+        }
         (token.kind, token.span, token.text)
+    }
+
+    // Returns the compound assignment operator at the cursor. Its two tokens must touch.
+    fn compound(&self) -> Option<SyntaxKind> {
+        let next = self.tokens.get(self.pos.i + 1)?.kind;
+        Some(match (self.kind(), next) {
+            (PLUS, EQ) => PLUS_EQ,
+            (MINUS, EQ) => MINUS_EQ,
+            (STAR, EQ) => STAR_EQ,
+            (SLASH, EQ) => SLASH_EQ,
+            (PERCENT, EQ) => PERCENT_EQ,
+            (AMP, EQ) => AMP_EQ,
+            (PIPE, EQ) => PIPE_EQ,
+            (CARET, EQ) => CARET_EQ,
+            (LT, LT_EQ) => LT_LT_EQ,
+            (GT, GT_EQ) => GT_GT_EQ,
+            _ => return None,
+        })
+    }
+
+    // Consumes two adjacent tokens as the single operator `op`.
+    fn glue(&mut self, op: SyntaxKind) {
+        self.trivia();
+        self.pos.i += 1;
+        self.consume(op, Event::Glue(op));
     }
 
     fn error(&self, kind: ErrorKind) -> Error {
@@ -521,6 +550,9 @@ impl<'a> Parser<'a> {
     fn list(&mut self, end: SyntaxKind, mut element: impl FnMut(&mut Self) -> Result) -> Result {
         while self.kind() != end && !self.implicit_close(end) {
             element(self)?;
+            if end == GT {
+                self.split_angle();
+            }
             if self.eat(COMMA) {
                 continue;
             }
@@ -537,6 +569,32 @@ impl<'a> Parser<'a> {
             self.pos.newline.terminate();
         }
         Ok(())
+    }
+
+    // Splits a `>=` that closes type arguments into `>` and `=`, as in `x: Box<u8>= e`. With
+    // `>` lexed alone, this also covers `>>=` after a nested argument list.
+    fn split_angle(&mut self) {
+        let i = self.pos.i;
+        if self.kind() != GT_EQ {
+            return;
+        }
+        let token = &self.tokens[i];
+        let (gt, eq) = token.text.split_at(1);
+        let start = token.span.start();
+        let split = TextSize::of(gt);
+        self.tokens[i] = Token {
+            kind: GT,
+            text: gt,
+            span: TextRange::at(start, split),
+        };
+        let eq = Token {
+            kind: EQ,
+            text: eq,
+            span: TextRange::at(start + split, TextSize::of(eq)),
+        };
+        self.tokens.insert(i + 1, eq);
+        // An opener records its parent when it is consumed, so the new slot needs no value.
+        self.parents.insert(i + 1, None);
     }
 
     // Rejects a list element that follows the previous one without a comma.

@@ -39,6 +39,7 @@ use infer::{
     hir::{strip_annotations, ExprId, Module},
     integer::Integer,
 };
+use std::borrow::Cow;
 use syntax::{SyntaxNode, TextRange, TextSize};
 
 /// Classifies errors when translating syntax to the checked language.
@@ -382,8 +383,20 @@ impl ReplSession {
             self.infer = infer;
             return Ok(false);
         }
+        // A session that starts with statements declares the prelude first.
+        let mut declared = Cow::Borrowed(&self.infer);
+        if let Some(prelude) = self.lower.prelude() {
+            let module = Module {
+                functions: Vec::new(),
+                data: vec![prelude],
+            };
+            declared
+                .to_mut()
+                .declarations(&module)
+                .map_err(type_errors)?;
+        }
         let mut body = self.lower.statements(&tree).map_err(|e| vec![e])?;
-        let infer = self.infer.with_statements(&body).map_err(type_errors)?;
+        let infer = declared.with_statements(&body).map_err(type_errors)?;
         strip_annotations(&mut body);
         let echo = self
             .vm

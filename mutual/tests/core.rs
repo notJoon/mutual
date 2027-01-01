@@ -1,3 +1,5 @@
+mod common;
+
 use infer::{hir::ExprKind, InferredType, IntTy};
 use mutual::{check, eval_submission, DiagnosticKind, EntryKind};
 
@@ -123,8 +125,7 @@ fn session() -> (mutual::ReplSession, Vec<u8>) {
 }
 
 fn submit(repl: &mut mutual::ReplSession, out: &mut Vec<u8>, src: &str) -> bool {
-    repl.submit(syntax::parse_submission(src).into_result().unwrap(), out)
-        .is_ok()
+    common::submit(repl, out, src, false).is_ok()
 }
 
 #[test]
