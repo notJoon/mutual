@@ -86,15 +86,18 @@ impl Parser<'_> {
             IDENT => matches!(self.next(), EQ | COLON | COLON_COLON | L_PAREN | L_BRACE),
             token => (token == UNDERSCORE || self.literal()) && matches!(self.next(), EQ | COLON),
         };
-        if binding_candidate {
-            let annotation = |p: &mut Self| !p.eat(COLON) || p.ty().is_ok();
-            if self.pattern().is_ok() && annotation(self) && self.eat(EQ) {
+        if binding_candidate && self.pattern().is_ok() {
+            // After `pattern :` only a type can follow, so its own error is the one to report.
+            if self.eat(COLON) {
+                self.ty()?;
+            }
+            if self.eat(EQ) {
                 self.expr()?;
                 self.finish(checkpoint.event, BIND);
                 return Ok(());
             }
-            self.rewind(checkpoint);
         }
+        self.rewind(checkpoint);
         self.statement_body(checkpoint, false)
     }
 

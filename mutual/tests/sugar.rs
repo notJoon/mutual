@@ -138,6 +138,13 @@ const PAIRS: &[Pair] = &[
         verdict: Prints("1\n"),
     },
     Pair {
+        name: "binding annotation closed by `>=`",
+        program: "fn main() { $; print(unbox(unbox(x))) }",
+        sugar: "x: Box<Box<u8>>= box(box(1u8))",
+        expansion: "x = (box(box(1u8)) : Box<Box<u8>>)",
+        verdict: Prints("1\n"),
+    },
+    Pair {
         name: "polymorphic binding annotation",
         program: "fn main() { $; print(f(true)); print(f(1u8)) }",
         sugar: "f: for<a> a -> a = x -> x",

@@ -550,6 +550,9 @@ impl<'a> Parser<'a> {
     fn list(&mut self, end: SyntaxKind, mut element: impl FnMut(&mut Self) -> Result) -> Result {
         while self.kind() != end && !self.implicit_close(end) {
             element(self)?;
+            if end == GT {
+                self.split_angle();
+            }
             if self.eat(COMMA) {
                 continue;
             }
@@ -566,6 +569,32 @@ impl<'a> Parser<'a> {
             self.pos.newline.terminate();
         }
         Ok(())
+    }
+
+    // Splits a `>=` that closes type arguments into `>` and `=`, as in `x: Box<u8>= e`. With
+    // `>` lexed alone, this also covers `>>=` after a nested argument list.
+    fn split_angle(&mut self) {
+        let i = self.pos.i;
+        if self.kind() != GT_EQ {
+            return;
+        }
+        let token = &self.tokens[i];
+        let (gt, eq) = token.text.split_at(1);
+        let start = token.span.start();
+        let split = TextSize::of(gt);
+        self.tokens[i] = Token {
+            kind: GT,
+            text: gt,
+            span: TextRange::at(start, split),
+        };
+        let eq = Token {
+            kind: EQ,
+            text: eq,
+            span: TextRange::at(start + split, TextSize::of(eq)),
+        };
+        self.tokens.insert(i + 1, eq);
+        // An opener records its parent when it is consumed, so the new slot needs no value.
+        self.parents.insert(i + 1, None);
     }
 
     // Rejects a list element that follows the previous one without a comma.

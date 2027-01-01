@@ -1,5 +1,5 @@
 use syntax::{
-    parse_file, sexp, ErrorKind, Expected, LineIndex, ParseOutput, SyntaxKind, TextRange,
+    parse_file, sexp, ErrorKind, Expected, LineIndex, ParseOutput, SyntaxKind, TextRange, TextSize,
 };
 
 fn range(start: usize, end: usize) -> TextRange {
@@ -324,12 +324,42 @@ fn keyword_in_argument_preserves_enclosing_function() {
     }
 }
 
+/// A bad type in a binding annotation gets the same error as in the `mut` form, rather than one
+/// about the `:` before it.
+#[test]
+fn binding_annotations_report_their_type_errors() {
+    for ty in [
+        "forall a. a -> a",
+        "S<_>",
+        "[u8; n]",
+        "(u8, bool",
+        "Box<>",
+        "mut u8",
+        "for<a> ",
+        "u8 ->",
+    ] {
+        let plain = &parse(&body(&format!("x: {ty} = e"))).errors[0];
+        let mutable = &parse(&body(&format!("mut x: {ty} = e"))).errors[0];
+        assert_eq!(
+            (
+                plain.to_string(),
+                plain.help(),
+                plain.span + TextSize::from(4)
+            ),
+            (mutable.to_string(), mutable.help(), mutable.span),
+            "{ty}"
+        );
+    }
+}
+
 #[test]
 fn comparison_after_generic_close() {
     check("g::<T>==x", "(== (specialize g T) x)");
     check("g::<F<G<T>>>==x", "(== (specialize g (F (G T))) x)");
     check("g::<T>>=x", "(>= (specialize g T) x)");
     check("a>=b", "(>= a b)");
+    check("x: Box<u8>= e", "(bind x (Box u8) e)");
+    check("x: F<G<u8>>= e", "(bind x (F (G u8)) e)");
 }
 
 #[test]
