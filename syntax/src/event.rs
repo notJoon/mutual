@@ -63,9 +63,9 @@ pub(crate) fn build(
             }
             Event::OmitWrap => {}
             Event::Glue(kind) => {
-                tokens.next().unwrap();
-                tokens.next().unwrap();
-                builder.token(MutualLang::kind_to_raw(kind), kind.spelling().unwrap());
+                let spelling = kind.spelling().unwrap();
+                tokens.nth(spelling.len() - 1).unwrap();
+                builder.token(MutualLang::kind_to_raw(kind), spelling);
             }
             Event::Token => {
                 let token = tokens.next().unwrap();

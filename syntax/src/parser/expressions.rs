@@ -39,14 +39,9 @@ impl Parser<'_> {
     }
 
     fn operator(&self) -> Option<(SyntaxKind, u8)> {
-        let mut op = self.kind();
-        if matches!(op, LT | GT | AMP) && self.tokens[self.pos.i + 1].kind == op {
-            op = match op {
-                LT => LT_LT,
-                GT => GT_GT,
-                _ => AMP_AMP,
-            };
-        }
+        let op = self
+            .glued(&[LT_LT, GT_GT, AMP_AMP, LT_EQ, GT_EQ])
+            .unwrap_or(self.kind());
         let prec = match op {
             DOT_DOT => 1,
             PIPE_PIPE => 2,
@@ -71,11 +66,11 @@ impl Parser<'_> {
             }
             self.reject_increment(op)?;
             let mut span = self.tokens[self.pos.i].span;
-            if matches!(op, LT_LT | GT_GT | AMP_AMP) {
-                span = span.cover(self.tokens[self.pos.i + 1].span);
-                self.glue(op);
-            } else {
+            if op == self.kind() {
                 self.bump();
+            } else {
+                span = self.glued_span(op);
+                self.glue(op);
             }
             if let Some((prev, p, earlier)) = previous {
                 if prec == p {

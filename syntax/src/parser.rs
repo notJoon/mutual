@@ -256,8 +256,8 @@ impl<'a> Parser<'a> {
         self.tokens[self.pos.i].text
     }
 
-    // Returns the current token, reading `=>` as one token so that its diagnostic covers
-    // both characters.
+    // Returns the current token, reading `=>` and glued operators as one token so that the
+    // diagnostic covers every character.
     fn found(&self) -> (SyntaxKind, TextRange, &'a str) {
         if let LineBreak::Terminator(span) = self.pos.newline {
             return (NEWLINE, span, "");
@@ -268,35 +268,45 @@ impl<'a> Parser<'a> {
                 return (EQ, token.span.cover(next.span), "=>");
             }
         }
-        if let Some(op) = self.compound() {
-            let span = token.span.cover(self.tokens[self.pos.i + 1].span);
-            return (op, span, op.spelling().unwrap());
+        if let Some(op) = self.compound().or_else(|| self.glued(&[LT_EQ, GT_EQ])) {
+            return (op, self.glued_span(op), op.spelling().unwrap());
         }
         (token.kind, token.span, token.text)
     }
 
-    // Returns the compound assignment operator at the cursor. Its two tokens must touch.
-    fn compound(&self) -> Option<SyntaxKind> {
-        let next = self.tokens.get(self.pos.i + 1)?.kind;
-        Some(match (self.kind(), next) {
-            (PLUS, EQ) => PLUS_EQ,
-            (MINUS, EQ) => MINUS_EQ,
-            (STAR, EQ) => STAR_EQ,
-            (SLASH, EQ) => SLASH_EQ,
-            (PERCENT, EQ) => PERCENT_EQ,
-            (AMP, EQ) => AMP_EQ,
-            (PIPE, EQ) => PIPE_EQ,
-            (CARET, EQ) => CARET_EQ,
-            (LT, LT_EQ) => LT_LT_EQ,
-            (GT, GT_EQ) => GT_GT_EQ,
-            _ => return None,
+    // Returns the first of `ops` spelled by the adjacent one-character tokens at the cursor.
+    fn glued(&self, ops: &[SyntaxKind]) -> Option<SyntaxKind> {
+        if matches!(self.pos.newline, LineBreak::Terminator(_)) {
+            return None;
+        }
+        let tokens = &self.tokens[self.pos.i..];
+        ops.iter().copied().find(|op| {
+            let spelling = op.spelling().unwrap().as_bytes();
+            tokens.len() >= spelling.len()
+                && spelling
+                    .iter()
+                    .zip(tokens)
+                    .all(|(&c, token)| token.text.as_bytes() == [c])
         })
     }
 
-    // Consumes two adjacent tokens as the single operator `op`.
+    fn glued_span(&self, op: SyntaxKind) -> TextRange {
+        let last = self.pos.i + op.spelling().unwrap().len() - 1;
+        self.tokens[self.pos.i].span.cover(self.tokens[last].span)
+    }
+
+    // Returns the compound assignment operator at the cursor. Its tokens must touch.
+    fn compound(&self) -> Option<SyntaxKind> {
+        self.glued(&[
+            PLUS_EQ, MINUS_EQ, STAR_EQ, SLASH_EQ, PERCENT_EQ, AMP_EQ, PIPE_EQ, CARET_EQ, LT_LT_EQ,
+            GT_GT_EQ,
+        ])
+    }
+
+    // Consumes the adjacent tokens that spell the single operator `op`.
     fn glue(&mut self, op: SyntaxKind) {
         self.trivia();
-        self.pos.i += 1;
+        self.pos.i += op.spelling().unwrap().len() - 1;
         self.consume(op, Event::Glue(op));
     }
 
@@ -550,9 +560,6 @@ impl<'a> Parser<'a> {
     fn list(&mut self, end: SyntaxKind, mut element: impl FnMut(&mut Self) -> Result) -> Result {
         while self.kind() != end && !self.implicit_close(end) {
             element(self)?;
-            if end == GT {
-                self.split_angle();
-            }
             if self.eat(COMMA) {
                 continue;
             }
@@ -569,32 +576,6 @@ impl<'a> Parser<'a> {
             self.pos.newline.terminate();
         }
         Ok(())
-    }
-
-    // Splits a `>=` that closes type arguments into `>` and `=`, as in `x: Box<u8>= e`. With
-    // `>` lexed alone, this also covers `>>=` after a nested argument list.
-    fn split_angle(&mut self) {
-        let i = self.pos.i;
-        if self.kind() != GT_EQ {
-            return;
-        }
-        let token = &self.tokens[i];
-        let (gt, eq) = token.text.split_at(1);
-        let start = token.span.start();
-        let split = TextSize::of(gt);
-        self.tokens[i] = Token {
-            kind: GT,
-            text: gt,
-            span: TextRange::at(start, split),
-        };
-        let eq = Token {
-            kind: EQ,
-            text: eq,
-            span: TextRange::at(start + split, TextSize::of(eq)),
-        };
-        self.tokens.insert(i + 1, eq);
-        // An opener records its parent when it is consumed, so the new slot needs no value.
-        self.parents.insert(i + 1, None);
     }
 
     // Rejects a list element that follows the previous one without a comma.
