@@ -1,5 +1,7 @@
 //! Each piece of surface sugar gets the verdict and output of its spelled-out expansion.
-use mutual::{check, eval};
+mod common;
+
+use common::Stop;
 
 #[derive(Debug, PartialEq)]
 enum Verdict {
@@ -183,13 +185,10 @@ const PAIRS: &[Pair] = &[
 ];
 
 fn run(source: &str) -> Verdict {
-    let Ok(program) = check(source) else {
-        return Rejects;
-    };
-    let mut out = Vec::new();
-    match eval(&program, &mut out) {
-        Ok(()) => Prints(String::from_utf8(out).unwrap().leak()),
-        Err(_) => Fails,
+    match common::run(source) {
+        Ok(out) => Prints(out.leak()),
+        Err(Stop::Rejected(_)) => Rejects,
+        Err(Stop::Failed(_)) => Fails,
     }
 }
 

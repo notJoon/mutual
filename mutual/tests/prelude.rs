@@ -1,5 +1,8 @@
 //! Each kind of declaration shadows only the prelude name it declares, in a file and in the REPL.
-use mutual::{check, eval, ReplSession};
+mod common;
+
+use common::Stop;
+use mutual::ReplSession;
 
 const PRELUDE: [&str; 3] = ["Option", "Some", "None"];
 
@@ -113,10 +116,10 @@ fn file(declaration: &str, statements: &[String]) -> Result<String, String> {
         "{declaration}\nfn main() {{\n{}\n}}\n",
         statements.join("\n")
     );
-    let program = check(&source).map_err(|e| format!("{e:?}"))?;
-    let mut out = Vec::new();
-    eval(&program, &mut out).map_err(|e| format!("{e:?}"))?;
-    Ok(String::from_utf8(out).unwrap())
+    common::run(&source).map_err(|stop| match stop {
+        Stop::Rejected(e) => format!("{e:?}"),
+        Stop::Failed(e) => format!("{e:?}"),
+    })
 }
 
 // The first statement runs before the declaration, so the prelude is already declared when the
@@ -125,16 +128,7 @@ fn repl(declaration: &str, statements: &[String]) -> Result<String, String> {
     let mut session = ReplSession::default();
     let mut out = Vec::new();
     let mut submit = |source: &str, declarations: bool| {
-        let parse = if declarations {
-            syntax::parse_file
-        } else {
-            syntax::parse_submission
-        };
-        let tree = parse(source).into_result().map_err(|e| format!("{e:?}"))?;
-        session
-            .submit(tree, &mut out)
-            .map(drop)
-            .map_err(|r| format!("{:?}", r.diagnostics))
+        common::submit(&mut session, &mut out, source, declarations)
     };
     submit("print(0u8)", false)?;
     submit(declaration, true)?;

@@ -1,32 +1,22 @@
 //! Guards that run every `.mt` file in the repository, and mutations of each that declare
 //! colliding names, through the checker in file and REPL `:load` modes.
+mod common;
+
 use mutual::{check, DiagnosticKind, ReplSession};
-use std::{cell::Cell, fs, panic, path::Path, sync::Once};
+use std::{cell::Cell, fs, panic, sync::Once};
 use syntax::{SyntaxKind::*, TextRange};
 
 /// Every `.mt` file under `examples/` and `mutual/tests/`, with its path.
 fn sources() -> Vec<(String, String)> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-        let mut entries: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else if path.extension().is_some_and(|e| e == "mt") {
-                let source = fs::read_to_string(&path).unwrap();
-                let label = path.strip_prefix(root).unwrap().display().to_string();
-                out.push((label, source));
-            }
-        }
-    }
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut out = Vec::new();
-    walk(root, &root.join("examples"), &mut out);
-    walk(root, &root.join("mutual/tests"), &mut out);
+    let root = common::corpus::root(env!("CARGO_MANIFEST_DIR"));
+    let out: Vec<_> = common::corpus::paths(root)
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path).unwrap();
+            let label = path.strip_prefix(root).unwrap().display().to_string();
+            (label, source)
+        })
+        .collect();
     assert!(out.len() > 100, "the corpus lost its files");
     out
 }

@@ -1,16 +1,8 @@
 //! The editor grammar accepts every file that the compiler's parser accepts.
-use std::{fs, path::Path};
+use std::fs;
 
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "mt") {
-            out.push(path);
-        }
-    }
-}
+#[path = "../../mutual/tests/common/corpus.rs"]
+mod corpus;
 
 fn first_error(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     if node.is_error() || node.is_missing() {
@@ -26,11 +18,8 @@ fn first_error(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
 
 #[test]
 fn every_file_the_parser_accepts_has_no_error_node() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut paths = Vec::new();
-    walk(&root.join("examples"), &mut paths);
-    walk(&root.join("mutual/tests"), &mut paths);
-    paths.sort();
+    let root = corpus::root(env!("CARGO_MANIFEST_DIR"));
+    let paths = corpus::paths(root);
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_mutual::LANGUAGE.into())

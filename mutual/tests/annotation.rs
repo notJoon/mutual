@@ -1,6 +1,9 @@
 //! A type annotation `(e : T)` is transparent: a program behaves as if the annotation were
 //! not written, and every diagnostic points at the same source text as for the plain program.
-use mutual::{check, eval, Diagnostic};
+mod common;
+
+use common::Stop;
+use mutual::Diagnostic;
 
 /// Checks and runs `src`, returning the output or the first diagnostic with the text it covers.
 fn outcome(src: &str) -> Result<String, (String, String, String)> {
@@ -8,10 +11,10 @@ fn outcome(src: &str) -> Result<String, (String, String, String)> {
         let text = d.span.map_or("", |s| &src[s]).to_string();
         (format!("{:?}", d.kind), d.message.clone(), text)
     };
-    let program = check(src).map_err(|errors| report(&errors[0]))?;
-    let mut out = Vec::new();
-    eval(&program, &mut out).map_err(|e| report(&e))?;
-    Ok(String::from_utf8(out).unwrap())
+    common::run(src).map_err(|stop| match stop {
+        Stop::Rejected(errors) => report(&errors[0]),
+        Stop::Failed(e) => report(&e),
+    })
 }
 
 /// Asserts that the annotated and plain sources have the same outcome, and that it is `expect`.
