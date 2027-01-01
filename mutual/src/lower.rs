@@ -1,7 +1,7 @@
 use crate::{Diagnostic, DiagnosticKind, LowerKind};
 use infer::hir::*;
 use infer::IntTy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -76,6 +76,10 @@ pub(crate) struct Cx {
     in_repl_body: bool,
     next: usize,
     locals: Vec<String>,
+    // The variant names of each enum in declaration order.
+    enums: HashMap<String, Vec<String>>,
+    // The `T::f` path of every method, recorded before any body is lowered.
+    methods: HashSet<String>,
     // Whether the prelude was declared or shadowed, which the first declarations decide.
     prelude_decided: bool,
 }
@@ -101,6 +105,15 @@ impl Cx {
                     match self.data(&n) {
                         Ok(d) => data.push(d),
                         Err(e) => errors.push(e),
+                    }
+                }
+            }
+        }
+        for item in file.items() {
+            if let ast::Item::Other(n) = item {
+                if n.kind() == IMPL {
+                    if let Err(e) = self.method_paths(&n) {
+                        errors.push(e);
                     }
                 }
             }
@@ -597,13 +610,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
             match token.kind() {
                 INTEGER => integer(&token, false)?,
                 TRUE_KW | FALSE_KW => E::Bool(token.kind() == TRUE_KW),
-                IDENT | SELF_KW => {
-                    let n = path(syntax);
-                    match cx.variant(&n) {
-                        Some(shape) => E::Make(shape.clone(), Vec::new()),
-                        None => E::Var(n),
-                    }
-                }
+                IDENT | SELF_KW => cx.name_expr(syntax)?,
                 _ => return Err(missing()),
             }
         }
@@ -699,45 +706,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
                 None => E::Unary(op, expr(node, cx)?.into()),
             }
         }
-        A::Call(c) => {
-            let callee = c.callee().ok_or_else(missing)?;
-            let node = callee.syntax();
-            let method = node
-                .last_child()
-                .filter(|_| node.kind() == FIELD)
-                .and_then(ast::Atom::cast)
-                .and_then(|field| field.name());
-            if let Some(method) = method {
-                let mut args = vec![node_expr(first(node)?, cx)?];
-                for arg in c.args() {
-                    args.push(expr(arg, cx)?);
-                }
-                E::Method(method.to_string(), args, method.text_range())
-            } else if let Some(shape) = (node.kind() == ATOM)
-                .then(|| cx.variant(&path(node)))
-                .flatten()
-                .cloned()
-            {
-                if c.args().next().is_none() {
-                    let message = format!("variant `{}` is called with no arguments", path(node));
-                    let mut d = invalid(infer::ErrorKind::ArityMismatch, syntax, message);
-                    d.help = Some("write a variant without a payload by its bare name".into());
-                    return Err(d);
-                }
-                E::Make(
-                    shape,
-                    c.args()
-                        .enumerate()
-                        .map(|(i, a)| Ok((i, expr(a, cx)?)))
-                        .collect::<Result<_>>()?,
-                )
-            } else {
-                E::App(
-                    expr(callee, cx)?.into(),
-                    c.args().map(|n| expr(n, cx)).collect::<Result<_>>()?,
-                )
-            }
-        }
+        A::Call(c) => call(c, syntax, cx)?,
         A::Other(n) if n.kind() == RECORD => cx.record(n)?,
         A::Other(n) if n.kind() == FIELD => E::Field(
             node_expr(first(n)?, cx)?.into(),
@@ -784,6 +753,44 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         _ => return Err(missing()),
     };
     Ok(cx.expr(syntax.text_range(), kind))
+}
+
+// Lowers a method call, a variant with a payload, or a function application.
+fn call(c: &ast::Call, syntax: &Node, cx: &mut Cx) -> Result<ExprKind> {
+    use ExprKind as E;
+    let callee = c.callee().ok_or_else(|| unsupported(syntax))?;
+    let node = callee.syntax();
+    let method = node
+        .last_child()
+        .filter(|_| node.kind() == FIELD)
+        .and_then(ast::Atom::cast)
+        .and_then(|field| field.name());
+    if let Some(method) = method {
+        let mut args = vec![node_expr(first(node)?, cx)?];
+        for arg in c.args() {
+            args.push(expr(arg, cx)?);
+        }
+        return Ok(E::Method(method.to_string(), args, method.text_range()));
+    }
+    let Some(shape) = cx.constructor(node)? else {
+        return Ok(E::App(
+            expr(callee, cx)?.into(),
+            c.args().map(|n| expr(n, cx)).collect::<Result<_>>()?,
+        ));
+    };
+    if c.args().next().is_none() {
+        let message = format!("variant `{}` is called with no arguments", path(node));
+        let mut d = invalid(infer::ErrorKind::ArityMismatch, syntax, message);
+        d.help = Some(format!("write `{}` without parentheses", path(node)).into());
+        return Err(d);
+    }
+    Ok(E::Make(
+        shape,
+        c.args()
+            .enumerate()
+            .map(|(i, a)| Ok((i, expr(a, cx)?)))
+            .collect::<Result<_>>()?,
+    ))
 }
 
 fn first(n: &Node) -> Result<Node> {
@@ -839,6 +846,7 @@ impl Cx {
         let mut constructors = Vec::new();
         let mut labels = Vec::new();
         let mut fields = Vec::new();
+        let mut variants = Vec::new();
         for part in parts {
             match part.kind() {
                 GENERICS => {
@@ -863,6 +871,7 @@ impl Cx {
                         part.clone()
                     };
                     let label = name(head.clone())?;
+                    variants.push(label.clone());
                     let shape = Shape::Variant(label.clone());
                     if self.shapes.insert(label.clone(), shape.clone()).is_some() {
                         let message = format!("constructor `{label}` is defined more than once");
@@ -885,6 +894,8 @@ impl Cx {
                 return Err(invalid(DuplicateConstructor, &head, message));
             }
             constructors.push((shape, fields));
+        } else {
+            self.enums.insert(id.clone(), variants);
         }
         self.data_params
             .insert(id.clone(), params.iter().map(|p| ord.contains(p)).collect());
@@ -947,6 +958,130 @@ impl Cx {
         Ok(())
     }
 
+    // Records each method's `T::f` path so a path can name a method declared later. A method and
+    // a variant of the same enum cannot share a name, so `T::name` is never ambiguous.
+    fn method_paths(&mut self, n: &Node) -> Result<()> {
+        // `methods` reports an unsupported target.
+        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = self.node_ty(first(n)?).ok()
+        else {
+            return Ok(());
+        };
+        for method in n.children().skip(1) {
+            let f = match method.kind() {
+                PUB_ITEM => first(&method)?,
+                _ => method,
+            };
+            let Some(fname) = ast::FnDef::cast(f).and_then(|f| f.name()) else {
+                continue;
+            };
+            let variants = self.enums.get(&owner);
+            if variants.is_some_and(|vs| vs.iter().any(|v| v == fname.text())) {
+                let message = format!("enum `{owner}` already has a variant `{fname}`");
+                let mut d = Diagnostic::new(
+                    DiagnosticKind::Type(infer::ErrorKind::DuplicateConstructor),
+                    fname.text_range(),
+                    message,
+                );
+                d.help = Some(
+                    format!("rename the method, since `{owner}::{fname}` names the variant").into(),
+                );
+                return Err(d);
+            }
+            self.methods.insert(format!("{owner}::{fname}"));
+        }
+        Ok(())
+    }
+
+    /// Lowers a name or path that is not called.
+    fn name_expr(&self, n: &Node) -> Result<ExprKind> {
+        Ok(match self.constructor(n)? {
+            Some(shape) => ExprKind::Make(shape, Vec::new()),
+            None => ExprKind::Var(path(n)),
+        })
+    }
+
+    /// Returns the variant an expression path names, or `None` for a value or function.
+    fn constructor(&self, n: &Node) -> Result<Option<Shape>> {
+        if n.kind() != ATOM {
+            return Ok(None);
+        }
+        let p = path(n);
+        if p.contains("::") {
+            return self.qualified(n, false);
+        }
+        Ok(self.variant(&p).cloned())
+    }
+
+    /// Resolves `T::name` to a variant of enum `T`. Outside patterns, a method of `T` and a path
+    /// whose head is a built-in type resolve to `None` and are left to the checker.
+    fn qualified(&self, n: &Node, in_pattern: bool) -> Result<Option<Shape>> {
+        use infer::ErrorKind::*;
+        let p = path(n);
+        let Some((owner, item)) = p.split_once("::").filter(|(_, i)| !i.contains("::")) else {
+            if in_pattern {
+                return Err(unsupported(n));
+            }
+            return Ok(None);
+        };
+        if let Some(variants) = self.enums.get(owner) {
+            if variants.iter().any(|v| v == item) {
+                return Ok(Some(Shape::Variant(item.to_owned())));
+            }
+        }
+        if !in_pattern && self.methods.contains(&p) {
+            return Ok(None);
+        }
+        // Variants are compared by name. Methods are compared by path, as the checker does, and
+        // only expressions suggest one because a pattern cannot name a method.
+        let prefix = format!("{owner}::");
+        let method = || {
+            let paths = self.methods.iter().map(String::as_str);
+            infer::similar_name(&p, paths.filter(|m| !in_pattern && m.starts_with(&prefix)))
+        };
+        let did_you_mean = |path: String| format!("did you mean `{path}`?");
+        let (kind, message, help) = if let Some(variants) = self.enums.get(owner) {
+            let variant = infer::similar_name(item, variants.iter().map(String::as_str));
+            let help = variant
+                .map(|v| format!("{owner}::{v}"))
+                .or_else(|| method().map(str::to_owned))
+                .map(did_you_mean);
+            (
+                UnboundVariable,
+                format!("enum `{owner}` has no variant `{item}`"),
+                help,
+            )
+        } else if self.data_params.contains_key(owner) && in_pattern {
+            let help = format!("match it with `{owner} {{ .. }}`");
+            (
+                UnboundVariable,
+                format!("`{owner}` is a struct, not an enum"),
+                Some(help),
+            )
+        } else if self.data_params.contains_key(owner) {
+            let help = method().map_or_else(
+                || format!("construct it with `{owner} {{ .. }}`"),
+                |m| did_you_mean(m.to_owned()),
+            );
+            (
+                UnknownMethod,
+                format!("struct `{owner}` has no function `{item}`"),
+                Some(help),
+            )
+        } else if Type::is_primitive(owner) || owner == "Box" {
+            if !in_pattern {
+                return Ok(None);
+            }
+            (UnknownType, format!("`{owner}` is not an enum"), None)
+        } else {
+            let names = self.data_params.keys().map(String::as_str);
+            let help = infer::similar_name(owner, names).map(|n| did_you_mean(n.to_owned()));
+            (UnknownType, format!("unknown type `{owner}`"), help)
+        };
+        let mut d = invalid(kind, n, message);
+        d.help = help.map(Into::into);
+        Err(d)
+    }
+
     fn variant(&self, name: &str) -> Option<&Shape> {
         self.shapes.get(name).filter(|shape| {
             matches!(shape, Shape::Variant(_)) && !self.locals.iter().any(|local| local == name)
@@ -992,7 +1127,12 @@ impl Cx {
                 Ok(Pattern::Product(shape, patterns, n.text_range()))
             }
             APPLY => {
-                let id = name(first(n)?)?;
+                let head = first(n)?;
+                if path(&head).contains("::") {
+                    let shape = self.qualified(&head, true)?.ok_or_else(|| unsupported(n))?;
+                    return product(self, shape, 1);
+                }
+                let id = name(head)?;
                 match self.shapes.get(&id).cloned() {
                     Some(shape @ Shape::Variant(_)) => product(self, shape, 1),
                     Some(_) => {
@@ -1033,6 +1173,10 @@ impl Cx {
                             suffix,
                             n.text_range(),
                         ))
+                    }
+                    _ if path(n).contains("::") => {
+                        let shape = self.qualified(n, true)?.ok_or_else(|| unsupported(n))?;
+                        product(self, shape, 0)
                     }
                     _ => {
                         let id = name(n.clone())?;
