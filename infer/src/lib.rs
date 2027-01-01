@@ -823,6 +823,17 @@ impl Infer {
             ExprKind::Block(stmts, tail) => {
                 self.block(stmts, tail.as_deref(), Some((&target, e.span)))?;
             }
+            // A struct update names its struct with holes for the type arguments. Relating it to
+            // the expected type first lets that type reach the listed fields, as the expected
+            // type of a literal does.
+            ExprKind::Ann(inner, annotation) if annotation.any(&mut hole) => {
+                let ty = self.resolve(annotation)?;
+                self.sub(&ty, &target).map_err(|kind| match kind {
+                    ErrorKind::Mismatch => self.expression_mismatch(e.span, &ty, t, Some(e)),
+                    _ => kind,
+                })?;
+                self.check(inner, &ty)?;
+            }
             ExprKind::If(c, a, Some(b)) => {
                 self.check(c, &Bool)?;
                 let before = self.diverges;
@@ -1865,6 +1876,10 @@ impl Infer {
         }
         Ok(self.zonk(&t))
     }
+}
+
+fn hole(t: &hir::Type) -> Option<bool> {
+    matches!(t, hir::Type::Hole(_)).then_some(true)
 }
 
 fn variable_name(e: &Expr) -> Option<&str> {

@@ -23,6 +23,9 @@ struct Pair {
 
 const RECORD: &str = "struct P { a: u8, b: bool }\nfn mk() -> P { P { a: 1, b: true } }\n";
 
+const GENERIC: &str = "struct Point { x: u8 }\nstruct G<t> { f: t -> u8, n: u8 }\n\
+                       fn mk() -> G<Point> { G { f: p -> p.x, n: 1 } }\n";
+
 const POLY: &str = "struct S { f: for<a> a -> a, n: u8 }\nfn mk() -> S { S { f: x -> x, n: 1 } }\n";
 
 // The expansion of `S { listed, ..base }` evaluates the listed fields, then `base`, and has the
@@ -92,6 +95,20 @@ const PAIRS: &[Pair] = &[
         sugar: "Id { ..x }",
         expansion: "(Id { i: x.i } : Id<a>)",
         verdict: Rejects,
+    },
+    Pair {
+        name: "generic update from a place with an expected type",
+        program: "$GENERIC fn main() { g = mk(); a: G<Point> = $; print((a.f)(Point { x: 5 })) }",
+        sugar: "G { f: p -> p.x + 1, ..g }",
+        expansion: "G { f: p -> p.x + 1, n: g.n }",
+        verdict: Prints("6\n"),
+    },
+    Pair {
+        name: "generic update from a temporary with an expected type",
+        program: "$GENERIC fn main() { a: G<Point> = $; print((a.f)(Point { x: 5 })) }",
+        sugar: "G { f: p -> p.x + 1, ..mk() }",
+        expansion: "{ f: Point -> u8 = p -> p.x + 1; G { f: _, n } = mk(); G { f, n } }",
+        verdict: Prints("6\n"),
     },
     Pair {
         name: "polymorphic field updated from a place",
@@ -199,6 +216,7 @@ fn sugar_matches_its_expansion() {
         let program = pair
             .program
             .replace("$RECORD", RECORD)
+            .replace("$GENERIC", GENERIC)
             .replace("$POLY", POLY);
         let sugar = run(&program.replace('$', pair.sugar));
         let expansion = run(&program.replace('$', pair.expansion));

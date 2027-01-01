@@ -1439,8 +1439,8 @@ impl Cx {
     // Lowers `S { listed, ..base }` after the listed fields evaluate in source order. A place
     // base gives up only its unlisted fields, each projected as `base.field`. Any other base is
     // destructured with `_` for the listed fields, so it is evaluated once and the fields it
-    // loses are released. The literal and `base` share one annotation, so the result has the
-    // type of `base`, type arguments included.
+    // loses are released. The whole update and `base` share one annotation, so the result has
+    // the type of `base`, type arguments included, and an expected type reaches the listed fields.
     fn update(&mut self, shape: Shape, args: Vec<(usize, Expr)>, n: &Node) -> Result<ExprKind> {
         let Shape::Record(record, labels) = &shape else {
             unreachable!()
@@ -1505,8 +1505,8 @@ impl Cx {
             stmts.push(Stmt::Destructure(pattern, span, Binding::Hidden, value));
         }
         let make = self.expr(span, ExprKind::Make(shape, fields));
-        let make = self.expr(span, ExprKind::Ann(make.into(), ty));
-        Ok(ExprKind::Block(stmts, Some(make.into())))
+        let block = self.expr(span, ExprKind::Block(stmts, Some(make.into())));
+        Ok(ExprKind::Ann(block.into(), ty))
     }
 
     // A local or `self` under field, `*`, and index projections whose indices are literals or
