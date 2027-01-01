@@ -11,6 +11,9 @@ path = "bindings/rust/lib.rs"
 tree-sitter = "0.25.10"
 tree-sitter-language = "0.1"
 
+[dev-dependencies]
+syntax = { path = "../syntax" }
+
 [build-dependencies]
 cc = "1"
 

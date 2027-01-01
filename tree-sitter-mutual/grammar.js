@@ -53,7 +53,8 @@ module.exports = grammar({
     array: $ => seq('[', choice(list($._expr), seq($._expr, ';', $._expr)), ']'),
     record: $ => seq($.path, '{', optional(choice($.record_base,
       seq(list1($.field_initializer), optional(seq(',', optional($.record_base)))))), '}'),
-    record_base: $ => seq('..', $._expr),
+    // A bare `..` ends a record pattern on the left of a binding, which parses as an expression.
+    record_base: $ => seq('..', optional($._expr)),
     field_initializer: $ => seq(field('name', $.identifier), optional(seq(':', $._expr))),
     field_expression: $ => prec.left(12, seq($._condition_subject, '.', field('name', choice($.identifier, $.integer)))),
     call: $ => prec.left(12, seq(field('function', $._condition_subject), '(', list($._expr), ')')),

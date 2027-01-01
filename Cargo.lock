@@ -481,6 +481,7 @@ name = "tree-sitter-mutual"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "syntax",
  "tree-sitter",
  "tree-sitter-language",
 ]
