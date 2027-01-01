@@ -378,7 +378,7 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     frame.push(Task::Destructure(p), *span);
                     frame.expr(e);
                 }
-                Stmt::Store(place, e) => {
+                Stmt::Store(place, op, e) => {
                     let mut base = place;
                     let mut path = Vec::new();
                     while let E::Field(x, _) = &base.kind {
@@ -390,7 +390,13 @@ pub fn eval(program: &Program, out: &mut dyn Write) -> Result<(), Diagnostic> {
                     };
                     path.reverse();
                     frame.push(Task::Store(name, path), base.span);
-                    frame.expr(e);
+                    if let Some((op, span)) = op {
+                        frame.push(Task::Arith(*op), *span);
+                        frame.expr(e);
+                        frame.expr(place);
+                    } else {
+                        frame.expr(e);
+                    }
                 }
             },
             Task::Bind(n) => {

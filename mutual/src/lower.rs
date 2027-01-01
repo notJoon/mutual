@@ -492,27 +492,16 @@ fn block_contents(b: &ast::Block, cx: &mut Cx) -> Result<ExprKind> {
     Ok(ExprKind::Block(stmts, tail))
 }
 
-// Lowers `p op= e` to `p := p op e`, which evaluates `p` twice, so its indices must be free of
-// side effects.
 fn store(s: &ast::Store, cx: &mut Cx) -> Result<Stmt> {
     let missing = || unsupported(s.syntax());
-    let place = s.place().ok_or_else(missing)?;
-    let value = s.value().ok_or_else(missing)?;
-    let Some(op) = s.compound_op() else {
-        return Ok(Stmt::Store(expr(place, cx)?, expr(value, cx)?));
+    let place = expr(s.place().ok_or_else(missing)?, cx)?;
+    let op = match s.compound_op().map(|op| compound_op(op).and_then(bin_op)) {
+        Some(Some(BinOp::Arith(op))) => Some((op, s.syntax().text_range())),
+        Some(_) => return Err(missing()),
+        None => None,
     };
-    if !cx.is_place(place.syntax()) {
-        let message = "compound assignment needs a place without side effects in its indices";
-        let help = "bind the index to a name first, as in `i = f(); a[i] += 1`";
-        return Err(unsupported_at(place.syntax().text_range(), message).help(help));
-    }
-    let op = compound_op(op).and_then(bin_op).ok_or_else(missing)?;
-    let target = expr(place.clone(), cx)?;
-    let current = expr(place, cx)?;
-    let value = expr(value, cx)?;
-    let span = s.syntax().text_range();
-    let sum = ExprKind::Binary(op, current.into(), value.into());
-    Ok(Stmt::Store(target, cx.expr(span, sum)))
+    let value = expr(s.value().ok_or_else(missing)?, cx)?;
+    Ok(Stmt::Store(place, op, value))
 }
 
 // Returns the operator that a compound assignment applies, as `PLUS` for `PLUS_EQ`.

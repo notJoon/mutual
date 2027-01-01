@@ -2121,6 +2121,22 @@ impl Infer {
         }
     }
 
+    // Checks the place read by a compound assignment as the left operand of its arithmetic
+    // operator, and returns the operand type.
+    fn compound_operand(&mut self, place: &Expr, ty: Ty, span: TextRange) -> Result<Ty, ErrorKind> {
+        let operand = self.integer(span);
+        let current = self.open(ty, None);
+        self.sub(&current, &operand)
+            .map_err(|kind| match kind {
+                ErrorKind::Mismatch => {
+                    self.expression_mismatch(place.span, &current, &operand, Some(place))
+                }
+                _ => kind,
+            })
+            .inspect_err(|kind| self.blame(*kind, place.span))?;
+        Ok(operand)
+    }
+
     fn check(&mut self, e: &Expr, t: &Ty) -> Result<(), ErrorKind> {
         self.check_inner(e, t)
             .inspect(|()| {
@@ -2349,7 +2365,7 @@ impl Infer {
                     let ty = self.resolve(annotation)?;
                     self.bind(n, ty, hir::Binding::Mutable);
                 }
-                Stmt::Store(place, value) => {
+                Stmt::Store(place, op, value) => {
                     let ty = self.infer_sigma(place).inspect_err(|kind| {
                         let d = self.error.as_mut();
                         if let (ErrorKind::UnboundVariable, Some(n), Some(d)) =
@@ -2359,6 +2375,10 @@ impl Infer {
                         }
                     })?;
                     self.require_place(place, Mode::Mut, ErrorKind::NotMutable, None)?;
+                    let ty = match op {
+                        Some((_, span)) => self.compound_operand(place, ty, *span)?,
+                        None => ty,
+                    };
                     self.check(value, &ty)?;
                 }
                 Stmt::Expr(e) => {

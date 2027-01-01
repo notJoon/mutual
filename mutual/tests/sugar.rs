@@ -158,6 +158,14 @@ const PAIRS: &[Pair] = &[
         verdict: Prints("[1, 4]\n"),
     },
     Pair {
+        name: "compound assignment with a call in its index",
+        program: "fn i() -> usize { print(0u8); 1 }\n\
+                  fn main() { mut a = [1u8, 2u8]; $; print(a) }",
+        sugar: "a[i()] += 2",
+        expansion: "{ j = i(); a[j] := a[j] + 2 }",
+        verdict: Prints("0\n[1, 4]\n"),
+    },
+    Pair {
         name: "compound assignment that overflows",
         program: "fn main() { mut x = 255u8; $; print(x) }",
         sugar: "x += 1",
