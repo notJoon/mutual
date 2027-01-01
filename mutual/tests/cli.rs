@@ -257,15 +257,30 @@ fn pipe_output_appears_while_the_program_runs() {
     assert_eq!(first_line(child, stdout, file).as_deref(), Some("true\n"));
 }
 
+#[cfg(unix)]
+fn closed_stdout() -> Stdio {
+    // On macOS, `std::io::pipe` sets `FD_CLOEXEC` after `pipe`, so a sibling test spawning a
+    // child can inherit the reader and keep the pipe open. Shutting down the write end of a
+    // socket pair makes the first write fail with `BrokenPipe` regardless of inherited fds.
+    let (_reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    std::os::fd::OwnedFd::from(writer).into()
+}
+
+#[cfg(not(unix))]
+fn closed_stdout() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
 #[test]
 fn closed_pipe_reports_the_first_print_location() {
     let file = std::env::temp_dir().join(format!("mutual-closed-pipe-{}.mt", std::process::id()));
     fs::write(&file, "fn main() { print(1u8); print(2u8) }").unwrap();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
     let o = mutual()
         .args(["run", file.to_str().unwrap()])
-        .stdout(writer)
+        .stdout(closed_stdout())
         .output()
         .unwrap();
     fs::remove_file(file).unwrap();
