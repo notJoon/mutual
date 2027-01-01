@@ -154,7 +154,8 @@ pub enum Type {
     /// A type name and its source location.
     Name(String, TextRange),
     /// A type left to inference, which no source type can spell. Holes with the same id stand
-    /// for one type within a function body.
+    /// for one type within a function body. Only lowering produces it.
+    #[doc(hidden)]
     Hole(ExprId),
     /// A nominal type name, its source range, and arguments that must contain no `for<..>`.
     Apply(String, TextRange, Vec<Type>),
@@ -164,7 +165,9 @@ pub enum Type {
     #[doc(hidden)]
     Declared(Box<Name>, TextRange, Vec<Type>),
     /// The type of field `.1` of record `.0` under the type arguments `.2`, as the record
-    /// declares it, whatever the names in it mean where the field type is used.
+    /// declares it, whatever the names in it mean where the field type is used. Only lowering
+    /// produces it.
+    #[doc(hidden)]
     Field(Box<Name>, usize, Vec<Type>),
     /// An ordered tuple of component types.
     Tuple(Vec<Type>),
