@@ -3,7 +3,8 @@
 mod common;
 
 use mutual::{check, DiagnosticKind, ReplSession};
-use std::{cell::Cell, fs, panic, sync::Once};
+use std::sync::{atomic::AtomicUsize, atomic::Ordering, Once, OnceLock};
+use std::{cell::Cell, fs, panic, thread};
 use syntax::{SyntaxKind::*, TextRange};
 
 /// Every `.mt` file under `examples/` and `mutual/tests/`, with its path.
@@ -134,16 +135,16 @@ fn render(file: bool, d: mutual::Diagnostic) -> Rendered {
     }
 }
 
+fn file_diagnostics(source: &str) -> Vec<Rendered> {
+    let errors = check(source).err().into_iter().flatten();
+    errors.map(|d| render(true, d)).collect()
+}
+
 /// Checks `source` as a file and as a REPL `:load`, returning every diagnostic, or the message
 /// of a panic.
 fn diagnostics(source: &str) -> Result<Vec<Rendered>, String> {
     catch(|| {
-        let mut out: Vec<_> = check(source)
-            .err()
-            .into_iter()
-            .flatten()
-            .map(|d| render(true, d))
-            .collect();
+        let mut out = file_diagnostics(source);
         if let Ok(tree) = syntax::parse_file(source).into_result() {
             let rejected = ReplSession::default().submit(tree, &mut std::io::sink());
             let errors = rejected.err().into_iter().flat_map(|r| r.diagnostics);
@@ -151,6 +152,34 @@ fn diagnostics(source: &str) -> Result<Vec<Rendered>, String> {
         }
         out
     })
+}
+
+/// Applies `f` to each item on every available thread, keeping the order of `items`.
+fn parallel<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let next = AtomicUsize::new(0);
+    let threads = thread::available_parallelism().map_or(1, usize::from);
+    let mut out: Vec<(usize, U)> = thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else {
+                            return done;
+                        };
+                        done.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    out.sort_by_key(|&(i, _)| i);
+    out.into_iter().map(|(_, u)| u).collect()
 }
 
 /// The corpus files and their mutations, each with a label for failure messages.
@@ -165,14 +194,33 @@ fn corpus() -> Vec<(String, String)> {
     out
 }
 
+/// A corpus input and its diagnostics.
+struct Checked {
+    label: String,
+    source: String,
+    diagnostics: Result<Vec<Rendered>, String>,
+}
+
+/// Every corpus input with its diagnostics, checked once and shared by the tests.
+fn checked() -> &'static [Checked] {
+    static CHECKED: OnceLock<Vec<Checked>> = OnceLock::new();
+    CHECKED.get_or_init(|| {
+        parallel(&corpus(), |(label, source)| Checked {
+            label: label.clone(),
+            source: source.clone(),
+            diagnostics: diagnostics(source),
+        })
+    })
+}
+
 /// No input makes the checker panic, however its declarations collide.
 #[test]
 fn no_input_makes_the_checker_panic() {
-    let failures: Vec<_> = corpus()
-        .into_iter()
-        .filter_map(|(label, source)| {
-            let message = diagnostics(&source).err()?;
-            Some(format!("{label}: panicked: {message}\n{source}"))
+    let failures: Vec<_> = checked()
+        .iter()
+        .filter_map(|c| {
+            let message = c.diagnostics.as_ref().err()?;
+            Some(format!("{}: panicked: {message}\n{}", c.label, c.source))
         })
         .collect();
     assert!(
@@ -206,14 +254,14 @@ fn confusing(text: &str) -> Option<&'static str> {
 fn diagnostics_use_source_names() {
     // Each confusing text once, with the first input that produced it.
     let mut failures: Vec<(String, String)> = Vec::new();
-    for (label, source) in corpus() {
-        for d in diagnostics(&source).unwrap_or_default() {
+    for c in checked() {
+        for d in c.diagnostics.as_deref().unwrap_or_default() {
             let Some(why) = confusing(&d.text) else {
                 continue;
             };
             if failures.iter().all(|(text, _)| *text != d.text) {
-                let failure = format!("{label}: the diagnostic {why}: {}", d.text);
-                failures.push((d.text, failure));
+                let failure = format!("{}: the diagnostic {why}: {}", c.label, d.text);
+                failures.push((d.text.clone(), failure));
             }
         }
     }
@@ -226,8 +274,13 @@ fn diagnostics_use_source_names() {
 #[test]
 fn missing_patterns_name_the_missing_value() {
     let mut failures = Vec::new();
-    for (label, source) in corpus() {
-        for d in diagnostics(&source).unwrap_or_default() {
+    for Checked {
+        label,
+        source,
+        diagnostics,
+    } in checked()
+    {
+        for d in diagnostics.as_deref().unwrap_or_default() {
             let (true, true, Some(span)) = (d.file, d.nonexhaustive, d.span) else {
                 continue;
             };
@@ -237,8 +290,8 @@ fn missing_patterns_name_the_missing_value() {
             let arm = format!("\n{witness} -> panic()\n");
             let patched = format!("{}{arm}{}", &source[..close], &source[close..]);
             let added = TextRange::at((close as u32).into(), (arm.len() as u32).into());
-            let again = diagnostics(&patched).unwrap_or_default();
-            let bad = again.iter().filter(|e| e.file).find(|e| {
+            let again = catch(|| file_diagnostics(&patched)).unwrap_or_default();
+            let bad = again.iter().find(|e| {
                 e.span.is_some_and(|s| s.intersect(added).is_some())
                     || e.nonexhaustive && e.span == Some(span) && e.text == d.text
             });
