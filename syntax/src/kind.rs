@@ -178,8 +178,6 @@ kinds! {
         STAR_PERCENT => "*%",
         PLUS_PIPE => "+|",
         MINUS_PIPE => "-|",
-        LT_EQ => "<=",
-        GT_EQ => ">=",
         EQ_EQ => "==",
         BANG_EQ => "!=",
         PIPE_PIPE => "||",
@@ -208,6 +206,8 @@ kinds! {
         CARET => "^",
     }
     glued {
+        LT_EQ => "<=",
+        GT_EQ => ">=",
         AMP_AMP => "&&",
         LT_LT => "<<",
         GT_GT => ">>",

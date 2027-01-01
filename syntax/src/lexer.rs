@@ -130,9 +130,6 @@ pub(crate) fn lex(src: &str) -> Lexed<'_> {
                 .filter(|&end| s[end..].starts_with('\''))
         }) {
             invalid(ErrorKind::Unsupported(Construct::Char), end + 2, ERROR)
-        } else if rest.starts_with(">==") {
-            // A generic close can be immediately followed by equality.
-            (GT, 1)
         } else if let Some(token) = SyntaxKind::punctuation(rest) {
             token
         } else {
