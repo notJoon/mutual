@@ -18,6 +18,12 @@ pub fn source_name(name: &str) -> &str {
     name.strip_prefix('%').unwrap_or(name)
 }
 
+/// Reports whether `name` is internal, which is a prelude declaration or a hidden local that
+/// lowering introduces. Source cannot spell such a name.
+pub fn is_internal(name: &str) -> bool {
+    name.starts_with('%')
+}
+
 /// Identifies a unary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
@@ -151,15 +157,46 @@ impl Type {
     /// Reports whether the type refers to the type variable `name`. An inner `for<..>` that binds
     /// the same name hides it.
     pub fn mentions(&self, name: &str) -> bool {
+        self.any(&mut |t| match t {
+            Type::Name(n, _) => Some(n == name),
+            Type::Apply(n, ..) if n == name => Some(true),
+            Type::Forall(names, _) if names.iter().any(|n| n == name) => Some(false),
+            _ => None,
+        })
+    }
+
+    /// Rebuilds the type bottom up. Where `f` returns a type, that type replaces the whole
+    /// subtree, and elsewhere the children are rebuilt.
+    pub fn map(&self, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
+        if let Some(t) = f(self) {
+            return t;
+        }
+        let all = |ts: &[Type], f: &mut _| ts.iter().map(|t| t.map(f)).collect();
         match self {
-            Type::Ref(_, t, _) => t.mentions(name),
-            Type::Unit | Type::Hole(_) => false,
-            Type::Name(n, _) => n == name,
-            Type::Apply(n, _, ts) => n == name || ts.iter().any(|t| t.mentions(name)),
-            Type::Tuple(ts) => ts.iter().any(|t| t.mentions(name)),
-            Type::Array { element, .. } => element.mentions(name),
-            Type::Arrow(ps, r) => ps.iter().any(|t| t.mentions(name)) || r.mentions(name),
-            Type::Forall(names, t) => !names.iter().any(|n| n == name) && t.mentions(name),
+            Type::Ref(m, t, span) => Type::Ref(*m, t.map(f).into(), *span),
+            Type::Apply(n, span, ts) => Type::Apply(n.clone(), *span, all(ts, f)),
+            Type::Tuple(ts) => Type::Tuple(all(ts, f)),
+            Type::Array { element, len } => Type::Array {
+                element: element.map(f).into(),
+                len: *len,
+            },
+            Type::Arrow(ps, r) => Type::Arrow(all(ps, f), r.map(f).into()),
+            Type::Forall(names, body) => Type::Forall(names.clone(), body.map(f).into()),
+            Type::Unit | Type::Name(..) | Type::Hole(_) => self.clone(),
+        }
+    }
+
+    /// Reports whether some subtree satisfies `p`. Where `p` returns an answer, that answer
+    /// stands for the whole subtree, and elsewhere the children are searched.
+    pub fn any(&self, p: &mut impl FnMut(&Type) -> Option<bool>) -> bool {
+        if let Some(answer) = p(self) {
+            return answer;
+        }
+        match self {
+            Type::Apply(_, _, ts) | Type::Tuple(ts) => ts.iter().any(|t| t.any(p)),
+            Type::Arrow(ps, r) => ps.iter().any(|t| t.any(p)) || r.any(p),
+            Type::Ref(_, t, _) | Type::Array { element: t, .. } | Type::Forall(_, t) => t.any(p),
+            Type::Unit | Type::Name(..) | Type::Hole(_) => false,
         }
     }
 }

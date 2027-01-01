@@ -2,9 +2,12 @@ use crate::{Diagnostic, DiagnosticKind, LowerKind};
 use infer::hir::*;
 use infer::IntTy;
 use std::collections::{HashMap, HashSet};
-use syntax::{ast, SyntaxKind::*, SyntaxNode as Node};
+use syntax::{ast, SyntaxKind, SyntaxKind::*, SyntaxNode as Node, TextRange};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
+
+// The listed fields of a struct literal or pattern, each with its declaration index.
+type Listed = Vec<(usize, Node)>;
 
 fn unsupported(n: &Node) -> Diagnostic {
     let has = |kind| n.children_with_tokens().any(|x| x.kind() == kind);
@@ -22,11 +25,11 @@ fn unsupported(n: &Node) -> Diagnostic {
         CONSTRAINT => "trait bounds are not supported here",
         _ => "this syntax is not supported",
     };
-    Diagnostic::new(
-        DiagnosticKind::Lower(LowerKind::Unsupported),
-        n.text_range(),
-        message,
-    )
+    unsupported_at(n.text_range(), message)
+}
+
+fn unsupported_at(span: TextRange, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::Lower(LowerKind::Unsupported), span, message)
 }
 
 fn ungroup(mut n: Node) -> Result<Node> {
@@ -57,7 +60,7 @@ pub(crate) fn lower(root: &Node) -> std::result::Result<Module, Vec<Diagnostic>>
 const PRELUDE: &str = "copy enum Option<a> { None, Some(a) }";
 
 fn is_prelude(shape: &Shape) -> bool {
-    matches!(shape, Shape::Variant(n) if n.starts_with('%'))
+    matches!(shape, Shape::Variant(n) if is_internal(n))
 }
 
 #[derive(Clone, Default)]
@@ -105,12 +108,16 @@ impl Cx {
                 }
             }
         }
+        // The target of each `impl` in source order. `methods` reports an unsupported target.
+        let mut targets = Vec::new();
         for item in file.items() {
             if let ast::Item::Other(n) = item {
                 if n.kind() == IMPL {
-                    if let Err(e) = self.method_paths(&n) {
+                    let target = self.impl_target(&n);
+                    if let Err(e) = self.method_paths(&n, target.as_ref().ok()) {
                         errors.push(e);
                     }
+                    targets.push(target);
                 }
             }
         }
@@ -119,6 +126,7 @@ impl Cx {
             self.locals = locals;
             return Err(errors);
         }
+        let mut targets = targets.into_iter();
         for item in file.items() {
             match item {
                 ast::Item::Fn(f) => match function(f, self, None) {
@@ -127,7 +135,8 @@ impl Cx {
                 },
                 ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {}
                 ast::Item::Other(n) if n.kind() == IMPL => {
-                    if let Err(e) = self.methods(&n, &mut functions) {
+                    let target = targets.next().expect("each impl has a target");
+                    if let Err(e) = self.methods(&n, target, &mut functions) {
                         errors.push(e);
                     }
                 }
@@ -161,12 +170,7 @@ impl Cx {
         match item {
             ast::Item::Fn(f) => constructors.extend(f.name().map(|n| n.to_string())),
             ast::Item::Other(n) if matches!(n.kind(), STRUCT | ENUM) => {
-                let grade = |p: &Node| {
-                    p.first_token()
-                        .is_some_and(|t| matches!(t.kind(), COPY_KW | LINEAR_KW))
-                };
-                let mut parts = n.children().filter(|p| !grade(p));
-                let Some(head) = parts.next() else {
+                let (_, Some(head), parts) = data_parts(n) else {
                     return;
                 };
                 let head = path(&head);
@@ -174,13 +178,7 @@ impl Cx {
                 if n.kind() == STRUCT {
                     constructors.push(head);
                 }
-                for part in parts {
-                    match part.kind() {
-                        ATOM => constructors.push(path(&part)),
-                        APPLY => constructors.extend(part.first_child().map(|h| path(&h))),
-                        _ => {}
-                    }
-                }
+                constructors.extend(parts.filter_map(|p| variant_head(&p)).map(|h| path(&h)));
             }
             ast::Item::Other(_) => {}
         }
@@ -258,8 +256,7 @@ impl Cx {
                 let mut names = Vec::new();
                 for binder in f.binders() {
                     if binder.kind() == CONSTRAINT {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::Lower(LowerKind::Unsupported),
+                        return Err(unsupported_at(
                             binder.text_range(),
                             "bounds on `for<..>` binders are not supported yet",
                         ));
@@ -302,6 +299,31 @@ impl Cx {
             span,
             kind,
         }
+    }
+}
+
+// Splits a struct or enum into its grade, its name, and the generics, fields, and variants that
+// follow the name.
+fn data_parts(n: &Node) -> (infer::Grade, Option<Node>, impl Iterator<Item = Node>) {
+    let mut parts = n.children().peekable();
+    let grade = match parts.peek().and_then(Node::first_token).map(|t| t.kind()) {
+        Some(COPY_KW) => Some(infer::Grade::Copy),
+        Some(LINEAR_KW) => Some(infer::Grade::Linear),
+        _ => None,
+    };
+    if grade.is_some() {
+        parts.next();
+    }
+    let head = parts.next();
+    (grade.unwrap_or(infer::Grade::Affine), head, parts)
+}
+
+// Returns the name of a variant, with or without a payload, or `None` for another part.
+fn variant_head(part: &Node) -> Option<Node> {
+    match part.kind() {
+        APPLY => part.first_child(),
+        ATOM => Some(part.clone()),
+        _ => None,
     }
 }
 
@@ -466,33 +488,63 @@ fn store(s: &ast::Store, cx: &mut Cx) -> Result<Stmt> {
         return Ok(Stmt::Store(expr(place, cx)?, expr(value, cx)?));
     };
     if !cx.is_place(place.syntax()) {
-        let mut d = Diagnostic::new(
-            DiagnosticKind::Lower(LowerKind::Unsupported),
-            place.syntax().text_range(),
-            "compound assignment needs a place without side effects in its indices",
-        );
-        d.help = Some("bind the index to a name first, as in `i = f(); a[i] += 1`".into());
-        return Err(d);
+        let message = "compound assignment needs a place without side effects in its indices";
+        let help = "bind the index to a name first, as in `i = f(); a[i] += 1`";
+        return Err(unsupported_at(place.syntax().text_range(), message).help(help));
     }
-    let op = match op {
-        PLUS_EQ => ArithOp::Add,
-        MINUS_EQ => ArithOp::Sub,
-        STAR_EQ => ArithOp::Mul,
-        SLASH_EQ => ArithOp::Div,
-        PERCENT_EQ => ArithOp::Rem,
-        AMP_EQ => ArithOp::BitAnd,
-        PIPE_EQ => ArithOp::BitOr,
-        CARET_EQ => ArithOp::BitXor,
-        LT_LT_EQ => ArithOp::Shl,
-        GT_GT_EQ => ArithOp::Shr,
-        _ => return Err(missing()),
-    };
+    let op = compound_op(op).and_then(bin_op).ok_or_else(missing)?;
     let target = expr(place.clone(), cx)?;
     let current = expr(place, cx)?;
     let value = expr(value, cx)?;
     let span = s.syntax().text_range();
-    let sum = ExprKind::Binary(BinOp::Arith(op), current.into(), value.into());
+    let sum = ExprKind::Binary(op, current.into(), value.into());
     Ok(Stmt::Store(target, cx.expr(span, sum)))
+}
+
+// Returns the operator that a compound assignment applies, as `PLUS` for `PLUS_EQ`.
+fn compound_op(kind: SyntaxKind) -> Option<SyntaxKind> {
+    Some(match kind {
+        PLUS_EQ => PLUS,
+        MINUS_EQ => MINUS,
+        STAR_EQ => STAR,
+        SLASH_EQ => SLASH,
+        PERCENT_EQ => PERCENT,
+        AMP_EQ => AMP,
+        PIPE_EQ => PIPE,
+        CARET_EQ => CARET,
+        LT_LT_EQ => LT_LT,
+        GT_GT_EQ => GT_GT,
+        _ => return None,
+    })
+}
+
+fn bin_op(kind: SyntaxKind) -> Option<BinOp> {
+    Some(match kind {
+        PLUS_PERCENT => BinOp::Arith(ArithOp::WrappingAdd),
+        MINUS_PERCENT => BinOp::Arith(ArithOp::WrappingSub),
+        STAR_PERCENT => BinOp::Arith(ArithOp::WrappingMul),
+        PLUS_PIPE => BinOp::Arith(ArithOp::SaturatingAdd),
+        MINUS_PIPE => BinOp::Arith(ArithOp::SaturatingSub),
+        LT_EQ => BinOp::Cmp(CmpOp::Le),
+        GT_EQ => BinOp::Cmp(CmpOp::Ge),
+        EQ_EQ => BinOp::Cmp(CmpOp::Eq),
+        BANG_EQ => BinOp::Cmp(CmpOp::Ne),
+        AMP_AMP => BinOp::Logic(LogicOp::And),
+        PIPE_PIPE => BinOp::Logic(LogicOp::Or),
+        PLUS => BinOp::Arith(ArithOp::Add),
+        MINUS => BinOp::Arith(ArithOp::Sub),
+        STAR => BinOp::Arith(ArithOp::Mul),
+        SLASH => BinOp::Arith(ArithOp::Div),
+        PERCENT => BinOp::Arith(ArithOp::Rem),
+        LT => BinOp::Cmp(CmpOp::Lt),
+        GT => BinOp::Cmp(CmpOp::Gt),
+        AMP => BinOp::Arith(ArithOp::BitAnd),
+        PIPE => BinOp::Arith(ArithOp::BitOr),
+        CARET => BinOp::Arith(ArithOp::BitXor),
+        LT_LT => BinOp::Arith(ArithOp::Shl),
+        GT_GT => BinOp::Arith(ArithOp::Shr),
+        _ => return None,
+    })
 }
 
 fn match_arm(
@@ -502,11 +554,8 @@ fn match_arm(
     cx: &mut Cx,
 ) -> Result<Arm> {
     if node.descendants().any(|n| n.kind() == ARRAY) {
-        return Err(Diagnostic::new(
-            DiagnosticKind::Lower(LowerKind::Unsupported),
-            node.text_range(),
-            "array patterns are unsupported in pattern tests",
-        ));
+        let message = "array patterns are unsupported in pattern tests";
+        return Err(unsupported_at(node.text_range(), message));
     }
     let pat = cx.pattern(&node)?;
     let start = cx.locals.len();
@@ -722,32 +771,7 @@ fn expr(n: ast::Expr, cx: &mut Cx) -> Result<Expr> {
         }
         A::Return(r) => E::Return(optional(r.value(), cx)?),
         A::Binary(b) => {
-            let op = match b.op().ok_or_else(missing)? {
-                PLUS_PERCENT => BinOp::Arith(ArithOp::WrappingAdd),
-                MINUS_PERCENT => BinOp::Arith(ArithOp::WrappingSub),
-                STAR_PERCENT => BinOp::Arith(ArithOp::WrappingMul),
-                PLUS_PIPE => BinOp::Arith(ArithOp::SaturatingAdd),
-                MINUS_PIPE => BinOp::Arith(ArithOp::SaturatingSub),
-                LT_EQ => BinOp::Cmp(CmpOp::Le),
-                GT_EQ => BinOp::Cmp(CmpOp::Ge),
-                EQ_EQ => BinOp::Cmp(CmpOp::Eq),
-                BANG_EQ => BinOp::Cmp(CmpOp::Ne),
-                AMP_AMP => BinOp::Logic(LogicOp::And),
-                PIPE_PIPE => BinOp::Logic(LogicOp::Or),
-                PLUS => BinOp::Arith(ArithOp::Add),
-                MINUS => BinOp::Arith(ArithOp::Sub),
-                STAR => BinOp::Arith(ArithOp::Mul),
-                SLASH => BinOp::Arith(ArithOp::Div),
-                PERCENT => BinOp::Arith(ArithOp::Rem),
-                LT => BinOp::Cmp(CmpOp::Lt),
-                GT => BinOp::Cmp(CmpOp::Gt),
-                AMP => BinOp::Arith(ArithOp::BitAnd),
-                PIPE => BinOp::Arith(ArithOp::BitOr),
-                CARET => BinOp::Arith(ArithOp::BitXor),
-                LT_LT => BinOp::Arith(ArithOp::Shl),
-                GT_GT => BinOp::Arith(ArithOp::Shr),
-                _ => return Err(missing()),
-            };
+            let op = b.op().and_then(bin_op).ok_or_else(missing)?;
             E::Binary(op, operand(b.lhs(), cx)?, operand(b.rhs(), cx)?)
         }
         A::Prefix(p) if p.op() == Some(AMP) => {
@@ -836,17 +860,23 @@ fn call(c: &ast::Call, syntax: &Node, cx: &mut Cx) -> Result<ExprKind> {
         }
         return Ok(E::Method(method.to_string(), args, method.text_range()));
     }
-    let Some(shape) = cx.constructor(node)? else {
+    let constructor = match node.kind() {
+        ATOM => {
+            let p = path(node);
+            cx.constructor(node, &p)?.map(|shape| (shape, p))
+        }
+        _ => None,
+    };
+    let Some((shape, p)) = constructor else {
         return Ok(E::App(
             expr(callee, cx)?.into(),
             c.args().map(|n| expr(n, cx)).collect::<Result<_>>()?,
         ));
     };
     if c.args().next().is_none() {
-        let message = format!("variant `{}` is called with no arguments", path(node));
-        let mut d = invalid(infer::ErrorKind::ArityMismatch, syntax, message);
-        d.help = Some(format!("write `{}` without parentheses", path(node)).into());
-        return Err(d);
+        let message = format!("variant `{p}` is called with no arguments");
+        let d = invalid(infer::ErrorKind::ArityMismatch, syntax, message);
+        return Err(d.help(format!("write `{p}` without parentheses")));
     }
     Ok(E::Make(
         shape,
@@ -855,6 +885,14 @@ fn call(c: &ast::Call, syntax: &Node, cx: &mut Cx) -> Result<ExprKind> {
             .map(|(i, a)| Ok((i, expr(a, cx)?)))
             .collect::<Result<_>>()?,
     ))
+}
+
+// Returns the function that an `impl` member declares, under its `pub` if it has one.
+fn member(method: &Node) -> Result<Node> {
+    match method.kind() {
+        PUB_ITEM => first(method),
+        _ => Ok(method.clone()),
+    }
 }
 
 fn first(n: &Node) -> Result<Node> {
@@ -879,38 +917,36 @@ fn path(n: &Node) -> String {
         .collect()
 }
 
+// Splits `T::name` into its owner and item, or returns `None` for a path of another length.
+fn split_qualified(p: &str) -> Option<(&str, &str)> {
+    p.split_once("::").filter(|(_, item)| !item.contains("::"))
+}
+
 // Replaces the type parameters of a declared field type with `args` at a use site. A name bound
 // by an inner `for<..>` stays, and any other name becomes `Apply`, so it means the declared type
 // even where the use site has a type variable of the same name.
 fn instantiate(t: &Type, params: &[String], args: &[Type], bound: &[String]) -> Type {
-    let go = |t: &Type| instantiate(t, params, args, bound);
-    match t {
-        Type::Name(n, _) if bound.contains(n) || Type::is_primitive(n) => t.clone(),
-        Type::Name(n, span) => match params.iter().position(|p| p == n) {
+    t.map(&mut |t| match t {
+        Type::Name(n, _) if bound.contains(n) || Type::is_primitive(n) => Some(t.clone()),
+        Type::Name(n, span) => Some(match params.iter().position(|p| p == n) {
             Some(i) => args[i].clone(),
             None => Type::Apply(n.clone(), *span, Vec::new()),
-        },
-        Type::Apply(n, span, ts) => Type::Apply(n.clone(), *span, ts.iter().map(go).collect()),
-        Type::Ref(m, t, span) => Type::Ref(*m, go(t).into(), *span),
-        Type::Tuple(ts) => Type::Tuple(ts.iter().map(go).collect()),
-        Type::Array { element, len } => Type::Array {
-            element: go(element).into(),
-            len: *len,
-        },
-        Type::Arrow(ps, r) => Type::Arrow(ps.iter().map(go).collect(), go(r).into()),
+        }),
         Type::Forall(names, body) => {
             let inner = [bound, names].concat();
-            Type::Forall(
-                names.clone(),
-                instantiate(body, params, args, &inner).into(),
-            )
+            let body = instantiate(body, params, args, &inner);
+            Some(Type::Forall(names.clone(), body.into()))
         }
-        Type::Unit | Type::Hole(_) => t.clone(),
-    }
+        _ => None,
+    })
 }
 
 fn invalid(kind: infer::ErrorKind, n: &Node, message: impl Into<String>) -> Diagnostic {
-    Diagnostic::new(DiagnosticKind::Type(kind), n.text_range(), message)
+    invalid_at(kind, n.text_range(), message)
+}
+
+fn invalid_at(kind: infer::ErrorKind, span: TextRange, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::Type(kind), span, message)
 }
 
 impl Cx {
@@ -925,13 +961,8 @@ impl Cx {
         use infer::ErrorKind::*;
         self.type_vars.clear();
         let mark = if prelude { "%" } else { "" };
-        let mut parts = n.children().peekable();
-        let grade = match parts.peek().and_then(Node::first_token).map(|t| t.kind()) {
-            Some(COPY_KW) => (parts.next(), infer::Grade::Copy).1,
-            Some(LINEAR_KW) => (parts.next(), infer::Grade::Linear).1,
-            _ => infer::Grade::Affine,
-        };
-        let head = parts.next().ok_or_else(|| unsupported(n))?;
+        let (grade, head, parts) = data_parts(n);
+        let head = head.ok_or_else(|| unsupported(n))?;
         let id = format!("{mark}{}", name(head.clone())?);
         if self.data_params.contains_key(&id) || id == "Box" {
             let message = format!("type `{id}` is defined more than once");
@@ -973,11 +1004,7 @@ impl Cx {
                     fields.push(self.node_ty(last(&part)?)?);
                 }
                 _ => {
-                    let head = if part.kind() == APPLY {
-                        first(&part)?
-                    } else {
-                        part.clone()
-                    };
+                    let head = variant_head(&part).ok_or_else(|| unsupported(&part))?;
                     let label = name(head.clone())?;
                     // FIXME: every variant name is put in module scope, as if each enum had an
                     // implicit `use E::*`, so variant names must be unique per module. With modules
@@ -1036,8 +1063,13 @@ impl Cx {
         self.node_ty(target)
     }
 
-    fn methods(&mut self, n: &Node, functions: &mut Vec<Function>) -> Result<()> {
-        let owner = self.impl_target(n)?;
+    fn methods(
+        &mut self,
+        n: &Node,
+        target: Result<Type>,
+        functions: &mut Vec<Function>,
+    ) -> Result<()> {
+        let owner = target?;
         let mut vars = Vec::new();
         let id = match &owner {
             Type::Name(id, _) => id,
@@ -1072,12 +1104,7 @@ impl Cx {
             .map(|(_, v)| v.clone())
             .collect();
         for method in n.children().skip(1) {
-            let f = ast::FnDef::cast(if method.kind() == PUB_ITEM {
-                first(&method)?
-            } else {
-                method.clone()
-            })
-            .ok_or_else(|| unsupported(&method))?;
+            let f = ast::FnDef::cast(member(&method)?).ok_or_else(|| unsupported(&method))?;
             let mut method = function(f, self, Some((&owner, &vars, id)))?;
             method.ord.extend_from_slice(&bounds);
             functions.push(method);
@@ -1087,32 +1114,21 @@ impl Cx {
 
     // Records each method's `T::f` path so a path can name a method declared later. A method and
     // a variant of the same enum cannot share a name, so `T::name` is never ambiguous.
-    fn method_paths(&mut self, n: &Node) -> Result<()> {
-        // `methods` reports an unsupported target.
-        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = self.impl_target(n).ok() else {
+    fn method_paths(&mut self, n: &Node, target: Option<&Type>) -> Result<()> {
+        let Some(Type::Name(owner, _) | Type::Apply(owner, ..)) = target else {
             return Ok(());
         };
         for method in n.children().skip(1) {
-            let f = match method.kind() {
-                PUB_ITEM => first(&method)?,
-                _ => method,
-            };
-            let Some(fname) = ast::FnDef::cast(f).and_then(|f| f.name()) else {
+            let Some(fname) = ast::FnDef::cast(member(&method)?).and_then(|f| f.name()) else {
                 continue;
             };
-            let variants = self.enums.get(&owner);
+            let variants = self.enums.get(owner);
             if variants.is_some_and(|vs| vs.iter().any(|v| source_name(v) == fname.text())) {
-                let owner = source_name(&owner);
+                let owner = source_name(owner);
                 let message = format!("enum `{owner}` already has a variant `{fname}`");
-                let mut d = Diagnostic::new(
-                    DiagnosticKind::Type(infer::ErrorKind::DuplicateConstructor),
-                    fname.text_range(),
-                    message,
-                );
-                d.help = Some(
-                    format!("rename the method, since `{owner}::{fname}` names the variant").into(),
-                );
-                return Err(d);
+                let kind = infer::ErrorKind::DuplicateConstructor;
+                let help = format!("rename the method, since `{owner}::{fname}` names the variant");
+                return Err(invalid_at(kind, fname.text_range(), message).help(help));
             }
             self.methods.insert(format!("{owner}::{fname}"));
         }
@@ -1121,59 +1137,84 @@ impl Cx {
 
     /// Lowers a name or path that is not called.
     fn name_expr(&self, n: &Node) -> Result<ExprKind> {
-        Ok(match self.constructor(n)? {
+        let p = path(n);
+        Ok(match self.constructor(n, &p)? {
             Some(shape) => ExprKind::Make(shape, Vec::new()),
             // The head of a `T::f` path names a type, which may be the prelude's.
-            None => ExprKind::Var(match path(n).split_once("::") {
+            None => ExprKind::Var(match p.split_once("::") {
                 Some((owner, rest)) => format!("{}::{rest}", self.type_name(owner)),
-                None => path(n),
+                None => p,
             }),
         })
     }
 
-    /// Returns the variant an expression path names, or `None` for a value or function.
-    fn constructor(&self, n: &Node) -> Result<Option<Shape>> {
-        if n.kind() != ATOM {
-            return Ok(None);
-        }
-        let p = path(n);
+    /// Returns the variant that the expression path `p` of atom `n` names, or `None` for a value
+    /// or function.
+    fn constructor(&self, n: &Node, p: &str) -> Result<Option<Shape>> {
         if p.contains("::") {
-            return self.qualified(n, false);
+            return self.qualified_expr(n, p);
         }
-        Ok(self.variant(&p).cloned())
+        Ok(self.variant(p).cloned())
     }
 
-    /// Resolves `T::name` to a variant of enum `T`. Outside patterns, a method of `T` and a path
-    /// whose head is a built-in type resolve to `None` and are left to the checker.
-    fn qualified(&self, n: &Node, in_pattern: bool) -> Result<Option<Shape>> {
-        use infer::ErrorKind::*;
-        let p = path(n);
-        let Some((owner, item)) = p.split_once("::").filter(|(_, i)| !i.contains("::")) else {
-            if in_pattern {
-                return Err(unsupported(n));
-            }
+    /// Resolves the expression path `T::name` to a variant of enum `T`. A method of `T` and a
+    /// path whose head is a built-in type resolve to `None` and are left to the checker.
+    fn qualified_expr(&self, n: &Node, p: &str) -> Result<Option<Shape>> {
+        let Some((owner, item)) = split_qualified(p) else {
             return Ok(None);
         };
         let id = self.type_name(owner);
-        let variants = self.enums.get(&id).map_or(&[][..], Vec::as_slice);
-        if let Some(v) = variants.iter().find(|v| source_name(v) == item) {
-            return Ok(Some(Shape::Variant(v.clone())));
+        if let Some(shape) = self.enum_variant(&id, item) {
+            return Ok(Some(shape));
         }
-        if !in_pattern && self.methods.contains(&format!("{id}::{item}")) {
+        let builtin = Type::is_primitive(owner) || owner == "Box";
+        if self.methods.contains(&format!("{id}::{item}"))
+            || builtin && !self.data_params.contains_key(&id)
+        {
             return Ok(None);
         }
+        Err(self.no_variant(n, p, owner, item, &id, false))
+    }
+
+    /// Resolves the pattern path `T::name` to a variant of enum `T`.
+    fn qualified_pattern(&self, n: &Node, p: &str) -> Result<Shape> {
+        let (owner, item) = split_qualified(p).ok_or_else(|| unsupported(n))?;
+        let id = self.type_name(owner);
+        self.enum_variant(&id, item)
+            .ok_or_else(|| self.no_variant(n, p, owner, item, &id, true))
+    }
+
+    fn enum_variant(&self, id: &str, item: &str) -> Option<Shape> {
+        let variants = self.enums.get(id)?;
+        let v = variants.iter().find(|v| source_name(v) == item)?;
+        Some(Shape::Variant(v.clone()))
+    }
+
+    // Explains why `owner::item`, whose owner resolves to `id`, names no variant.
+    fn no_variant(
+        &self,
+        n: &Node,
+        p: &str,
+        owner: &str,
+        item: &str,
+        id: &str,
+        in_pattern: bool,
+    ) -> Diagnostic {
+        use infer::ErrorKind::*;
         // Variants are compared by name. Methods are compared by path, as the checker does, and
         // only expressions suggest one because a pattern cannot name a method.
         let prefix = format!("{id}::");
         let method = || {
-            let paths = self.methods.iter().filter(|_| !in_pattern);
-            let paths: Vec<_> = paths
+            if in_pattern {
+                return None;
+            }
+            let paths: Vec<_> = (self.methods.iter())
                 .filter_map(|m| Some(format!("{owner}::{}", m.strip_prefix(&prefix)?)))
                 .collect();
-            infer::similar_name(&p, paths.iter().map(String::as_str)).map(str::to_owned)
+            infer::similar_name(p, paths.iter().map(String::as_str)).map(str::to_owned)
         };
         let did_you_mean = |path: String| format!("did you mean `{path}`?");
-        let (kind, message, help) = if self.enums.contains_key(&id) {
+        let (kind, message, help) = if let Some(variants) = self.enums.get(id) {
             let variant = infer::similar_name(item, variants.iter().map(|v| source_name(v)));
             let help = variant
                 .map(|v| format!("{owner}::{v}"))
@@ -1184,36 +1225,37 @@ impl Cx {
                 format!("enum `{owner}` has no variant `{item}`"),
                 help,
             )
-        } else if self.data_params.contains_key(&id) && in_pattern {
-            let help = format!("match it with `{owner} {{ .. }}`");
-            (
-                UnboundVariable,
-                format!("`{owner}` is a struct, not an enum"),
-                Some(help),
-            )
-        } else if self.data_params.contains_key(&id) {
-            let help = method().map_or_else(
-                || format!("construct it with `{owner} {{ .. }}`"),
-                did_you_mean,
-            );
-            (
-                UnknownMethod,
-                format!("struct `{owner}` has no function `{item}`"),
-                Some(help),
-            )
-        } else if Type::is_primitive(owner) || owner == "Box" {
-            if !in_pattern {
-                return Ok(None);
+        } else if self.data_params.contains_key(id) {
+            if in_pattern {
+                let help = format!("match it with `{owner} {{ .. }}`");
+                (
+                    UnboundVariable,
+                    format!("`{owner}` is a struct, not an enum"),
+                    Some(help),
+                )
+            } else {
+                let help = method().map_or_else(
+                    || format!("construct it with `{owner} {{ .. }}`"),
+                    did_you_mean,
+                );
+                (
+                    UnknownMethod,
+                    format!("struct `{owner}` has no function `{item}`"),
+                    Some(help),
+                )
             }
+        } else if Type::is_primitive(owner) || owner == "Box" {
             (UnknownType, format!("`{owner}` is not an enum"), None)
         } else {
             let names = self.data_params.keys().map(|n| source_name(n));
             let help = infer::similar_name(owner, names).map(|n| did_you_mean(n.to_owned()));
             (UnknownType, format!("unknown type `{owner}`"), help)
         };
-        let mut d = invalid(kind, n, message);
-        d.help = help.map(Into::into);
-        Err(d)
+        let d = invalid(kind, n, message);
+        match help {
+            Some(help) => d.help(help),
+            None => d,
+        }
     }
 
     fn variant(&self, name: &str) -> Option<&Shape> {
@@ -1239,19 +1281,15 @@ impl Cx {
             ARRAY => product(self, Shape::Array, 0),
             TUPLE => product(self, Shape::Tuple, 0),
             RECORD => {
-                let (shape, fields) = self.record_fields(n)?;
-                let Shape::Record(_, labels) = &shape else {
-                    unreachable!()
-                };
+                let (shape, arity, fields) = self.record_fields(n)?;
                 // `..` discards the unlisted fields as if each were written `_`.
                 let rest = n.children().find(|c| c.kind() == REST);
-                let mut patterns = Vec::with_capacity(labels.len());
-                for _ in labels {
-                    patterns.push(match &rest {
+                let mut patterns: Vec<_> = (0..arity)
+                    .map(|_| match &rest {
                         Some(rest) => Pattern::Discard(self.id(), rest.text_range()),
                         None => Pattern::Any(None),
-                    });
-                }
+                    })
+                    .collect();
                 for (i, field) in fields {
                     patterns[i] = match field.children().nth(1) {
                         Some(p) => self.pattern(&p)?,
@@ -1262,8 +1300,9 @@ impl Cx {
             }
             APPLY => {
                 let head = first(n)?;
-                if path(&head).contains("::") {
-                    let shape = self.qualified(&head, true)?.ok_or_else(|| unsupported(n))?;
+                let p = path(&head);
+                if p.contains("::") {
+                    let shape = self.qualified_pattern(&head, &p)?;
                     return product(self, shape, 1);
                 }
                 let id = name(head)?;
@@ -1271,9 +1310,8 @@ impl Cx {
                     Some(shape @ Shape::Variant(_)) => product(self, shape, 1),
                     Some(_) => {
                         let message = format!("`{id}` is a struct, not an enum variant");
-                        let mut d = invalid(infer::ErrorKind::UnboundVariable, n, message);
-                        d.help = Some(format!("match it with `{id} {{ .. }}`").into());
-                        Err(d)
+                        let d = invalid(infer::ErrorKind::UnboundVariable, n, message);
+                        Err(d.help(format!("match it with `{id} {{ .. }}`")))
                     }
                     None => Err(invalid(
                         infer::ErrorKind::UnboundVariable,
@@ -1308,11 +1346,12 @@ impl Cx {
                             n.text_range(),
                         ))
                     }
-                    _ if path(n).contains("::") => {
-                        let shape = self.qualified(n, true)?.ok_or_else(|| unsupported(n))?;
-                        product(self, shape, 0)
-                    }
                     _ => {
+                        let p = path(n);
+                        if p.contains("::") {
+                            let shape = self.qualified_pattern(n, &p)?;
+                            return product(self, shape, 0);
+                        }
                         let id = name(n.clone())?;
                         match self.shapes.get(&id) {
                             Some(shape @ Shape::Variant(_)) => product(self, shape.clone(), 0),
@@ -1325,7 +1364,8 @@ impl Cx {
         }
     }
 
-    fn record_fields(&self, n: &Node) -> Result<(Shape, Vec<(usize, Node)>)> {
+    // Returns the record shape, its field count, and each listed field with its index.
+    fn record_fields(&self, n: &Node) -> Result<(Shape, usize, Listed)> {
         use infer::ErrorKind::*;
         let head = first(n)?;
         let id = path(&head);
@@ -1384,11 +1424,12 @@ impl Cx {
             );
             return Err(invalid(MissingField, n, message));
         }
-        Ok((Shape::Record(record_name, labels), args))
+        let arity = labels.len();
+        Ok((Shape::Record(record_name, labels), arity, args))
     }
 
     fn record(&mut self, n: &Node) -> Result<ExprKind> {
-        let (shape, fields) = self.record_fields(n)?;
+        let (shape, _, fields) = self.record_fields(n)?;
         let args = fields
             .into_iter()
             .map(|(i, f)| Ok((i, node_expr(last(&f)?, self)?)))
@@ -1410,8 +1451,8 @@ impl Cx {
         };
         let span = n.text_range();
         let base = ungroup(first(n)?)?;
-        let (params, field_types) = self.records[record].clone();
-        let holes: Vec<_> = params.iter().map(|_| Type::Hole(self.id())).collect();
+        let arity = self.records[record].0.len();
+        let holes: Vec<_> = (0..arity).map(|_| Type::Hole(self.id())).collect();
         // `Apply` names the struct even where a type variable has the same name.
         let ty = Type::Apply(record.clone(), span, holes.clone());
         let missing: Vec<_> = (0..labels.len())
@@ -1437,7 +1478,8 @@ impl Cx {
         let mut fields = Vec::new();
         for (i, value) in args {
             let value_span = value.span;
-            let field_ty = instantiate(&field_types[i], &params, &holes, &[]);
+            let (params, field_types) = &self.records[record];
+            let field_ty = instantiate(&field_types[i], params, &holes, &[]);
             let value = self.expr(value_span, ExprKind::Ann(value.into(), field_ty));
             stmts.push(Stmt::Bind(Bound(self.id(), hidden(i)), false, value));
             fields.push((i, self.expr(value_span, ExprKind::Var(hidden(i)))));
@@ -1480,9 +1522,10 @@ impl Cx {
         match n.kind() {
             ATOM if token == Some(SELF_KW) => true,
             ATOM => {
-                token == Some(IDENT)
-                    && self.variant(&path(&n)).is_none()
-                    && !path(&n).contains("::")
+                token == Some(IDENT) && {
+                    let p = path(&n);
+                    self.variant(&p).is_none() && !p.contains("::")
+                }
             }
             FIELD | ANNOTATION => base(),
             PREFIX => token == Some(STAR) && base(),

@@ -279,7 +279,7 @@ impl Graph {
     /// Lowering names its hidden locals with `%`, so they count as temporaries here.
     pub fn name(&self, p: &Place) -> Option<String> {
         let mut name = self.locals[p.0 as usize].name.clone()?;
-        if name.starts_with('%') {
+        if infer::hir::is_internal(&name) {
             return None;
         }
         let mut derefs = 0;
