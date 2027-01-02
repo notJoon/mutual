@@ -1360,15 +1360,19 @@ impl State {
     }
 
     /// Checks a `Return`: every hole is refilled, no result or saved slot points at a local,
-    /// and the loans of the result slots join `results` for the summary.
+    /// and the loans of the result slots join `results` for the summary. The loop markers of
+    /// the body end here, so a saved loan is not "from a previous iteration" in the next
+    /// submission of a REPL session.
     pub fn returning(
-        &self,
+        &mut self,
         layout: &Layout,
         results: &mut Origins,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
         let g = layout.graph;
         self.check_holes(layout, None, " before the function returns", sp)?;
+        debug_assert!(self.holes.is_empty(), "hole open at a return");
+        self.carried.clear();
         for (slot, loans) in &self.origins {
             if slot.0 != g.result && !layout.saved.contains(slot) {
                 continue;
