@@ -285,8 +285,8 @@ fn array_bounds_traps_at_the_index() {
     for (stmt, index) in [
         ("print(a[2])", "2"),
         ("a[1 + 2] := 0", "1 + 2"),
-        ("r = &mut a[-1i32]", "-1i32"),
-        ("r = &a[2]", "2"),
+        ("r = &mut a[-1i32]; *r := 1", "-1i32"),
+        ("r = &a[2]; print(*r)", "2"),
         ("print(a[-1])", "-1"),
     ] {
         let src = format!("fn main() {{ mut a = [0u8; 2]; {stmt} }}");

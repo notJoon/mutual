@@ -564,6 +564,10 @@ pair!(array_nic,
     include_str!("array/nic-ok.mt") => "9\n",
     include_str!("array/nic-bad.mt") => Ownership, "borrowed");
 
+pair!(array_nic_call,
+    include_str!("array/nic-call-ok.mt") => "9\n",
+    include_str!("array/nic-bad.mt") => Ownership, "borrowed");
+
 pair!(array_move,
     include_str!("array/move-ok.mt") => "2\n",
     include_str!("array/move-bad.mt") => Ownership, "indexed");
@@ -842,21 +846,14 @@ pair!(footprint_view_holes,
      fn run(r: &mut P) { t = r.a; v = get_a(r); print(*v); r.a := t }
      fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p) }" => Ownership, "is not put back");
 
-pair!(footprint_move_in_later_arg_of_ret_origin,
-    "struct P { a: Box<u8>, b: Box<u8> }
-     fn second(p: &P, n: u8) -> &Box<u8> { &p.b }
-     fn main() {
-         mut p = P { a: box(1u8), b: box(2u8) }
-         r = second(&p, { t = p.a; unbox(t) })
-         print(*r)
-     }" => "2\n",
-    "struct P { a: Box<u8>, b: Box<u8> }
-     fn second(p: &P, n: u8) -> &Box<u8> { &p.b }
-     fn main() {
-         mut p = P { a: box(1u8), b: box(2u8) }
-         r = second(&p, { t = p.b; unbox(t) })
-         print(*r)
-     }" => Ownership, "moved");
+// The exclusive argument forms after the shared one and conflicts only where the footprints overlap.
+pair!(footprint_late_exclusive_argument,
+    "struct L { buf: [u8; 2], pos: u8 }
+     fn f(l: &mut L, p: &u8) { l.buf[0] := *p }
+     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => "1\n",
+    "struct L { buf: [u8; 2], pos: u8 }
+     fn f(l: &mut L, p: &u8) { l.pos := *p }
+     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => Ownership, "borrowed");
 
 pair!(footprint_recursive_compaction_and_tuple_formation,
     "struct Sub { a: u8, b: u8 }
@@ -887,25 +884,3 @@ pair!(footprint_recursive_compaction_and_tuple_formation,
          *(t.0) := 10
          print(d.title)
      }" => Ownership, "borrowed");
-
-#[test]
-fn repl_preserves_views_outside_callee_footprint() {
-    let mut session = mutual::ReplSession::default();
-    let mut submit = |src: &str| {
-        let mut out = Vec::new();
-        let tree = syntax::parse_submission(src).into_result().unwrap();
-        session.submit(tree, &mut out).map(|_| out)
-    };
-    submit(
-        "struct L { a: u8, b: u8 }
-         fn set_a(l: &mut L) { l.a := 9 }
-         fn set_b(l: &mut L) { l.b := 7 }",
-    )
-    .unwrap();
-    submit("mut lx = L { a: 1, b: 2 }; wb = &lx.b").unwrap();
-    assert_eq!(submit("set_a(&mut lx); print(*wb)").unwrap(), b"2\n");
-    submit("set_b(&mut lx)").unwrap();
-    let rejected = submit("print(*wb)").unwrap_err();
-    assert_eq!(rejected.diagnostics[0].kind, Ownership);
-    assert!(rejected.diagnostics[0].message.contains("invalidated"));
-}

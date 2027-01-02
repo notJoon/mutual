@@ -31,14 +31,22 @@ pub(crate) struct Local {
     pub type_id: Option<ExprId>,
     /// Mode of a compiler-generated view.
     pub view: Option<Mode>,
-    /// Static callee and parameter index when this temporary forms a call argument view.
-    pub argument: Option<(Id, Id)>,
+    /// The call argument this view temporary is passed as, so the checkers borrow and check only
+    /// the callee's footprint for that slot. Both views of a demoted `&mut` argument carry it.
+    pub argument: Option<Argument>,
     /// Cleanup for an iterator or a loan that lasts until scope exit.
     pub scope: Option<ScopeRole>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
     pub unset: bool,
     /// Persists across REPL submissions and receives neither `Live` nor `Drop`.
     pub saved: bool,
+}
+
+/// A static callee and the parameter slot an argument view temporary fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Argument {
+    pub callee: Id,
+    pub slot: Id,
 }
 
 pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved: bool) -> Local {
@@ -343,32 +351,6 @@ impl Graph {
             Int(n) => Some(n.value().to_string()),
             Read(p) => self.name(p),
             _ => None,
-        }
-    }
-
-    /// Returns the borrowed source place of an argument view temporary.
-    pub fn borrow_source(&self, mut id: Id) -> Option<&Place> {
-        loop {
-            self.locals.get(id as usize)?.argument?;
-            let src = self
-                .blocks
-                .iter()
-                .flat_map(|b| &b.steps)
-                .find_map(|(a, _)| match a {
-                    Assign {
-                        dst: Place(dst, path),
-                        rhs: Borrow(_, src),
-                        ..
-                    } if *dst == id && path.is_empty() => Some(src),
-                    _ => None,
-                })?;
-            if let [Projection::Deref] = src.1.as_slice() {
-                if self.locals[src.0 as usize].argument.is_some() {
-                    id = src.0;
-                    continue;
-                }
-            }
-            return Some(src);
         }
     }
 
@@ -706,6 +688,18 @@ impl Builder<'_> {
         first..self.graph.locals.len() as Id
     }
 
+    /// Marks the view temporary `id` as the argument for `slot` of the static `callee`.
+    fn mark_argument(&mut self, id: Id, callee: Option<Id>, slot: usize) {
+        if let Some(callee) = callee {
+            self.graph.locals[id as usize].argument = Some(Argument {
+                callee,
+                slot: slot as Id,
+            });
+        }
+    }
+
+    /// Lowers call arguments. `callee` is the statically known function, if any; its view
+    /// temporaries are marked with their slot so the checkers can use the callee's footprint.
     fn call_args(
         &mut self,
         callee: Option<Id>,
@@ -723,28 +717,20 @@ impl Builder<'_> {
         let mut locks = Vec::new();
         let mut operands = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            let argument = callee.map(|id| (id, i as Id));
             let adjustment = self.types.adjustment(arg.id);
             // Evaluate index expressions and temporary bases at the argument's source position.
             let (place, dst) = match (&arg.kind, adjustment) {
                 (E::Borrow(Mode::Mut, base), None | Some(Adjustment::Reborrow(_))) => {
-                    let place = self.place(base).0;
-                    let dst = self.slot(arg.id);
-                    self.graph.locals[dst as usize].argument = argument;
-                    (place, dst)
+                    (self.place(base).0, self.slot(arg.id))
                 }
                 (
                     _,
                     Some(adj @ (Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))),
-                ) => {
-                    let place = self.adjusted_place(arg, adj);
-                    let dst = self.adjusted_slot(arg, adj);
-                    self.graph.locals[dst as usize].argument = argument;
-                    (place, dst)
-                }
+                ) => (self.adjusted_place(arg, adj), self.adjusted_slot(arg, adj)),
+                // A shared borrow is formed at the argument position, in a fresh view local.
                 (E::Borrow(Mode::Shared, _), None) => {
                     let id = self.slot(arg.id);
-                    self.graph.locals[id as usize].argument = argument;
+                    self.mark_argument(id, callee, i);
                     self.expr(arg, Some(id));
                     operands.push(self.value(read_id(id, arg.span), arg.id, true));
                     continue;
@@ -758,7 +744,7 @@ impl Builder<'_> {
                 ) => {
                     let place = self.adjusted_place(arg, adj);
                     let id = self.adjusted_slot(arg, adj);
-                    self.graph.locals[id as usize].argument = argument;
+                    self.mark_argument(id, callee, i);
                     self.assign(id, Borrow(Mode::Shared, place), arg.span);
                     operands.push(self.value(read_id(id, arg.span), arg.id, true));
                     continue;
@@ -771,6 +757,7 @@ impl Builder<'_> {
                     continue;
                 }
             };
+            self.mark_argument(dst, callee, i);
             if i + 1 < args.len() {
                 locks.extend(
                     self.freeze_prefixes(&place, PrefixOrigin::PendingArgument, arg.span)
@@ -791,9 +778,9 @@ impl Builder<'_> {
                 (&arg.kind, adjustment)
             {
                 place.1.push(Projection::Deref);
-                let reborrow = self.adjusted_slot(arg, adj);
-                self.graph.locals[reborrow as usize].argument = argument;
-                place = defer(reborrow, mode, place);
+                let demoted = self.adjusted_slot(arg, adj);
+                self.mark_argument(demoted, callee, i);
+                place = defer(demoted, mode, place);
             }
             operands.push(self.value(Operand(Read(place), arg.span), arg.id, true));
         }
