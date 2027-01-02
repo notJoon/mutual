@@ -12,12 +12,12 @@ fn first(src: &str) -> String {
 
 #[test]
 fn priority_move_before_conflict() {
-    let got = first(include_str!("flow/priority-move.mt"));
+    let got = first(include_str!("flow/priority-move-bad.mt"));
     assert_eq!(got, "7: use of moved value `s`");
 }
 
 #[test]
 fn priority_root_before_derived() {
-    let got = first(include_str!("flow/priority-root.mt"));
+    let got = first(include_str!("flow/priority-root-bad.mt"));
     assert_eq!(got, "7: use of moved value `x`");
 }
