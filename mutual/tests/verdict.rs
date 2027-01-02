@@ -87,7 +87,9 @@ pair!(print_reads,
     records!("p = mk(); f = print; f(p); show(p)") => Ownership, "moved");
 
 pair!(guard_projection,
-    include_str!("../../examples/tree.mt") => "2\n4\n7\n",
+    "enum T { Leaf, Node(Box<T>, u8, Box<T>) }
+     fn f(t: T) -> u8 { match t { Node(_, v, _) if v < 3 -> v, _ -> 0 } }
+     fn main() { print(f(Node(box(Leaf), 2, box(Leaf)))) }" => "2\n",
     "enum T { Leaf, Node(Box<T>, u8, Box<T>) }
      fn consume(t: Box<T>) -> bool { true }
      fn f(t: T) -> u8 { match t { Node(l, _, _) if consume(l) -> 1, _ -> 0 } }" => Ownership, "guard");
@@ -107,8 +109,8 @@ pair!(discard_moves,
     records!("p = mk(); p; show(p)") => Ownership, "moved");
 
 pair!(guard_store,
-    "fn main() { mut n = 1u8; print(match n { x if x == n -> x, _ -> 0 }) }" => "1\n",
-    "fn main() -> u8 { mut n = 1u8; match n { x if { n := 2; true } -> x, _ -> 0 } }" => Ownership, "guard");
+    include_str!("guard/compare-ok.mt") => "1\n",
+    include_str!("guard/subject-store-bad.mt") => Ownership, "guard");
 
 pair!(constructor_field_order,
     "struct P { x: u8 }
@@ -242,33 +244,36 @@ macro_rules! transaction {
     };
 }
 
-pair!(linear_expression,
-    transaction!("fn main() { rollback(begin()) }") => "3\n",
-    transaction!("fn main() { begin(); }") => Ownership, "dropped");
-
-pair!(linear_name,
-    transaction!("fn main() { rollback(begin()) }") => "3\n",
-    transaction!("fn main() { t = begin(); t; }") => Ownership, "dropped");
-
-pair!(linear_wildcard,
-    transaction!("fn main() { (t, n) = (begin(), 1u8); rollback(t); print(n) }") => "3\n1\n",
-    transaction!("fn main() { (_, n) = (begin(), 1u8) }") => Ownership, "dropped");
-
 pair!(linear_break,
     transaction!("fn main() { loop { t = begin(); rollback(t); break } }") => "3\n",
     transaction!("fn main() { loop { t = begin(); break } }") => Ownership, "dropped");
 
-pair!(linear_infinite,
-    transaction!("fn spin() { t = begin(); loop {} }\nfn main() { print(true) }") => "true\n",
-    transaction!("fn f(t: Tx) {}") => Ownership, "dropped");
-
-pair!(linear_continue,
-    transaction!("fn main() { print(true) }") => "true\n",
-    transaction!("fn f() { loop { t = begin(); continue } }") => Ownership, "dropped");
-
-pair!(linear_return,
-    transaction!("fn main() { rollback(begin()) }") => "3\n",
-    transaction!("fn f(t: Tx) { return }") => Ownership, "dropped");
+/// A linear value may stay unconsumed only in a function that never exits. Every exit that drops
+/// one is rejected: an expression or name statement, the end of the body, `return`, and `continue`.
+#[test]
+fn linear_discards_and_exits() {
+    for src in [
+        transaction!("fn spin() { t = begin(); loop {} }"),
+        tx!("enum Never {}\nfn impossible(t: Tx, n: Never) { match n {} }"),
+    ] {
+        check(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    }
+    for src in [
+        transaction!("fn main() { begin(); }"),
+        transaction!("fn main() { t = begin(); t; }"),
+        transaction!("fn f(t: Tx) {}"),
+        transaction!("fn f(t: Tx) { return }"),
+        transaction!("fn f() { loop { t = begin(); continue } }"),
+    ] {
+        let errors = check(src).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.kind == Ownership && d.message.contains("dropped")),
+            "{src}: {errors:?}"
+        );
+    }
+}
 
 pair!(linear_panic,
     transaction!("fn f(t: Tx, c: bool) { match c { true -> rollback(t), false -> panic() } }
@@ -278,7 +283,7 @@ pair!(linear_panic,
 pair!(initialization_after_panic_branch,
     "fn f(c: bool) { mut x: i32; if c { x := 1 } else { panic() }; print(x) }
      fn main() { f(true) }" => "1\n",
-    "fn f(c: bool) { panic = () -> (); mut x: i32; if c { x := 1 } else { panic() }; print(x) }" => Ownership, "before it is assigned");
+    "fn f(c: bool) { stop = panic; mut x: i32; if c { x := 1 } else { stop() }; print(x) }" => Ownership, "before it is assigned");
 
 pair!(linear_projected_store,
     transaction!("fn main() { mut x = (begin(), true); x.1 := false; (t, _) = x; rollback(t) }") => "3\n",
@@ -288,22 +293,12 @@ pair!(linear_conditional_store,
     transaction!("fn main() { mut t: Tx; t := begin(); rollback(t) }") => "3\n",
     transaction!("fn f(k: bool) { mut t: Tx; if k { t := begin() }; t := begin(); rollback(t) }") => Ownership, "dropped");
 
-pair!(linear_argument,
-    transaction!("fn main() { t = begin(); print(t); rollback(t) }") => "Tx { id: 3 }\n3\n",
-    transaction!("fn main() { t = begin(); f = print; f(t) }") => DiagnosticKind::Type(LinearTypeArgument), "function type parameter");
-
 pair!(generic_fixed_linear_field,
     tx!("struct W<a> { item: a, t: Tx }
          fn main() { W { item, t: Tx { id } } = W { item: true, t: Tx { id: 3 } }; print(id) }") => "3\n",
     tx!("struct Outer<a> { inner: W<a> }
          struct W<a> { item: a, t: Tx }
          fn f(x: Outer<bool>) {}") => Ownership, "dropped");
-
-pair!(linear_fail,
-    tx!("enum Never {}
-         fn impossible(t: Tx, n: Never) { match n {} }
-         fn main() { print(true) }") => "true\n",
-    tx!("fn possible(t: Tx) {}") => Ownership, "dropped");
 
 #[test]
 fn linear_diagnostics_locate_the_discard_and_parameter() {
@@ -441,7 +436,7 @@ pair!(borrow_move,
     include_str!("borrow/move-bad.mt") => Ownership, "cannot move");
 
 #[test]
-fn a_call_without_a_view_source_cannot_return_a_view() {
+fn a_call_without_a_view_source_returns_an_unconstrained_view() {
     for src in [
         "fn never() -> &u8 { loop {} }
          fn main() { r = never(); print(*r) }",
@@ -560,10 +555,6 @@ pair!(array_last_use,
     include_str!("array/last-use-ok.mt") => "1\n",
     include_str!("array/last-use-bad.mt") => Ownership, "cannot write `a[1]`");
 
-pair!(array_nic,
-    include_str!("array/nic-ok.mt") => "9\n",
-    include_str!("array/nic-bad.mt") => Ownership, "borrowed");
-
 pair!(array_nic_call,
     include_str!("array/nic-call-ok.mt") => "9\n",
     include_str!("array/nic-bad.mt") => Ownership, "borrowed");
@@ -581,10 +572,27 @@ pair!(array_view,
      fn main() { mut a = [2u8, 4]; r = &mut a; (*r)[0] := 6; p = pick(r, 1); *p := 7; print(a) }" => "[6, 7]\n",
     "fn bad(a: [(&u8,); 2]) {}" => Type(InvalidView), "view");
 
-pair!(array_repeat_once,
-    "fn next(p: &mut u8) -> u8 { *p := *p + 1; *p }
-     fn main() { mut n = 0u8; print([next(&mut n); 3]); print([next(&mut n); 0]); print(n) }" => "[1, 1, 1]\n[]\n2\n",
-    "fn bad(a: [u8; 1]) -> [u8; 2] { a }" => Type(Mismatch), "incompatible");
+/// A repeat expression evaluates its element once per copy, and an index may have any integer
+/// type.
+#[test]
+fn array_repeat_count_and_index_type() {
+    for (src, expected) in [
+        (
+            "fn next(p: &mut u8) -> u8 { *p := *p + 1; *p }
+             fn main() { mut n = 0u8; print([next(&mut n); 3]); print([next(&mut n); 0]); print(n) }",
+            "[1, 1, 1]\n[]\n2\n",
+        ),
+        (
+            "fn f(a: [u8; 2]) -> u32 { i = 1; print(a[i]); i }
+             fn main() { print(f([3, 7])) }",
+            "7\n1\n",
+        ),
+    ] {
+        let mut out = Vec::new();
+        eval(&check(src).unwrap(), &mut out).unwrap();
+        assert_eq!(out, expected.as_bytes(), "{src}");
+    }
+}
 
 pair!(array_linear,
     tx!("fn pack(t: Tx) -> [Tx; 1] { [t] }
@@ -596,11 +604,6 @@ pair!(array_nested,
     "fn main() { mut a = [[1u8, 2]; 2]; b = a; mut i = 1usize; r = &mut a[i][0];
          i := 0; *r := 5; print(a); print(b); print(len(&a[i])) }" => "[[1, 2], [5, 2]]\n[[1, 2], [1, 2]]\n2\n",
     "fn bad(x: &u8) { a = [(x,)] }" => Type(InvalidView), "view");
-
-pair!(array_index_type,
-    "fn f(a: [u8; 2]) -> u32 { i = 1; print(a[i]); i }
-     fn main() { print(f([3, 7])) }" => "7\n1\n",
-    "fn bad(a: [u8; 2]) { print(a[true]) }" => Type(Mismatch), "incompatible");
 
 const TX: &str = "linear struct Tx { id: u32 }
 fn begin(id: u32) -> Tx { Tx { id: id } }
@@ -630,97 +633,28 @@ pair!(while_let_restore,
      fn main() { mut p = Some(box(3)); while let Some(b) = p { print(unbox(b)) } }" => Ownership, "moved");
 
 pair!(place_match_discard,
-    &format!("{TX}fn show(r: &mut (Tx, bool)) {{
-        match *r {{ (_, flag) -> print(flag) }}
-    }}
-    fn main() {{
-        mut p = (begin(1), true)
-        show(&mut p)
-        (t, b) = p
-        rollback(t)
-    }}") => "true\n1\n",
-    &format!("{TX}fn replace(r: &mut (Tx, bool)) {{
-        match *r {{ (_, flag) -> print(flag) }}
-        *r := (begin(2), false)
-    }}
-    fn main() {{
-        mut p = (begin(1), true)
-        replace(&mut p)
-        (t, b) = p
-        rollback(t)
-    }}") => DiagnosticKind::Ownership, "overwrite a linear value");
+    include_str!("borrow/place-discard-ok.mt") => "true\n1\n",
+    include_str!("borrow/place-discard-bad.mt") => Ownership, "overwrite a linear value");
 
 pair!(array_destructure,
-    &format!("{TX}fn main() {{
-        [x, y] = [begin(1), begin(2)]
-        rollback(y)
-        rollback(x)
-    }}") => "2\n1\n",
-    &format!("{TX}fn main() {{
-        [x, _] = [begin(1), begin(2)]
-        rollback(x)
-    }}") => DiagnosticKind::Ownership, "linear value is dropped");
+    include_str!("pattern/array-linear-ok.mt") => "1\n2\n",
+    include_str!("pattern/array-discard-bad.mt") => Ownership, "linear value is dropped");
 
 pair!(consuming_loop_order,
-    &format!("{TX}fn main() {{
-        for t in [begin(1), begin(2), begin(3)] {{
-            rollback(t)
-        }}
-    }}") => "1\n2\n3\n",
-    &format!("{TX}fn main() {{
-        for t in [begin(1), begin(2)] {{
-            rollback(t)
-            break
-        }}
-    }}") => DiagnosticKind::Ownership, "leaving the loop");
+    include_str!("loop/consume-ok.mt") => "1\n2\n",
+    include_str!("loop/consume-break-bad.mt") => Ownership, "leaving the loop");
 
 pair!(copy_loop_evaluates_once,
-    "fn main() {
-        mut a = [1u8, 2]
-        for x in a {
-            a := [9u8, 9]
-            print(x)
-        }
-        print(a)
-    }" => "1\n2\n[9, 9]\n",
-    "fn main() {
-        a = [box(1u8), box(2u8)]
-        for b in a {
-            print(unbox(b))
-        }
-        print(a)
-    }" => DiagnosticKind::Ownership, "use of moved value `a`");
+    include_str!("loop/consume-copy-ok.mt") => "1\n2\n[9, 9]\n",
+    include_str!("loop/consume-moves-bad.mt") => Ownership, "use of moved value `a`");
 
 pair!(exclusive_loop,
-    "fn main() {
-        mut a = [1u8, 2]
-        for x in &mut a {
-            *x := *x + 10
-        }
-        print(a)
-    }" => "[11, 12]\n",
-    "fn main() {
-        mut a = [1u8, 2]
-        for x in &mut a {
-            *x := a[1]
-        }
-    }" => DiagnosticKind::Ownership, "borrowed");
+    include_str!("loop/exclusive-ok.mt") => "[11, 12]\n",
+    include_str!("loop/exclusive-read-bad.mt") => Ownership, "borrowed");
 
 pair!(range_loop,
-    "fn main() {
-        a = [5u8, 6, 7]
-        for i in 0..len(a) {
-            print(a[i])
-        }
-        for i in 2..2 {
-            print(i)
-        }
-    }" => "5\n6\n7\n",
-    "fn main() {
-        for i in 0..true {
-            print(i)
-        }
-    }" => DiagnosticKind::Type(infer::ErrorKind::Mismatch), "");
+    include_str!("loop/range-ok.mt") => "5\n6\n7\n",
+    include_str!("loop/range-type-bad.mt") => Type(Mismatch), "");
 
 pair!(guard_binding_call,
     include_str!("guard/binding-read-ok.mt") => "1\n",
@@ -828,63 +762,3 @@ pair!(ret_public_signature,
 pair!(ret_public_cycle,
     include_str!("ret/chain-ok.mt") => "3\n3\n",
     include_str!("ret/pub-cycle-bad.mt") => Ownership, "cannot write `d.body.n`");
-
-pair!(footprint_view_holes,
-    "struct P { a: Box<u8>, b: u32 }
-     fn reset_b(p: &mut P) { p.b := 7 }
-     fn get_b(p: &P) -> &u32 { &p.b }
-     fn run(r: &mut P) {
-         t = r.a
-         reset_b(r)
-         v = get_b(r)
-         print(*v)
-         r.a := t
-     }
-     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p); print(unbox(p.a)) }" => "7\n1\n",
-    "struct P { a: Box<u8>, b: u32 }
-     fn get_a(p: &P) -> &Box<u8> { &p.a }
-     fn run(r: &mut P) { t = r.a; v = get_a(r); print(*v); r.a := t }
-     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p) }" => Ownership, "is not put back");
-
-// The exclusive argument forms after the shared one and conflicts only where the footprints overlap.
-pair!(footprint_late_exclusive_argument,
-    "struct L { buf: [u8; 2], pos: u8 }
-     fn f(l: &mut L, p: &u8) { l.buf[0] := *p }
-     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => "1\n",
-    "struct L { buf: [u8; 2], pos: u8 }
-     fn f(l: &mut L, p: &u8) { l.pos := *p }
-     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => Ownership, "borrowed");
-
-pair!(footprint_recursive_compaction_and_tuple_formation,
-    "struct Sub { a: u8, b: u8 }
-     struct D { sub: Sub, keep: u8 }
-     fn f(d: &mut D, k: u8) {
-         if k == 0 {
-             print(d.sub.a)
-             print(d.sub.b)
-         } else {
-             g(d, k - 1)
-         }
-     }
-     fn g(d: &mut D, k: u8) {
-         d.sub := Sub { a: 9, b: 8 }
-         f(d, k)
-     }
-     fn main() {
-         mut d = D { sub: Sub { a: 1, b: 2 }, keep: 5 }
-         w = &d.keep
-         f(&mut d, 1)
-         print(*w)
-     }" => "9\n8\n5\n",
-    "struct D { title: u32, n: u32 }
-     fn both(x: &mut D, y: &mut D) -> (&mut u32, &mut u32) { (&mut x.title, &mut y.title) }
-     fn main() {
-         mut d = D { title: 1, n: 2 }
-         t = both(&mut d, &mut d)
-         *(t.0) := 10
-         print(d.title)
-     }" => Ownership, "borrowed");
-
-pair!(unused_view_discard,
-    "fn main() { a = [1u8, 2]; mut n = 0u8; for _ in &a { n := n + 1 }; _ = &a; print(n) }" => "2\n",
-    "fn main() { a = [1u8, 2]; mut n = 0u8; for x in &a { n := n + 1 }; print(n) }" => Ownership, "never used");

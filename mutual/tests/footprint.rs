@@ -5,15 +5,17 @@ use mutual::{check, eval, DiagnosticKind::Ownership};
 
 macro_rules! pair {
     ($case:ident, $name:literal => $output:literal, $message:literal) => {
+        pair!($case, include_str!(concat!("footprint/", $name, "-ok.mt")) => $output,
+            include_str!(concat!("footprint/", $name, "-bad.mt")) => $message);
+    };
+    ($case:ident, $accept:expr => $output:literal, $reject:expr => $message:literal) => {
         #[test]
         fn $case() {
-            let accept = include_str!(concat!("footprint/", $name, "-ok.mt"));
-            let checked = check(accept).unwrap_or_else(|e| panic!("{e:?}"));
+            let checked = check($accept).unwrap_or_else(|e| panic!("{e:?}"));
             let mut out = Vec::new();
             eval(&checked, &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), $output);
-            let reject = include_str!(concat!("footprint/", $name, "-bad.mt"));
-            let errors = check(reject).unwrap_err();
+            let errors = check($reject).unwrap_err();
             assert!(
                 errors
                     .iter()
@@ -70,3 +72,67 @@ pair!(discard_result, "discard-result" => "D { title: 1, n: 2 }\nD { title: 3, n
 pair!(hole_alias, "hole-alias" => "1\n9\n", "moved");
 pair!(tuple_view, "tuple-view" => "2\n", "`t.0` holds a view that is never used");
 pair!(overwrite_view, "overwrite-view" => "1\n2\n", "never used");
+
+// Inline programs. The hole a view leaves is tracked per view rather than per owner, an exclusive
+// argument written after a shared one conflicts only where the footprints overlap, a recursive
+// footprint compacts a child read under a parent write, and `_` and loop bindings are exempt from
+// the must-use rule.
+pair!(view_holes,
+    "struct P { a: Box<u8>, b: u32 }
+     fn reset_b(p: &mut P) { p.b := 7 }
+     fn get_b(p: &P) -> &u32 { &p.b }
+     fn run(r: &mut P) {
+         t = r.a
+         reset_b(r)
+         v = get_b(r)
+         print(*v)
+         r.a := t
+     }
+     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p); print(unbox(p.a)) }" => "7\n1\n",
+    "struct P { a: Box<u8>, b: u32 }
+     fn get_a(p: &P) -> &Box<u8> { &p.a }
+     fn run(r: &mut P) { t = r.a; v = get_a(r); print(*v); r.a := t }
+     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p) }" => "is not put back");
+
+// The exclusive argument forms after the shared one and conflicts only where the footprints overlap.
+pair!(late_exclusive_argument,
+    "struct L { buf: [u8; 2], pos: u8 }
+     fn f(l: &mut L, p: &u8) { l.buf[0] := *p }
+     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => "1\n",
+    "struct L { buf: [u8; 2], pos: u8 }
+     fn f(l: &mut L, p: &u8) { l.pos := *p }
+     fn main() { mut lx = L { buf: [4, 5], pos: 1 }; f(&mut lx, &lx.pos); print(lx.buf[0]) }" => "borrowed");
+
+pair!(recursive_compaction_and_tuple_formation,
+    "struct Sub { a: u8, b: u8 }
+     struct D { sub: Sub, keep: u8 }
+     fn f(d: &mut D, k: u8) {
+         if k == 0 {
+             print(d.sub.a)
+             print(d.sub.b)
+         } else {
+             g(d, k - 1)
+         }
+     }
+     fn g(d: &mut D, k: u8) {
+         d.sub := Sub { a: 9, b: 8 }
+         f(d, k)
+     }
+     fn main() {
+         mut d = D { sub: Sub { a: 1, b: 2 }, keep: 5 }
+         w = &d.keep
+         f(&mut d, 1)
+         print(*w)
+     }" => "9\n8\n5\n",
+    "struct D { title: u32, n: u32 }
+     fn both(x: &mut D, y: &mut D) -> (&mut u32, &mut u32) { (&mut x.title, &mut y.title) }
+     fn main() {
+         mut d = D { title: 1, n: 2 }
+         t = both(&mut d, &mut d)
+         *(t.0) := 10
+         print(d.title)
+     }" => "borrowed");
+
+pair!(unused_view_discard,
+    "fn main() { a = [1u8, 2]; mut n = 0u8; for _ in &a { n := n + 1 }; _ = &a; print(n) }" => "2\n",
+    "fn main() { a = [1u8, 2]; mut n = 0u8; for x in &a { n := n + 1 }; print(n) }" => "never used");
