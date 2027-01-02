@@ -1,14 +1,19 @@
 //! Slot liveness runs backwards. Origins and holes run forwards on the same CFG.
 //! A reborrow carries its ancestors' permissions, but a parent cannot act for its child.
 //!
-//! A call to a callee with a known summary accesses only its footprint. An argument view formed
-//! for such a call checks and holds only the `use` paths of its parameter, each in its own mode
-//! (the loan's extent), so sibling arguments and later argument evaluation conflict with it only
-//! there. The result views are formed at the call at the `ret` origins, as `&p` or `&mut p`
-//! written there would be. Every access is recorded at the places it resolves to for the `use`
-//! summary of the checked function (see [`crate::summary`]), and a view the body binds to a name
-//! must be read somewhere, so a call never skips the formation check of a view its caller would
-//! drop.
+//! A call to a callee with a known summary is one transition at the call site. An argument view
+//! formed for such a call borrows only the `use` places of its parameter, each in its own mode,
+//! and holds the storage they resolve to as the loan's footprint, so sibling arguments and later
+//! argument evaluation conflict with it only there; a place reached through an opaque view widens
+//! to the owner that view may point into. Forming the argument checks no initialization beyond
+//! the views it is reached through: once every argument is evaluated, the call resolves its `use`
+//! and `ret` places through the argument loans and checks that storage against owner moves and
+//! holes. The result components are then formed in order at the `ret` origins, each against the
+//! loans that outlive the call and the components formed before it, as `(&p, &mut q)` written
+//! there would be; opaque origins are not formed. Every access is recorded at the places it
+//! resolves to for the `use` summary of the checked function (see [`crate::summary`]), and a view
+//! slot the body binds to a name must be live right after its definition, so a call never skips
+//! the formation check of a view its caller would drop.
 use crate::cfg::{
     Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
