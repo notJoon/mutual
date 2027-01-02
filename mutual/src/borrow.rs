@@ -795,7 +795,9 @@ impl State {
     }
 
     /// Checks the entry of a footprint call once every argument has been evaluated: each place
-    /// the callee uses or returns behind an argument must be initialized.
+    /// the callee uses or returns behind an argument must be initialized. This is the only
+    /// initialization check of a footprint call, so `&p` and `&*v` for the same storage get the
+    /// same verdict.
     fn call_entry(&self, layout: &Layout, call: &CallSite) -> Result<(), Diagnostic> {
         let Some(known) = call.known else {
             return Ok(());
@@ -809,8 +811,11 @@ impl State {
         Ok(())
     }
 
-    // Loans for one result view slot from the callee's `ret`: each origin is formed at the call
-    // in the result mode and resolved through the argument's own origins.
+    /// Loans for one result view slot from the callee's `ret`: each origin is formed at the call
+    /// in the result mode, against the loans held by `live`, and resolved through the argument's
+    /// own origins. The origins of one slot are alternatives, so they are not checked against
+    /// each other. An opaque origin is not formed by the caller: the callee's footprint already
+    /// covers the storage it may point into, and a conflicting use is caught when it happens.
     fn returned<'a>(
         &mut self,
         layout: &Layout,
@@ -818,14 +823,16 @@ impl State {
         origins: impl Iterator<Item = &'a Origin>,
         slot: &Place,
         mode: Mode,
-        surviving: &Slots,
+        live: &Slots,
     ) -> Result<Option<Loans>, Diagnostic> {
         let mut loans = Loans::new();
         for origin in origins {
             let Some(place) = origin.in_caller(call.args) else {
                 return Ok(None);
             };
-            self.access(layout, &place, Access::Borrow(mode), surviving, call.sp)?;
+            if !origin.opaque {
+                self.access(layout, &place, Access::Borrow(mode), live, call.sp)?;
+            }
             for (target, via) in self.targets(&place) {
                 let Some(via) = via else {
                     return Ok(None);
@@ -838,9 +845,12 @@ impl State {
         Ok(Some(loans))
     }
 
-    /// Loans of the result view slots under `dst`: formed at the callee's `ret` origins when its
-    /// summary is known, else opaque loans on every loan `args` the arguments hold. Slots the
-    /// call never fills get no loan.
+    /// Loans of the result view slots under `dst`. With a known summary the slots are formed in
+    /// order at the callee's `ret` origins, each against the loans that outlive the call and the
+    /// slots formed before it, as the components of an inline tuple `(&mut a, &mut b)` are; so
+    /// two components of one call cannot conflict even when the result is dropped. Without a
+    /// summary nothing is formed and every slot gets opaque loans on every loan `args` the
+    /// arguments hold. Slots the call never fills get no loan.
     fn call_results(
         &mut self,
         layout: &Layout,
@@ -850,7 +860,7 @@ impl State {
         args: &Loans,
     ) -> Result<Origins, Diagnostic> {
         let mut result = Origins::new();
-        let surviving: Slots = after.iter().filter(|p| !dst.contains(p)).cloned().collect();
+        let mut live: Slots = after.iter().filter(|p| !dst.contains(p)).cloned().collect();
         for (slot, mode) in &layout.modes {
             if !dst.contains(slot) {
                 continue;
@@ -859,7 +869,7 @@ impl State {
             let loans = match call.known {
                 Some(known) => {
                     let origins = known.origins(key);
-                    let loans = self.returned(layout, call, origins, slot, *mode, &surviving)?;
+                    let loans = self.returned(layout, call, origins, slot, *mode, &live)?;
                     debug_assert!(loans.is_some(), "could not resolve a static result origin");
                     loans
                 }
@@ -881,42 +891,13 @@ impl State {
                 self.unreachable = true;
             }
             if !loans.is_empty() {
+                // The slots formed so far hold their loans while the next one is formed.
+                self.origins.insert(slot.clone(), loans.clone());
+                live.insert(slot.clone());
                 result.insert(slot.clone(), loans);
             }
         }
-        Self::distinct_results(layout, &result, after, call.sp)?;
         Ok(result)
-    }
-
-    /// Rejects two result components of one call whose loans conflict while either outlives the
-    /// call, as forming the second view inline would.
-    fn distinct_results(
-        layout: &Layout,
-        result: &Origins,
-        after: &Slots,
-        sp: TextRange,
-    ) -> Result<(), Diagnostic> {
-        let components: Vec<_> = result.iter().collect();
-        for (idx, (slot_a, loans_a)) in components.iter().enumerate() {
-            for (slot_b, loans_b) in &components[idx + 1..] {
-                if !after.contains(*slot_a) && !after.contains(*slot_b) {
-                    continue;
-                }
-                for loan_a in *loans_a {
-                    if loans_b.iter().any(|loan_b| loan_a.conflicts_loan(loan_b)) {
-                        let mode = if loan_a.exclusive {
-                            Mode::Mut
-                        } else {
-                            Mode::Shared
-                        };
-                        let action =
-                            Access::Borrow(mode).action(&layout.graph.describe(&loan_a.target));
-                        return Err(error(sp, format!("cannot {action} while it is borrowed")));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Forms the view `dst = &p` (or locks `p` for a `Freeze`). An argument view of a footprint
@@ -937,16 +918,14 @@ impl State {
         };
         let (mode, p) = match rhs {
             Rhs::Borrow(mode, p) => {
-                match argument {
-                    Some((known, param)) => {
-                        for prefix in p.deref_prefixes() {
-                            self.initialized(layout, sp, |hole| storage_overlaps(&prefix, hole))?;
-                        }
-                        for (place, _) in known.places(param, p, true) {
-                            self.initialized(layout, sp, |hole| place.overlaps(hole))?;
-                        }
+                // An argument view of a footprint call reads only the views it is reached
+                // through; the call checks the places it enters once every argument is evaluated.
+                if argument.is_some() {
+                    for prefix in p.deref_prefixes() {
+                        self.initialized(layout, sp, |hole| storage_overlaps(&prefix, hole))?;
                     }
-                    None => self.initialized(layout, sp, |hole| p.overlaps(hole))?,
+                } else {
+                    self.initialized(layout, sp, |hole| p.overlaps(hole))?;
                 }
                 (*mode, p)
             }
@@ -964,6 +943,9 @@ impl State {
                     Reach::Use(m) => Some((place, m)),
                     Reach::Ret => None,
                 })
+                // A use place behind a view slot of the argument that holds no loan was moved
+                // out with its owner; the call's entry check reports it.
+                .filter(|(place, _)| !self.targets(place).is_empty())
                 .collect()
         });
         let extent = match &uses {

@@ -63,3 +63,8 @@ pair!(unused_view, "unused-view" => "P { a: 3, b: 2 }\n", "never used");
 // the footprint resolves to, entry initialization is checked once at the call, result components
 // are formed in order, and a bound view slot must be live right after its definition.
 pair!(opaque_origin, "opaque-origin" => "10\nD { header: H { pad: 9, title: 1 }, other: 2 }\n", "borrowed");
+pair!(public_tuple, "public-tuple" => "D { title: 3, n: 2 }\n", "borrowed");
+pair!(wrap_tuple, "wrap-tuple" => "D { title: 3, n: 2 }\n", "borrowed");
+pair!(closure_tuple, "closure-tuple" => "3\n2\n", "borrowed");
+pair!(discard_result, "discard-result" => "D { title: 1, n: 2 }\nD { title: 3, n: 4 }\n", "borrowed");
+pair!(hole_alias, "hole-alias" => "1\n9\n", "moved");

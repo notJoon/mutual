@@ -345,14 +345,12 @@ fn step(
                         check(types, summaries, body, State::default())?;
                     }
                 }
-                // An argument view of a footprint call needs only the callee's entry places.
+                // An argument view of a footprint call reads only the views it is reached
+                // through; the call checks the places it enters once every argument is evaluated.
                 Rhs::Borrow(_, src) => match summaries.argument(g, p) {
-                    Some((known, param)) => {
+                    Some(_) => {
                         for prefix in src.deref_prefixes() {
                             access(g, &s.dead, &prefix, span, false)?;
-                        }
-                        for (place, _) in known.places(param, src, true) {
-                            access(g, &s.dead, &place, span, false)?;
                         }
                     }
                     None => access(g, &s.dead, src, span, false)?,
