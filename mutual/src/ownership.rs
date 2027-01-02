@@ -132,9 +132,43 @@ fn dropped(g: &Graph, sp: TextRange, id: Id, value: Obligation, loss: Loss) -> D
     note(err(sp, message)).help(help)
 }
 
-fn access(g: &Graph, s: &State, p: &Place, sp: TextRange, store: bool) -> Result<(), Diagnostic> {
-    let Some((m, dead)) = s
-        .dead
+/// Unavailable places at one program point.
+type DeadPlaces = BTreeMap<Place, Dead>;
+
+/// Owner storage unavailable at the entry of each footprint call, keyed by the call's block and
+/// step, after every argument has been evaluated.
+///
+/// The loan checker resolves a call's entry places through its views to owner places and checks
+/// them here, since only this pass knows owner moves. Once both checkers run in one forward
+/// traversal (meeting note §6), the entry state is the traversal's own `dead` and this table goes.
+#[derive(Default)]
+pub(crate) struct CallEntries(BTreeMap<(usize, usize), DeadPlaces>);
+
+impl CallEntries {
+    /// Rejects reading `p` at the call at `at` when a recorded owner move or missing
+    /// initialization makes it unavailable.
+    pub fn initialized(
+        &self,
+        at: (usize, usize),
+        g: &Graph,
+        p: &Place,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        match self.0.get(&at) {
+            Some(dead) => access(g, dead, p, sp, false),
+            None => Ok(()),
+        }
+    }
+}
+
+fn access(
+    g: &Graph,
+    dead: &DeadPlaces,
+    p: &Place,
+    sp: TextRange,
+    store: bool,
+) -> Result<(), Diagnostic> {
+    let Some((m, dead)) = dead
         .iter()
         .find(|(m, _)| (m.contains(p) && (!store || *m != p)) || (!store && p.contains(m)))
     else {
@@ -195,7 +229,7 @@ fn access(g: &Graph, s: &State, p: &Place, sp: TextRange, store: bool) -> Result
 
 fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnostic> {
     if let Input::Read(p) | Input::Move(p) = i {
-        access(g, s, p, *sp, false)?;
+        access(g, &s.dead, p, *sp, false)?;
         if matches!(i, Input::Move(_)) {
             if let Some(index) =
                 p.1.iter()
@@ -235,14 +269,16 @@ fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnost
 
 pub(crate) const LINEAR_FIELD_HELP: &str = "destructure the whole value to bind its fields";
 
+/// Checks one action. `record_entry` receives the unavailable places at the entry of a footprint
+/// call, after its arguments and before its result are processed.
 fn step(
     types: &infer::Checked,
     summaries: &Summaries,
     g: &Graph,
     s: &mut State,
-    act: &Action,
+    (act, span): (&Action, TextRange),
     first_visit: bool,
-    span: TextRange,
+    record_entry: impl FnOnce(&DeadPlaces),
 ) -> Result<(), Diagnostic> {
     match act {
         Action::DiscardLinear(root) => {
@@ -299,20 +335,33 @@ fn step(
                 op(g, s, operand)?;
             }
             match rhs {
+                Rhs::Call(Operand(Input::Function(f), _), _) if summaries.known(*f).is_some() => {
+                    record_entry(&s.dead);
+                }
                 Rhs::Closure(body, ids) => {
                     ids.iter()
-                        .try_for_each(|&id| access(g, s, &Place(id, vec![]), span, false))?;
+                        .try_for_each(|&id| access(g, &s.dead, &Place(id, vec![]), span, false))?;
                     if first_visit {
                         check(types, summaries, body, State::default())?;
                     }
                 }
-                Rhs::Borrow(_, p) | Rhs::Freeze(p) => access(g, s, p, span, false)?,
+                // An argument view of a footprint call reads only the views it is reached
+                // through; the call checks the places it enters once every argument is evaluated.
+                Rhs::Borrow(_, src) => match summaries.argument(g, p) {
+                    Some(_) => {
+                        for prefix in src.deref_prefixes() {
+                            access(g, &s.dead, &prefix, span, false)?;
+                        }
+                    }
+                    None => access(g, &s.dead, src, span, false)?,
+                },
+                Rhs::Freeze(src) => access(g, &s.dead, src, span, false)?,
                 _ => {}
             }
             if p.1.is_empty() {
                 s.activate(g, p.0, carried, span)?;
             } else {
-                access(g, s, p, span, true)?;
+                access(g, &s.dead, p, span, true)?;
                 if *grade == Linear && !p.1.contains(&Projection::Deref) {
                     if let Some(&value) = s.live.get(&p.0) {
                         return Err(dropped(g, span, p.0, value, Loss::Overwrite));
@@ -330,7 +379,7 @@ pub(crate) struct Outcome {
     pub summary: Summary,
 }
 
-/// Checks `g` and returns the state at its exit with the `ret` summary of its result.
+/// Checks `g` and returns the state at its exit with its inferred summary.
 pub(crate) fn check(
     types: &infer::Checked,
     summaries: &Summaries,
@@ -339,17 +388,22 @@ pub(crate) fn check(
 ) -> Result<Outcome, Diagnostic> {
     let origins = std::mem::take(&mut initial.origins);
     let invalid = std::mem::take(&mut initial.owner_uses);
-    let moves = check_moves(types, summaries, g, initial);
+    let mut calls = CallEntries::default();
+    let moves = check_moves(types, summaries, g, initial, &mut calls);
     let outcome = crate::borrow::check(crate::borrow::CheckInput {
         types,
         graph: g,
         origins,
         invalid,
         summaries,
+        calls: &calls,
         #[cfg(debug_assertions)]
         initialized_operands: moves.is_ok(),
     })?;
     let mut state = moves?;
+    if let Some(unused) = outcome.unused {
+        return Err(unused);
+    }
     state.origins = outcome.origins;
     state.invalid = outcome.invalid.keys().cloned().collect();
     state.owner_uses = outcome.invalid;
@@ -364,6 +418,7 @@ fn check_moves(
     summaries: &Summaries,
     g: &Graph,
     mut initial: State,
+    calls: &mut CallEntries,
 ) -> Result<State, Diagnostic> {
     for (id, l) in g.locals[..g.result as usize].iter().enumerate() {
         if !l.saved && l.grade == Linear {
@@ -381,8 +436,10 @@ fn check_moves(
     while let Some(i) = q.pop_front() {
         let first_visit = !std::mem::replace(&mut visited[i], true);
         let (mut s, b) = (entries[&i].clone(), &g.blocks[i]);
-        for (a, sp) in &b.steps {
-            step(types, summaries, g, &mut s, a, first_visit, *sp)?;
+        for (j, (a, sp)) in b.steps.iter().enumerate() {
+            step(types, summaries, g, &mut s, (a, *sp), first_visit, |dead| {
+                calls.0.insert((i, j), dead.clone());
+            })?;
         }
         let (exit, span) = b.exit.as_ref().unwrap();
         if let Exit::If(v, ..) | Exit::Return(v) = exit {
@@ -431,7 +488,7 @@ fn check_moves(
                 exhausted,
                 len,
             } => {
-                access(g, &s, &Place(*state, vec![]), *span, false)?;
+                access(g, &s.dead, &Place(*state, vec![]), *span, false)?;
                 let mut full = s.clone();
                 let elements = s.live.get(state).copied();
                 if *len <= 1 {

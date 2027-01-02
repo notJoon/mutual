@@ -7,6 +7,7 @@ fn main() {
     mut a = 1u8
     mut b = 2u8
     t = both(&a, &mut b)
+    print(*(t.0))
     a := 5
     *(t.1) := 6
     print(a)

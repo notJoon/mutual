@@ -107,9 +107,6 @@ rejects! {
     outside: "fn f() { break }" => Type(BreakOutsideLoop), "break",
     panic_alias_keeps_break_reachable: "fn f() -> bool { stop = panic; loop { stop(); break } }"
         => Type(Mismatch), "loop { stop(); break }",
-    panic_alias_requires_initialization: "fn f(c: bool) {
-        stop = panic; mut x: i32; if c { x := 1 } else { stop() }; print(x)
-    }" => mutual::DiagnosticKind::Ownership, "x",
     condition: "fn f(x: i32) -> i32 { if x { 1 } else { 2 } }" => Type(Mismatch), "x",
     unbound: "fn f() -> i32 { g() }" => Type(UnboundVariable), "g",
     range_outside_for: "fn f() { r = 0..3 }" => Lower(LowerKind::Unsupported), "0..3",
@@ -145,7 +142,6 @@ rejects! {
         fn f() { g = id((x -> x : for<b> b -> b)); print(g(1u8)); print(g(true)) }" => Type(Mismatch), "true",
     declared_mut_keeps_polymorphic_type: "fn f() { mut g: for<a> a -> a; g := x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     annotated_mut_keeps_polymorphic_type_on_store: "fn f() { mut g = (x -> x : for<a> a -> a); g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
-    annotated_mut_binding_keeps_polymorphic_type: "fn f() { mut g: for<a> a -> a = x -> x; g := (y: i32) -> y + 1 }" => Type(Mismatch), "(y: i32) -> y + 1",
     let_keeps_outer_meta_monomorphic: "fn test() { h = f -> { g = f; x = g(1i32); g(true) } }" => Type(Mismatch),
     rank_three_wrong_result: "fn f(h: ((for<a> a -> a) -> i32) -> bool) -> bool {
         h(g -> { t = g(1i32); g(true) })

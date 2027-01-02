@@ -1,15 +1,45 @@
-//! Function summaries computed bottom-up over the call graph (step 5a: `ret`).
+//! Function summaries computed bottom-up over the call graph (`ret` and `use`).
 //!
-//! A summary records, for each view slot of a private function's result, the parameter places
-//! the view may point to. A caller of a statically known private callee then keeps result loans
-//! only on the matching argument places instead of on every argument view slot, so extracting a
-//! returned view into a function keeps the verdict of the inlined code (spec §3-§5).
+//! For each private function, a summary records:
+//! - `ret`: for each view slot of the result, the parameter places the view may point to.
+//! - `use`: for each view slot of the parameters, the paths behind it that the body reads
+//!   (`Read`) or writes and moves (`Write`), in normal form: a path whose ancestor has at least
+//!   its mode is dropped.
+//!
+//! A caller of a statically known private callee borrows only the callee's `use` footprint during
+//! the call, requires initialization only on paths overlapping `use` or `ret`, and forms result
+//! views only at the `ret` origins, keeping the verdict of the inlined code (spec §3-§5).
 //!
 //! ```text
-//! fn title(d: &D) -> &u32 { &d.header.title }   // ret: result <- (*d).header.title
-//! t = title(&d)      // loans d.header.title only
+//! fn title(d: &D) -> &u32 { &d.header.title }   // use: {}, ret: result <- (*d).header.title
+//! fn bump(l: &mut L) { l.pos := l.pos + 1 }      // use: (*l).pos: Write
+//! t = title(&d)      // forms and loans d.header.title only
 //! d.body.n := 1      // accepted, as when `&d.header.title` is written inline
+//! w = &lx.buf[0]
+//! bump(&mut lx)      // borrows lx.pos exclusively; the buffer view stays valid
 //! ```
+//!
+//! # Recording `use`
+//!
+//! The loan checker records every access at the places it resolves to through the current
+//! loans, so an access through a reborrow counts at the place it reaches, a call in the body
+//! contributes its callee's footprint at the argument places, and a path that ends in a panic
+//! counts like any other. Only places behind a parameter view are kept, split by
+//! [`param_target`] into the view slot and the path after its dereference. Reads record `Read`;
+//! stores, moves, and writes record `Write`. Forming a view, copying a view, and returning one
+//! are not accesses. Following a view stored behind a parameter to its referent records the
+//! stored slot in the mode of the access, as the conflict rule treats a write through a stored
+//! view as a write of its slot.
+//!
+//! # Caller places of a call
+//!
+//! [`Known::places`] names the caller places a call may reach behind one argument: its `use`
+//! paths with their modes and its `ret` origins. It is the only translation from the callee's
+//! parameter coordinates to the caller's. The loan checker asks it when an argument view is
+//! formed, to borrow the `use` places and resolve them to the storage the loan covers, when the
+//! call accesses its footprint, and once every argument has been evaluated, resolving each place
+//! through the argument's loans to the storage it names and checking that storage against the
+//! owner moves recorded for the call and against the holes.
 //!
 //! # Order of checking
 //!
@@ -24,15 +54,16 @@
 //!
 //! # Termination and early rejection
 //!
-//! Summaries only grow, and origin paths after the last dereference are bounded by the
-//! parameter types (views cannot point into `Box` or enum payloads yet), so the fixpoint
-//! terminates. Spec §5 condition 1 path widening is not implemented and becomes necessary once
-//! such views exist. A member rejected before the fixpoint is reached stays rejected, because a
-//! smaller summary only removes result loans and so never removes an error.
+//! Summaries only grow, and paths after the last dereference are bounded by the parameter types
+//! (views cannot point into `Box` or enum payloads yet), so the fixpoint terminates. Spec §5
+//! condition 1 path widening is not implemented and becomes necessary once such views exist. A
+//! member rejected before the fixpoint is reached stays rejected, because a smaller summary only
+//! imposes fewer call borrows, initialization checks, and result loans, and so never removes an
+//! error.
 use crate::borrow::{Loan, Origins};
-use crate::cfg::{self, Graph, Id, Input, Operand, Place, Projection, Rhs};
+use crate::cfg::{self, Argument, Graph, Id, Input, Operand, Place, Projection, Rhs};
 use crate::{ownership, Diagnostic};
-use infer::{hir::Function, Checked};
+use infer::{hir::Function, Checked, Mode};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A place a returned view may point to, in the callee's parameter coordinates.
@@ -54,25 +85,46 @@ impl Origin {
     /// when the argument is not a place. Parameter locals are numbered like the call operands.
     pub fn in_caller(&self, args: &[Operand]) -> Option<Place> {
         let arg = crate::borrow::place(args.get(self.slot.0 as usize)?)?;
-        let mut p = arg.clone();
-        p.1.extend(&self.slot.1);
-        p.1.push(Projection::Deref);
-        p.1.extend(&self.path);
-        Some(p)
+        Some(caller_place(arg, &self.slot.1, &self.path, false))
     }
 }
 
-/// Converts a loan that reaches the callee's result into an origin, or `None` when its target is
-/// not behind a parameter view (the caller then treats the summary as unknown).
-fn origin(g: &Graph, loan: &Loan) -> Option<Origin> {
-    let target = &loan.target;
-    if target.0 >= g.result {
+/// How a call reaches a caller place behind one argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The callee reads or writes the place.
+    Use(UseMode),
+    /// The callee may return a view of the place.
+    Ret,
+}
+
+/// The caller place `base ++ slot ++ [Deref] ++ path` of a callee place behind the parameter
+/// view slot `slot`. `base` is the operand passed for the parameter, or with `referent` the place
+/// the argument view borrows, which already stands for the slot's leading dereference.
+fn caller_place(base: &Place, slot: &[Projection], path: &[Projection], referent: bool) -> Place {
+    debug_assert!(!referent || slot.first().is_none_or(|p| *p == Projection::Deref));
+    let mut place = base.clone();
+    let rest = slot.iter().chain([&Projection::Deref]).chain(path);
+    place.1.extend(rest.skip(usize::from(referent)));
+    place
+}
+
+/// Splits a resolved target behind a parameter view into its canonical slot and relative path.
+pub(crate) fn param_target(g: &Graph, target: &Place) -> Option<(Place, Vec<Projection>)> {
+    if target.0 >= g.result || g.locals[target.0 as usize].saved {
         return None;
     }
     let mut slot = target.canonical();
     let i = slot.1.iter().rposition(|p| *p == Projection::Deref)?;
     let path = slot.1.split_off(i + 1);
     slot.1.pop();
+    Some((slot, path))
+}
+
+/// Converts a loan that reaches the callee's result into an origin, or `None` when its target is
+/// not behind a parameter view (the caller then treats the summary as unknown).
+fn origin(g: &Graph, loan: &Loan) -> Option<Origin> {
+    let (slot, path) = param_target(g, &loan.target)?;
     Some(Origin {
         slot,
         path,
@@ -82,36 +134,131 @@ fn origin(g: &Graph, loan: &Loan) -> Option<Origin> {
 
 type Ret = BTreeMap<Vec<Projection>, BTreeSet<Origin>>;
 
-/// What callers may assume about one private function.
-///
-/// Summaries form a join semilattice ordered by inclusion: [`Summary::bottom`] says the result
-/// points nowhere (no returning path seen yet), and the top element says nothing is known, which
-/// callers treat like a public function. Later summaries (`use`, `flow`, `init`) are meant to be
-/// added as fields and joined in the same fixpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Summary {
-    /// Origins by result slot. Missing slots have no origin; None denotes unknown origins.
-    ret: Option<Ret>,
+/// Access mode recorded in a `use` footprint (`Read < Write`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UseMode {
+    Read,
+    Write,
 }
 
-impl Summary {
-    /// The starting point of a recursive component: no origins for any result slot.
-    pub fn bottom() -> Self {
-        Self {
-            ret: Some(Ret::new()),
+impl UseMode {
+    pub fn mode(self) -> Mode {
+        match self {
+            Self::Read => Mode::Shared,
+            Self::Write => Mode::Mut,
         }
     }
+}
 
-    fn top() -> Self {
-        Self { ret: None }
+/// Normalized relative paths and their strongest access modes behind one view slot.
+pub(crate) type Extent = BTreeMap<Vec<Projection>, UseMode>;
+/// Access extents indexed by canonical parameter view slot.
+pub(crate) type Uses = BTreeMap<Place, Extent>;
+
+/// Inserts `(path, mode)` into a normalized extent and reports whether the normal form grew.
+fn record_path(extent: &mut Extent, path: Vec<Projection>, mode: UseMode) -> bool {
+    if extent
+        .iter()
+        .any(|(anc, m)| path.starts_with(anc) && mode <= *m)
+    {
+        return false;
+    }
+    extent.retain(|desc, m| !(desc.len() > path.len() && desc.starts_with(&path) && *m <= mode));
+    extent.insert(path, mode);
+    true
+}
+
+/// Records one parameter-relative access in normal form.
+pub(crate) fn record_use(uses: &mut Uses, slot: Place, path: Vec<Projection>, mode: UseMode) {
+    record_path(uses.entry(slot).or_default(), path, mode);
+}
+
+/// What callers may assume about a private function whose summary is known.
+///
+/// Later summaries (`flow`, `init`) are meant to be added here and joined in the same fixpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Known {
+    /// Origins by result slot. Missing slots have no origin.
+    ret: Ret,
+    /// Accessed paths and modes by parameter view slot, in normal form. Missing slots are never
+    /// accessed.
+    uses: Uses,
+}
+
+impl Known {
+    /// Origins of the result slot at `slot` (its path from the result local). An empty iterator
+    /// means the call never returns a view there.
+    pub fn origins(&self, slot: &[Projection]) -> impl Iterator<Item = &Origin> {
+        self.ret.get(slot).into_iter().flatten()
+    }
+
+    /// Caller places behind the view slots of parameter `param` that the call reads or writes
+    /// (`use`, with the mode) or may return a view of (`ret`). `base` is the operand passed for
+    /// the parameter, or with `referent` the place the argument view borrows, so each place is
+    /// `base ++ slot ++ [Deref] ++ path` with the slot's leading dereference dropped for a
+    /// referent. Every translation of the summary into caller places goes through here: the
+    /// argument loan's footprint, the call's accesses, and its entry check.
+    pub fn places(&self, param: Id, base: &Place, referent: bool) -> Vec<(Place, Reach)> {
+        let used = self
+            .uses
+            .iter()
+            .filter(|(slot, _)| slot.0 == param)
+            .flat_map(|(slot, extent)| {
+                extent
+                    .iter()
+                    .map(move |(path, mode)| (&slot.1, path, Reach::Use(*mode)))
+            });
+        let returned = self
+            .ret
+            .values()
+            .flatten()
+            .filter(|origin| origin.slot.0 == param)
+            .map(|origin| (&origin.slot.1, &origin.path, Reach::Ret));
+        used.chain(returned)
+            .map(|(slot, path, reach)| (caller_place(base, slot, path, referent), reach))
+            .collect()
+    }
+
+    /// Adds `other` to `self` and reports whether the normal form of `self` grew.
+    fn join(&mut self, other: Self) -> bool {
+        let mut grew = false;
+        for (slot, origins) in other.ret {
+            let entry = self.ret.entry(slot).or_default();
+            let len = entry.len();
+            entry.extend(origins);
+            grew |= entry.len() != len;
+        }
+        for (slot, extent) in other.uses {
+            let entry = self.uses.entry(slot).or_default();
+            for (path, mode) in extent {
+                grew |= record_path(entry, path, mode);
+            }
+        }
+        grew
+    }
+}
+
+/// What callers may assume about one private function.
+///
+/// Summaries form a join semilattice: [`Summary::bottom`] knows an empty `ret` and `use`, and
+/// the top element (`None`) says nothing is known, which callers treat like a public function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Summary(Option<Known>);
+
+impl Summary {
+    /// The starting point of a recursive component: no origins and an empty footprint.
+    pub fn bottom() -> Self {
+        Self(Some(Known::default()))
     }
 
     /// Builds the summary of a checked function from the loans held by its result `slots` at
-    /// every `Return`. A loan without a parameter origin makes the whole summary unknown.
-    pub fn from_returns<'a>(
+    /// every `Return` and the parameter accesses `uses` accumulated across its body. A loan
+    /// without a parameter origin makes the whole summary unknown.
+    pub fn new<'a>(
         g: &Graph,
         slots: impl Iterator<Item = &'a Place>,
         results: &Origins,
+        uses: Uses,
     ) -> Self {
         let mut ret = Ret::new();
         for slot in slots {
@@ -119,36 +266,23 @@ impl Summary {
                 continue;
             };
             let Some(origins) = loans.iter().map(|loan| origin(g, loan)).collect() else {
-                return Self::top();
+                return Self(None);
             };
             ret.insert(slot.1.clone(), origins);
         }
-        Self { ret: Some(ret) }
-    }
-
-    /// Origins of the result slot at `slot` (its path from the result local), or `None` when the
-    /// summary is unknown. An empty iterator means the call never returns a view there.
-    pub fn origins(&self, slot: &[Projection]) -> Option<impl Iterator<Item = &Origin>> {
-        Some(self.ret.as_ref()?.get(slot).into_iter().flatten())
+        Self(Some(Known { ret, uses }))
     }
 
     /// Adds `other` to `self` and reports whether `self` grew.
     fn join(&mut self, other: Self) -> bool {
-        let Some(ret) = &mut self.ret else {
+        let Some(known) = &mut self.0 else {
             return false;
         };
-        let Some(new) = other.ret else {
-            self.ret = None;
+        let Some(new) = other.0 else {
+            self.0 = None;
             return true;
         };
-        let mut changed = false;
-        for (slot, origins) in new {
-            let entry = ret.entry(slot).or_default();
-            let len = entry.len();
-            entry.extend(origins);
-            changed |= entry.len() != len;
-        }
-        changed
+        known.join(new)
     }
 }
 
@@ -182,10 +316,40 @@ impl Summaries {
     pub fn get(&self, function: Id) -> &Entry {
         &self.0[function as usize]
     }
+
+    /// The known summary of a call to `callee`, or `None` when the call borrows whole arguments
+    /// and its result may point into any of them: a public callee or an unknown summary.
+    pub fn known(&self, callee: Id) -> Option<&Known> {
+        match self.get(callee) {
+            Entry::Private(Summary(known)) => known.as_ref(),
+            Entry::Public => None,
+            Entry::Pending => {
+                debug_assert!(false, "callee {callee} checked before its summary");
+                None
+            }
+        }
+    }
+
+    /// The known callee summary and parameter of the argument view local `view` of `g`, or
+    /// `None` when the local is no argument view or its call borrows whole arguments.
+    pub fn argument(&self, g: &Graph, view: &Place) -> Option<(&Known, Id)> {
+        let Argument { callee, slot } = g.locals[view.0 as usize]
+            .argument
+            .filter(|_| view.1.is_empty())?;
+        Some((self.known(callee)?, slot))
+    }
 }
 
 /// Collects the statically known callees of `g`, including calls inside closure bodies.
+///
+/// An argument view marks its callee too: when a later argument never returns, the call itself
+/// is not in the graph, but forming the view still consults the callee's summary.
 fn callees(g: &Graph, found: &mut BTreeSet<usize>) {
+    found.extend(
+        g.locals
+            .iter()
+            .filter_map(|l| l.argument.map(|a| a.callee as usize)),
+    );
     for block in &g.blocks {
         for (action, _) in &block.steps {
             match action {
@@ -308,7 +472,7 @@ impl Group<'_> {
         let mut queued: BTreeSet<usize> = component.iter().copied().collect();
         while let Some(f) = queue.pop_front() {
             queued.remove(&f);
-            // Early rejection is monotone: fewer result loans never add errors.
+            // Early rejection is monotone: fewer call borrows and result loans never add errors.
             let outcome = ownership::check(self.types, next, &self.graphs[f], Default::default())
                 .map_err(|e| (f, e))?;
             let Entry::Private(summary) = &mut next.0[self.offset + f] else {
