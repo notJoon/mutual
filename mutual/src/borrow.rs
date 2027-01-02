@@ -1,12 +1,12 @@
 //! Slot liveness runs backwards. Origins and holes run forwards on the same CFG.
 //! A reborrow carries its ancestors' permissions, but a parent cannot act for its child.
 use crate::cfg::{
-    Action, Exit, Graph, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
+    Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
-use crate::summary::{Entry, Origin, Summaries, Summary};
+use crate::summary::{param_target, record_use, Extent, Origin, Summaries, Summary, UseMode, Uses};
 use crate::{Diagnostic, DiagnosticKind};
 use infer::{Checked, Grade, InferredType, Mode};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use syntax::TextRange;
 
@@ -29,6 +29,7 @@ pub(crate) struct Loan {
     end: u32,
     pub(crate) target: Place,
     exclusive: bool,
+    extent: Option<Extent>,
     scope: Option<ScopeRole>,
     ancestors: BTreeSet<Site>,
     // A call may return an unknown projection of this target.
@@ -56,6 +57,7 @@ impl Loan {
             end: span.end().into(),
             target,
             exclusive: mode == Mode::Mut,
+            extent: None,
             scope: None,
             ancestors,
             opaque: parent.is_some_and(|l| l.opaque),
@@ -64,6 +66,36 @@ impl Loan {
 
     fn span(&self) -> TextRange {
         TextRange::new(self.site.offset.into(), self.end.into())
+    }
+
+    fn covers_place(&self, p: &Place) -> bool {
+        if !covers(&self.target, p) {
+            return false;
+        }
+        let Some(extent) = &self.extent else {
+            return true;
+        };
+        let rel = &p.1[self.target.1.len()..];
+        extent.keys().any(|path| path_overlaps(rel, path))
+    }
+
+    fn conflicts(&self, target: &Place, write: bool) -> bool {
+        let Some(extent) = &self.extent else {
+            return (write || self.exclusive) && storage_overlaps(&self.target, target);
+        };
+        extent.iter().any(|(path, mode)| {
+            (write || *mode == UseMode::Write)
+                && storage_overlaps(&place_with(&self.target, path), target)
+        })
+    }
+
+    fn conflicts_loan(&self, other: &Self) -> bool {
+        let Some(extent) = &other.extent else {
+            return self.conflicts(&other.target, other.exclusive);
+        };
+        extent.iter().any(|(path, mode)| {
+            self.conflicts(&place_with(&other.target, path), *mode == UseMode::Write)
+        })
     }
 }
 
@@ -109,6 +141,18 @@ fn storage_overlaps(a: &Place, b: &Place) -> bool {
     covers(a, b) || covers(b, a)
 }
 
+fn place_with(base: &Place, path: &[Projection]) -> Place {
+    let mut place = base.clone();
+    place.1.extend_from_slice(path);
+    place
+}
+
+fn path_overlaps(a: &[Projection], b: &[Projection]) -> bool {
+    a.iter().zip(b).all(|(x, y)| {
+        matches!((x, y), (Projection::Index { .. }, Projection::Index { .. })) || x == y
+    })
+}
+
 fn deref(slot: &Place) -> Place {
     let mut p = slot.clone();
     p.1.push(Projection::Deref);
@@ -134,6 +178,8 @@ struct Layout<'a> {
     initialized_operands: bool,
     modes: BTreeMap<Place, Mode>,
     nested: BTreeMap<Place, Mode>,
+    parameters: BTreeMap<Place, Mode>,
+    uses: RefCell<Uses>,
     saved: Slots,
     linear_targets: Slots,
     summaries: &'a Summaries,
@@ -154,6 +200,18 @@ impl Layout<'_> {
             };
         }
         Some(ty)
+    }
+
+    fn record_use(&self, target: &Place, write: bool) {
+        let Some((slot, path)) = param_target(self.graph, target) else {
+            return;
+        };
+        let mode = match self.parameters.get(&slot) {
+            Some(Mode::Shared) => UseMode::Read,
+            _ if write => UseMode::Write,
+            _ => UseMode::Read,
+        };
+        record_use(&mut self.uses.borrow_mut(), slot, path, mode);
     }
 
     fn uses(&self, live: &mut Slots, p: &Place) {
@@ -372,7 +430,7 @@ impl State {
         let mut found = BTreeSet::new();
         while let Some(loan) = queue.pop() {
             if found.insert(loan) {
-                for (_, children) in self.origins.iter().filter(|(p, _)| covers(&loan.target, p)) {
+                for (_, children) in self.origins.iter().filter(|(p, _)| loan.covers_place(p)) {
                     queue.extend(children);
                 }
             }
@@ -495,6 +553,9 @@ impl State {
         }
         let mut invalid = Invalid::new();
         for ((target, via), through_prefix) in accesses {
+            if access != Access::Drop && (through_prefix || !matches!(access, Access::Borrow(_))) {
+                layout.record_use(&target, write);
+            }
             if let Some(view) = via.filter(|l| write && !l.exclusive) {
                 let message = match access {
                     Access::Move => format!("cannot move {} out of a shared view", name()),
@@ -510,9 +571,8 @@ impl State {
                 return Err(d);
             }
             let conflicts = |loan: &Loan| {
-                (write || loan.exclusive)
-                    && storage_overlaps(&target, &loan.target)
-                    && !via.is_some_and(|l| l.site == loan.site || l.ancestors.contains(&loan.site))
+                !via.is_some_and(|l| l.site == loan.site || l.ancestors.contains(&loan.site))
+                    && loan.conflicts(&target, write)
             };
             // Only session owners can outlive the submission. Local escapes are checked at Return.
             if layout.graph.locals[target.0 as usize].saved {
@@ -683,25 +743,67 @@ impl State {
         Ok(())
     }
 
-    // Loans for one result view slot from the callee's `ret`: each origin is the argument place
-    // followed by the slot's relative path, resolved through the argument's own origins.
+    fn call_argument_access(
+        &mut self,
+        layout: &Layout,
+        callee: &Operand,
+        param: Id,
+        p: &Place,
+        live: &Slots,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        let uses = match callee.0 {
+            Input::Function(id) => layout.summaries.private(id).and_then(Summary::uses),
+            _ => None,
+        };
+        let Some(uses) = uses else {
+            return self.call_access(layout, p, live, sp);
+        };
+        for (slot, extent) in uses.iter().filter(|(slot, _)| slot.0 == param) {
+            for (path, mode) in extent {
+                let mut target = p.clone();
+                target.1.extend_from_slice(&slot.1);
+                target.1.push(Projection::Deref);
+                target.1.extend_from_slice(path);
+                let access = match mode {
+                    UseMode::Read => Access::Read,
+                    UseMode::Write => Access::Write,
+                };
+                self.access(layout, &target, access, live, sp)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Loans for one result view slot from the callee's `ret`: each origin is formed at the call
+    // in the result mode and resolved through the argument's own origins.
+    #[allow(clippy::too_many_arguments)]
     fn returned<'a>(
-        &self,
+        &mut self,
+        layout: &Layout,
         origins: impl Iterator<Item = &'a Origin>,
         args: &[Operand],
         slot: &Place,
         mode: Mode,
+        surviving: &Slots,
         sp: TextRange,
-    ) -> Option<Loans> {
+    ) -> Result<Option<Loans>, Diagnostic> {
         let mut loans = Loans::new();
         for origin in origins {
-            for (target, via) in self.targets(&origin.in_caller(args)?) {
-                let mut loan = Loan::new(slot, target, mode, Some(via?), sp);
+            let Some(place) = origin.in_caller(args) else {
+                return Ok(None);
+            };
+            self.access(layout, &place, Access::Borrow(mode), surviving, sp)?;
+            for (target, via) in self.targets(&place) {
+                let Some(via) = via else {
+                    return Ok(None);
+                };
+                let mut loan = Loan::new(slot, target, mode, Some(via), sp);
                 loan.opaque |= origin.opaque;
                 loans.insert(loan);
             }
         }
-        Some(loans)
+        Ok(Some(loans))
     }
 
     fn assign(
@@ -722,7 +824,34 @@ impl State {
             layout.verify_operand(v, live);
             let Some(p) = place(v) else { continue };
 
-            self.initialized(layout, v.1, |hole| p.overlaps(hole))?;
+            let call_places = match rhs {
+                Rhs::Call(callee, _) if i > 0 => {
+                    layout
+                        .summaries
+                        .operand_init_places(callee, (i - 1) as Id, p)
+                }
+                _ => None,
+            };
+            match call_places {
+                Some(places) => {
+                    self.initialized(layout, v.1, |hole| storage_overlaps(p, hole))?;
+                    for place in &places {
+                        self.initialized(layout, v.1, |hole| place.overlaps(hole))?;
+                    }
+                    if p.1.is_empty() {
+                        if let Some(src) = layout.graph.borrow_source(p.0) {
+                            if let Some(places) =
+                                layout.summaries.borrow_init_places(layout.graph, p, src)
+                            {
+                                for place in &places {
+                                    self.initialized(layout, v.1, |hole| place.overlaps(hole))?;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => self.initialized(layout, v.1, |hole| p.overlaps(hole))?,
+            }
             let moving = matches!(v.0, Input::Move(_));
             self.access(
                 layout,
@@ -770,7 +899,10 @@ impl State {
                 self.definite.insert(p.clone());
             }
             match rhs {
-                Rhs::Call(..) | Rhs::Print(_) => self.call_access(layout, p, live, v.1)?,
+                Rhs::Call(callee, _) if i > 0 => {
+                    self.call_argument_access(layout, callee, (i - 1) as Id, p, live, v.1)?;
+                }
+                Rhs::Print(_) => self.call_access(layout, p, live, v.1)?,
                 _ => {}
             }
             for (slot, loans) in value {
@@ -795,7 +927,17 @@ impl State {
         }
         let borrow = match rhs {
             Rhs::Borrow(mode, p) => {
-                self.initialized(layout, sp, |hole| p.overlaps(hole))?;
+                match layout.summaries.borrow_init_places(layout.graph, dst, p) {
+                    Some(places) => {
+                        for prefix in p.deref_prefixes() {
+                            self.initialized(layout, sp, |hole| storage_overlaps(&prefix, hole))?;
+                        }
+                        for place in &places {
+                            self.initialized(layout, sp, |hole| place.overlaps(hole))?;
+                        }
+                    }
+                    None => self.initialized(layout, sp, |hole| p.overlaps(hole))?,
+                }
                 Some((*mode, p))
             }
             Rhs::Freeze(p) => {
@@ -804,52 +946,78 @@ impl State {
             }
             _ => None,
         };
+        let argument_extent = if dst.1.is_empty() && matches!(rhs, Rhs::Borrow(..)) {
+            layout.graph.locals[dst.0 as usize]
+                .argument
+                .and_then(|(callee, param)| {
+                    let uses = layout.summaries.private(callee)?.uses()?;
+                    Some(uses.get(&Place(param, vec![])).cloned().unwrap_or_default())
+                })
+        } else {
+            None
+        };
         if let Some((mode, p)) = borrow {
-            let access = match rhs {
-                Rhs::Freeze(_) => Access::Read,
-                _ => Access::Borrow(mode),
-            };
-            self.access(layout, p, access, live, sp)?;
+            if let Some(extent) = &argument_extent {
+                if extent.is_empty() {
+                    for prefix in p.deref_prefixes() {
+                        self.access(layout, &prefix, Access::Read, live, sp)?;
+                    }
+                }
+                for (path, m) in extent {
+                    self.access(
+                        layout,
+                        &place_with(p, path),
+                        Access::Borrow(m.mode()),
+                        live,
+                        sp,
+                    )?;
+                }
+            } else {
+                let access = match rhs {
+                    Rhs::Freeze(_) => Access::Read,
+                    _ => Access::Borrow(mode),
+                };
+                self.access(layout, p, access, live, sp)?;
+            }
             for (target, parent) in self.targets(p) {
                 let mut loan = Loan::new(dst, target, mode, parent, sp);
+                loan.extent.clone_from(&argument_extent);
                 loan.scope = layout.graph.locals[dst.0 as usize].scope;
                 result.entry(dst.clone()).or_default().insert(loan);
             }
         }
+        let (block, step) = layout.at.get();
+        layout.at.set((block, step + 1));
         if let Rhs::Call(callee, xs) = rhs {
             let summary = match callee.0 {
-                Input::Function(id) => match layout.summaries.get(id) {
-                    Entry::Private(summary) => Some(summary),
-                    Entry::Public => None,
-                    Entry::Pending => {
-                        debug_assert!(false, "callee {id} checked before its summary");
-                        None
-                    }
-                },
+                Input::Function(id) => layout.summaries.private(id),
                 _ => None,
             };
+            let surviving: Slots = after.iter().filter(|p| !dst.contains(p)).cloned().collect();
             for (slot, mode) in &layout.modes {
                 if !dst.contains(slot) {
                     continue;
                 }
                 let key = &slot.1[dst.1.len()..];
-                let loans = summary
-                    .and_then(|summary| summary.origins(key))
-                    .and_then(|origins| {
-                        let loans = self.returned(origins, xs, slot, *mode, sp);
+                let loans = match summary.and_then(|summary| summary.origins(key)) {
+                    Some(origins) => {
+                        let loans =
+                            self.returned(layout, origins, xs, slot, *mode, &surviving, sp)?;
                         debug_assert!(loans.is_some(), "could not resolve a static result origin");
                         loans
-                    })
-                    .unwrap_or_else(|| {
-                        args.iter()
-                            .map(|parent| {
-                                let target = parent.target.clone();
-                                let mut loan = Loan::new(slot, target, *mode, Some(parent), sp);
-                                loan.opaque = true;
-                                loan
-                            })
-                            .collect()
-                    });
+                    }
+                    None => None,
+                }
+                .unwrap_or_else(|| {
+                    args.iter()
+                        .map(|parent| {
+                            let target = parent.target.clone();
+                            let mut loan = Loan::new(slot, target, *mode, Some(parent), sp);
+                            loan.opaque = true;
+                            loan
+                        })
+                        .collect()
+                });
                 // Returning a view requires a source loan. Without one the call cannot return.
                 #[cfg(debug_assertions)]
                 if loans.is_empty() {
@@ -857,6 +1025,26 @@ impl State {
                 }
                 if !loans.is_empty() {
                     result.entry(slot.clone()).or_default().extend(loans);
+                }
+            }
+            let components: Vec<_> = result.iter().collect();
+            for (idx, (slot_a, loans_a)) in components.iter().enumerate() {
+                for (slot_b, loans_b) in &components[idx + 1..] {
+                    if !after.contains(*slot_a) && !after.contains(*slot_b) {
+                        continue;
+                    }
+                    for loan_a in *loans_a {
+                        if loans_b.iter().any(|loan_b| loan_a.conflicts_loan(loan_b)) {
+                            let mode = if loan_a.exclusive {
+                                Mode::Mut
+                            } else {
+                                Mode::Shared
+                            };
+                            let action =
+                                Access::Borrow(mode).action(&layout.graph.describe(&loan_a.target));
+                            return Err(error(sp, format!("cannot {action} while it is borrowed")));
+                        }
+                    }
                 }
             }
         }
@@ -877,8 +1065,7 @@ impl State {
             );
             for new in result.values().flatten() {
                 if let Some(old) = surviving.iter().find(|old| {
-                    (new.exclusive || old.exclusive)
-                        && storage_overlaps(&new.target, &old.target)
+                    new.conflicts_loan(old)
                         && (old.site == new.site || old.ancestors.contains(&new.site))
                 }) {
                     let d = error(sp, "cannot renew a borrow while its previous loan is live");
@@ -908,8 +1095,6 @@ impl State {
         {
             self.unreachable = true;
         }
-        let (block, step) = layout.at.get();
-        layout.at.set((block, step + 1));
         self.access(layout, dst, Access::Write, after, sp)
     }
 }
@@ -964,22 +1149,24 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
                     .map(|v| v.map_or(Projection::Deref, Projection::Field))
                     .collect(),
             );
-            if id < g.result && !l.saved {
-                parameters.insert(slot.clone(), info.mode);
-            }
             if info.grade == Grade::Linear {
                 linear_targets.insert(deref(&slot));
             }
-            if let Some(i) = slot.1.iter().rposition(|p| *p == Projection::Deref) {
+            let mode = if let Some(i) = slot.1.iter().rposition(|p| *p == Projection::Deref) {
                 // Referents arrive parent first. A shared parent limits every nested call access.
                 let parent = Place(id, slot.1[..i].to_vec());
                 let mode = match nested.get(&parent).or_else(|| modes.get(&parent)) {
                     Some(Mode::Shared) => Mode::Shared,
                     _ => info.mode,
                 };
-                nested.insert(slot, mode);
+                nested.insert(slot.clone(), mode);
+                mode
             } else {
-                modes.insert(slot, info.mode);
+                modes.insert(slot.clone(), info.mode);
+                info.mode
+            };
+            if id < g.result && !l.saved {
+                parameters.insert(slot, mode);
             }
         }
     }
@@ -1004,6 +1191,8 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         saved,
         linear_targets,
         nested,
+        parameters,
+        uses: RefCell::new(Uses::new()),
         summaries,
         at: Cell::new((0, 0)),
     };
@@ -1014,9 +1203,9 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         invalid,
         ..State::default()
     };
-    for (slot, mode) in parameters {
-        let loan = Loan::new(&slot, deref(&slot), mode, None, g.entry_span);
-        state.origins.entry(slot).or_default().insert(loan);
+    for (slot, &mode) in &layout.parameters {
+        let loan = Loan::new(slot, deref(slot), mode, None, g.entry_span);
+        state.origins.entry(slot.clone()).or_default().insert(loan);
     }
     let mut entries = BTreeMap::from([(0, state)]);
     let mut queue = VecDeque::from([0]);
@@ -1119,9 +1308,10 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         }
     }
     let result_slots = layout.modes.keys().filter(|slot| slot.0 == g.result);
+    let uses = layout.uses.take();
     Ok(Outcome {
         origins: returned.origins,
         invalid: returned.invalid,
-        summary: Summary::from_returns(g, result_slots, &results),
+        summary: Summary::new(g, result_slots, &results, uses),
     })
 }

@@ -31,6 +31,8 @@ pub(crate) struct Local {
     pub type_id: Option<ExprId>,
     /// Mode of a compiler-generated view.
     pub view: Option<Mode>,
+    /// Static callee and parameter index when this temporary forms a call argument view.
+    pub argument: Option<(Id, Id)>,
     /// Cleanup for an iterator or a loan that lasts until scope exit.
     pub scope: Option<ScopeRole>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
@@ -47,6 +49,7 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
         grade: t.grade(s),
         type_id: Some(s),
         view: None,
+        argument: None,
         scope: None,
         unset,
         saved,
@@ -340,6 +343,32 @@ impl Graph {
             Int(n) => Some(n.value().to_string()),
             Read(p) => self.name(p),
             _ => None,
+        }
+    }
+
+    /// Returns the borrowed source place of an argument view temporary.
+    pub fn borrow_source(&self, mut id: Id) -> Option<&Place> {
+        loop {
+            self.locals.get(id as usize)?.argument?;
+            let src = self
+                .blocks
+                .iter()
+                .flat_map(|b| &b.steps)
+                .find_map(|(a, _)| match a {
+                    Assign {
+                        dst: Place(dst, path),
+                        rhs: Borrow(_, src),
+                        ..
+                    } if *dst == id && path.is_empty() => Some(src),
+                    _ => None,
+                })?;
+            if let [Projection::Deref] = src.1.as_slice() {
+                if self.locals[src.0 as usize].argument.is_some() {
+                    id = src.0;
+                    continue;
+                }
+            }
+            return Some(src);
         }
     }
 
@@ -677,7 +706,12 @@ impl Builder<'_> {
         first..self.graph.locals.len() as Id
     }
 
-    fn call_args(&mut self, args: &[Expr], last: Option<usize>) -> Vec<Operand> {
+    fn call_args(
+        &mut self,
+        callee: Option<Id>,
+        args: &[Expr],
+        last: Option<usize>,
+    ) -> Vec<Operand> {
         struct PendingBorrow {
             dst: Id,
             mode: Mode,
@@ -689,16 +723,46 @@ impl Builder<'_> {
         let mut locks = Vec::new();
         let mut operands = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
+            let argument = callee.map(|id| (id, i as Id));
             let adjustment = self.types.adjustment(arg.id);
             // Evaluate index expressions and temporary bases at the argument's source position.
             let (place, dst) = match (&arg.kind, adjustment) {
                 (E::Borrow(Mode::Mut, base), None | Some(Adjustment::Reborrow(_))) => {
-                    (self.place(base).0, self.slot(arg.id))
+                    let place = self.place(base).0;
+                    let dst = self.slot(arg.id);
+                    self.graph.locals[dst as usize].argument = argument;
+                    (place, dst)
                 }
                 (
                     _,
                     Some(adj @ (Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))),
-                ) => (self.adjusted_place(arg, adj), self.adjusted_slot(arg, adj)),
+                ) => {
+                    let place = self.adjusted_place(arg, adj);
+                    let dst = self.adjusted_slot(arg, adj);
+                    self.graph.locals[dst as usize].argument = argument;
+                    (place, dst)
+                }
+                (E::Borrow(Mode::Shared, _), None) => {
+                    let id = self.slot(arg.id);
+                    self.graph.locals[id as usize].argument = argument;
+                    self.expr(arg, Some(id));
+                    operands.push(self.value(read_id(id, arg.span), arg.id, true));
+                    continue;
+                }
+                (
+                    _,
+                    Some(
+                        adj @ (Adjustment::Borrow(Mode::Shared)
+                        | Adjustment::Reborrow(Mode::Shared)),
+                    ),
+                ) => {
+                    let place = self.adjusted_place(arg, adj);
+                    let id = self.adjusted_slot(arg, adj);
+                    self.graph.locals[id as usize].argument = argument;
+                    self.assign(id, Borrow(Mode::Shared, place), arg.span);
+                    operands.push(self.value(read_id(id, arg.span), arg.id, true));
+                    continue;
+                }
                 _ => {
                     // Deferred borrows activate after the last argument has been evaluated.
                     let snapshot = (i + 1 < args.len() && last.is_some_and(|last| i <= last))
@@ -727,7 +791,9 @@ impl Builder<'_> {
                 (&arg.kind, adjustment)
             {
                 place.1.push(Projection::Deref);
-                place = defer(self.adjusted_slot(arg, adj), mode, place);
+                let reborrow = self.adjusted_slot(arg, adj);
+                self.graph.locals[reborrow as usize].argument = argument;
+                place = defer(reborrow, mode, place);
             }
             operands.push(self.value(Operand(Read(place), arg.span), arg.id, true));
         }
@@ -853,9 +919,12 @@ impl Builder<'_> {
                 Some(Make(shape.clone(), fs))
             }
             E::Method(_, args, _) => {
-                let f = Function(self.types.target(e.id).unwrap() as Id);
+                let id = self.types.target(e.id).unwrap() as Id;
                 let last = args.iter().rposition(|a| self.needs_evaluation(a, true));
-                Some(Call(Operand(f, span), self.call_args(args, last)))
+                Some(Call(
+                    Operand(Function(id), span),
+                    self.call_args(Some(id), args, last),
+                ))
             }
             E::App(_, args) if self.types.array_len(e.id).is_some() => {
                 Some(Len(self.operand(&args[0], false, false)))
@@ -873,7 +942,11 @@ impl Builder<'_> {
                     let snapshot =
                         last.is_some() || !args.is_empty() && self.needs_evaluation(f, true);
                     let f = self.operand(f, snapshot, true);
-                    Some(Call(f, self.call_args(args, last)))
+                    let callee = match f.0 {
+                        Function(id) => Some(id),
+                        _ => None,
+                    };
+                    Some(Call(f, self.call_args(callee, args, last)))
                 }
             }
             E::Lam {

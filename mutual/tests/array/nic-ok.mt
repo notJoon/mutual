@@ -1,4 +1,4 @@
-// Direct indexing reads rx while poll updates stats.
+// An indexed element borrow coexists with a method that updates only stats.
 struct Nic { rx: [u32; 3], stats: u32 }
 
 impl Nic {
@@ -9,7 +9,7 @@ impl Nic {
     fn poll(&mut self) {
         mut i = 0usize
         while i < 3 {
-            self.stats := self.stats + self.rx[i]
+            self.count(&self.rx[i])
             i := i + 1
         }
     }

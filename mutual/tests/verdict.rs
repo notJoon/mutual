@@ -562,7 +562,6 @@ pair!(array_last_use,
 
 pair!(array_nic,
     include_str!("array/nic-ok.mt") => "9\n",
-    // 5b에서 use footprint로 허용으로 바뀐다.
     include_str!("array/nic-bad.mt") => Ownership, "borrowed");
 
 pair!(array_move,
@@ -825,3 +824,88 @@ pair!(ret_public_signature,
 pair!(ret_public_cycle,
     include_str!("ret/chain-ok.mt") => "3\n3\n",
     include_str!("ret/pub-cycle-bad.mt") => Ownership, "cannot write `d.body.n`");
+
+pair!(footprint_view_holes,
+    "struct P { a: Box<u8>, b: u32 }
+     fn reset_b(p: &mut P) { p.b := 7 }
+     fn get_b(p: &P) -> &u32 { &p.b }
+     fn run(r: &mut P) {
+         t = r.a
+         reset_b(r)
+         v = get_b(r)
+         print(*v)
+         r.a := t
+     }
+     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p); print(unbox(p.a)) }" => "7\n1\n",
+    "struct P { a: Box<u8>, b: u32 }
+     fn get_a(p: &P) -> &Box<u8> { &p.a }
+     fn run(r: &mut P) { t = r.a; v = get_a(r); print(*v); r.a := t }
+     fn main() { mut p = P { a: box(1u8), b: 2 }; run(&mut p) }" => Ownership, "is not put back");
+
+pair!(footprint_move_in_later_arg_of_ret_origin,
+    "struct P { a: Box<u8>, b: Box<u8> }
+     fn second(p: &P, n: u8) -> &Box<u8> { &p.b }
+     fn main() {
+         mut p = P { a: box(1u8), b: box(2u8) }
+         r = second(&p, { t = p.a; unbox(t) })
+         print(*r)
+     }" => "2\n",
+    "struct P { a: Box<u8>, b: Box<u8> }
+     fn second(p: &P, n: u8) -> &Box<u8> { &p.b }
+     fn main() {
+         mut p = P { a: box(1u8), b: box(2u8) }
+         r = second(&p, { t = p.b; unbox(t) })
+         print(*r)
+     }" => Ownership, "moved");
+
+pair!(footprint_recursive_compaction_and_tuple_formation,
+    "struct Sub { a: u8, b: u8 }
+     struct D { sub: Sub, keep: u8 }
+     fn f(d: &mut D, k: u8) {
+         if k == 0 {
+             print(d.sub.a)
+             print(d.sub.b)
+         } else {
+             g(d, k - 1)
+         }
+     }
+     fn g(d: &mut D, k: u8) {
+         d.sub := Sub { a: 9, b: 8 }
+         f(d, k)
+     }
+     fn main() {
+         mut d = D { sub: Sub { a: 1, b: 2 }, keep: 5 }
+         w = &d.keep
+         f(&mut d, 1)
+         print(*w)
+     }" => "9\n8\n5\n",
+    "struct D { title: u32, n: u32 }
+     fn both(x: &mut D, y: &mut D) -> (&mut u32, &mut u32) { (&mut x.title, &mut y.title) }
+     fn main() {
+         mut d = D { title: 1, n: 2 }
+         t = both(&mut d, &mut d)
+         *(t.0) := 10
+         print(d.title)
+     }" => Ownership, "borrowed");
+
+#[test]
+fn repl_preserves_views_outside_callee_footprint() {
+    let mut session = mutual::ReplSession::default();
+    let mut submit = |src: &str| {
+        let mut out = Vec::new();
+        let tree = syntax::parse_submission(src).into_result().unwrap();
+        session.submit(tree, &mut out).map(|_| out)
+    };
+    submit(
+        "struct L { a: u8, b: u8 }
+         fn set_a(l: &mut L) { l.a := 9 }
+         fn set_b(l: &mut L) { l.b := 7 }",
+    )
+    .unwrap();
+    submit("mut lx = L { a: 1, b: 2 }; wb = &lx.b").unwrap();
+    assert_eq!(submit("set_a(&mut lx); print(*wb)").unwrap(), b"2\n");
+    submit("set_b(&mut lx)").unwrap();
+    let rejected = submit("print(*wb)").unwrap_err();
+    assert_eq!(rejected.diagnostics[0].kind, Ownership);
+    assert!(rejected.diagnostics[0].message.contains("invalidated"));
+}

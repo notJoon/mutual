@@ -299,6 +299,24 @@ fn step(
                 op(g, s, operand)?;
             }
             match rhs {
+                Rhs::Call(_, xs) => {
+                    for arg in xs {
+                        let (Input::Read(dst) | Input::Move(dst)) = &arg.0 else {
+                            continue;
+                        };
+                        if !dst.1.is_empty() {
+                            continue;
+                        }
+                        let Some(src) = g.borrow_source(dst.0) else {
+                            continue;
+                        };
+                        if let Some(places) = summaries.borrow_init_places(g, dst, src) {
+                            for place in &places {
+                                access(g, s, place, arg.1, false)?;
+                            }
+                        }
+                    }
+                }
                 Rhs::Closure(body, ids) => {
                     ids.iter()
                         .try_for_each(|&id| access(g, s, &Place(id, vec![]), span, false))?;
@@ -306,7 +324,18 @@ fn step(
                         check(types, summaries, body, State::default())?;
                     }
                 }
-                Rhs::Borrow(_, p) | Rhs::Freeze(p) => access(g, s, p, span, false)?,
+                Rhs::Borrow(_, src) => match summaries.borrow_init_places(g, p, src) {
+                    Some(places) => {
+                        for prefix in src.deref_prefixes() {
+                            access(g, s, &prefix, span, false)?;
+                        }
+                        for place in &places {
+                            access(g, s, place, span, false)?;
+                        }
+                    }
+                    None => access(g, s, src, span, false)?,
+                },
+                Rhs::Freeze(src) => access(g, s, src, span, false)?,
                 _ => {}
             }
             if p.1.is_empty() {
@@ -330,7 +359,7 @@ pub(crate) struct Outcome {
     pub summary: Summary,
 }
 
-/// Checks `g` and returns the state at its exit with the `ret` summary of its result.
+/// Checks `g` and returns the state at its exit with its inferred summary.
 pub(crate) fn check(
     types: &infer::Checked,
     summaries: &Summaries,

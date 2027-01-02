@@ -1,8 +1,9 @@
-// The call borrows the entire receiver while its element is borrowed.
+// Writing rx in count conflicts with the borrowed element.
 struct Nic { rx: [u32; 3], stats: u32 }
 
 impl Nic {
     fn count(&mut self, p: &u32) {
+        self.rx[0] := 0
         self.stats := self.stats + *p
     }
 
