@@ -13,21 +13,32 @@ use crate::cfg::{Action, Exit, Graph, Id, Input, Operand, Place, Projection, Rhs
 use crate::summary::{Summaries, Summary};
 use crate::{Diagnostic, DiagnosticKind};
 use infer::Grade::Linear;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 use syntax::TextRange;
 
-/// Why a place cannot be read.
+/// Why a place cannot be read. The same value describes an owner place moved or never assigned
+/// (`State::dead`) and a place behind an exclusive view moved out through it (the loan
+/// checker's holes).
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Dead {
+pub(crate) struct Dead {
     /// Where the value was moved, or `None` when it was never assigned.
-    site: Option<TextRange>,
+    pub site: Option<TextRange>,
     /// Some incoming path still holds the value.
-    partial: bool,
+    pub partial: bool,
     /// Every path that moved the value went around a loop since the move.
-    looped: bool,
+    pub looped: bool,
 }
 
 impl Dead {
+    /// A value moved at `site` on the current path, or never assigned when `site` is `None`.
+    pub fn new(site: Option<TextRange>) -> Self {
+        Self {
+            site,
+            partial: false,
+            looped: false,
+        }
+    }
+
     fn join(self, other: Self) -> Self {
         Self {
             site: if other.site.is_none() {
@@ -38,6 +49,37 @@ impl Dead {
             partial: self.partial || other.partial,
             looped: self.looped && other.looped,
         }
+    }
+}
+
+/// Unavailable places at one program point.
+pub(crate) type DeadPlaces = BTreeMap<Place, Dead>;
+
+/// Joins the unavailable places arriving along one more path into `dst` and reports whether
+/// `dst` changed: places unavailable on only one side become partial, and a place keeps the
+/// first move site seen unless some path never assigned it.
+pub(crate) fn join_dead(dst: &mut DeadPlaces, src: &DeadPlaces) -> bool {
+    let mut changed = false;
+    for (k, &v) in src {
+        let joined = match dst.get(k) {
+            Some(&old) => old.join(v),
+            None => Dead { partial: true, ..v },
+        };
+        changed |= dst.insert(k.clone(), joined) != Some(joined);
+    }
+    for (k, old) in dst.iter_mut() {
+        if !old.partial && !src.contains_key(k) {
+            old.partial = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Marks every unavailable place as carried around a loop, for the state along a back edge.
+pub(crate) fn around(dead: &mut DeadPlaces) {
+    for v in dead.values_mut() {
+        v.looped = true;
     }
 }
 
@@ -59,12 +101,11 @@ enum Loss {
 /// Ownership facts at one program point. See the module documentation for the join rules.
 #[derive(Clone, Default)]
 pub(crate) struct State {
-    dead: BTreeMap<Place, Dead>,
+    dead: DeadPlaces,
     origins: crate::borrow::Origins,
-    /// Saved views invalidated by their owner, read by the session to clear them.
-    pub(crate) invalid: crate::borrow::Slots,
-    /// The owner access that invalidated each view in `invalid`.
-    owner_uses: crate::borrow::Invalid,
+    /// Saved views invalidated by their owner, with the owner access that did it. The session
+    /// clears these views.
+    pub(crate) invalid: crate::borrow::Invalid,
     live: BTreeMap<Id, Obligation>,
 }
 
@@ -95,8 +136,7 @@ impl State {
 
     /// Forgets every fact about locals that `keep` rejects.
     pub(crate) fn retain(&mut self, keep: impl Fn(Id) -> bool) {
-        self.invalid.retain(|p| keep(p.0));
-        self.owner_uses.retain(|p, _| keep(p.0));
+        self.invalid.retain(|p, _| keep(p.0));
         self.origins.retain(|p, _| keep(p.0));
         self.dead.retain(|p, _| keep(p.0));
         self.live.retain(|id, _| keep(*id));
@@ -131,9 +171,6 @@ fn dropped(g: &Graph, sp: TextRange, id: Id, value: Obligation, loss: Loss) -> D
     };
     note(err(sp, message)).help(help)
 }
-
-/// Unavailable places at one program point.
-type DeadPlaces = BTreeMap<Place, Dead>;
 
 /// Owner storage unavailable at the entry of each footprint call, keyed by the call's block and
 /// step, after every argument has been evaluated.
@@ -256,12 +293,7 @@ fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnost
             if p.1.is_empty() {
                 s.live.remove(&p.0);
             }
-            let dead = Dead {
-                site: Some(*sp),
-                partial: false,
-                looped: false,
-            };
-            s.dead.insert(p.clone(), dead);
+            s.dead.insert(p.clone(), Dead::new(Some(*sp)));
         }
     }
     Ok(())
@@ -317,12 +349,7 @@ fn step(
             rhs: Rhs::Uninit,
             ..
         } => {
-            let dead = Dead {
-                site: None,
-                partial: false,
-                looped: false,
-            };
-            s.dead.insert(p.clone(), dead);
+            s.dead.insert(p.clone(), Dead::new(None));
         }
         Action::Assign { dst: p, rhs, grade } => {
             let carried = match rhs {
@@ -387,7 +414,7 @@ pub(crate) fn check(
     mut initial: State,
 ) -> Result<Outcome, Diagnostic> {
     let origins = std::mem::take(&mut initial.origins);
-    let invalid = std::mem::take(&mut initial.owner_uses);
+    let invalid = std::mem::take(&mut initial.invalid);
     let mut calls = CallEntries::default();
     let moves = check_moves(types, summaries, g, initial, &mut calls);
     let outcome = crate::borrow::check(crate::borrow::CheckInput {
@@ -405,8 +432,7 @@ pub(crate) fn check(
         return Err(unused);
     }
     state.origins = outcome.origins;
-    state.invalid = outcome.invalid.keys().cloned().collect();
-    state.owner_uses = outcome.invalid;
+    state.invalid = outcome.invalid;
     Ok(Outcome {
         state,
         summary: outcome.summary,
@@ -446,37 +472,32 @@ fn check_moves(
             op(g, &mut s, v)?;
         }
         let mut go = |to, s: &State| {
-            let fresh = !entries.contains_key(&to);
-            let mut ch = fresh;
-            let dst = entries.entry(to).or_default();
-            for (&id, &value) in &s.live {
-                ch |= !dst.live.contains_key(&id);
-                dst.live.entry(id).or_insert(value);
-            }
-            let looped = back.contains(&(i, to));
-            for (k, &v) in &s.dead {
-                let v = Dead {
-                    looped: v.looped || looped,
-                    ..v
-                };
-                let joined = match dst.dead.get(k) {
-                    Some(&old) => old.join(v),
-                    None => Dead {
-                        partial: v.partial || !fresh,
-                        ..v
-                    },
-                };
-                if dst.dead.insert(k.clone(), joined) != Some(joined) {
-                    ch = true;
+            let carried;
+            let s = if back.contains(&(i, to)) {
+                let mut s = s.clone();
+                around(&mut s.dead);
+                carried = s;
+                &carried
+            } else {
+                s
+            };
+            let changed = match entries.get_mut(&to) {
+                Some(dst) => {
+                    let mut changed = join_dead(&mut dst.dead, &s.dead);
+                    for (&id, &value) in &s.live {
+                        if let Entry::Vacant(slot) = dst.live.entry(id) {
+                            slot.insert(value);
+                            changed = true;
+                        }
+                    }
+                    changed
                 }
-            }
-            for (k, old) in &mut dst.dead {
-                if !old.partial && !s.dead.contains_key(k) {
-                    old.partial = true;
-                    ch = true;
+                None => {
+                    entries.insert(to, s.clone());
+                    true
                 }
-            }
-            if ch && to < end {
+            };
+            if changed && to < end {
                 q.push_back(to);
             }
         };

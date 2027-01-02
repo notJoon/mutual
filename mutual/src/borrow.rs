@@ -17,7 +17,7 @@
 use crate::cfg::{
     Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
-use crate::ownership::CallEntries;
+use crate::ownership::{self, around, join_dead, CallEntries, Dead, DeadPlaces};
 use crate::summary::{
     param_target, record_use, Known, Origin, Reach, Summaries, Summary, UseMode, Uses,
 };
@@ -365,16 +365,15 @@ struct State {
     unreachable: bool,
     origins: Origins,
     invalid: Invalid,
-    holes: BTreeMap<Place, TextRange>,
-    // A linear store needs a hole on every incoming path.
-    definite: Slots,
+    // Places moved out through an exclusive view, relative to the view, and not yet refilled.
+    // A linear store needs a hole that is not partial.
+    holes: DeadPlaces,
     // Sites whose loans may have come around a loop since they were created. Only messages use it.
     carried: BTreeSet<Site>,
 }
 
 impl State {
     fn join(&mut self, other: &Self) -> bool {
-        let sizes = (self.origins.len(), self.holes.len(), self.definite.len());
         let count = (self.invalid.len(), self.carried.len());
         for (slot, site) in &other.invalid {
             self.invalid
@@ -394,11 +393,8 @@ impl State {
             entry.extend(loans.iter().cloned());
             changed |= entry.len() != len;
         }
-        for (p, sp) in &other.holes {
-            self.holes.entry(p.clone()).or_insert(*sp);
-        }
-        self.definite.retain(|p| other.definite.contains(p));
-        changed || sizes != (self.origins.len(), self.holes.len(), self.definite.len())
+        let holes = join_dead(&mut self.holes, &other.holes);
+        changed || holes
     }
 
     fn targets(&self, p: &Place) -> Vec<(Place, Option<&Loan>)> {
@@ -655,7 +651,7 @@ impl State {
         p: &Place,
         message: &str,
         sp: TextRange,
-        at: TextRange,
+        hole: &Dead,
     ) -> Diagnostic {
         let mut d = error(
             sp,
@@ -663,8 +659,10 @@ impl State {
                 "value moved out of {} is not put back{message}",
                 layout.graph.describe(p)
             ),
-        )
-        .note(at, "value moved out here");
+        );
+        if let Some(at) = hole.site {
+            d = d.note(at, "value moved out here");
+        }
         if let Some(name) = layout.graph.name(p) {
             d = d.help(format!("assign `{name} := ...` on every path"));
         }
@@ -679,9 +677,9 @@ impl State {
         message: &str,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        for (hole, at) in &self.holes {
+        for (hole, dead) in &self.holes {
             if live.is_none_or(|slots| !slots.contains(&split(hole).unwrap().0)) {
-                return Err(Self::refill_error(layout, hole, message, sp, *at));
+                return Err(Self::refill_error(layout, hole, message, sp, dead));
             }
         }
         Ok(())
@@ -693,8 +691,8 @@ impl State {
         sp: TextRange,
         overlaps: impl Fn(&Place) -> bool,
     ) -> Result<(), Diagnostic> {
-        if let Some((hole, at)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
-            return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
+        if let Some((hole, dead)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
+            return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, dead));
         }
         Ok(())
     }
@@ -1122,19 +1120,21 @@ impl State {
         for p in moved {
             self.origins.retain(|k, _| !covers(p, k));
         }
-        if through_view && grade == Grade::Linear && !self.definite.contains(dst) {
+        if through_view
+            && grade == Grade::Linear
+            && !self.holes.get(dst).is_some_and(|hole| !hole.partial)
+        {
             return Err(error(sp, "cannot overwrite a linear value through a view"));
         }
         if borrow || call.is_some() {
             self.renewal(dst, &result, after, sp)?;
         }
-        for (hole, at) in &self.holes {
+        for (hole, dead) in &self.holes {
             if dst.overlaps(hole) && !(covers(dst, hole) && split(dst).is_some()) {
-                return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
+                return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, dead));
             }
         }
         self.holes.retain(|p, _| !dst.contains(p));
-        self.definite.retain(|p| !dst.contains(p));
         self.origins.retain(|p, _| !covers(dst, p));
         self.invalid.retain(|p, _| !covers(dst, p));
         for loan in result.values().flatten() {
@@ -1181,10 +1181,9 @@ impl State {
                 self.describe(layout, p),
                 self.describe(layout, &root)
             );
-            return Err(error(sp, message).help(crate::ownership::LINEAR_FIELD_HELP));
+            return Err(error(sp, message).help(ownership::LINEAR_FIELD_HELP));
         }
-        self.holes.insert(p.clone(), sp);
-        self.definite.insert(p.clone());
+        self.holes.insert(p.clone(), Dead::new(Some(sp)));
         Ok(())
     }
 }
@@ -1443,14 +1442,15 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
             let join = crate::cfg::last_char(*sp);
             let message = " on every path";
             s.check_holes(&layout, Some(&points[next][0]), message, join)?;
-            let around;
+            let carried;
             let out = if back.contains(&(i, next)) {
                 let mut state = s.clone();
                 state
                     .carried
                     .extend(s.origins.values().flatten().map(|l| l.site.clone()));
-                around = state;
-                &around
+                around(&mut state.holes);
+                carried = state;
+                &carried
             } else {
                 &s
             };

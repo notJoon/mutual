@@ -1073,7 +1073,7 @@ impl Vm {
                 .map_err(|_| runtime(RuntimeKind::Output, block.span))?;
         }
         // A stale view must no longer keep its former owner reachable.
-        for slot in &ownership.invalid {
+        for slot in ownership.invalid.keys() {
             let fields = slot.1.iter().map(|p| match p {
                 Projection::Field(i) => *i,
                 _ => unreachable!("saved views occupy locals or tuple fields"),
