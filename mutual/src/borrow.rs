@@ -497,6 +497,13 @@ impl State {
         around(&mut self.holes);
     }
 
+    /// Forgets the loop markers when the body ends. No hole is open then: the return has
+    /// checked every refill.
+    pub fn forget_loops(&mut self) {
+        debug_assert!(self.holes.is_empty(), "hole open at a return");
+        self.carried.clear();
+    }
+
     /// The saved view slots invalidated by a later use of their owner.
     pub fn invalidated(&self) -> impl Iterator<Item = &Place> {
         self.invalid.keys()
@@ -1354,19 +1361,15 @@ impl State {
     }
 
     /// Checks a `Return`: every hole is refilled, no result or saved slot points at a local,
-    /// and the loans of the result slots join `results` for the summary. The loop markers of
-    /// the body end here, so a saved loan is not "from a previous iteration" in the next
-    /// submission of a REPL session.
+    /// and the loans of the result slots join `results` for the summary.
     pub fn returning(
-        &mut self,
+        &self,
         layout: &Layout,
         results: &mut Origins,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
         let g = layout.graph;
         self.check_holes(layout, None, " before the function returns", sp)?;
-        debug_assert!(self.holes.is_empty(), "hole open at a return");
-        self.carried.clear();
         for (slot, loans) in &self.origins {
             if slot.0 != g.result && !layout.saved.contains(slot) {
                 continue;

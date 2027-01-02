@@ -32,19 +32,30 @@ fn priority_root_before_derived() {
 
 #[test]
 fn repl_forgets_loop_markers_at_the_end_of_a_submission() {
-    let mut repl = ReplSession::default();
-    let mut out = Vec::new();
-    let mut submit = |src| {
-        repl.submit(
-            syntax::parse_submission(src).into_result().unwrap(),
-            &mut out,
-        )
-    };
-    submit("mut x = 1u8; r = &x; while false {}").unwrap();
-    let rejected = submit("x := 2; print(*r)").unwrap_err();
-    let d = &rejected.diagnostics[0];
-    assert_eq!(d.kind, Ownership);
+    fn session(first: &str, second: &str) -> mutual::Diagnostic {
+        let mut repl = ReplSession::default();
+        let mut out = Vec::new();
+        let mut submit = |src| {
+            repl.submit(
+                syntax::parse_submission(src).into_result().unwrap(),
+                &mut out,
+            )
+        };
+        submit(first).unwrap();
+        let rejected = submit(second).unwrap_err();
+        let d = rejected.diagnostics.into_iter().next().unwrap();
+        assert_eq!(d.kind, Ownership);
+        d
+    }
+
+    let d = session("mut x = 1u8; r = &x; while false {}", "x := 2; print(*r)");
     assert_eq!(d.message, "cannot write `x` while it is borrowed");
+    let d = session(
+        "mut x = box(1u8); while false { x := box(2u8); y = x; print(unbox(y)) }",
+        "print(unbox(x))",
+    );
+    assert_eq!(d.message, "use of possibly moved value `x`");
+    assert_eq!(d.notes[0].1, "value moved here");
 }
 
 #[test]

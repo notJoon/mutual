@@ -18,7 +18,9 @@
 //!
 //! Joins union both states; a state arriving over a back edge is first marked as carried around
 //! the loop. A `Next` exit hands each successor its own state. A `Return` keeps the facts about
-//! saved locals, which a REPL session carries into its next submission.
+//! saved locals, which a REPL session carries into its next submission, without the loop markers
+//! of the body: whether a move or a loan came around a loop means something only while that body
+//! is checked.
 use crate::borrow::{self, Assignment, Layout, Origins, Slots};
 use crate::cfg::{last_char, Action, Exit, Graph, Id, Place, Rhs};
 use crate::ownership;
@@ -51,6 +53,26 @@ impl State {
     pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
         self.owner.retain(&keep);
         self.views.retain(&keep);
+    }
+
+    /// Leaves the body at a `Return`: checks the views at the exit, then keeps only the facts
+    /// about saved locals, with the loop markers of both sides forgotten. The same rule applies
+    /// to owner moves and to loans.
+    fn returning(
+        &mut self,
+        layout: &Layout,
+        results: &mut Origins,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        self.views.returning(layout, results, sp)?;
+        self.owner.forget_loops();
+        self.views.forget_loops();
+        let g = layout.graph;
+        self.retain(|id| {
+            debug_assert!((id as usize) < g.locals.len(), "slot outside graph");
+            g.locals[id as usize].saved
+        });
+        Ok(())
     }
 }
 
@@ -164,11 +186,7 @@ impl<'a> Pass<'a> {
                     go(*no, &s)?;
                 }
                 Exit::Return(_) => {
-                    s.views.returning(&self.layout, &mut results, *sp)?;
-                    s.retain(|id| {
-                        debug_assert!((id as usize) < g.locals.len(), "slot outside graph");
-                        g.locals[id as usize].saved
-                    });
+                    s.returning(&self.layout, &mut results, *sp)?;
                     go(end, &s)?;
                 }
                 Exit::Fail(_) => {}

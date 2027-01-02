@@ -96,6 +96,14 @@ pub(crate) fn around(dead: &mut DeadPlaces) {
     }
 }
 
+/// Forgets that the unavailable places were carried around a loop, when the body they were
+/// checked in ends.
+pub(crate) fn forget_loops(dead: &mut DeadPlaces) {
+    for v in dead.values_mut() {
+        v.looped = false;
+    }
+}
+
 /// A linear value that must be consumed: where it was created and the local that names it.
 #[derive(Clone, Copy)]
 pub(crate) struct Obligation {
@@ -148,6 +156,11 @@ impl State {
     /// Marks the facts as carried around a back edge.
     pub fn around(&mut self) {
         around(&mut self.dead);
+    }
+
+    /// Forgets the loop markers when the body ends.
+    pub fn forget_loops(&mut self) {
+        forget_loops(&mut self.dead);
     }
 
     /// Forgets every fact about locals that `keep` rejects.
