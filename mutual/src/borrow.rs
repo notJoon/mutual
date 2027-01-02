@@ -187,15 +187,15 @@ pub(crate) fn place(v: &Operand) -> Option<&Place> {
 /// are parameters, which are saved, where linear values live, and the `use` footprint the body
 /// accumulates.
 pub(crate) struct Layout<'a> {
-    graph: &'a Graph,
-    types: &'a Checked,
+    pub graph: &'a Graph,
+    pub types: &'a Checked,
     modes: BTreeMap<Place, Mode>,
     nested: BTreeMap<Place, Mode>,
     parameters: BTreeMap<Place, Mode>,
     uses: RefCell<Uses>,
     saved: Slots,
     linear_targets: Slots,
-    summaries: &'a Summaries,
+    pub summaries: &'a Summaries,
     // The block and step being checked, where a search for the next use of a view starts.
     at: Cell<(usize, usize)>,
 }
@@ -1149,14 +1149,8 @@ impl State {
         let Some(p) = place(v) else {
             return Ok(());
         };
-        // The callee operand comes first, so argument `i` is parameter `i - 1`. Holes behind
-        // the views of a footprint argument are checked at the call's entry places.
-        let parameter = a
-            .call
-            .as_ref()
-            .and_then(|call| call.known)
-            .zip(i.checked_sub(1))
-            .map(|(known, param)| (known, param as Id));
+        // Holes behind the views of a footprint argument are checked at the call's entry places.
+        let parameter = a.call.as_ref().and_then(|call| call.parameter(i));
         self.initialized(layout, v.1, |hole| match parameter {
             Some(_) => storage_overlaps(p, hole),
             None => p.overlaps(hole),
@@ -1426,7 +1420,7 @@ impl State {
             );
             return Err(error(sp, message).help(ownership::LINEAR_FIELD_HELP));
         }
-        self.holes.insert(p.clone(), Dead::new(Some(sp)));
+        self.holes.insert(p.clone(), Dead::moved(sp));
         Ok(())
     }
 }
@@ -1436,6 +1430,14 @@ struct CallSite<'a> {
     known: Option<&'a Known>,
     args: &'a [Operand],
     sp: TextRange,
+}
+
+impl CallSite<'_> {
+    /// The known summary and the parameter that operand `operand` of the assignment is passed
+    /// for. Operand zero is the callee.
+    fn parameter(&self, operand: usize) -> Option<(&Known, Id)> {
+        Some((self.known?, operand.checked_sub(1)? as Id))
+    }
 }
 
 /// The loan bookkeeping of one assignment across its phases: the call it makes, whether it

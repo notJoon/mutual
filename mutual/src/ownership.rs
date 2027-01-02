@@ -28,15 +28,25 @@ pub(crate) struct Dead {
     pub site: Option<TextRange>,
     /// Some incoming path still holds the value.
     pub partial: bool,
-    /// Every path that moved the value went around a loop since the move.
+    /// Every path that moved the value went around a loop since the move. Only the owner
+    /// diagnostics read it; a hole's message does not mention the iteration.
     pub looped: bool,
 }
 
 impl Dead {
-    /// A value moved at `site` on the current path, or never assigned when `site` is `None`.
-    pub fn new(site: Option<TextRange>) -> Self {
+    /// A value moved at `site` on the current path.
+    pub fn moved(site: TextRange) -> Self {
         Self {
-            site,
+            site: Some(site),
+            partial: false,
+            looped: false,
+        }
+    }
+
+    /// A place declared without a value.
+    pub fn unassigned() -> Self {
+        Self {
+            site: None,
             partial: false,
             looped: false,
         }
@@ -215,7 +225,7 @@ impl State {
         if p.1.is_empty() {
             self.live.remove(&p.0);
         }
-        self.dead.insert(p.clone(), Dead::new(Some(*sp)));
+        self.dead.insert(p.clone(), Dead::moved(*sp));
         Ok(())
     }
 
@@ -321,7 +331,7 @@ impl State {
         span: TextRange,
     ) -> Result<(), Diagnostic> {
         if matches!(rhs, Rhs::Uninit) {
-            self.dead.insert(dst.clone(), Dead::new(None));
+            self.dead.insert(dst.clone(), Dead::unassigned());
             return Ok(());
         }
         if dst.1.is_empty() {

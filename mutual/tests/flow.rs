@@ -122,3 +122,14 @@ fn linear_drop_before_scope_loan() {
         "8: linear value `t` is dropped without being consumed",
     )]);
 }
+
+#[test]
+fn call_entry_sees_a_move_carried_around_the_loop() {
+    let src = include_str!("flow/loop-entry-moved-bad.mt");
+    assert_eq!(first(src), "10: use of moved value `p.a`");
+    let d = &check(src).unwrap_err()[0];
+    assert_eq!(
+        d.notes[0].1,
+        "value moved here in a previous iteration of the loop"
+    );
+}

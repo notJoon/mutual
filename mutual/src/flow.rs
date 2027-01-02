@@ -70,13 +70,7 @@ pub(crate) fn check(
     let points = layout.liveness();
     initial.owner.obligations(g);
     initial.views.parameters(&layout);
-    let pass = Pass {
-        types,
-        summaries,
-        g,
-        layout,
-        points,
-    };
+    let pass = Pass { layout, points };
     let (state, results) = pass.traverse(initial)?;
     if let Some(unused) = pass.layout.unused_view(&pass.points) {
         return Err(unused);
@@ -87,11 +81,8 @@ pub(crate) fn check(
     })
 }
 
-/// One traversal: the graph, its view layout, and the live slots at every point.
+/// One traversal: the view layout of the graph and the live slots at every point.
 struct Pass<'a> {
-    types: &'a Checked,
-    summaries: &'a Summaries,
-    g: &'a Graph,
     layout: Layout<'a>,
     points: Vec<Vec<Slots>>,
 }
@@ -100,7 +91,7 @@ impl<'a> Pass<'a> {
     /// Runs the worklist to a fixpoint and returns the state after `Return` with the loans the
     /// result slots hold there.
     fn traverse(&self, initial: State) -> Result<(State, Origins), Diagnostic> {
-        let g = self.g;
+        let g = self.layout.graph;
         let end = g.blocks.len();
         let back = g.back_edges();
         let mut entries = BTreeMap::from([(0, initial)]);
@@ -195,8 +186,8 @@ impl<'a> Pass<'a> {
         (live, after): (&Slots, &Slots),
         first_visit: bool,
     ) -> Result<(), Diagnostic> {
-        let g = self.g;
         let layout = &self.layout;
+        let g = layout.graph;
         match action {
             Action::DiscardLinear(root) => return Err(s.owner.discard(g, *root, sp)),
             Action::Unpack { root, fields } => {
@@ -228,10 +219,10 @@ impl<'a> Pass<'a> {
                     }
                     s.views.captures(layout, ids, live, sp)?;
                     if first_visit {
-                        check(self.types, self.summaries, body, State::default())?;
+                        check(layout.types, layout.summaries, body, State::default())?;
                     }
                 }
-                s.owner.source(g, self.summaries, dst, rhs, sp)?;
+                s.owner.source(g, layout.summaries, dst, rhs, sp)?;
                 s.views.form(layout, &mut a, live)?;
                 s.views.results(layout, &mut a, after)?;
                 s.owner.store(g, dst, rhs, *grade, carried, sp)?;
