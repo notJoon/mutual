@@ -48,6 +48,13 @@ pair!(move_path, "move-path" => "2\n", "borrowed");
 
 // Found by the blind 5b-1 implementations and probes: each reject program passed the check in at
 // least one implementation and then failed at run time.
-pair!(view_slot, "view-slot" => "1\n2\n", "moved value `t`");
+pair!(view_slot, "view-slot" => "2\n", "moved value `t`");
 pair!(late_argument, "late-argument" => "1\n9\n", "`p.a`");
 pair!(late_alias, "late-alias" => "1\n", "`p.a`");
+
+// Decisions after the blind implementations (meeting note §7). Condition 4 holds in both accept
+// programs because only one slot touches the place inside the callee, so the call matches inline.
+pair!(slot_result, "slot-result" => "1\n", "borrowed");
+pair!(slot_result_mut, "slot-result-mut" => "1\nD { a: 5, b: 2, c: 3 }\n", "borrowed");
+// A view bound in a body must be used.
+pair!(unused_view, "unused-view" => "P { a: 3, b: 2 }\n", "never used");

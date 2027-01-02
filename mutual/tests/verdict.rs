@@ -437,7 +437,7 @@ pair!(borrow_last_use,
     include_str!("borrow/last-use-bad.mt") => Ownership, "borrowed");
 
 pair!(borrow_move,
-    include_str!("borrow/move-ok.mt") => "1\n",
+    include_str!("borrow/move-ok.mt") => "1\n1\n",
     include_str!("borrow/move-bad.mt") => Ownership, "cannot move");
 
 #[test]
