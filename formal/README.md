@@ -5,6 +5,7 @@
 ```sh
 lake build                                # 증명 검사
 lake exe search                           # 호출 모델 전수 검색
+lake exe formation                        # 반환 뷰 형성 검사 전수 검색
 lake env lean --run GradeSearch.lean      # 등급·제약 전수 검색
 lake env lean --run PromotionSearch.lean  # 선언 승격 전수 검색
 lake env lean --run LinearSearch.lean     # 선형 의무·루프 전수 검색
@@ -35,6 +36,7 @@ lake env lean --run LinearSearch.lean     # 선형 의무·루프 전수 검색
 | 등급 | 메타·타입 2,304쌍, 등급 배정 10,940건 | 상한 반례 없음 |
 | 승격 | 선언 집합 9,216개 × 두 순서 | 직접 대입과 일치 |
 | 선형 | 프로그램 22,621개, 루프 프로그램 392개 | 반례 없음. 루트·토큰 판정 모두 루프 152개 허용 |
+| 반환 뷰 형성 | 프로그램 3,087,112개 × 결과 모드 R/W | `callOkF = inlineOkF` 반례 없음, `callOkF` 건전. 형성 검사 없는 호출(`callOkNF`)만 허용하는 호출 263,104건은 인라인도 모두 거부하고 그중 236,672건은 실행 위반 |
 
 ## 모델에 없는 것
 

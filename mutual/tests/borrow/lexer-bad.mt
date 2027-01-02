@@ -1,19 +1,9 @@
-// The method call borrows the entire lexer.
+// A direct write to the buffer conflicts with a live buffer view.
 struct Lexer { buf: [u8; 4], pos: u32 }
 
-impl Lexer {
-    fn peek(&self) -> &u8 {
-        &self.buf[self.pos]
-    }
-
-    fn bump(&mut self) {
-        self.pos := self.pos + 1
-    }
-}
-
 fn main() {
-    mut lx = Lexer { buf: [1, 7, 3, 4], pos: 1 }
-    w = lx.peek()
-    lx.bump()
-    print(*w)
+  mut lx = Lexer { buf: [1, 7, 3, 4], pos: 1 }
+  w = &lx.buf[lx.pos]
+  lx.buf[1] := 0
+  print(*w)
 }

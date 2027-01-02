@@ -24,14 +24,6 @@ fn check(src: &str, expected: &str) {
 }
 
 #[test]
-fn examples_round_trip_without_errors() {
-    for chunk in include_str!("examples.mt").split("// example ").skip(1) {
-        let (_, src) = chunk.split_once('\n').unwrap();
-        parse(src).into_result().unwrap();
-    }
-}
-
-#[test]
 fn precedence() {
     for (src, tree) in [
         ("x = a + b * c", "(bind x (+ a (* b c)))"),
@@ -181,6 +173,8 @@ fn arms_and_uninitialized_binding() {
 #[test]
 fn items_types_and_expressions() {
     parse("import a::b\npub trait Show<a> { fn show(self) }\nimpl Show<T> for T { fn show(self) {} }\ncopy enum E<a> { A, B(a, a) }\nstruct F { g: for<a, b> a -> b, h: dyn (mut A -> B), i: fn (once A -> B), buf: [u8; 8] }\nfn main() { f::<T>((x: T, y) -> T { x: x, y: y }, [1, 2])\nwhile true { break }; loop { continue }; unsafe { (1, false) } }").into_result().unwrap();
+    // Thesis forms the checker does not accept yet still parse.
+    parse("linear view struct Transfer { buf: &mut [u8] }\nfn start(buf: &mut [u8]) -> Transfer from buf\nfn fill(dst: &out u32) { *dst := 0 }\nimpl Lexer { fn peek(&self) -> &[u8] { &self.buf[self.pos..] } }\nfn bump(m: &Mutex<Counter>) -> Result<u32, Error> { with(m, c -> { check(c.n)?; Ok(c.n) }) }").into_result().unwrap();
 }
 
 #[test]

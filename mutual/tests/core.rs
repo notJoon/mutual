@@ -219,7 +219,7 @@ fn repl_unsolved_types_cannot_acquire_views() {
             "dangling = escape(r -> r); print((*dangling).0 + 1u8)",
         ),
         (
-            "f = (i, s, v) -> { mut l = i; *s := v; _ = if true { s } else { &mut l } }",
+            "f = (i, s, v) -> { mut l = i; w = if true { s } else { &mut l }; *w := v }",
             "a = 1u8; mut dst = (&a,); f((&a,), &mut dst, (&a,))",
         ),
     ] {
@@ -326,5 +326,26 @@ fn repl_solves_recursive_summaries_and_keeps_them_after_a_failed_group() {
         &mut out,
         "u = f(&d, 1); d.b := 5; print(*u)"
     ));
+    assert_eq!(out, b"2\n");
+}
+
+#[test]
+fn repl_calls_invalidate_saved_views_only_within_the_footprint() {
+    let (mut repl, mut out) = session();
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "struct L { a: u8, b: u8 }
+         fn set_a(l: &mut L) { l.a := 9 }
+         fn set_b(l: &mut L) { l.b := 7 }"
+    ));
+    assert!(submit(
+        &mut repl,
+        &mut out,
+        "mut lx = L { a: 1, b: 2 }; wb = &lx.b"
+    ));
+    assert!(submit(&mut repl, &mut out, "set_a(&mut lx); print(*wb)"));
+    assert!(submit(&mut repl, &mut out, "set_b(&mut lx)"));
+    assert!(!submit(&mut repl, &mut out, "print(*wb)"));
     assert_eq!(out, b"2\n");
 }

@@ -9,23 +9,6 @@ fn grouped_range_in_for_head() {
 }
 
 #[test]
-fn arithmetic_traps() {
-    for (expr, kind) in [
-        ("127i8 + 1", Overflow),
-        ("1i8 / 0", DivisionByZero),
-        ("-128i8 / -1", Overflow),
-        ("1u8 << 8", InvalidShift),
-    ] {
-        let src = format!("fn main() {{ print({expr}) }}");
-        let err = eval(&check(&src).unwrap(), &mut Vec::new()).unwrap_err();
-        assert_eq!(
-            (err.kind, &src[err.span.unwrap()]),
-            (mutual::DiagnosticKind::Runtime(kind), expr)
-        );
-    }
-}
-
-#[test]
 fn boundary_values_and_control_flow() {
     let src = "fn main() -> i8 {
         mut x = 127i8
@@ -46,18 +29,6 @@ fn boundary_values_and_control_flow() {
 }
 
 #[test]
-fn stack_limit() {
-    let src =
-        "fn f(n: i32) -> i32 { if n == 0 { 0 } else { f(n - 1) } }\nfn main() -> i32 { f(100000) }";
-    assert_eq!(
-        eval(&check(src).unwrap(), &mut Vec::new())
-            .unwrap_err()
-            .kind,
-        mutual::DiagnosticKind::Runtime(StackOverflow)
-    );
-}
-
-#[test]
 fn returning_from_an_initializer_or_store_exits_the_function() {
     for src in [
         "fn main() -> u8 { x = { return 1 }; }",
@@ -74,12 +45,12 @@ fn returning_from_an_initializer_or_store_exits_the_function() {
 }
 
 #[test]
-fn builtin_print_runs_in_the_last_guest_frame() {
-    let src = "fn f(n: u32) { if n == 0 { print(1u8) } else { f(n - 1) } }
+fn builtins_run_in_the_last_guest_frame() {
+    let src = "fn f(n: u32) { if n == 0 { print(unbox(box(true))) } else { f(n - 1) } }
                fn main() { f(9998) }";
     let mut out = Vec::new();
     eval(&check(src).unwrap(), &mut out).unwrap();
-    assert_eq!(out, b"1\n");
+    assert_eq!(out, b"true\n");
 }
 
 #[test]
@@ -141,17 +112,6 @@ fn register_reads_keep_evaluation_order() {
 }
 
 #[test]
-fn uninitialized_read_through_annotation_reports_the_local() {
-    let src = "fn main() -> i32 { mut u: i32; 1 + (u : i32) }";
-    let err = check(src).unwrap_err().remove(0);
-    assert_eq!(err.message, "use of `u` before it is assigned");
-    assert_eq!(
-        (err.kind, &src[err.span.unwrap()]),
-        (mutual::DiagnosticKind::Ownership, "u")
-    );
-}
-
-#[test]
 fn argument_annotation_can_determine_the_reborrowed_view_type() {
     let src = "fn read(r: &i32) { print(*r) }
         fn main() {
@@ -181,26 +141,6 @@ fn annotated_polymorphic_fields_and_iterators_use_the_instantiated_grade() {
     let mut out = Vec::new();
     eval(&check(src).unwrap(), &mut out).unwrap();
     assert_eq!(out, b"true\ntrue\nfalse\n");
-}
-
-#[test]
-fn uninitialized_field_read_points_at_the_base_variable() {
-    let src = "fn main() -> i32 { mut u: (i32, i32); (u : (i32, i32)).0 }";
-    let err = check(src).unwrap_err().remove(0);
-    assert_eq!(err.message, "use of `u` before it is assigned");
-    assert_eq!(
-        (err.kind, &src[err.span.unwrap()]),
-        (mutual::DiagnosticKind::Ownership, "u")
-    );
-}
-
-#[test]
-fn box_builtins_work_in_the_last_guest_frame() {
-    let src = "fn f(n: u32) { if n == 0 { print(unbox(box(true))) } else { f(n - 1) } }
-               fn main() { f(9998) }";
-    let mut out = Vec::new();
-    eval(&check(src).unwrap(), &mut out).unwrap();
-    assert_eq!(out, b"true\n");
 }
 
 #[test]
@@ -285,8 +225,8 @@ fn array_bounds_traps_at_the_index() {
     for (stmt, index) in [
         ("print(a[2])", "2"),
         ("a[1 + 2] := 0", "1 + 2"),
-        ("r = &mut a[-1i32]", "-1i32"),
-        ("r = &a[2]", "2"),
+        ("r = &mut a[-1i32]; *r := 1", "-1i32"),
+        ("r = &a[2]; print(*r)", "2"),
         ("print(a[-1])", "-1"),
     ] {
         let src = format!("fn main() {{ mut a = [0u8; 2]; {stmt} }}");

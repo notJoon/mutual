@@ -31,12 +31,22 @@ pub(crate) struct Local {
     pub type_id: Option<ExprId>,
     /// Mode of a compiler-generated view.
     pub view: Option<Mode>,
+    /// The call argument this view temporary is passed as, so the checkers borrow and check only
+    /// the callee's footprint for that slot. Both views of a demoted `&mut` argument carry it.
+    pub argument: Option<Argument>,
     /// Cleanup for an iterator or a loan that lasts until scope exit.
     pub scope: Option<ScopeRole>,
     /// Declared without a value (`mut x: T`), so reads check initialization at runtime.
     pub unset: bool,
     /// Persists across REPL submissions and receives neither `Live` nor `Drop`.
     pub saved: bool,
+}
+
+/// A static callee and the parameter slot an argument view temporary fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Argument {
+    pub callee: Id,
+    pub slot: Id,
 }
 
 pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved: bool) -> Local {
@@ -47,6 +57,7 @@ pub(crate) fn local(t: &Checked, n: Option<&str>, s: ExprId, unset: bool, saved:
         grade: t.grade(s),
         type_id: Some(s),
         view: None,
+        argument: None,
         scope: None,
         unset,
         saved,
@@ -677,7 +688,24 @@ impl Builder<'_> {
         first..self.graph.locals.len() as Id
     }
 
-    fn call_args(&mut self, args: &[Expr], last: Option<usize>) -> Vec<Operand> {
+    /// Marks the view temporary `id` as the argument for `slot` of the static `callee`.
+    fn mark_argument(&mut self, id: Id, callee: Option<Id>, slot: usize) {
+        if let Some(callee) = callee {
+            self.graph.locals[id as usize].argument = Some(Argument {
+                callee,
+                slot: slot as Id,
+            });
+        }
+    }
+
+    /// Lowers call arguments. `callee` is the statically known function, if any; its view
+    /// temporaries are marked with their slot so the checkers can use the callee's footprint.
+    fn call_args(
+        &mut self,
+        callee: Option<Id>,
+        args: &[Expr],
+        last: Option<usize>,
+    ) -> Vec<Operand> {
         struct PendingBorrow {
             dst: Id,
             mode: Mode,
@@ -699,6 +727,28 @@ impl Builder<'_> {
                     _,
                     Some(adj @ (Adjustment::Borrow(Mode::Mut) | Adjustment::Reborrow(Mode::Mut))),
                 ) => (self.adjusted_place(arg, adj), self.adjusted_slot(arg, adj)),
+                // A shared borrow is formed at the argument position, in a fresh view local.
+                (E::Borrow(Mode::Shared, _), None) => {
+                    let id = self.slot(arg.id);
+                    self.mark_argument(id, callee, i);
+                    self.expr(arg, Some(id));
+                    operands.push(self.value(read_id(id, arg.span), arg.id, true));
+                    continue;
+                }
+                (
+                    _,
+                    Some(
+                        adj @ (Adjustment::Borrow(Mode::Shared)
+                        | Adjustment::Reborrow(Mode::Shared)),
+                    ),
+                ) => {
+                    let place = self.adjusted_place(arg, adj);
+                    let id = self.adjusted_slot(arg, adj);
+                    self.mark_argument(id, callee, i);
+                    self.assign(id, Borrow(Mode::Shared, place), arg.span);
+                    operands.push(self.value(read_id(id, arg.span), arg.id, true));
+                    continue;
+                }
                 _ => {
                     // Deferred borrows activate after the last argument has been evaluated.
                     let snapshot = (i + 1 < args.len() && last.is_some_and(|last| i <= last))
@@ -707,6 +757,7 @@ impl Builder<'_> {
                     continue;
                 }
             };
+            self.mark_argument(dst, callee, i);
             if i + 1 < args.len() {
                 locks.extend(
                     self.freeze_prefixes(&place, PrefixOrigin::PendingArgument, arg.span)
@@ -727,7 +778,9 @@ impl Builder<'_> {
                 (&arg.kind, adjustment)
             {
                 place.1.push(Projection::Deref);
-                place = defer(self.adjusted_slot(arg, adj), mode, place);
+                let demoted = self.adjusted_slot(arg, adj);
+                self.mark_argument(demoted, callee, i);
+                place = defer(demoted, mode, place);
             }
             operands.push(self.value(Operand(Read(place), arg.span), arg.id, true));
         }
@@ -853,9 +906,12 @@ impl Builder<'_> {
                 Some(Make(shape.clone(), fs))
             }
             E::Method(_, args, _) => {
-                let f = Function(self.types.target(e.id).unwrap() as Id);
+                let id = self.types.target(e.id).unwrap() as Id;
                 let last = args.iter().rposition(|a| self.needs_evaluation(a, true));
-                Some(Call(Operand(f, span), self.call_args(args, last)))
+                Some(Call(
+                    Operand(Function(id), span),
+                    self.call_args(Some(id), args, last),
+                ))
             }
             E::App(_, args) if self.types.array_len(e.id).is_some() => {
                 Some(Len(self.operand(&args[0], false, false)))
@@ -873,7 +929,11 @@ impl Builder<'_> {
                     let snapshot =
                         last.is_some() || !args.is_empty() && self.needs_evaluation(f, true);
                     let f = self.operand(f, snapshot, true);
-                    Some(Call(f, self.call_args(args, last)))
+                    let callee = match f.0 {
+                        Function(id) => Some(id),
+                        _ => None,
+                    };
+                    Some(Call(f, self.call_args(callee, args, last)))
                 }
             }
             E::Lam {

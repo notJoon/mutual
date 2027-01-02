@@ -113,10 +113,11 @@ fn explicit_panic() {
 
 #[test]
 fn integer_boundaries() {
-    use mutual::RuntimeKind::{InvalidShift, Overflow};
+    use mutual::RuntimeKind::{DivisionByZero, InvalidShift, Overflow};
     for (expr, expected) in [
         ("0u8 -| 1u8", Ok("0\n")),
         ("1i8 << 7", Ok("-128\n")),
+        ("1i8 / 0", Err(DivisionByZero)),
         ("-128i8 / -1i8", Err(Overflow)),
         ("65535u16 +% 1", Ok("0\n")),
         ("32767i16 +| 1", Ok("32767\n")),

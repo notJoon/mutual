@@ -10,6 +10,7 @@ fn main() {
     mut b = C { n: 2 }
     mut v = &mut a
     mut w = &mut b
+    print(w.n)
     v.set({
         w := &mut b
         v.n + w.n
