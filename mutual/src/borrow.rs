@@ -9,8 +9,8 @@
 //! argument evaluation conflict with it only there; a place reached through an opaque view widens
 //! to the owner that view may point into. Forming the argument checks no initialization beyond
 //! the views it is reached through: once every argument is evaluated, the call resolves its `use`
-//! and `ret` places through the argument loans and checks that storage against owner moves and
-//! holes. The result components are then formed in order at the `ret` origins, each against the
+//! and `ret` places through the argument loans, checks that storage against owner moves and
+//! holes, and accesses its footprint. The result components are then formed in order at the `ret` origins, each against the
 //! loans that outlive the call and the components formed before it, as `(&p, &mut q)` written
 //! there would be; opaque origins are not formed. Every access is recorded at the places it
 //! resolves to for the `use` summary of the checked function (see [`crate::summary`]), and a view
@@ -18,8 +18,9 @@
 //! the formation check of a view its caller would drop.
 //!
 //! An assignment is checked in phases ([`Assignment`]) so the traversal can run the owner
-//! transition of each operand before its loan transition: operands, call entry, closure
-//! captures, view formation, call results, and the store into the destination.
+//! transition of each item before its loan transition: operands, closure captures, the entry
+//! and footprint accesses of a call with a known summary, view formation, call results, and the
+//! store into the destination.
 use crate::cfg::{
     Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
     Transfer,
@@ -864,24 +865,26 @@ impl State {
         Ok(())
     }
 
-    /// Accesses what a footprint call reaches behind the view slots of the operand `p` passed
+    /// Accesses what a footprint call reaches behind the view slots of the argument `v` passed
     /// for `param`: each `use` place in its own mode, so a `Read` path of a `&mut` slot is only
     /// read.
-    fn footprint_access(
+    pub fn footprint(
         &mut self,
         layout: &Layout,
         (known, param): (&Known, Id),
-        p: &Place,
+        v: &Operand,
         live: &Slots,
-        sp: TextRange,
     ) -> Result<(), Diagnostic> {
+        let Some(p) = place(v) else {
+            return Ok(());
+        };
         for (place, reach) in known.places(param, p, false) {
             let access = match reach {
                 Reach::Use(UseMode::Read) => Access::Read,
                 Reach::Use(UseMode::Write) => Access::Write,
                 Reach::Ret => continue,
             };
-            self.access(layout, &place, access, live, sp)?;
+            self.access(layout, &place, access, live, v.1)?;
         }
         Ok(())
     }
@@ -912,27 +915,22 @@ impl State {
         Ok(())
     }
 
-    /// Checks the entry of a footprint call once every argument has been evaluated: each place
-    /// the callee uses or returns behind an argument must be initialized, against the owner
-    /// state `dead` at the call. This is the only initialization check of a footprint call, so
-    /// `&p` and `&*v` for the same storage get the same verdict.
-    pub fn call_entry(
+    /// Checks the entry of a footprint call through the argument `v` passed for `param`: each
+    /// place the callee uses or returns behind it must be initialized, against the owner state
+    /// `dead` at the call. This is the only initialization check of a footprint call, so `&p`
+    /// and `&*v` for the same storage get the same verdict.
+    pub fn entry(
         &self,
         layout: &Layout,
-        a: &Assignment,
+        (known, param): (&Known, Id),
+        v: &Operand,
         dead: &DeadPlaces,
     ) -> Result<(), Diagnostic> {
-        let Some(call) = &a.call else {
+        let Some(p) = place(v) else {
             return Ok(());
         };
-        let Some(known) = call.known else {
-            return Ok(());
-        };
-        for (i, arg) in call.args.iter().enumerate() {
-            let Some(p) = place(arg) else { continue };
-            for (entry, _) in known.places(i as Id, p, false) {
-                self.entry_initialized(layout, dead, p, &entry, arg.1)?;
-            }
+        for (entry, _) in known.places(param, p, false) {
+            self.entry_initialized(layout, dead, p, &entry, v.1)?;
         }
         Ok(())
     }
@@ -1141,8 +1139,9 @@ impl State {
         Ok(())
     }
 
-    /// Reads or moves operand `i` of the assignment `a`, accessing what a call or `print`
-    /// reaches behind it, and collects the loans the value carries into the destination.
+    /// Reads or moves operand `i` of the assignment `a`, accessing what a `print` or a call
+    /// without a summary reaches behind it, and collects the loans the value carries into the
+    /// destination.
     pub fn operand<'a>(
         &mut self,
         layout: &Layout,
@@ -1180,12 +1179,9 @@ impl State {
         if moving && p.1.contains(&Projection::Deref) {
             self.move_hole(layout, p, v.1)?;
         }
-        match (a.rhs, parameter) {
-            (Rhs::Call(..), Some(parameter)) => {
-                self.footprint_access(layout, parameter, p, live, v.1)?;
-            }
-            (Rhs::Call(..) | Rhs::Print(_), None) => self.call_access(layout, p, live, v.1)?,
-            _ => {}
+        // A call with a known summary accesses its footprint at the call site instead.
+        if parameter.is_none() && matches!(a.rhs, Rhs::Call(..) | Rhs::Print(_)) {
+            self.call_access(layout, p, live, v.1)?;
         }
         for (slot, loans) in value {
             let mut out = a.dst.clone();
@@ -1205,18 +1201,15 @@ impl State {
         Ok(())
     }
 
-    /// Reads the locals a closure captures.
-    pub fn captures(
+    /// Reads the local `p` a closure captures.
+    pub fn capture(
         &mut self,
         layout: &Layout,
-        ids: &[Id],
+        p: &Place,
         live: &Slots,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        for id in ids {
-            self.access(layout, &Place(*id, vec![]), Access::Read, live, sp)?;
-        }
-        Ok(())
+        self.access(layout, p, Access::Read, live, sp)
     }
 
     /// Forms the view a `Borrow` or `Freeze` assignment creates.
@@ -1458,6 +1451,20 @@ pub(crate) struct Assignment<'a> {
 }
 
 impl<'a> Assignment<'a> {
+    /// The arguments of a call with a known summary, each with the parameter it is passed for.
+    /// Their entry check and footprint accesses happen at the call site, once every argument is
+    /// evaluated.
+    pub fn arguments(&self) -> impl Iterator<Item = ((&Known, Id), &'a Operand)> {
+        self.call
+            .iter()
+            .filter_map(|call| Some((call.known?, call.args)))
+            .flat_map(|(known, args)| {
+                args.iter()
+                    .enumerate()
+                    .map(move |(i, v)| ((known, i as Id), v))
+            })
+    }
+
     pub fn new(layout: &Layout<'a>, dst: &'a Place, rhs: &'a Rhs, sp: TextRange) -> Self {
         let call = match rhs {
             Rhs::Call(callee, xs) => Some(CallSite {

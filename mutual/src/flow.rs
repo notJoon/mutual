@@ -10,11 +10,12 @@
 //! compared with the owner state of the traversal itself.
 //!
 //! Every step updates both states at the same program point, so the first failing step in
-//! traversal order is reported and, within one step, initialization is checked before conflicts:
-//! for each operand the owner read or move, then the loan transition; the call entry; closure
-//! captures; the owner place a view is formed at, then the formation; call results; the owner
-//! store, then the view store. A view the body binds and never uses is reported after the
-//! traversal.
+//! traversal order is reported. Within one step the items that touch a place are checked in
+//! order, at each item initialization before conflicts: every operand's own read or move; every
+//! capture of a closure, then its body; for a call with a known summary, argument by argument,
+//! the storage the callee enters, then its footprint accesses; the owner place a view is formed
+//! at, then the formation; call results; the owner store, then the view store. A view the body
+//! binds and never uses is reported after the traversal.
 //!
 //! Joins union both states; a state arriving over a back edge is first marked as carried around
 //! the loop. A `Next` exit hands each successor its own state. A `Return` keeps the facts about
@@ -226,19 +227,27 @@ impl<'a> Pass<'a> {
             Action::Assign { dst, rhs, grade } => {
                 let carried = s.owner.carried(rhs);
                 let mut a = Assignment::new(layout, dst, rhs, sp);
+                // The items that touch a place, in order. Each checks initialization, on the
+                // owner side then behind the views, before conflicts.
                 for (i, v) in rhs.operands().enumerate() {
                     s.owner.operand(g, v)?;
                     s.views.operand(layout, &mut a, i, v, live)?;
                 }
-                s.views.call_entry(layout, &a, s.owner.dead())?;
                 if let Rhs::Closure(body, ids) = rhs {
                     for id in ids {
-                        s.owner.read(g, &Place(*id, vec![]), sp)?;
+                        let p = Place(*id, vec![]);
+                        s.owner.read(g, &p, sp)?;
+                        s.views.capture(layout, &p, live, sp)?;
                     }
-                    s.views.captures(layout, ids, live, sp)?;
                     if first_visit {
                         check(layout.types, layout.summaries, body, State::default())?;
                     }
+                }
+                // A call with a known summary runs once every argument is evaluated, so a later
+                // argument may move storage an earlier one points to.
+                for (parameter, v) in a.arguments() {
+                    s.views.entry(layout, parameter, v, s.owner.dead())?;
+                    s.views.footprint(layout, parameter, v, live)?;
                 }
                 s.owner.source(g, layout.summaries, dst, rhs, sp)?;
                 s.views.form(layout, &mut a, live)?;

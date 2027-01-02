@@ -87,6 +87,24 @@ fn initialization_before_conflict_at_each_place() {
             include_str!("flow/order-partial-move-then-conflict-bad.mt"),
             "8: use of partially moved value `x`",
         ),
+        (
+            include_str!("flow/order-capture-conflict-then-uninit-bad.mt"),
+            "6: cannot read `x` while it is borrowed",
+        ),
+    ]);
+}
+
+#[test]
+fn call_entry_before_footprint_conflicts() {
+    expect(&[
+        (
+            include_str!("flow/order-entry-then-conflict-bad.mt"),
+            "21: value moved out of `t.0.a` is not put back before this use",
+        ),
+        (
+            include_str!("flow/order-entry-hole-then-conflict-bad.mt"),
+            "19: value moved out of `t.0.a` is not put back before this use",
+        ),
     ]);
 }
 
