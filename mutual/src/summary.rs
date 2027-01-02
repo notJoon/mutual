@@ -39,7 +39,7 @@
 //! formed, to borrow the `use` places and resolve them to the storage the loan covers, when the
 //! call accesses its footprint, and once every argument has been evaluated, resolving each place
 //! through the argument's loans to the storage it names and checking that storage against the
-//! owner moves recorded for the call and against the holes.
+//! owner state of the traversal at the call and against the holes.
 //!
 //! # Order of checking
 //!
@@ -62,7 +62,7 @@
 //! error.
 use crate::borrow::{Loan, Origins};
 use crate::cfg::{self, Argument, Graph, Id, Input, Operand, Place, Projection, Rhs};
-use crate::{ownership, Diagnostic};
+use crate::{flow, Diagnostic};
 use infer::{hir::Function, Checked, Mode};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -473,7 +473,7 @@ impl Group<'_> {
         while let Some(f) = queue.pop_front() {
             queued.remove(&f);
             // Early rejection is monotone: fewer call borrows and result loans never add errors.
-            let outcome = ownership::check(self.types, next, &self.graphs[f], Default::default())
+            let outcome = flow::check(self.types, next, &self.graphs[f], Default::default())
                 .map_err(|e| (f, e))?;
             let Entry::Private(summary) = &mut next.0[self.offset + f] else {
                 continue;

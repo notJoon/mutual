@@ -1,6 +1,6 @@
 //! Lowers checked expressions to basic blocks with explicit storage lifetimes.
 //!
-//! Both [`crate::ownership`] and [`crate::eval`] consume this graph. Deciding `Read` versus
+//! Both [`crate::flow`] and [`crate::eval`] consume this graph. Deciding `Read` versus
 //! `Move`, explicit `Drop` edges, and `CheckDrop` barriers here keeps runtime execution free of
 //! ownership bookkeeping beyond clearing moved whole-local registers.
 use crate::RuntimeKind;

@@ -927,7 +927,7 @@ pub(crate) struct Vm {
     functions: Rc<Vec<Rc<Code>>>,
     lambdas: Rc<Vec<Lambda>>,
     scope: Vec<Local>,
-    ownership: crate::ownership::State,
+    ownership: crate::flow::State,
     // Saved registers that may hold closures, for capture tracking in later chunks.
     closure_regs: BTreeSet<Reg>,
     stack: Vec<Value>,
@@ -1036,8 +1036,7 @@ impl Vm {
         }
         let first = locals.len();
         let graph = cfg::chunk(types, block, locals);
-        let ownership =
-            crate::ownership::check(types, summaries, &graph, self.ownership.clone())?.state;
+        let ownership = crate::flow::check(types, summaries, &graph, self.ownership.clone())?.state;
         for (i, l) in graph
             .locals
             .iter()
@@ -1073,7 +1072,7 @@ impl Vm {
                 .map_err(|_| runtime(RuntimeKind::Output, block.span))?;
         }
         // A stale view must no longer keep its former owner reachable.
-        for slot in ownership.invalid.keys() {
+        for slot in ownership.views.invalidated() {
             let fields = slot.1.iter().map(|p| match p {
                 Projection::Field(i) => *i,
                 _ => unreachable!("saved views occupy locals or tuple fields"),

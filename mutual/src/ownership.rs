@@ -1,4 +1,5 @@
-//! Definite initialization, moves, and linear consumption at reachable CFG entries.
+//! Owner-side facts of the forward traversal in [`crate::flow`]: definite initialization, moves,
+//! and linear consumption of owner places.
 //!
 //! `State` tracks two independent monotone maps across control-flow joins:
 //! - `dead`: unavailable places, uninitialized or moved.
@@ -8,12 +9,14 @@
 //!   in both `dead` (forbidding later reads) and `live` (forbidding scope exit without consumption).
 //!
 //! Whether a move happened on every incoming path or in an earlier loop iteration only shapes
-//! the message.
-use crate::cfg::{Action, Exit, Graph, Id, Input, Operand, Place, Projection, Rhs};
-use crate::summary::{Summaries, Summary};
+//! the message. The traversal calls the transitions here before the loan transitions of the same
+//! step, so a read of a moved owner place is reported before a conflict or a hole at the same
+//! point.
+use crate::cfg::{Graph, Id, Input, Operand, Place, Projection, Rhs, Transfer};
+use crate::summary::Summaries;
 use crate::{Diagnostic, DiagnosticKind};
-use infer::Grade::Linear;
-use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
+use infer::Grade::{self, Linear};
+use std::collections::{btree_map::Entry, BTreeMap};
 use syntax::TextRange;
 
 /// Why a place cannot be read. The same value describes an owner place moved or never assigned
@@ -85,7 +88,7 @@ pub(crate) fn around(dead: &mut DeadPlaces) {
 
 /// A linear value that must be consumed: where it was created and the local that names it.
 #[derive(Clone, Copy)]
-struct Obligation {
+pub(crate) struct Obligation {
     origin: TextRange,
     name: Id,
 }
@@ -98,18 +101,61 @@ enum Loss {
     Overwrite,
 }
 
-/// Ownership facts at one program point. See the module documentation for the join rules.
+/// Owner facts at one program point. See the module documentation for the join rules.
 #[derive(Clone, Default)]
 pub(crate) struct State {
     dead: DeadPlaces,
-    origins: crate::borrow::Origins,
-    /// Saved views invalidated by their owner, with the owner access that did it. The session
-    /// clears these views.
-    pub(crate) invalid: crate::borrow::Invalid,
     live: BTreeMap<Id, Obligation>,
 }
 
 impl State {
+    /// Adds the obligation of every linear parameter of `g` at its entry.
+    pub fn obligations(&mut self, g: &Graph) {
+        for (id, l) in g.locals[..g.result as usize].iter().enumerate() {
+            if !l.saved && l.grade == Linear {
+                let value = Obligation {
+                    origin: g.entry_span,
+                    name: id as Id,
+                };
+                self.live.insert(id as Id, value);
+            }
+        }
+    }
+
+    /// Joins the facts arriving along one more path and reports whether anything changed. An
+    /// obligation keeps the origin first seen.
+    pub fn join(&mut self, other: &Self) -> bool {
+        let mut changed = join_dead(&mut self.dead, &other.dead);
+        for (&id, &value) in &other.live {
+            if let Entry::Vacant(slot) = self.live.entry(id) {
+                slot.insert(value);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Marks the facts as carried around a back edge.
+    pub fn around(&mut self) {
+        around(&mut self.dead);
+    }
+
+    /// Forgets every fact about locals that `keep` rejects.
+    pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
+        self.dead.retain(|p, _| keep(p.0));
+        self.live.retain(|id, _| keep(*id));
+    }
+
+    /// The unavailable places, for checking the storage a call enters through its views.
+    pub fn dead(&self) -> &DeadPlaces {
+        &self.dead
+    }
+
+    /// Rejects reading `p` when it is moved or never assigned.
+    pub fn read(&self, g: &Graph, p: &Place, sp: TextRange) -> Result<(), Diagnostic> {
+        access(g, &self.dead, p, sp, false)
+    }
+
     fn activate(
         &mut self,
         g: &Graph,
@@ -134,12 +180,185 @@ impl State {
         Ok(())
     }
 
-    /// Forgets every fact about locals that `keep` rejects.
-    pub(crate) fn retain(&mut self, keep: impl Fn(Id) -> bool) {
-        self.invalid.retain(|p, _| keep(p.0));
-        self.origins.retain(|p, _| keep(p.0));
-        self.dead.retain(|p, _| keep(p.0));
-        self.live.retain(|id, _| keep(*id));
+    /// Reads or moves one operand. A move through a view leaves no owner fact: the loan checker
+    /// tracks the hole relative to the exclusive view.
+    pub fn operand(&mut self, g: &Graph, Operand(i, sp): &Operand) -> Result<(), Diagnostic> {
+        let (Input::Read(p) | Input::Move(p)) = i else {
+            return Ok(());
+        };
+        access(g, &self.dead, p, *sp, false)?;
+        if matches!(i, Input::Read(_)) {
+            return Ok(());
+        }
+        if let Some(index) =
+            p.1.iter()
+                .position(|proj| matches!(proj, Projection::Index { .. }))
+        {
+            let d = err(*sp, "cannot move a non-Copy value out of an indexed place");
+            let array = Place(p.0, p.1[..index].to_vec());
+            let Some(array) = g.name(&array) else {
+                return Err(d);
+            };
+            let element = g.name(p).unwrap_or_else(|| format!("{array}[i]"));
+            return Err(d.help(format!(
+                "borrow it with `&{element}`, or consume the array with `for x in {array}` or `[x, y] = {array}`"
+            )));
+        }
+        if p.1.contains(&Projection::Deref) {
+            return Ok(());
+        }
+        if !p.1.is_empty() && g.locals[p.0 as usize].grade == Linear {
+            let root = g.describe(&Place(p.0, vec![]));
+            let message = format!("cannot move {} out of linear value {root}", g.describe(p));
+            return Err(err(*sp, message).help(LINEAR_FIELD_HELP));
+        }
+        if p.1.is_empty() {
+            self.live.remove(&p.0);
+        }
+        self.dead.insert(p.clone(), Dead::new(Some(*sp)));
+        Ok(())
+    }
+
+    /// The error for discarding the linear local `root` with `_`.
+    pub fn discard(&self, g: &Graph, root: Id, span: TextRange) -> Diagnostic {
+        let value = self.live.get(&root).copied().unwrap_or(Obligation {
+            origin: span,
+            name: root,
+        });
+        dropped(g, span, root, value, Loss::Scope)
+    }
+
+    /// Moves the whole of `root` out for a destructuring and returns its obligation, which the
+    /// binding of the whole value inherits in [`State::bind`].
+    pub fn unpack(
+        &mut self,
+        g: &Graph,
+        root: Id,
+        span: TextRange,
+    ) -> Result<Option<Obligation>, Diagnostic> {
+        let whole = self.live.get(&root).copied();
+        self.operand(g, &Operand(Input::Move(Place(root, vec![])), span))?;
+        Ok(whole)
+    }
+
+    /// Fills the bindings of a destructuring; the binding of the whole value carries `whole`.
+    pub fn bind(
+        &mut self,
+        g: &Graph,
+        fields: &[Transfer],
+        whole: Option<Obligation>,
+        span: TextRange,
+    ) -> Result<(), Diagnostic> {
+        for field in fields {
+            let dst = field.binding;
+            self.dead.remove(&Place(dst, vec![]));
+            self.activate(g, dst, whole.filter(|_| field.path.is_empty()), span)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the lifetime of `id`, rejecting an unconsumed linear value. `leaving` marks the drop
+    /// of the remaining elements when a consuming loop exits early. With `forget` the local's
+    /// facts go too; a `CheckDrop` barrier keeps them.
+    pub fn drop(
+        &mut self,
+        g: &Graph,
+        id: Id,
+        (leaving, forget): (bool, bool),
+        span: TextRange,
+    ) -> Result<(), Diagnostic> {
+        if let Some(&value) = self.live.get(&id) {
+            let loss = if leaving { Loss::LoopExit } else { Loss::Scope };
+            return Err(dropped(g, span, id, value, loss));
+        }
+        if forget {
+            self.retain(|other| other != id);
+        }
+        Ok(())
+    }
+
+    /// The obligation an assignment moves from a whole linear local, read before the operands
+    /// are consumed.
+    pub fn carried(&self, rhs: &Rhs) -> Option<Obligation> {
+        match rhs {
+            Rhs::Use(Operand(Input::Move(Place(src, path)), _)) if path.is_empty() => {
+                self.live.get(src).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks the owner place a `Borrow` or `Freeze` reads. An argument view of a footprint
+    /// call reads only the views it is reached through; the call checks the places it enters
+    /// once every argument is evaluated.
+    pub fn source(
+        &self,
+        g: &Graph,
+        summaries: &Summaries,
+        dst: &Place,
+        rhs: &Rhs,
+        span: TextRange,
+    ) -> Result<(), Diagnostic> {
+        match rhs {
+            Rhs::Borrow(_, src) if summaries.argument(g, dst).is_some() => src
+                .deref_prefixes()
+                .try_for_each(|prefix| access(g, &self.dead, &prefix, span, false)),
+            Rhs::Borrow(_, src) | Rhs::Freeze(src) => access(g, &self.dead, src, span, false),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stores into `dst`: a whole local takes over the obligation `carried` by the value, a
+    /// projected place needs an assigned, unmoved owner, and a linear value cannot be
+    /// overwritten. `Rhs::Uninit` declares `dst` without a value instead.
+    pub fn store(
+        &mut self,
+        g: &Graph,
+        dst: &Place,
+        rhs: &Rhs,
+        grade: Grade,
+        carried: Option<Obligation>,
+        span: TextRange,
+    ) -> Result<(), Diagnostic> {
+        if matches!(rhs, Rhs::Uninit) {
+            self.dead.insert(dst.clone(), Dead::new(None));
+            return Ok(());
+        }
+        if dst.1.is_empty() {
+            self.activate(g, dst.0, carried, span)?;
+        } else {
+            access(g, &self.dead, dst, span, true)?;
+            if grade == Linear && !dst.1.contains(&Projection::Deref) {
+                if let Some(&value) = self.live.get(&dst.0) {
+                    return Err(dropped(g, span, dst.0, value, Loss::Overwrite));
+                }
+            }
+        }
+        self.dead.retain(|m, _| !dst.contains(m));
+        Ok(())
+    }
+
+    /// Takes the next element of the consuming iterator `state` into `item` on the body path.
+    /// The last element ends the iterator's obligation.
+    pub fn next_item(
+        &mut self,
+        g: &Graph,
+        state: Id,
+        item: Id,
+        len: usize,
+        span: TextRange,
+    ) -> Result<(), Diagnostic> {
+        let elements = self.live.get(&state).copied();
+        if len <= 1 {
+            self.live.remove(&state);
+        }
+        self.dead.remove(&Place(item, vec![]));
+        self.activate(g, item, elements, span)
+    }
+
+    /// Ends the consuming iterator `state` on the exhausted path.
+    pub fn exhausted(&mut self, state: Id) {
+        self.live.remove(&state);
     }
 }
 
@@ -172,33 +391,9 @@ fn dropped(g: &Graph, sp: TextRange, id: Id, value: Obligation, loss: Loss) -> D
     note(err(sp, message)).help(help)
 }
 
-/// Owner storage unavailable at the entry of each footprint call, keyed by the call's block and
-/// step, after every argument has been evaluated.
-///
-/// The loan checker resolves a call's entry places through its views to owner places and checks
-/// them here, since only this pass knows owner moves. Once both checkers run in one forward
-/// traversal (meeting note §6), the entry state is the traversal's own `dead` and this table goes.
-#[derive(Default)]
-pub(crate) struct CallEntries(BTreeMap<(usize, usize), DeadPlaces>);
-
-impl CallEntries {
-    /// Rejects reading `p` at the call at `at` when a recorded owner move or missing
-    /// initialization makes it unavailable.
-    pub fn initialized(
-        &self,
-        at: (usize, usize),
-        g: &Graph,
-        p: &Place,
-        sp: TextRange,
-    ) -> Result<(), Diagnostic> {
-        match self.0.get(&at) {
-            Some(dead) => access(g, dead, p, sp, false),
-            None => Ok(()),
-        }
-    }
-}
-
-fn access(
+/// Rejects reading `p` (or with `store`, assigning to the projected place `p`) when a recorded
+/// owner move or missing initialization in `dead` makes it unavailable.
+pub(crate) fn access(
     g: &Graph,
     dead: &DeadPlaces,
     p: &Place,
@@ -264,277 +459,4 @@ fn access(
     Err(d.note(site, "value moved here"))
 }
 
-fn op(g: &Graph, s: &mut State, Operand(i, sp): &Operand) -> Result<(), Diagnostic> {
-    if let Input::Read(p) | Input::Move(p) = i {
-        access(g, &s.dead, p, *sp, false)?;
-        if matches!(i, Input::Move(_)) {
-            if let Some(index) =
-                p.1.iter()
-                    .position(|proj| matches!(proj, Projection::Index { .. }))
-            {
-                let d = err(*sp, "cannot move a non-Copy value out of an indexed place");
-                let array = Place(p.0, p.1[..index].to_vec());
-                let Some(array) = g.name(&array) else {
-                    return Err(d);
-                };
-                let element = g.name(p).unwrap_or_else(|| format!("{array}[i]"));
-                return Err(d.help(format!(
-                    "borrow it with `&{element}`, or consume the array with `for x in {array}` or `[x, y] = {array}`"
-                )));
-            }
-            if p.1.contains(&Projection::Deref) {
-                return Ok(()); // The loan checker tracks holes relative to the exclusive view.
-            }
-            if !p.1.is_empty() && g.locals[p.0 as usize].grade == Linear {
-                let root = g.describe(&Place(p.0, vec![]));
-                let message = format!("cannot move {} out of linear value {root}", g.describe(p));
-                return Err(err(*sp, message).help(LINEAR_FIELD_HELP));
-            }
-            if p.1.is_empty() {
-                s.live.remove(&p.0);
-            }
-            s.dead.insert(p.clone(), Dead::new(Some(*sp)));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) const LINEAR_FIELD_HELP: &str = "destructure the whole value to bind its fields";
-
-/// Checks one action. `record_entry` receives the unavailable places at the entry of a footprint
-/// call, after its arguments and before its result are processed.
-fn step(
-    types: &infer::Checked,
-    summaries: &Summaries,
-    g: &Graph,
-    s: &mut State,
-    (act, span): (&Action, TextRange),
-    first_visit: bool,
-    record_entry: impl FnOnce(&DeadPlaces),
-) -> Result<(), Diagnostic> {
-    match act {
-        Action::DiscardLinear(root) => {
-            let value = s.live.get(root).copied().unwrap_or(Obligation {
-                origin: span,
-                name: *root,
-            });
-            return Err(dropped(g, span, *root, value, Loss::Scope));
-        }
-        Action::Unpack { root, fields } => {
-            let whole = s.live.get(root).copied();
-            op(g, s, &Operand(Input::Move(Place(*root, vec![])), span))?;
-            for field in fields {
-                let dst = field.binding;
-                s.dead.remove(&Place(dst, vec![]));
-                s.activate(g, dst, whole.filter(|_| field.path.is_empty()), span)?;
-            }
-        }
-        Action::DropRest(id) | Action::Drop(id) | Action::CheckDrop(id) => {
-            if let Some(&value) = s.live.get(id) {
-                let loss = if matches!(act, Action::DropRest(_)) {
-                    Loss::LoopExit
-                } else {
-                    Loss::Scope
-                };
-                return Err(dropped(g, span, *id, value, loss));
-            }
-            if !matches!(act, Action::CheckDrop(_)) {
-                s.retain(|other| other != *id);
-            }
-        }
-        #[cfg(debug_assertions)]
-        Action::Live(_) | Action::Scope(_) => {}
-        Action::Assign {
-            dst: p,
-            rhs: Rhs::Uninit,
-            ..
-        } => {
-            s.dead.insert(p.clone(), Dead::new(None));
-        }
-        Action::Assign { dst: p, rhs, grade } => {
-            let carried = match rhs {
-                Rhs::Use(Operand(Input::Move(Place(src, path)), _)) if path.is_empty() => {
-                    s.live.get(src).copied()
-                }
-                _ => None,
-            };
-            for operand in rhs.operands() {
-                op(g, s, operand)?;
-            }
-            match rhs {
-                Rhs::Call(Operand(Input::Function(f), _), _) if summaries.known(*f).is_some() => {
-                    record_entry(&s.dead);
-                }
-                Rhs::Closure(body, ids) => {
-                    ids.iter()
-                        .try_for_each(|&id| access(g, &s.dead, &Place(id, vec![]), span, false))?;
-                    if first_visit {
-                        check(types, summaries, body, State::default())?;
-                    }
-                }
-                // An argument view of a footprint call reads only the views it is reached
-                // through; the call checks the places it enters once every argument is evaluated.
-                Rhs::Borrow(_, src) => match summaries.argument(g, p) {
-                    Some(_) => {
-                        for prefix in src.deref_prefixes() {
-                            access(g, &s.dead, &prefix, span, false)?;
-                        }
-                    }
-                    None => access(g, &s.dead, src, span, false)?,
-                },
-                Rhs::Freeze(src) => access(g, &s.dead, src, span, false)?,
-                _ => {}
-            }
-            if p.1.is_empty() {
-                s.activate(g, p.0, carried, span)?;
-            } else {
-                access(g, &s.dead, p, span, true)?;
-                if *grade == Linear && !p.1.contains(&Projection::Deref) {
-                    if let Some(&value) = s.live.get(&p.0) {
-                        return Err(dropped(g, span, p.0, value, Loss::Overwrite));
-                    }
-                }
-            }
-            s.dead.retain(|m, _| !p.contains(m));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) struct Outcome {
-    pub state: State,
-    pub summary: Summary,
-}
-
-/// Checks `g` and returns the state at its exit with its inferred summary.
-pub(crate) fn check(
-    types: &infer::Checked,
-    summaries: &Summaries,
-    g: &Graph,
-    mut initial: State,
-) -> Result<Outcome, Diagnostic> {
-    let origins = std::mem::take(&mut initial.origins);
-    let invalid = std::mem::take(&mut initial.invalid);
-    let mut calls = CallEntries::default();
-    let moves = check_moves(types, summaries, g, initial, &mut calls);
-    let outcome = crate::borrow::check(crate::borrow::CheckInput {
-        types,
-        graph: g,
-        origins,
-        invalid,
-        summaries,
-        calls: &calls,
-        #[cfg(debug_assertions)]
-        initialized_operands: moves.is_ok(),
-    })?;
-    let mut state = moves?;
-    if let Some(unused) = outcome.unused {
-        return Err(unused);
-    }
-    state.origins = outcome.origins;
-    state.invalid = outcome.invalid;
-    Ok(Outcome {
-        state,
-        summary: outcome.summary,
-    })
-}
-
-fn check_moves(
-    types: &infer::Checked,
-    summaries: &Summaries,
-    g: &Graph,
-    mut initial: State,
-    calls: &mut CallEntries,
-) -> Result<State, Diagnostic> {
-    for (id, l) in g.locals[..g.result as usize].iter().enumerate() {
-        if !l.saved && l.grade == Linear {
-            let value = Obligation {
-                origin: g.entry_span,
-                name: id as Id,
-            };
-            initial.live.insert(id as Id, value);
-        }
-    }
-    let end = g.blocks.len();
-    let (mut entries, mut q) = (BTreeMap::from([(0, initial)]), VecDeque::from([0]));
-    let mut visited = vec![false; end];
-    let back = g.back_edges();
-    while let Some(i) = q.pop_front() {
-        let first_visit = !std::mem::replace(&mut visited[i], true);
-        let (mut s, b) = (entries[&i].clone(), &g.blocks[i]);
-        for (j, (a, sp)) in b.steps.iter().enumerate() {
-            step(types, summaries, g, &mut s, (a, *sp), first_visit, |dead| {
-                calls.0.insert((i, j), dead.clone());
-            })?;
-        }
-        let (exit, span) = b.exit.as_ref().unwrap();
-        if let Exit::If(v, ..) | Exit::Return(v) = exit {
-            op(g, &mut s, v)?;
-        }
-        let mut go = |to, s: &State| {
-            let carried;
-            let s = if back.contains(&(i, to)) {
-                let mut s = s.clone();
-                around(&mut s.dead);
-                carried = s;
-                &carried
-            } else {
-                s
-            };
-            let changed = match entries.get_mut(&to) {
-                Some(dst) => {
-                    let mut changed = join_dead(&mut dst.dead, &s.dead);
-                    for (&id, &value) in &s.live {
-                        if let Entry::Vacant(slot) = dst.live.entry(id) {
-                            slot.insert(value);
-                            changed = true;
-                        }
-                    }
-                    changed
-                }
-                None => {
-                    entries.insert(to, s.clone());
-                    true
-                }
-            };
-            if changed && to < end {
-                q.push_back(to);
-            }
-        };
-        match exit {
-            Exit::Next {
-                state,
-                item,
-                body,
-                exhausted,
-                len,
-            } => {
-                access(g, &s.dead, &Place(*state, vec![]), *span, false)?;
-                let mut full = s.clone();
-                let elements = s.live.get(state).copied();
-                if *len <= 1 {
-                    full.live.remove(state);
-                }
-                full.dead.remove(&Place(*item, vec![]));
-                full.activate(g, *item, elements, *span)?;
-                go(*body, &full);
-                s.live.remove(state);
-                go(*exhausted, &s);
-            }
-            Exit::Goto(y) => go(*y, &s),
-            Exit::If(_, y, n) => [y, n].into_iter().for_each(|&to| go(to, &s)),
-            Exit::Return(_) => {
-                s.retain(|id| {
-                    debug_assert!(
-                        (id as usize) < g.locals.len(),
-                        "ownership slot outside graph"
-                    );
-                    g.locals[id as usize].saved
-                });
-                go(end, &s);
-            }
-            Exit::Fail(_) => {}
-        }
-    }
-    Ok(entries.remove(&end).unwrap_or_default())
-}
