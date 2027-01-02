@@ -351,7 +351,7 @@ fn step(
                         for prefix in src.deref_prefixes() {
                             access(g, &s.dead, &prefix, span, false)?;
                         }
-                        for place in known.entry(param, src, true) {
+                        for (place, _) in known.places(param, src, true) {
                             access(g, &s.dead, &place, span, false)?;
                         }
                     }

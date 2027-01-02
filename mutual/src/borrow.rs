@@ -14,7 +14,7 @@ use crate::cfg::{
 };
 use crate::ownership::CallEntries;
 use crate::summary::{
-    param_target, record_use, Extent, Known, Origin, Summaries, Summary, UseMode, Uses,
+    param_target, record_use, Known, Origin, Reach, Summaries, Summary, UseMode, Uses,
 };
 use crate::{Diagnostic, DiagnosticKind};
 use infer::{Checked, Grade, InferredType, Mode};
@@ -27,6 +27,9 @@ pub(crate) type Slots = BTreeSet<Place>;
 pub(crate) type Invalid = BTreeMap<Place, (TextRange, String)>;
 type Loans = BTreeSet<Loan>;
 pub(crate) type Origins = BTreeMap<Place, Loans>;
+/// The storage a footprint call may access through one argument view, resolved through the
+/// loans at the call, each place in its strongest mode.
+type Footprint = BTreeMap<Place, UseMode>;
 
 // Source offsets are session-relative, including in successive REPL submissions.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,7 +44,9 @@ pub(crate) struct Loan {
     end: u32,
     pub(crate) target: Place,
     exclusive: bool,
-    extent: Option<Extent>,
+    // An argument loan of a footprint call conflicts only within its footprint; its target still
+    // names the whole argument place for resolving the views formed through it.
+    extent: Option<Footprint>,
     scope: Option<ScopeRole>,
     ancestors: BTreeSet<Site>,
     // A call may return an unknown projection of this target.
@@ -81,23 +86,18 @@ impl Loan {
     }
 
     fn covers_place(&self, p: &Place) -> bool {
-        if !covers(&self.target, p) {
-            return false;
+        match &self.extent {
+            Some(extent) => extent.keys().any(|place| covers(place, p)),
+            None => covers(&self.target, p),
         }
-        let Some(extent) = &self.extent else {
-            return true;
-        };
-        let rel = &p.1[self.target.1.len()..];
-        extent.keys().any(|path| path_overlaps(rel, path))
     }
 
     fn conflicts(&self, target: &Place, write: bool) -> bool {
         let Some(extent) = &self.extent else {
             return (write || self.exclusive) && storage_overlaps(&self.target, target);
         };
-        extent.iter().any(|(path, mode)| {
-            (write || *mode == UseMode::Write)
-                && storage_overlaps(&place_with(&self.target, path), target)
+        extent.iter().any(|(place, mode)| {
+            (write || *mode == UseMode::Write) && storage_overlaps(place, target)
         })
     }
 
@@ -105,9 +105,9 @@ impl Loan {
         let Some(extent) = &other.extent else {
             return self.conflicts(&other.target, other.exclusive);
         };
-        extent.iter().any(|(path, mode)| {
-            self.conflicts(&place_with(&other.target, path), *mode == UseMode::Write)
-        })
+        extent
+            .iter()
+            .any(|(place, mode)| self.conflicts(place, *mode == UseMode::Write))
     }
 }
 
@@ -151,18 +151,6 @@ fn covers(p: &Place, q: &Place) -> bool {
 
 fn storage_overlaps(a: &Place, b: &Place) -> bool {
     covers(a, b) || covers(b, a)
-}
-
-fn place_with(base: &Place, path: &[Projection]) -> Place {
-    let mut place = base.clone();
-    place.1.extend_from_slice(path);
-    place
-}
-
-fn path_overlaps(a: &[Projection], b: &[Projection]) -> bool {
-    a.iter().zip(b).all(|(x, y)| {
-        matches!((x, y), (Projection::Index { .. }, Projection::Index { .. })) || x == y
-    })
 }
 
 fn deref(slot: &Place) -> Place {
@@ -758,7 +746,7 @@ impl State {
     }
 
     /// Accesses what a footprint call reaches behind the view slots of the operand `p` passed
-    /// for `param`: each `use` path in its own mode, so a `Read` path of a `&mut` slot is only
+    /// for `param`: each `use` place in its own mode, so a `Read` path of a `&mut` slot is only
     /// read.
     fn footprint_access(
         &mut self,
@@ -768,18 +756,13 @@ impl State {
         live: &Slots,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        for (slot, extent) in known.uses().iter().filter(|(slot, _)| slot.0 == param) {
-            for (path, mode) in extent {
-                let mut target = p.clone();
-                target.1.extend_from_slice(&slot.1);
-                target.1.push(Projection::Deref);
-                target.1.extend_from_slice(path);
-                let access = match mode {
-                    UseMode::Read => Access::Read,
-                    UseMode::Write => Access::Write,
-                };
-                self.access(layout, &target, access, live, sp)?;
-            }
+        for (place, reach) in known.places(param, p, false) {
+            let access = match reach {
+                Reach::Use(UseMode::Read) => Access::Read,
+                Reach::Use(UseMode::Write) => Access::Write,
+                Reach::Ret => continue,
+            };
+            self.access(layout, &place, access, live, sp)?;
         }
         Ok(())
     }
@@ -819,7 +802,7 @@ impl State {
         };
         for (i, arg) in call.args.iter().enumerate() {
             let Some(p) = place(arg) else { continue };
-            for entry in known.entry(i as Id, p, false) {
+            for (entry, _) in known.places(i as Id, p, false) {
                 self.entry_initialized(layout, p, &entry, arg.1)?;
             }
         }
@@ -937,8 +920,9 @@ impl State {
     }
 
     /// Forms the view `dst = &p` (or locks `p` for a `Freeze`). An argument view of a footprint
-    /// call borrows only the `use` paths of its parameter, each in its own mode, and holds them as
-    /// the loan's extent; any other view borrows all of `p`.
+    /// call borrows only the `use` places of its parameter, each in its own mode, and holds the
+    /// storage they resolve to as the loan's footprint, so a place reached through an opaque view
+    /// widens to the owner that view may point into; any other view borrows all of `p`.
     fn form_view(
         &mut self,
         layout: &Layout,
@@ -958,7 +942,7 @@ impl State {
                         for prefix in p.deref_prefixes() {
                             self.initialized(layout, sp, |hole| storage_overlaps(&prefix, hole))?;
                         }
-                        for place in known.entry(param, p, true) {
+                        for (place, _) in known.places(param, p, true) {
                             self.initialized(layout, sp, |hole| place.overlaps(hole))?;
                         }
                     }
@@ -972,25 +956,35 @@ impl State {
             }
             _ => return Ok(Origins::new()),
         };
-        let extent = argument.map(|(known, param)| {
+        let uses: Option<Vec<(Place, UseMode)>> = argument.map(|(known, param)| {
             known
-                .uses()
-                .get(&Place(param, vec![]))
-                .cloned()
-                .unwrap_or_default()
+                .places(param, p, true)
+                .into_iter()
+                .filter_map(|(place, reach)| match reach {
+                    Reach::Use(m) => Some((place, m)),
+                    Reach::Ret => None,
+                })
+                .collect()
         });
-        match &extent {
-            Some(extent) => {
+        let extent = match &uses {
+            Some(uses) => {
                 // An empty footprint still reads the views the argument is reached through.
-                if extent.is_empty() {
+                if uses.is_empty() {
                     for prefix in p.deref_prefixes() {
                         self.access(layout, &prefix, Access::Read, live, sp)?;
                     }
                 }
-                for (path, m) in extent {
-                    let place = place_with(p, path);
-                    self.access(layout, &place, Access::Borrow(m.mode()), live, sp)?;
+                for (place, m) in uses {
+                    self.access(layout, place, Access::Borrow(m.mode()), live, sp)?;
                 }
+                let mut footprint = Footprint::new();
+                for (place, m) in uses {
+                    for (target, _) in self.targets(place) {
+                        let mode = footprint.entry(target).or_insert(*m);
+                        *mode = (*mode).max(*m);
+                    }
+                }
+                Some(footprint)
             }
             None => {
                 let access = match rhs {
@@ -998,8 +992,9 @@ impl State {
                     _ => Access::Borrow(mode),
                 };
                 self.access(layout, p, access, live, sp)?;
+                None
             }
-        }
+        };
         let mut result = Origins::new();
         for (target, parent) in self.targets(p) {
             let mut loan = Loan::new(dst, target, mode, parent, sp);

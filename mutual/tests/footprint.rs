@@ -58,3 +58,8 @@ pair!(slot_result, "slot-result" => "1\n", "borrowed");
 pair!(slot_result_mut, "slot-result-mut" => "1\nD { a: 5, b: 2, c: 3 }\n", "borrowed");
 // A view bound in a body must be used.
 pair!(unused_view, "unused-view" => "P { a: 3, b: 2 }\n", "never used");
+
+// PR #5 review: one call is one transition at the call site. The argument loans cover the storage
+// the footprint resolves to, entry initialization is checked once at the call, result components
+// are formed in order, and a bound view slot must be live right after its definition.
+pair!(opaque_origin, "opaque-origin" => "10\nD { header: H { pad: 9, title: 1 }, other: 2 }\n", "borrowed");

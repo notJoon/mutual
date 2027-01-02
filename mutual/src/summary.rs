@@ -31,14 +31,15 @@
 //! stored slot in the mode of the access, as the conflict rule treats a write through a stored
 //! view as a write of its slot.
 //!
-//! # Entry of a call
+//! # Caller places of a call
 //!
-//! [`Known::entry`] names the caller places a call may reach behind one argument: its `use`
-//! paths and its `ret` origins. Both checkers ask this one predicate. The move checker asks it
-//! when an argument view is formed, against owner moves; the loan checker asks it at formation
-//! against holes, and again once every argument has been evaluated, resolving each place through
-//! the argument's loans to the storage it names and checking that storage against the owner
-//! moves recorded for the call and against the holes.
+//! [`Known::places`] names the caller places a call may reach behind one argument: its `use`
+//! paths with their modes and its `ret` origins. It is the only translation from the callee's
+//! parameter coordinates to the caller's. The loan checker asks it when an argument view is
+//! formed, to borrow the `use` places and resolve them to the storage the loan covers, when the
+//! call accesses its footprint, and once every argument has been evaluated, resolving each place
+//! through the argument's loans to the storage it names and checking that storage against the
+//! owner moves recorded for the call and against the holes.
 //!
 //! # Order of checking
 //!
@@ -84,12 +85,28 @@ impl Origin {
     /// when the argument is not a place. Parameter locals are numbered like the call operands.
     pub fn in_caller(&self, args: &[Operand]) -> Option<Place> {
         let arg = crate::borrow::place(args.get(self.slot.0 as usize)?)?;
-        let mut p = arg.clone();
-        p.1.extend(&self.slot.1);
-        p.1.push(Projection::Deref);
-        p.1.extend(&self.path);
-        Some(p)
+        Some(caller_place(arg, &self.slot.1, &self.path, false))
     }
+}
+
+/// How a call reaches a caller place behind one argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The callee reads or writes the place.
+    Use(UseMode),
+    /// The callee may return a view of the place.
+    Ret,
+}
+
+/// The caller place `base ++ slot ++ [Deref] ++ path` of a callee place behind the parameter
+/// view slot `slot`. `base` is the operand passed for the parameter, or with `referent` the place
+/// the argument view borrows, which already stands for the slot's leading dereference.
+fn caller_place(base: &Place, slot: &[Projection], path: &[Projection], referent: bool) -> Place {
+    debug_assert!(!referent || slot.first().is_none_or(|p| *p == Projection::Deref));
+    let mut place = base.clone();
+    let rest = slot.iter().chain([&Projection::Deref]).chain(path);
+    place.1.extend(rest.skip(usize::from(referent)));
+    place
 }
 
 /// Splits a resolved target behind a parameter view into its canonical slot and relative path.
@@ -175,36 +192,30 @@ impl Known {
         self.ret.get(slot).into_iter().flatten()
     }
 
-    /// Footprints by parameter view slot.
-    pub fn uses(&self) -> &Uses {
-        &self.uses
-    }
-
-    /// Caller places behind the view slots of parameter `param` that the call reads, writes, or
-    /// returns (`use` ∪ `ret`). `base` is the operand passed for the parameter, or with
-    /// `referent` the place the argument view borrows, so each place is
+    /// Caller places behind the view slots of parameter `param` that the call reads or writes
+    /// (`use`, with the mode) or may return a view of (`ret`). `base` is the operand passed for
+    /// the parameter, or with `referent` the place the argument view borrows, so each place is
     /// `base ++ slot ++ [Deref] ++ path` with the slot's leading dereference dropped for a
-    /// referent. Every initialization check of a footprint call asks this one predicate.
-    pub fn entry(&self, param: Id, base: &Place, referent: bool) -> Vec<Place> {
+    /// referent. Every translation of the summary into caller places goes through here: the
+    /// argument loan's footprint, the call's accesses, and its entry check.
+    pub fn places(&self, param: Id, base: &Place, referent: bool) -> Vec<(Place, Reach)> {
         let used = self
             .uses
             .iter()
             .filter(|(slot, _)| slot.0 == param)
-            .flat_map(|(slot, extent)| extent.keys().map(move |path| (&slot.1, path)));
+            .flat_map(|(slot, extent)| {
+                extent
+                    .iter()
+                    .map(move |(path, mode)| (&slot.1, path, Reach::Use(*mode)))
+            });
         let returned = self
             .ret
             .values()
             .flatten()
             .filter(|origin| origin.slot.0 == param)
-            .map(|origin| (&origin.slot.1, &origin.path));
+            .map(|origin| (&origin.slot.1, &origin.path, Reach::Ret));
         used.chain(returned)
-            .map(|(slot, path)| {
-                debug_assert!(!referent || slot.first().is_none_or(|p| *p == Projection::Deref));
-                let mut place = base.clone();
-                let rest = slot.iter().chain([&Projection::Deref]).chain(path);
-                place.1.extend(rest.skip(usize::from(referent)));
-                place
-            })
+            .map(|(slot, path, reach)| (caller_place(base, slot, path, referent), reach))
             .collect()
     }
 
