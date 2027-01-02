@@ -31,10 +31,13 @@ mod borrow;
 mod cfg;
 /// Evaluates checked Mutual modules.
 pub mod eval;
+/// Formats Mutual source files in Rust style.
+pub mod fmt;
 mod lower;
 mod ownership;
 mod summary;
 pub use eval::{eval, RuntimeKind};
+pub use fmt::format;
 use infer::{
     hir::{strip_annotations, ExprId, Module},
     integer::Integer,

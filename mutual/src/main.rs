@@ -1,10 +1,10 @@
 mod repl;
 
 use clap::{Parser, Subcommand};
-use mutual::{check, eval, Diagnostic, DiagnosticKind, RuntimeKind};
+use mutual::{check, eval, format, Diagnostic, DiagnosticKind, RuntimeKind};
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -27,6 +27,14 @@ enum Mode {
     Run { file: PathBuf },
     /// Display a Mutual source file with terminal syntax highlighting.
     Highlight { file: PathBuf },
+    /// Format Mutual source files in Rust style.
+    Fmt {
+        /// Check whether files are already formatted without modifying them.
+        #[arg(long)]
+        check: bool,
+        /// Files to format in place (reads stdin and writes stdout if omitted or `-`).
+        files: Vec<PathBuf>,
+    },
     /// Evaluate one line at a time.
     Repl,
 }
@@ -108,10 +116,94 @@ fn color_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
+fn run_fmt(check_only: bool, files: &[PathBuf]) -> ExitCode {
+    if files.is_empty() || (files.len() == 1 && files[0].as_os_str() == "-") {
+        let mut src = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut src) {
+            stderr!("<stdin>: error[Io]: {e}");
+            return ExitCode::from(1);
+        }
+        let formatted = match format(&src) {
+            Ok(out) => out,
+            Err(errors) => {
+                let index = LineIndex::new(&src);
+                let stdin_path = Path::new("<stdin>");
+                for e in &errors {
+                    render(stdin_path, &src, &index, e);
+                }
+                if errors.len() > 1 {
+                    stderr!("error: {} errors", errors.len());
+                }
+                return ExitCode::from(1);
+            }
+        };
+        if check_only {
+            if formatted != src {
+                stderr!("<stdin>: not formatted");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
+        let mut out = io::stdout().lock();
+        if let Err(e) = out
+            .write_all(formatted.as_bytes())
+            .and_then(|()| out.flush())
+        {
+            stderr!("<stdin>: error[Io]: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut failed = false;
+    for file in files {
+        let path = file.as_path();
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                stderr!("{}: error[Io]: {e}", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match format(&src) {
+            Ok(out) => out,
+            Err(errors) => {
+                let index = LineIndex::new(&src);
+                for e in &errors {
+                    render(path, &src, &index, e);
+                }
+                if errors.len() > 1 {
+                    stderr!("error: {} errors", errors.len());
+                }
+                failed = true;
+                continue;
+            }
+        };
+        if formatted == src {
+            continue;
+        }
+        if check_only {
+            stderr!("{}: not formatted", path.display());
+            failed = true;
+        } else if let Err(e) = fs::write(path, formatted) {
+            stderr!("{}: error[Io]: {e}", path.display());
+            failed = true;
+        }
+    }
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let file = match &cli.mode {
         Mode::Check { file } | Mode::Run { file } | Mode::Highlight { file } => file,
+        Mode::Fmt { check, files } => return run_fmt(*check, files),
         Mode::Repl => {
             return match repl::run() {
                 Ok(true) => ExitCode::SUCCESS,

@@ -545,3 +545,77 @@ fn repl_cancels_partial_input_and_keeps_session_names_in_scope() {
     );
     assert_eq!(output.stdout, b"3\n6\n");
 }
+
+#[test]
+fn fmt_stdin_and_check_mode() {
+    use std::io::Write;
+
+    let run_fmt = |args: &[&str], input: &[u8]| -> Output {
+        let mut child = mutual()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let unformatted = b"fn main() { print(1) }\n";
+    let expected = b"fn main() {\n    print(1)\n}\n";
+
+    let out = run_fmt(&["fmt"], unformatted);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(out.stdout, expected);
+
+    let out_dash = run_fmt(&["fmt", "-"], unformatted);
+    assert!(out_dash.status.success());
+    assert_eq!(out_dash.stdout, expected);
+
+    let check_fail = run_fmt(&["fmt", "--check"], unformatted);
+    assert_eq!(check_fail.status.code(), Some(1));
+    assert!(check_fail.stdout.is_empty());
+
+    let check_ok = run_fmt(&["fmt", "--check"], expected);
+    assert!(check_ok.status.success());
+    assert!(check_ok.stdout.is_empty());
+    assert!(check_ok.stderr.is_empty());
+}
+
+#[test]
+fn fmt_in_place_and_syntax_error_safety() {
+    let file = std::env::temp_dir().join(format!("mutual-fmt-{}.mt", std::process::id()));
+    let unformatted = "struct P { x: i32 }\nfn main() { p = P { x: 1 }; print(p.x) }\n";
+    fs::write(&file, unformatted).unwrap();
+
+    // `--check` reports unformatted without modifying the file.
+    let check_before = cli(&["fmt", "--check", file.to_str().unwrap()]);
+    assert_eq!(check_before.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&file).unwrap(), unformatted);
+
+    // `fmt <file>` formats in place.
+    let formatted_run = cli(&["fmt", file.to_str().unwrap()]);
+    assert!(formatted_run.status.success());
+    assert!(formatted_run.stdout.is_empty());
+    assert!(formatted_run.stderr.is_empty());
+
+    // `--check` now passes.
+    let check_after = cli(&["fmt", "--check", file.to_str().unwrap()]);
+    assert!(check_after.status.success());
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "struct P {\n    x: i32,\n}\n\nfn main() {\n    p = P { x: 1 }\n    print(p.x)\n}\n"
+    );
+
+    // A file with a syntax error fails and is left untouched.
+    let broken = "fn broken( {\n";
+    fs::write(&file, broken).unwrap();
+    let err_run = cli(&["fmt", file.to_str().unwrap()]);
+    assert_eq!(err_run.status.code(), Some(1));
+    assert!(!err_run.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+
+    fs::remove_file(&file).unwrap();
+}

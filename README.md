@@ -14,6 +14,13 @@ REPL 실행
 cargo run -p mutual -- repl
 ```
 
+코드 포맷 (`rustfmt` 스타일: 4칸 들여쓰기, 100자 너비)
+
+```sh
+cargo run -p mutual -- fmt examples/hello.mt
+cargo run -p mutual -- fmt --check examples/hello.mt
+```
+
 [REPL 사용법](mutual/src/repl/README.md)
 [소유권과 이동](docs/ownership.md) · [소유권 규칙 참조](docs/ownership-reference.md)
 [예제 프로그램](examples/)
