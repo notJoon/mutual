@@ -470,7 +470,6 @@ pair!(borrow_conn_box,
 
 pair!(borrow_lexer,
     include_str!("borrow/lexer-ok.mt") => "7\n",
-    // 5b에서 use footprint로 허용으로 바뀐다.
     include_str!("borrow/lexer-bad.mt") => Ownership, "borrowed");
 
 pair!(borrow_linear,
