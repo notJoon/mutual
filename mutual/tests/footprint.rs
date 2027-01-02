@@ -68,3 +68,5 @@ pair!(wrap_tuple, "wrap-tuple" => "D { title: 3, n: 2 }\n", "borrowed");
 pair!(closure_tuple, "closure-tuple" => "3\n2\n", "borrowed");
 pair!(discard_result, "discard-result" => "D { title: 1, n: 2 }\nD { title: 3, n: 4 }\n", "borrowed");
 pair!(hole_alias, "hole-alias" => "1\n9\n", "moved");
+pair!(tuple_view, "tuple-view" => "2\n", "`t.0` holds a view that is never used");
+pair!(overwrite_view, "overwrite-view" => "1\n2\n", "never used");

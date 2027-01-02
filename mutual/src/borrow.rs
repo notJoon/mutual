@@ -1191,75 +1191,56 @@ struct CallSite<'a> {
     sp: TextRange,
 }
 
-/// Whether the graph reads local `id`: as an operand, through a dereference, as the source of
-/// a borrow, as a closure capture, or by unpacking it into at least one binding.
-fn reads(g: &Graph, id: Id) -> bool {
-    let of = |p: &Place| p.0 == id;
-    g.blocks.iter().any(|b| {
-        let in_steps = b.steps.iter().any(|(a, _)| match a {
-            Action::Assign { dst, rhs, .. } => {
-                (of(dst) && dst.1.contains(&Projection::Deref))
-                    || rhs.operands().filter_map(place).any(of)
-                    || match rhs {
-                        Rhs::Borrow(_, src) => of(src),
-                        Rhs::Closure(_, ids) => ids.contains(&id),
-                        _ => false,
-                    }
-            }
-            Action::Unpack { root, fields } => *root == id && !fields.is_empty(),
-            _ => false,
-        });
-        in_steps
-            || match &b.exit.as_ref().unwrap().0 {
-                Exit::If(v, ..) | Exit::Return(v) => place(v).is_some_and(of),
-                _ => false,
-            }
-    })
-}
-
-/// The span where local `id` is bound.
-fn definition(g: &Graph, id: Id) -> TextRange {
-    let mut steps = g.blocks.iter().flat_map(|b| &b.steps);
-    let bound = steps.find_map(|(a, sp)| match a {
-        Action::Assign { dst, .. } if dst.0 == id && dst.1.is_empty() => Some(*sp),
-        Action::Unpack { fields, .. } if fields.iter().any(|f| f.binding == id) => Some(*sp),
-        _ => None,
-    });
-    let item = g
-        .blocks
-        .iter()
-        .find_map(|b| match b.exit.as_ref().unwrap() {
-            (Exit::Next { item, .. }, sp) if *item == id => Some(*sp),
-            _ => None,
-        });
-    bound.or(item).unwrap_or(g.entry_span)
-}
-
-/// Reports a named local bound in the body that holds a view and is never read. A bound view must
-/// be used, so the accesses the summary records and the formation checks a call performs cover
-/// every view the body names. Views discarded with `_` or in an expression statement, parameters,
-/// saved REPL bindings, and the temporaries lowering introduces for arguments and scoped loans are
-/// exempt.
-fn unused_view(layout: &Layout) -> Option<Diagnostic> {
+/// Reports a view slot of a named local that the body defines and never uses: the slot is dead
+/// right after the definition that fills it, so the loan it would hold dies at once. A bound view
+/// must be used, so the accesses the summary records and the formation checks a call performs
+/// cover every view the body names. Views discarded with `_` or in an expression statement,
+/// parameters, saved REPL bindings, and the temporaries lowering introduces for arguments and
+/// scoped loans are exempt.
+fn unused_view(layout: &Layout, points: &[Vec<Slots>]) -> Option<Diagnostic> {
     let g = layout.graph;
-    for (id, local) in g.locals.iter().enumerate().skip(g.result as usize + 1) {
-        let id = id as Id;
-        let Some(name) = &local.name else { continue };
-        if local.hidden || local.saved || local.scope.is_some() || local.argument.is_some() {
-            continue;
-        }
-        if reads(g, id) {
-            continue;
-        }
-        let whole = Place(id, vec![]);
-        let holds = layout.modes.keys().chain(layout.nested.keys());
-        let message = match holds.filter(|slot| slot.0 == id).min() {
-            None => continue,
-            Some(slot) if *slot == whole => format!("view `{name}` is never used"),
-            Some(_) => format!("`{name}` holds a view that is never used"),
+    let named = |slot: &&Place| {
+        let local = &g.locals[slot.0 as usize];
+        slot.0 > g.result
+            && local.name.is_some()
+            && !(local.hidden || local.saved || local.scope.is_some() || local.argument.is_some())
+    };
+    let dead_after = |defined: &dyn Fn(&Place) -> bool, after: &Slots, sp: TextRange| {
+        let slot = layout
+            .modes
+            .keys()
+            .filter(named)
+            .find(|slot| defined(slot) && !after.contains(*slot))?;
+        let message = match g.name(&Place(slot.0, vec![])) {
+            Some(name) if slot.1.is_empty() => format!("view `{name}` is never used"),
+            _ => format!("{} holds a view that is never used", g.describe(slot)),
         };
-        let d = error(definition(g, id), message).help("use it or remove the borrow");
-        return Some(d);
+        Some(error(sp, message).help("use it or remove the borrow"))
+    };
+    for (i, b) in g.blocks.iter().enumerate() {
+        for (j, (action, sp)) in b.steps.iter().enumerate() {
+            let after = &points[i][j + 1];
+            let found = match action {
+                Action::Assign { dst, rhs, .. } if !matches!(rhs, Rhs::Uninit) => {
+                    dead_after(&|slot| dst.contains(slot), after, *sp)
+                }
+                Action::Unpack { fields, .. } => dead_after(
+                    &|slot| fields.iter().any(|f| f.binding == slot.0),
+                    after,
+                    *sp,
+                ),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        if let (Exit::Next { item, body, .. }, sp) = b.exit.as_ref().unwrap() {
+            let found = dead_after(&|slot| slot.0 == *item, &points[*body][0], *sp);
+            if found.is_some() {
+                return found;
+            }
+        }
     }
     None
 }
@@ -1484,6 +1465,6 @@ pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
         origins: returned.origins,
         invalid: returned.invalid,
         summary: Summary::new(g, result_slots, &results, uses),
-        unused: unused_view(&layout),
+        unused: unused_view(&layout, &points),
     })
 }

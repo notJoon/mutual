@@ -501,12 +501,12 @@ pair!(borrow_permission,
     include_str!("borrow/permission-bad.mt") => Ownership, "shared view");
 
 pair!(borrow_tuple_slots,
-    "fn main() { mut a = 1u8; mut b = 2u8; t = (&mut a,&mut b); a := 3; print(*(t.1)) }" => "2\n",
+    "fn main() { mut a = 1u8; mut b = 2u8; t = (&mut a,&mut b); print(*(t.0)); a := 3; print(*(t.1)) }" => "1\n2\n",
     "fn main() { mut a = 1u8; mut b = 2u8; t = (&mut a,&mut b); a := 3; print(*(t.0)) }" => Ownership, "borrowed");
 
 pair!(borrow_tuple_call_result,
     "fn both(a,b: &u8) -> (&u8,&u8) { (a,b) }
-     fn main() { mut a = 1u8; b = 2u8; t = both(&a,&b); print(*(t.1)); a := 3 }" => "2\n",
+     fn main() { mut a = 1u8; b = 2u8; t = both(&a,&b); print(*(t.0)); a := 3; print(*(t.1)) }" => "1\n2\n",
     "pub fn both(a,b: &u8) -> (&u8,&u8) { (a,b) }
      fn main() { mut a = 1u8; b = 2u8; t = both(&a,&b); a := 3; print(*(t.1)) }" => Ownership, "borrowed");
 
@@ -544,7 +544,7 @@ pair!(borrow_loop_exit,
     "fn main() { mut x = 1u8; mut r: &u8; loop { r := &x; break }; x := 2; print(*r) }" => Ownership, "borrowed");
 
 pair!(borrow_stored_result,
-    "fn main() { x = 2u8; mut t = (1u8,&x); t.1 := &t.0; print(*(t.1)) }" => "1\n",
+    "fn main() { x = 2u8; mut t = (1u8,&x); print(*(t.1)); t.1 := &t.0; print(*(t.1)) }" => "2\n1\n",
     "pub fn first(t: &(u8,&u8)) -> &u8 { &t.0 }
      fn main() { x = 2u8; mut t = (1u8,&x); t.1 := first(&t); print(*(t.1)) }" => Ownership, "borrowed");
 
@@ -808,7 +808,7 @@ pair!(ret_title_mut,
     include_str!("ret/mut-title-bad.mt") => Ownership, "borrowed");
 
 pair!(ret_tuple,
-    include_str!("ret/tuple-ok.mt") => "5\n6\n",
+    include_str!("ret/tuple-ok.mt") => "1\n5\n6\n",
     include_str!("ret/tuple-bad.mt") => Ownership, "borrowed");
 
 pair!(ret_mutual_recursion,
