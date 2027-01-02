@@ -884,3 +884,7 @@ pair!(footprint_recursive_compaction_and_tuple_formation,
          *(t.0) := 10
          print(d.title)
      }" => Ownership, "borrowed");
+
+pair!(unused_view_discard,
+    "fn main() { a = [1u8, 2]; mut n = 0u8; for _ in &a { n := n + 1 }; _ = &a; print(n) }" => "2\n",
+    "fn main() { a = [1u8, 2]; mut n = 0u8; for x in &a { n := n + 1 }; print(n) }" => Ownership, "never used");

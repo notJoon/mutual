@@ -6,8 +6,9 @@
 //! (the loan's extent), so sibling arguments and later argument evaluation conflict with it only
 //! there. The result views are formed at the call at the `ret` origins, as `&p` or `&mut p`
 //! written there would be. Every access is recorded at the places it resolves to for the `use`
-//! summary of the checked function (see [`crate::summary`]), and a view the body binds must be
-//! read somewhere, so a call never skips the formation check of a view its caller would drop.
+//! summary of the checked function (see [`crate::summary`]), and a view the body binds to a name
+//! must be read somewhere, so a call never skips the formation check of a view its caller would
+//! drop.
 use crate::cfg::{
     Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
 };
@@ -1257,14 +1258,16 @@ fn definition(g: &Graph, id: Id) -> TextRange {
     bound.or(item).unwrap_or(g.entry_span)
 }
 
-/// Reports a local bound in the body that holds a view and is never read. A bound view must be
-/// used, so the accesses the summary records and the formation checks a call performs cover
-/// every view the body forms. Parameters, saved REPL bindings, and the temporaries lowering
-/// introduces for arguments and scoped loans are exempt.
+/// Reports a named local bound in the body that holds a view and is never read. A bound view must
+/// be used, so the accesses the summary records and the formation checks a call performs cover
+/// every view the body names. Views discarded with `_` or in an expression statement, parameters,
+/// saved REPL bindings, and the temporaries lowering introduces for arguments and scoped loans are
+/// exempt.
 fn unused_view(layout: &Layout) -> Option<Diagnostic> {
     let g = layout.graph;
     for (id, local) in g.locals.iter().enumerate().skip(g.result as usize + 1) {
         let id = id as Id;
+        let Some(name) = &local.name else { continue };
         if local.hidden || local.saved || local.scope.is_some() || local.argument.is_some() {
             continue;
         }
@@ -1273,11 +1276,10 @@ fn unused_view(layout: &Layout) -> Option<Diagnostic> {
         }
         let whole = Place(id, vec![]);
         let holds = layout.modes.keys().chain(layout.nested.keys());
-        let message = match (holds.filter(|slot| slot.0 == id).min(), &local.name) {
-            (None, _) => continue,
-            (Some(slot), Some(name)) if *slot == whole => format!("view `{name}` is never used"),
-            (Some(_), Some(name)) => format!("`{name}` holds a view that is never used"),
-            (Some(_), None) => "this view is never used".to_owned(),
+        let message = match holds.filter(|slot| slot.0 == id).min() {
+            None => continue,
+            Some(slot) if *slot == whole => format!("view `{name}` is never used"),
+            Some(_) => format!("`{name}` holds a view that is never used"),
         };
         let d = error(definition(g, id), message).help("use it or remove the borrow");
         return Some(d);
