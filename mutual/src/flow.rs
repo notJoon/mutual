@@ -126,9 +126,8 @@ impl<'a> Pass<'a> {
             let mut s = entries[&i].clone();
             let b = &g.blocks[i];
             for (j, (action, sp)) in b.steps.iter().enumerate() {
-                self.layout.position((i, j));
                 let live = (&self.points[i][j], &self.points[i][j + 1]);
-                self.step(&mut s, (action, *sp), live, first_visit)?;
+                self.step(&mut s, (i, j), (action, *sp), live, first_visit)?;
                 s.views.check_holes(&self.layout, Some(live.1), "", *sp)?;
             }
             let (exit, sp) = b.exit.as_ref().unwrap();
@@ -196,17 +195,21 @@ impl<'a> Pass<'a> {
         Ok((entries.remove(&end).unwrap_or_default(), results))
     }
 
-    /// Checks one action, running each owner transition before the loan transition at the same
-    /// point.
+    /// Checks the action at step `at`, running each owner transition before the loan transition
+    /// at the same point. The accesses of the action itself are checked against the slots live
+    /// before it; what it forms and stores is checked against the slots live after it, and a
+    /// conflicting holder's next use is then searched after the step too.
     fn step(
         &self,
         s: &mut State,
+        at: (usize, usize),
         (action, sp): (&'a Action, TextRange),
         (live, after): (&Slots, &Slots),
         first_visit: bool,
     ) -> Result<(), Diagnostic> {
         let layout = &self.layout;
         let g = layout.graph;
+        layout.position(at);
         match action {
             Action::DiscardLinear(root) => return Err(s.owner.discard(g, *root, sp)),
             Action::Unpack { root, fields } => {
@@ -251,6 +254,7 @@ impl<'a> Pass<'a> {
                 }
                 s.owner.source(g, layout.summaries, dst, rhs, sp)?;
                 s.views.form(layout, &mut a, live)?;
+                layout.position((at.0, at.1 + 1));
                 s.views.results(layout, &mut a, after)?;
                 s.owner.store(g, dst, rhs, *grade, carried, sp)?;
                 s.views.store(layout, a, after, *grade)?;

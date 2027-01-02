@@ -197,7 +197,8 @@ pub(crate) struct Layout<'a> {
     saved: Slots,
     linear_targets: Slots,
     pub summaries: &'a Summaries,
-    // The block and step being checked, where a search for the next use of a view starts.
+    // The point being checked, where a search for the next use of a view starts: a step, or the
+    // point after it once the step's own accesses are done.
     at: Cell<(usize, usize)>,
 }
 
@@ -266,7 +267,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Sets the block and step being checked.
+    /// Sets the point being checked.
     pub fn position(&self, at: (usize, usize)) {
         self.at.set(at);
     }
@@ -1233,10 +1234,6 @@ impl State {
         a: &mut Assignment,
         after: &Slots,
     ) -> Result<(), Diagnostic> {
-        // A conflict found while forming the result views reports the holder's next use after
-        // this call, not the call's own argument.
-        let (block, step) = layout.at.get();
-        layout.at.set((block, step + 1));
         if let Some(call) = &a.call {
             let formed = self.call_results(layout, call, a.dst, after, &a.args)?;
             a.result.extend(formed);
