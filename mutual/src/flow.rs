@@ -24,7 +24,7 @@
 //! is checked.
 use crate::borrow::{self, Assignment, Layout, Origins, Slots};
 use crate::cfg::{last_char, Action, Exit, Graph, Id, Place, Rhs};
-use crate::ownership;
+use crate::ownership::{self, DropKind};
 use crate::summary::{Summaries, Summary};
 use crate::Diagnostic;
 use infer::Checked;
@@ -218,10 +218,13 @@ impl<'a> Pass<'a> {
                 s.owner.bind(g, fields, whole, sp)?;
             }
             Action::Drop(id) | Action::DropRest(id) | Action::CheckDrop(id) => {
-                let leaving = matches!(action, Action::DropRest(_));
-                let forget = !matches!(action, Action::CheckDrop(_));
-                s.owner.drop(g, *id, (leaving, forget), sp)?;
-                if forget {
+                let kind = match action {
+                    Action::DropRest(_) => DropKind::LoopExit,
+                    Action::CheckDrop(_) => DropKind::Check,
+                    _ => DropKind::Scope,
+                };
+                s.owner.drop(g, *id, kind, sp)?;
+                if kind.forgets() {
                     s.views.drop(layout, *id, live, sp)?;
                 }
             }

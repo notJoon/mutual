@@ -119,6 +119,24 @@ enum Loss {
     Overwrite,
 }
 
+/// How a drop action ends the lifetime of a local.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropKind {
+    /// The local leaves its scope and its facts go with it.
+    Scope,
+    /// A consuming loop exits early and drops the elements it did not reach.
+    LoopExit,
+    /// A barrier that rejects an unconsumed linear value and keeps the facts.
+    Check,
+}
+
+impl DropKind {
+    /// Whether the facts about the local end with the drop.
+    pub fn forgets(self) -> bool {
+        self != Self::Check
+    }
+}
+
 /// Owner facts at one program point. See the module documentation for the join rules.
 #[derive(Clone, Default)]
 pub(crate) struct State {
@@ -280,21 +298,22 @@ impl State {
         Ok(())
     }
 
-    /// Ends the lifetime of `id`, rejecting an unconsumed linear value. `leaving` marks the drop
-    /// of the remaining elements when a consuming loop exits early. With `forget` the local's
-    /// facts go too; a `CheckDrop` barrier keeps them.
+    /// Ends the lifetime of `id` as `kind` says, rejecting an unconsumed linear value.
     pub fn drop(
         &mut self,
         g: &Graph,
         id: Id,
-        (leaving, forget): (bool, bool),
+        kind: DropKind,
         span: TextRange,
     ) -> Result<(), Diagnostic> {
         if let Some(&value) = self.live.get(&id) {
-            let loss = if leaving { Loss::LoopExit } else { Loss::Scope };
+            let loss = match kind {
+                DropKind::LoopExit => Loss::LoopExit,
+                DropKind::Scope | DropKind::Check => Loss::Scope,
+            };
             return Err(dropped(g, span, id, value, loss));
         }
-        if forget {
+        if kind.forgets() {
             self.retain(|other| other != id);
         }
         Ok(())

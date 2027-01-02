@@ -17,6 +17,11 @@
 //! slot the body binds to a name must be live right after its definition, so a call never skips
 //! the formation check of a view its caller would drop.
 //!
+//! Joins union the facts arriving along each path: the loans of a slot are alternatives, an
+//! invalidated saved view keeps the first invalidating use seen, a loan carried around a loop
+//! on either path stays marked, and holes join like owner moves ([`ownership::join_dead`]): a
+//! hole open on one path only becomes partial, which a linear store through the view rejects.
+//!
 //! An assignment is checked in phases ([`Assignment`]) so the traversal can run the owner
 //! transition of each item before its loan transition: operands, closure captures, the entry
 //! and footprint accesses of a call with a known summary, view formation, call results, and the
@@ -37,7 +42,7 @@ use syntax::TextRange;
 
 pub(crate) type Slots = BTreeSet<Place>;
 /// Invalidated saved views, with the owner access and owner that invalidated each.
-pub(crate) type Invalid = BTreeMap<Place, (TextRange, String)>;
+type Invalid = BTreeMap<Place, (TextRange, String)>;
 type Loans = BTreeSet<Loan>;
 pub(crate) type Origins = BTreeMap<Place, Loans>;
 /// The storage a footprint call may access through one argument view, resolved through the
