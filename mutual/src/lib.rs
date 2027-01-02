@@ -31,6 +31,7 @@ mod borrow;
 mod cfg;
 /// Evaluates checked Mutual modules.
 pub mod eval;
+mod flow;
 mod lower;
 mod ownership;
 mod summary;

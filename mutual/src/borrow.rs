@@ -1,5 +1,7 @@
-//! Slot liveness runs backwards. Origins and holes run forwards on the same CFG.
-//! A reborrow carries its ancestors' permissions, but a parent cannot act for its child.
+//! View-side facts of the forward traversal in [`crate::flow`]: slot liveness runs backwards
+//! once per graph ([`Layout`]); origins, holes, and invalidated saved views run forwards in
+//! [`State`], one transition per step of the traversal. A reborrow carries its ancestors'
+//! permissions, but a parent cannot act for its child.
 //!
 //! A call to a callee with a known summary is one transition at the call site. An argument view
 //! formed for such a call borrows only the `use` places of its parameter, each in its own mode,
@@ -7,17 +9,28 @@
 //! argument evaluation conflict with it only there; a place reached through an opaque view widens
 //! to the owner that view may point into. Forming the argument checks no initialization beyond
 //! the views it is reached through: once every argument is evaluated, the call resolves its `use`
-//! and `ret` places through the argument loans and checks that storage against owner moves and
-//! holes. The result components are then formed in order at the `ret` origins, each against the
+//! and `ret` places through the argument loans, checks that storage against owner moves and
+//! holes, and accesses its footprint. The result components are then formed in order at the `ret` origins, each against the
 //! loans that outlive the call and the components formed before it, as `(&p, &mut q)` written
 //! there would be; opaque origins are not formed. Every access is recorded at the places it
 //! resolves to for the `use` summary of the checked function (see [`crate::summary`]), and a view
 //! slot the body binds to a name must be live right after its definition, so a call never skips
 //! the formation check of a view its caller would drop.
+//!
+//! Joins union the facts arriving along each path: the loans of a slot are alternatives, an
+//! invalidated saved view keeps the first invalidating use seen, a loan carried around a loop
+//! on either path stays marked, and holes join like owner moves ([`ownership::join_dead`]): a
+//! hole open on one path only becomes partial, which a linear store through the view rejects.
+//!
+//! An assignment is checked in phases ([`Assignment`]) so the traversal can run the owner
+//! transition of each item before its loan transition: operands, closure captures, the entry
+//! and footprint accesses of a call with a known summary, view formation, call results, and the
+//! store into the destination.
 use crate::cfg::{
     Action, Exit, Graph, Id, Input, Operand, Place, PrefixOrigin, Projection, Rhs, ScopeRole,
+    Transfer,
 };
-use crate::ownership::CallEntries;
+use crate::ownership::{self, around, join_dead, Dead, DeadPlaces};
 use crate::summary::{
     param_target, record_use, Known, Origin, Reach, Summaries, Summary, UseMode, Uses,
 };
@@ -29,7 +42,7 @@ use syntax::TextRange;
 
 pub(crate) type Slots = BTreeSet<Place>;
 /// Invalidated saved views, with the owner access and owner that invalidated each.
-pub(crate) type Invalid = BTreeMap<Place, (TextRange, String)>;
+type Invalid = BTreeMap<Place, (TextRange, String)>;
 type Loans = BTreeSet<Loan>;
 pub(crate) type Origins = BTreeMap<Place, Loans>;
 /// The storage a footprint call may access through one argument view, resolved through the
@@ -176,25 +189,101 @@ pub(crate) fn place(v: &Operand) -> Option<&Place> {
     }
 }
 
-struct Layout<'a> {
-    graph: &'a Graph,
-    types: &'a Checked,
-    #[cfg(debug_assertions)]
-    initialized_operands: bool,
+/// The view slots of one graph and the facts about them that do not flow: their modes, which
+/// are parameters, which are saved, where linear values live, and the `use` footprint the body
+/// accumulates.
+pub(crate) struct Layout<'a> {
+    pub graph: &'a Graph,
+    pub types: &'a Checked,
     modes: BTreeMap<Place, Mode>,
     nested: BTreeMap<Place, Mode>,
     parameters: BTreeMap<Place, Mode>,
     uses: RefCell<Uses>,
     saved: Slots,
     linear_targets: Slots,
-    summaries: &'a Summaries,
-    // Owner storage unavailable at the entry of each footprint call.
-    calls: &'a CallEntries,
-    // The block and step being checked, where a search for the next use of a view starts.
+    pub summaries: &'a Summaries,
+    // The point being checked, where a search for the next use of a view starts: a step, or the
+    // point after it once the step's own accesses are done.
     at: Cell<(usize, usize)>,
 }
 
-impl Layout<'_> {
+impl<'a> Layout<'a> {
+    pub fn new(types: &'a Checked, g: &'a Graph, summaries: &'a Summaries) -> Self {
+        let mut nested = BTreeMap::new();
+        let mut linear_targets = Slots::new();
+        let mut parameters = BTreeMap::new();
+        let mut modes = BTreeMap::new();
+        for (i, l) in g.locals.iter().enumerate() {
+            let id = i as u32;
+            if l.grade == Grade::Linear {
+                linear_targets.insert(Place(id, vec![]));
+            }
+            if let Some(mode) = l.view {
+                modes.insert(Place(id, vec![]), mode);
+                continue;
+            }
+            let Some(ty) = l.type_id else { continue };
+            for info in types.referents(ty) {
+                let slot = Place(
+                    id,
+                    info.path
+                        .iter()
+                        .map(|v| v.map_or(Projection::Deref, Projection::Field))
+                        .collect(),
+                );
+                if info.grade == Grade::Linear {
+                    linear_targets.insert(deref(&slot));
+                }
+                let mode = if let Some(i) = slot.1.iter().rposition(|p| *p == Projection::Deref) {
+                    // Referents arrive parent first. A shared parent limits every nested call
+                    // access.
+                    let parent = Place(id, slot.1[..i].to_vec());
+                    let mode = match nested.get(&parent).or_else(|| modes.get(&parent)) {
+                        Some(Mode::Shared) => Mode::Shared,
+                        _ => info.mode,
+                    };
+                    nested.insert(slot.clone(), mode);
+                    mode
+                } else {
+                    modes.insert(slot.clone(), info.mode);
+                    info.mode
+                };
+                if id < g.result && !l.saved {
+                    parameters.insert(slot, mode);
+                }
+            }
+        }
+        let saved = modes
+            .keys()
+            .filter(|p| g.locals[p.0 as usize].saved)
+            .cloned()
+            .collect();
+        Self {
+            graph: g,
+            types,
+            modes,
+            nested,
+            parameters,
+            uses: RefCell::new(Uses::new()),
+            saved,
+            linear_targets,
+            summaries,
+            at: Cell::new((0, 0)),
+        }
+    }
+
+    /// Sets the point being checked.
+    pub fn position(&self, at: (usize, usize)) {
+        self.at.set(at);
+    }
+
+    /// The summary of the checked function from the loans its result slots hold at every
+    /// `Return` and the parameter accesses recorded during the traversal.
+    pub fn summary(&self, results: &Origins) -> Summary {
+        let result_slots = self.modes.keys().filter(|slot| slot.0 == self.graph.result);
+        Summary::new(self.graph, result_slots, results, self.uses.take())
+    }
+
     fn storage_type(&self, place: &Place) -> Option<&InferredType> {
         let mut ty = self
             .types
@@ -284,7 +373,8 @@ impl Layout<'_> {
         live
     }
 
-    fn liveness(&self) -> Vec<Vec<Slots>> {
+    /// The live view slots before every step and at the exit of every block.
+    pub fn liveness(&self) -> Vec<Vec<Slots>> {
         let blocks = &self.graph.blocks;
         let mut entries = vec![Slots::new(); blocks.len()];
         let mut preds = vec![vec![]; blocks.len()];
@@ -359,22 +449,31 @@ impl Layout<'_> {
     }
 }
 
+/// View facts at one program point. See the module documentation for the join rules.
 #[derive(Default, Clone)]
-struct State {
+pub(crate) struct State {
     #[cfg(debug_assertions)]
     unreachable: bool,
     origins: Origins,
     invalid: Invalid,
-    holes: BTreeMap<Place, TextRange>,
-    // A linear store needs a hole on every incoming path.
-    definite: Slots,
+    // Places moved out through an exclusive view, relative to the view, and not yet refilled.
+    // A linear store needs a hole that is not partial.
+    holes: DeadPlaces,
     // Sites whose loans may have come around a loop since they were created. Only messages use it.
     carried: BTreeSet<Site>,
 }
 
 impl State {
-    fn join(&mut self, other: &Self) -> bool {
-        let sizes = (self.origins.len(), self.holes.len(), self.definite.len());
+    /// Adds the loan of every parameter view slot at the entry of the graph.
+    pub fn parameters(&mut self, layout: &Layout) {
+        for (slot, &mode) in &layout.parameters {
+            let loan = Loan::new(slot, deref(slot), mode, None, layout.graph.entry_span);
+            self.origins.entry(slot.clone()).or_default().insert(loan);
+        }
+    }
+
+    /// Joins the facts arriving along one more path and reports whether anything changed.
+    pub fn join(&mut self, other: &Self) -> bool {
         let count = (self.invalid.len(), self.carried.len());
         for (slot, site) in &other.invalid {
             self.invalid
@@ -394,11 +493,35 @@ impl State {
             entry.extend(loans.iter().cloned());
             changed |= entry.len() != len;
         }
-        for (p, sp) in &other.holes {
-            self.holes.entry(p.clone()).or_insert(*sp);
-        }
-        self.definite.retain(|p| other.definite.contains(p));
-        changed || sizes != (self.origins.len(), self.holes.len(), self.definite.len())
+        let holes = join_dead(&mut self.holes, &other.holes);
+        changed || holes
+    }
+
+    /// Marks the facts as carried around a back edge.
+    pub fn around(&mut self) {
+        self.carried
+            .extend(self.origins.values().flatten().map(|l| l.site.clone()));
+        around(&mut self.holes);
+    }
+
+    /// Forgets the loop markers when the body ends. No hole is open then: the return has
+    /// checked every refill.
+    pub fn forget_loops(&mut self) {
+        debug_assert!(self.holes.is_empty(), "hole open at a return");
+        self.carried.clear();
+    }
+
+    /// The saved view slots invalidated by a later use of their owner.
+    pub fn invalidated(&self) -> impl Iterator<Item = &Place> {
+        self.invalid.keys()
+    }
+
+    /// Forgets every fact about locals that `keep` rejects.
+    pub fn retain(&mut self, keep: impl Fn(Id) -> bool) {
+        self.origins.retain(|p, _| keep(p.0));
+        self.invalid.retain(|p, _| keep(p.0));
+        self.holes.retain(|p, _| keep(p.0));
+        self.carried.retain(|site| keep(site.slot.0));
     }
 
     fn targets(&self, p: &Place) -> Vec<(Place, Option<&Loan>)> {
@@ -508,7 +631,6 @@ impl State {
         if let Some((slot, _)) = split(p) {
             debug_assert!(
                 self.unreachable
-                    || !layout.initialized_operands
                     || self
                         .origins
                         .get(&slot)
@@ -655,7 +777,7 @@ impl State {
         p: &Place,
         message: &str,
         sp: TextRange,
-        at: TextRange,
+        hole: &Dead,
     ) -> Diagnostic {
         let mut d = error(
             sp,
@@ -663,8 +785,10 @@ impl State {
                 "value moved out of {} is not put back{message}",
                 layout.graph.describe(p)
             ),
-        )
-        .note(at, "value moved out here");
+        );
+        if let Some(at) = hole.site {
+            d = d.note(at, "value moved out here");
+        }
         if let Some(name) = layout.graph.name(p) {
             d = d.help(format!("assign `{name} := ...` on every path"));
         }
@@ -672,16 +796,16 @@ impl State {
     }
 
     /// Requires every hole to be refilled before its view dies (`live`) or the function returns.
-    fn check_holes(
+    pub fn check_holes(
         &self,
         layout: &Layout,
         live: Option<&Slots>,
         message: &str,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        for (hole, at) in &self.holes {
+        for (hole, dead) in &self.holes {
             if live.is_none_or(|slots| !slots.contains(&split(hole).unwrap().0)) {
-                return Err(Self::refill_error(layout, hole, message, sp, *at));
+                return Err(Self::refill_error(layout, hole, message, sp, dead));
             }
         }
         Ok(())
@@ -693,8 +817,8 @@ impl State {
         sp: TextRange,
         overlaps: impl Fn(&Place) -> bool,
     ) -> Result<(), Diagnostic> {
-        if let Some((hole, at)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
-            return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
+        if let Some((hole, dead)) = self.holes.iter().find(|(hole, _)| overlaps(hole)) {
+            return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, dead));
         }
         Ok(())
     }
@@ -714,10 +838,7 @@ impl State {
                 .collect();
             #[cfg(debug_assertions)]
             debug_assert!(
-                self.unreachable
-                    || !layout.initialized_operands
-                    || !layout.modes.contains_key(slot)
-                    || !loans.is_empty(),
+                self.unreachable || !layout.modes.contains_key(slot) || !loans.is_empty(),
                 "live view operand has no origin"
             );
             if !loans.is_empty() {
@@ -750,35 +871,38 @@ impl State {
         Ok(())
     }
 
-    /// Accesses what a footprint call reaches behind the view slots of the operand `p` passed
+    /// Accesses what a footprint call reaches behind the view slots of the argument `v` passed
     /// for `param`: each `use` place in its own mode, so a `Read` path of a `&mut` slot is only
     /// read.
-    fn footprint_access(
+    pub fn footprint(
         &mut self,
         layout: &Layout,
         (known, param): (&Known, Id),
-        p: &Place,
+        v: &Operand,
         live: &Slots,
-        sp: TextRange,
     ) -> Result<(), Diagnostic> {
+        let Some(p) = place(v) else {
+            return Ok(());
+        };
         for (place, reach) in known.places(param, p, false) {
             let access = match reach {
                 Reach::Use(UseMode::Read) => Access::Read,
                 Reach::Use(UseMode::Write) => Access::Write,
                 Reach::Ret => continue,
             };
-            self.access(layout, &place, access, live, sp)?;
+            self.access(layout, &place, access, live, v.1)?;
         }
         Ok(())
     }
 
     /// Requires the storage an entry place of a footprint call resolves to, and the view slots
-    /// passed on the way, to be initialized at the call: neither moved by its owner (the call's
-    /// `dead` state) nor moved through a view (`holes`). `argument` is the operand passed, whose
-    /// own storage the operand transfer already checked.
+    /// passed on the way, to be initialized at the call: neither moved by its owner (`dead`, the
+    /// owner state at the call) nor moved through a view (`holes`). `argument` is the operand
+    /// passed, whose own storage the operand transfer already checked.
     fn entry_initialized(
         &self,
         layout: &Layout,
+        dead: &DeadPlaces,
         argument: &Place,
         place: &Place,
         sp: TextRange,
@@ -786,9 +910,7 @@ impl State {
         let skip = argument.deref_prefixes().count() + 1;
         for p in place.deref_prefixes().skip(skip).chain([place.clone()]) {
             for (target, _) in self.targets(&p) {
-                layout
-                    .calls
-                    .initialized(layout.at.get(), layout.graph, &target, sp)?;
+                ownership::access(layout.graph, dead, &target, sp, false)?;
                 self.initialized(layout, sp, |hole| {
                     self.targets(hole)
                         .iter()
@@ -799,19 +921,22 @@ impl State {
         Ok(())
     }
 
-    /// Checks the entry of a footprint call once every argument has been evaluated: each place
-    /// the callee uses or returns behind an argument must be initialized. This is the only
-    /// initialization check of a footprint call, so `&p` and `&*v` for the same storage get the
-    /// same verdict.
-    fn call_entry(&self, layout: &Layout, call: &CallSite) -> Result<(), Diagnostic> {
-        let Some(known) = call.known else {
+    /// Checks the entry of a footprint call through the argument `v` passed for `param`: each
+    /// place the callee uses or returns behind it must be initialized, against the owner state
+    /// `dead` at the call. This is the only initialization check of a footprint call, so `&p`
+    /// and `&*v` for the same storage get the same verdict.
+    pub fn entry(
+        &self,
+        layout: &Layout,
+        (known, param): (&Known, Id),
+        v: &Operand,
+        dead: &DeadPlaces,
+    ) -> Result<(), Diagnostic> {
+        let Some(p) = place(v) else {
             return Ok(());
         };
-        for (i, arg) in call.args.iter().enumerate() {
-            let Some(p) = place(arg) else { continue };
-            for (entry, _) in known.places(i as Id, p, false) {
-                self.entry_initialized(layout, p, &entry, arg.1)?;
-            }
+        for (entry, _) in known.places(param, p, false) {
+            self.entry_initialized(layout, dead, p, &entry, v.1)?;
         }
         Ok(())
     }
@@ -1020,121 +1145,144 @@ impl State {
         Ok(())
     }
 
-    fn assign(
+    /// Reads or moves operand `i` of the assignment `a`, accessing what a `print` or a call
+    /// without a summary reaches behind it, and collects the loans the value carries into the
+    /// destination.
+    pub fn operand<'a>(
         &mut self,
         layout: &Layout,
-        dst: &Place,
-        rhs: &Rhs,
-        (live, after): (&Slots, &Slots),
-        grade: Grade,
+        a: &mut Assignment<'a>,
+        i: usize,
+        v: &'a Operand,
+        live: &Slots,
+    ) -> Result<(), Diagnostic> {
+        #[cfg(debug_assertions)]
+        layout.verify_operand(v, live);
+        let Some(p) = place(v) else {
+            return Ok(());
+        };
+        // Holes behind the views of a footprint argument are checked at the call's entry places.
+        let parameter = a.call.as_ref().and_then(|call| call.parameter(i));
+        self.initialized(layout, v.1, |hole| match parameter {
+            Some(_) => storage_overlaps(p, hole),
+            None => p.overlaps(hole),
+        })?;
+        let moving = matches!(v.0, Input::Move(_));
+        self.access(
+            layout,
+            p,
+            if moving { Access::Move } else { Access::Read },
+            live,
+            v.1,
+        )?;
+        let value = self.value(layout, p);
+        if a.through_view && !value.is_empty() {
+            return Err(error(a.sp, "cannot store a view through a view"));
+        }
+        if moving {
+            a.moved.push(p);
+        }
+        if moving && p.1.contains(&Projection::Deref) {
+            self.move_hole(layout, p, v.1)?;
+        }
+        // A call with a known summary accesses its footprint at the call site instead.
+        if parameter.is_none() && matches!(a.rhs, Rhs::Call(..) | Rhs::Print(_)) {
+            self.call_access(layout, p, live, v.1)?;
+        }
+        for (slot, loans) in value {
+            let mut out = a.dst.clone();
+            match a.rhs {
+                Rhs::Make(..) => out.1.push(Projection::Field(i)),
+                Rhs::Use(_) => {}
+                Rhs::Call(..) => {
+                    a.args
+                        .extend(self.reachable(loans.iter()).into_iter().cloned());
+                    continue;
+                }
+                _ => continue,
+            }
+            out.1.extend(slot.1);
+            a.result.insert(out, loans);
+        }
+        Ok(())
+    }
+
+    /// Reads the local `p` a closure captures.
+    pub fn capture(
+        &mut self,
+        layout: &Layout,
+        p: &Place,
+        live: &Slots,
         sp: TextRange,
     ) -> Result<(), Diagnostic> {
-        let mut result = Origins::new();
-        let through_view = dst.1.contains(&Projection::Deref);
-        let mut moved = Vec::new();
-        let mut args = Loans::new();
-        let call = match rhs {
-            Rhs::Call(callee, xs) => Some(CallSite {
-                known: match callee.0 {
-                    Input::Function(id) => layout.summaries.known(id),
-                    _ => None,
-                },
-                args: xs,
-                sp,
-            }),
-            _ => None,
-        };
-        for (i, v) in rhs.operands().enumerate() {
-            #[cfg(debug_assertions)]
-            layout.verify_operand(v, live);
-            let Some(p) = place(v) else { continue };
+        self.access(layout, p, Access::Read, live, sp)
+    }
 
-            // The callee operand comes first, so argument `i` is parameter `i - 1`. Holes behind
-            // the views of a footprint argument are checked at the call's entry places.
-            let parameter = call
-                .as_ref()
-                .and_then(|call| call.known)
-                .zip(i.checked_sub(1))
-                .map(|(known, param)| (known, param as Id));
-            self.initialized(layout, v.1, |hole| match parameter {
-                Some(_) => storage_overlaps(p, hole),
-                None => p.overlaps(hole),
-            })?;
-            let moving = matches!(v.0, Input::Move(_));
-            self.access(
-                layout,
-                p,
-                if moving { Access::Move } else { Access::Read },
-                live,
-                v.1,
-            )?;
-            let value = self.value(layout, p);
-            if through_view && !value.is_empty() {
-                return Err(error(sp, "cannot store a view through a view"));
-            }
-            if moving {
-                moved.push(p);
-            }
-            if moving && p.1.contains(&Projection::Deref) {
-                self.move_hole(layout, p, v.1)?;
-            }
-            match (rhs, parameter) {
-                (Rhs::Call(..), Some(parameter)) => {
-                    self.footprint_access(layout, parameter, p, live, v.1)?;
-                }
-                (Rhs::Call(..) | Rhs::Print(_), None) => self.call_access(layout, p, live, v.1)?,
-                _ => {}
-            }
-            for (slot, loans) in value {
-                let mut out = dst.clone();
-                match rhs {
-                    Rhs::Make(..) => out.1.push(Projection::Field(i)),
-                    Rhs::Use(_) => {}
-                    Rhs::Call(..) => {
-                        args.extend(self.reachable(loans.iter()).into_iter().cloned());
-                        continue;
-                    }
-                    _ => continue,
-                }
-                out.1.extend(slot.1);
-                result.insert(out, loans);
-            }
+    /// Forms the view a `Borrow` or `Freeze` assignment creates.
+    pub fn form(
+        &mut self,
+        layout: &Layout,
+        a: &mut Assignment,
+        live: &Slots,
+    ) -> Result<(), Diagnostic> {
+        if matches!(a.rhs, Rhs::Borrow(..) | Rhs::Freeze(_)) {
+            let formed = self.form_view(layout, a.dst, a.rhs, live, a.sp)?;
+            a.result.extend(formed);
         }
-        if let Some(call) = &call {
-            self.call_entry(layout, call)?;
+        Ok(())
+    }
+
+    /// Forms the result views of a call.
+    pub fn results(
+        &mut self,
+        layout: &Layout,
+        a: &mut Assignment,
+        after: &Slots,
+    ) -> Result<(), Diagnostic> {
+        if let Some(call) = &a.call {
+            let formed = self.call_results(layout, call, a.dst, after, &a.args)?;
+            a.result.extend(formed);
         }
-        if let Rhs::Closure(_, ids) = rhs {
-            for id in ids {
-                self.access(layout, &Place(*id, vec![]), Access::Read, live, sp)?;
+        Ok(())
+    }
+
+    /// Stores into the destination: the holes it must not cover, the linear value it may not
+    /// overwrite through a view, the loans it renews, and the write itself.
+    pub fn store(
+        &mut self,
+        layout: &Layout,
+        a: Assignment,
+        after: &Slots,
+        grade: Grade,
+    ) -> Result<(), Diagnostic> {
+        let Assignment {
+            dst,
+            rhs,
+            sp,
+            call,
+            through_view,
+            result,
+            moved,
+            args: _,
+        } = a;
+        for (hole, dead) in &self.holes {
+            if dst.overlaps(hole) && !(covers(dst, hole) && split(dst).is_some()) {
+                return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, dead));
             }
         }
-        let borrow = matches!(rhs, Rhs::Borrow(..) | Rhs::Freeze(_));
-        if borrow {
-            result.extend(self.form_view(layout, dst, rhs, live, sp)?);
-        }
-        // A conflict found while forming the result views reports the holder's next use after
-        // this call, not the call's own argument.
-        let (block, step) = layout.at.get();
-        layout.at.set((block, step + 1));
-        if let Some(call) = &call {
-            result.extend(self.call_results(layout, call, dst, after, &args)?);
-        }
-        for p in moved {
-            self.origins.retain(|k, _| !covers(p, k));
-        }
-        if through_view && grade == Grade::Linear && !self.definite.contains(dst) {
+        if through_view
+            && grade == Grade::Linear
+            && !self.holes.get(dst).is_some_and(|hole| !hole.partial)
+        {
             return Err(error(sp, "cannot overwrite a linear value through a view"));
         }
-        if borrow || call.is_some() {
+        for p in &moved {
+            self.origins.retain(|k, _| !covers(p, k));
+        }
+        if matches!(rhs, Rhs::Borrow(..) | Rhs::Freeze(_)) || call.is_some() {
             self.renewal(dst, &result, after, sp)?;
         }
-        for (hole, at) in &self.holes {
-            if dst.overlaps(hole) && !(covers(dst, hole) && split(dst).is_some()) {
-                return Err(Self::refill_error(layout, hole, BEFORE_USE, sp, *at));
-            }
-        }
         self.holes.retain(|p, _| !dst.contains(p));
-        self.definite.retain(|p| !dst.contains(p));
         self.origins.retain(|p, _| !covers(dst, p));
         self.invalid.retain(|p, _| !covers(dst, p));
         for loan in result.values().flatten() {
@@ -1151,6 +1299,93 @@ impl State {
             self.unreachable = true;
         }
         self.access(layout, dst, Access::Write, after, sp)
+    }
+
+    /// Moves the whole `root` out for a destructuring and hands the loans inside it to the
+    /// bindings of `fields`.
+    pub fn unpack(
+        &mut self,
+        layout: &Layout,
+        root: Id,
+        fields: &[Transfer],
+        live: &Slots,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        let root = Place(root, vec![]);
+        self.initialized(layout, sp, |hole| root.overlaps(hole))?;
+        self.access(layout, &root, Access::Move, live, sp)?;
+        for field in fields {
+            let path = field.path.iter().copied().map(Projection::Field).collect();
+            for (slot, loans) in self.value(layout, &Place(root.0, path)) {
+                self.origins.insert(Place(field.binding, slot.1), loans);
+            }
+        }
+        self.origins.retain(|k, _| !covers(&root, k));
+        Ok(())
+    }
+
+    /// Ends the lifetime of `id`, which may not be borrowed, and drops the loans it holds.
+    pub fn drop(
+        &mut self,
+        layout: &Layout,
+        id: Id,
+        live: &Slots,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        let p = Place(id, vec![]);
+        self.access(layout, &p, Access::Drop, live, sp)?;
+        self.origins.retain(|k, _| !covers(&p, k));
+        Ok(())
+    }
+
+    /// Reads the operand of an `If` or `Return` exit against the slots live at the block exit.
+    pub fn exit_operand(
+        &mut self,
+        layout: &Layout,
+        v: &Operand,
+        live: &Slots,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        #[cfg(debug_assertions)]
+        layout.verify_operand(v, live);
+        let Some(p) = place(v) else {
+            return Ok(());
+        };
+        self.initialized(layout, sp, |hole| p.overlaps(hole))?;
+        self.access(layout, p, Access::Read, live, v.1)
+    }
+
+    /// Checks a `Return`: every hole is refilled, no result or saved slot points at a local,
+    /// and the loans of the result slots join `results` for the summary.
+    pub fn returning(
+        &self,
+        layout: &Layout,
+        results: &mut Origins,
+        sp: TextRange,
+    ) -> Result<(), Diagnostic> {
+        let g = layout.graph;
+        self.check_holes(layout, None, " before the function returns", sp)?;
+        for (slot, loans) in &self.origins {
+            if slot.0 != g.result && !layout.saved.contains(slot) {
+                continue;
+            }
+            if let Some(l) = self.reachable(loans.iter()).into_iter().find(|l| {
+                !l.target.1.contains(&Projection::Deref) && !g.locals[l.target.0 as usize].saved
+            }) {
+                let message = match g.name(&Place(l.target.0, vec![])) {
+                    Some(name) => format!("returns a view of local `{name}`"),
+                    None => "returns a view of a local".into(),
+                };
+                return Err(error(sp, message).note(l.span(), "borrow created here"));
+            }
+        }
+        for (slot, loans) in self.origins.iter().filter(|(slot, _)| slot.0 == g.result) {
+            results
+                .entry(slot.clone())
+                .or_default()
+                .extend(loans.iter().cloned());
+        }
+        Ok(())
     }
 
     /// Records the hole a move through the view `p` leaves, unless `p` points into a linear
@@ -1181,10 +1416,9 @@ impl State {
                 self.describe(layout, p),
                 self.describe(layout, &root)
             );
-            return Err(error(sp, message).help(crate::ownership::LINEAR_FIELD_HELP));
+            return Err(error(sp, message).help(ownership::LINEAR_FIELD_HELP));
         }
-        self.holes.insert(p.clone(), sp);
-        self.definite.insert(p.clone());
+        self.holes.insert(p.clone(), Dead::moved(sp));
         Ok(())
     }
 }
@@ -1196,280 +1430,118 @@ struct CallSite<'a> {
     sp: TextRange,
 }
 
-/// Reports a view slot of a named local that the body defines and never uses: the slot is dead
-/// right after the definition that fills it, so the loan it would hold dies at once. A bound view
-/// must be used, so the accesses the summary records and the formation checks a call performs
-/// cover every view the body names. Views discarded with `_` or in an expression statement,
-/// parameters, saved REPL bindings, and the temporaries lowering introduces for arguments and
-/// scoped loans are exempt.
-fn unused_view(layout: &Layout, points: &[Vec<Slots>]) -> Option<Diagnostic> {
-    let g = layout.graph;
-    let named = |slot: &&Place| {
-        let local = &g.locals[slot.0 as usize];
-        slot.0 > g.result
-            && local.name.is_some()
-            && !(local.hidden || local.saved || local.scope.is_some() || local.argument.is_some())
-    };
-    let dead_after = |defined: &dyn Fn(&Place) -> bool, after: &Slots, sp: TextRange| {
-        let slot = layout
-            .modes
-            .keys()
-            .filter(named)
-            .find(|slot| defined(slot) && !after.contains(*slot))?;
-        let message = match g.name(&Place(slot.0, vec![])) {
-            Some(name) if slot.1.is_empty() => format!("view `{name}` is never used"),
-            _ => format!("{} holds a view that is never used", g.describe(slot)),
+impl CallSite<'_> {
+    /// The known summary and the parameter that operand `operand` of the assignment is passed
+    /// for. Operand zero is the callee.
+    fn parameter(&self, operand: usize) -> Option<(&Known, Id)> {
+        Some((self.known?, operand.checked_sub(1)? as Id))
+    }
+}
+
+/// The loan bookkeeping of one assignment across its phases: the call it makes, whether it
+/// stores through a view, the loans the destination receives, the places it moves out of, and
+/// the loans its call arguments hold.
+pub(crate) struct Assignment<'a> {
+    dst: &'a Place,
+    rhs: &'a Rhs,
+    sp: TextRange,
+    call: Option<CallSite<'a>>,
+    through_view: bool,
+    result: Origins,
+    moved: Vec<&'a Place>,
+    args: Loans,
+}
+
+impl<'a> Assignment<'a> {
+    /// The arguments of a call with a known summary, each with the parameter it is passed for.
+    /// Their entry check and footprint accesses happen at the call site, once every argument is
+    /// evaluated.
+    pub fn arguments(&self) -> impl Iterator<Item = ((&Known, Id), &'a Operand)> {
+        self.call
+            .iter()
+            .filter_map(|call| Some((call.known?, call.args)))
+            .flat_map(|(known, args)| {
+                args.iter()
+                    .enumerate()
+                    .map(move |(i, v)| ((known, i as Id), v))
+            })
+    }
+
+    pub fn new(layout: &Layout<'a>, dst: &'a Place, rhs: &'a Rhs, sp: TextRange) -> Self {
+        let call = match rhs {
+            Rhs::Call(callee, xs) => Some(CallSite {
+                known: match callee.0 {
+                    Input::Function(id) => layout.summaries.known(id),
+                    _ => None,
+                },
+                args: xs,
+                sp,
+            }),
+            _ => None,
         };
-        Some(error(sp, message).help("use it or remove the borrow"))
-    };
-    for (i, b) in g.blocks.iter().enumerate() {
-        for (j, (action, sp)) in b.steps.iter().enumerate() {
-            let after = &points[i][j + 1];
-            let found = match action {
-                Action::Assign { dst, rhs, .. } if !matches!(rhs, Rhs::Uninit) => {
-                    dead_after(&|slot| dst.contains(slot), after, *sp)
-                }
-                Action::Unpack { fields, .. } => dead_after(
-                    &|slot| fields.iter().any(|f| f.binding == slot.0),
-                    after,
-                    *sp,
-                ),
-                _ => None,
+        Self {
+            dst,
+            rhs,
+            sp,
+            call,
+            through_view: dst.1.contains(&Projection::Deref),
+            result: Origins::new(),
+            moved: Vec::new(),
+            args: Loans::new(),
+        }
+    }
+}
+
+impl Layout<'_> {
+    /// Reports a view slot of a named local that the body defines and never uses: the slot is
+    /// dead right after the definition that fills it, so the loan it would hold dies at once. A
+    /// bound view must be used, so the accesses the summary records and the formation checks a
+    /// call performs cover every view the body names. Views discarded with `_` or in an
+    /// expression statement, parameters, saved REPL bindings, and the temporaries lowering
+    /// introduces for arguments and scoped loans are exempt. The item of a consuming loop is
+    /// never a view slot.
+    pub fn unused_view(&self, points: &[Vec<Slots>]) -> Option<Diagnostic> {
+        let g = self.graph;
+        let named = |slot: &&Place| {
+            let local = &g.locals[slot.0 as usize];
+            slot.0 > g.result
+                && local.name.is_some()
+                && !(local.hidden
+                    || local.saved
+                    || local.scope.is_some()
+                    || local.argument.is_some())
+        };
+        let dead_after = |defined: &dyn Fn(&Place) -> bool, after: &Slots, sp: TextRange| {
+            let slot = self
+                .modes
+                .keys()
+                .filter(named)
+                .find(|slot| defined(slot) && !after.contains(*slot))?;
+            let message = match g.name(&Place(slot.0, vec![])) {
+                Some(name) if slot.1.is_empty() => format!("view `{name}` is never used"),
+                _ => format!("{} holds a view that is never used", g.describe(slot)),
             };
-            if found.is_some() {
-                return found;
-            }
-        }
-        if let (Exit::Next { item, body, .. }, sp) = b.exit.as_ref().unwrap() {
-            let found = dead_after(&|slot| slot.0 == *item, &points[*body][0], *sp);
-            if found.is_some() {
-                return found;
-            }
-        }
-    }
-    None
-}
-
-/// The borrow facts that outlive one checked graph.
-pub(crate) struct Outcome {
-    /// Loans held by saved slots after the graph returns.
-    pub origins: Origins,
-    pub invalid: Invalid,
-    pub summary: Summary,
-    /// A view the body binds and never uses. Reported after the flow errors of both checkers.
-    pub unused: Option<Diagnostic>,
-}
-
-pub(crate) struct CheckInput<'a> {
-    pub types: &'a Checked,
-    pub graph: &'a Graph,
-    pub origins: Origins,
-    pub invalid: Invalid,
-    pub summaries: &'a Summaries,
-    pub calls: &'a CallEntries,
-    #[cfg(debug_assertions)]
-    pub initialized_operands: bool,
-}
-
-pub(crate) fn check(input: CheckInput) -> Result<Outcome, Diagnostic> {
-    let CheckInput {
-        types,
-        graph: g,
-        origins: initial,
-        invalid,
-        summaries,
-        calls,
-        #[cfg(debug_assertions)]
-        initialized_operands,
-    } = input;
-    let mut nested = BTreeMap::new();
-    let mut linear_targets = Slots::new();
-    let mut parameters = BTreeMap::new();
-    let mut modes = BTreeMap::new();
-    for (i, l) in g.locals.iter().enumerate() {
-        let id = i as u32;
-        if l.grade == Grade::Linear {
-            linear_targets.insert(Place(id, vec![]));
-        }
-        if let Some(mode) = l.view {
-            modes.insert(Place(id, vec![]), mode);
-            continue;
-        }
-        let Some(ty) = l.type_id else { continue };
-        for info in types.referents(ty) {
-            let slot = Place(
-                id,
-                info.path
-                    .iter()
-                    .map(|v| v.map_or(Projection::Deref, Projection::Field))
-                    .collect(),
-            );
-            if info.grade == Grade::Linear {
-                linear_targets.insert(deref(&slot));
-            }
-            let mode = if let Some(i) = slot.1.iter().rposition(|p| *p == Projection::Deref) {
-                // Referents arrive parent first. A shared parent limits every nested call access.
-                let parent = Place(id, slot.1[..i].to_vec());
-                let mode = match nested.get(&parent).or_else(|| modes.get(&parent)) {
-                    Some(Mode::Shared) => Mode::Shared,
-                    _ => info.mode,
-                };
-                nested.insert(slot.clone(), mode);
-                mode
-            } else {
-                modes.insert(slot.clone(), info.mode);
-                info.mode
-            };
-            if id < g.result && !l.saved {
-                parameters.insert(slot, mode);
-            }
-        }
-    }
-    if modes.is_empty() {
-        return Ok(Outcome {
-            origins: Origins::new(),
-            invalid: Invalid::new(),
-            summary: Summary::bottom(),
-            unused: None,
-        });
-    }
-    let saved = modes
-        .keys()
-        .filter(|p| g.locals[p.0 as usize].saved)
-        .cloned()
-        .collect();
-    let layout = Layout {
-        graph: g,
-        types,
-        #[cfg(debug_assertions)]
-        initialized_operands,
-        modes,
-        saved,
-        linear_targets,
-        nested,
-        parameters,
-        uses: RefCell::new(Uses::new()),
-        summaries,
-        calls,
-        at: Cell::new((0, 0)),
-    };
-    let points = layout.liveness();
-    let back = g.back_edges();
-    let mut state = State {
-        origins: initial,
-        invalid,
-        ..State::default()
-    };
-    for (slot, &mode) in &layout.parameters {
-        let loan = Loan::new(slot, deref(slot), mode, None, g.entry_span);
-        state.origins.entry(slot.clone()).or_default().insert(loan);
-    }
-    let mut entries = BTreeMap::from([(0, state)]);
-    let mut queue = VecDeque::from([0]);
-    let mut returned = State::default();
-    let mut results = Origins::new();
-    while let Some(i) = queue.pop_front() {
-        let mut s = entries[&i].clone();
-        let b = &g.blocks[i];
-        for (j, (a, sp)) in b.steps.iter().enumerate() {
-            layout.at.set((i, j));
-            let live = &points[i][j];
-            let after = &points[i][j + 1];
-            match a {
-                Action::Assign { dst, rhs, grade } => {
-                    s.assign(&layout, dst, rhs, (live, after), *grade, *sp)?
-                }
-                Action::Unpack { root, fields } => {
-                    let root = Place(*root, vec![]);
-                    s.initialized(&layout, *sp, |hole| root.overlaps(hole))?;
-                    s.access(&layout, &root, Access::Move, live, *sp)?;
-                    for field in fields {
-                        let path = field.path.iter().copied().map(Projection::Field).collect();
-                        for (slot, loans) in s.value(&layout, &Place(root.0, path)) {
-                            s.origins.insert(Place(field.binding, slot.1), loans);
-                        }
+            Some(error(sp, message).help("use it or remove the borrow"))
+        };
+        for (i, b) in g.blocks.iter().enumerate() {
+            for (j, (action, sp)) in b.steps.iter().enumerate() {
+                let after = &points[i][j + 1];
+                let found = match action {
+                    Action::Assign { dst, rhs, .. } if !matches!(rhs, Rhs::Uninit) => {
+                        dead_after(&|slot| dst.contains(slot), after, *sp)
                     }
-                    s.origins.retain(|k, _| !covers(&root, k));
+                    Action::Unpack { fields, .. } => dead_after(
+                        &|slot| fields.iter().any(|f| f.binding == slot.0),
+                        after,
+                        *sp,
+                    ),
+                    _ => None,
+                };
+                if found.is_some() {
+                    return found;
                 }
-                Action::Drop(id) | Action::DropRest(id) => {
-                    let p = Place(*id, vec![]);
-                    s.access(&layout, &p, Access::Drop, live, *sp)?;
-                    s.origins.retain(|k, _| !covers(&p, k));
-                }
-                _ => {}
-            }
-            s.check_holes(&layout, Some(after), "", *sp)?;
-        }
-        let (exit, sp) = b.exit.as_ref().unwrap();
-        layout.at.set((i, b.steps.len()));
-        if let Exit::Return(v) | Exit::If(v, ..) = exit {
-            #[cfg(debug_assertions)]
-            layout.verify_operand(v, points[i].last().unwrap());
-            if let Some(p) = place(v) {
-                s.initialized(&layout, *sp, |hole| p.overlaps(hole))?;
-                s.access(&layout, p, Access::Read, points[i].last().unwrap(), v.1)?;
             }
         }
-        if matches!(exit, Exit::Return(_)) {
-            s.check_holes(&layout, None, " before the function returns", *sp)?;
-            for (slot, loans) in &s.origins {
-                if slot.0 != g.result && !layout.saved.contains(slot) {
-                    continue;
-                }
-                if let Some(l) = s.reachable(loans.iter()).into_iter().find(|l| {
-                    !l.target.1.contains(&Projection::Deref) && !g.locals[l.target.0 as usize].saved
-                }) {
-                    let message = match g.name(&Place(l.target.0, vec![])) {
-                        Some(name) => format!("returns a view of local `{name}`"),
-                        None => "returns a view of a local".into(),
-                    };
-                    return Err(error(*sp, message).note(l.span(), "borrow created here"));
-                }
-            }
-            for (slot, loans) in s.origins.iter().filter(|(slot, _)| slot.0 == g.result) {
-                results
-                    .entry(slot.clone())
-                    .or_default()
-                    .extend(loans.iter().cloned());
-            }
-            s.origins.retain(|p, _| {
-                debug_assert!((p.0 as usize) < g.locals.len(), "origin slot outside graph");
-                g.locals[p.0 as usize].saved
-            });
-            returned.join(&s);
-        }
-        for next in exit.successors() {
-            // The path that skips a refill leaves at the end of the branch or loop.
-            let join = crate::cfg::last_char(*sp);
-            let message = " on every path";
-            s.check_holes(&layout, Some(&points[next][0]), message, join)?;
-            let around;
-            let out = if back.contains(&(i, next)) {
-                let mut state = s.clone();
-                state
-                    .carried
-                    .extend(s.origins.values().flatten().map(|l| l.site.clone()));
-                around = state;
-                &around
-            } else {
-                &s
-            };
-            if let Some(prev) = entries.get_mut(&next) {
-                if !prev.join(out) {
-                    continue;
-                }
-            } else {
-                entries.insert(next, out.clone());
-            }
-            queue.push_back(next);
-        }
+        None
     }
-    let result_slots = layout.modes.keys().filter(|slot| slot.0 == g.result);
-    let uses = layout.uses.take();
-    Ok(Outcome {
-        origins: returned.origins,
-        invalid: returned.invalid,
-        summary: Summary::new(g, result_slots, &results, uses),
-        unused: unused_view(&layout, &points),
-    })
 }
