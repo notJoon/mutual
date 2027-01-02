@@ -45,3 +45,9 @@ pair!(recursive, "recursive" => "3\n", "borrowed");
 pair!(empty_footprint, "empty" => "7\n", "moved");
 pair!(public_signature, "public" => "4\n", "borrowed");
 pair!(move_path, "move-path" => "2\n", "borrowed");
+
+// Found by the blind 5b-1 implementations and probes: each reject program passed the check in at
+// least one implementation and then failed at run time.
+pair!(view_slot, "view-slot" => "1\n2\n", "moved value `t`");
+pair!(late_argument, "late-argument" => "1\n9\n", "`p.a`");
+pair!(late_alias, "late-alias" => "1\n", "`p.a`");
