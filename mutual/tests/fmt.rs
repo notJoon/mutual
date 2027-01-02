@@ -61,8 +61,8 @@ fn formats_all_examples_and_preserves_semantics() {
 
     for path in files {
         let src = fs::read_to_string(&path).unwrap();
-        let formatted = format(&src)
-            .unwrap_or_else(|e| panic!("failed to format {}: {e:?}", path.display()));
+        let formatted =
+            format(&src).unwrap_or_else(|e| panic!("failed to format {}: {e:?}", path.display()));
         assert_invariants(&src, &formatted);
 
         // If the example has a golden `.out` file, verify formatted code produces the same output.

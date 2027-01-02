@@ -13,7 +13,10 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { indent_width: 4, max_width: 100 }
+        Self {
+            indent_width: 4,
+            max_width: 100,
+        }
     }
 }
 
@@ -36,7 +39,11 @@ impl Doc {
 
     pub(crate) fn text(s: impl Into<String>) -> Self {
         let s = s.into();
-        if s.is_empty() { Self::empty() } else { Self::Text(s) }
+        if s.is_empty() {
+            Self::empty()
+        } else {
+            Self::Text(s)
+        }
     }
 
     pub(crate) fn blank_line() -> Self {
@@ -45,7 +52,11 @@ impl Doc {
 
     pub(crate) fn concat(mut docs: Vec<Doc>) -> Self {
         docs.retain(|d| !matches!(d, Doc::Concat(v) if v.is_empty()));
-        if docs.len() == 1 { docs.pop().unwrap() } else { Self::Concat(docs) }
+        if docs.len() == 1 {
+            docs.pop().unwrap()
+        } else {
+            Self::Concat(docs)
+        }
     }
 
     pub(crate) fn group(doc: Doc) -> Self {
@@ -79,7 +90,9 @@ fn fits(mut remaining: isize, mut stack: Vec<(usize, Mode, &Doc)>) -> bool {
             Doc::Line | Doc::SoftLine => return true,
             Doc::HardLine => return mode == Mode::Broken,
             Doc::Indent(d) | Doc::Group(d) => stack.push((indent, mode, d)),
-            Doc::IfBreak(b, f) => stack.push((indent, mode, if mode == Mode::Flat { f } else { b })),
+            Doc::IfBreak(b, f) => {
+                stack.push((indent, mode, if mode == Mode::Flat { f } else { b }))
+            }
             Doc::Concat(parts) => stack.extend(parts.iter().rev().map(|p| (indent, mode, p))),
         }
     }
@@ -116,10 +129,16 @@ pub(crate) fn render(doc: &Doc, config: &Config) -> String {
                 let rem = config.max_width as isize - pending.unwrap_or(col) as isize;
                 let mut probe = stack.clone();
                 probe.push((indent, Mode::Flat, d));
-                let next = if fits(rem, probe) { Mode::Flat } else { Mode::Broken };
+                let next = if fits(rem, probe) {
+                    Mode::Flat
+                } else {
+                    Mode::Broken
+                };
                 stack.push((indent, next, d));
             }
-            Doc::IfBreak(b, f) => stack.push((indent, mode, if mode == Mode::Flat { f } else { b })),
+            Doc::IfBreak(b, f) => {
+                stack.push((indent, mode, if mode == Mode::Flat { f } else { b }))
+            }
             Doc::Concat(parts) => stack.extend(parts.iter().rev().map(|p| (indent, mode, p))),
         }
     }

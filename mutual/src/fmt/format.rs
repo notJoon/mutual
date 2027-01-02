@@ -30,11 +30,18 @@ impl Sequence {
     fn has_comments(&self) -> bool {
         self.open_comment.is_some()
             || !self.dangling.is_empty()
-            || self.items.iter().any(|it| !it.leading.is_empty() || it.trailing.is_some())
+            || self
+                .items
+                .iter()
+                .any(|it| !it.leading.is_empty() || it.trailing.is_some())
     }
 }
 
-fn extract_sequence(parent: &SyntaxNode, open: Option<SyntaxKind>, close: Option<SyntaxKind>) -> Sequence {
+fn extract_sequence(
+    parent: &SyntaxNode,
+    open: Option<SyntaxKind>,
+    close: Option<SyntaxKind>,
+) -> Sequence {
     let mut elements = parent.children_with_tokens();
     if let Some(open_kind) = open {
         for el in elements.by_ref() {
@@ -60,7 +67,9 @@ fn extract_sequence(parent: &SyntaxNode, open: Option<SyntaxKind>, close: Option
                 COMMENT => {
                     let text = t.text().trim_end().to_owned();
                     let slot = if !seen_nl {
-                        items.last_mut().map_or(&mut open_comment, |it| &mut it.trailing)
+                        items
+                            .last_mut()
+                            .map_or(&mut open_comment, |it| &mut it.trailing)
                     } else {
                         &mut None
                     };
@@ -94,7 +103,11 @@ fn extract_sequence(parent: &SyntaxNode, open: Option<SyntaxKind>, close: Option
             }
         }
     }
-    Sequence { open_comment, items, dangling: pending }
+    Sequence {
+        open_comment,
+        items,
+        dangling: pending,
+    }
 }
 
 fn direct_comments(node: &SyntaxNode) -> Vec<String> {
@@ -116,7 +129,10 @@ fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
 }
 
 fn line_break(blank: bool) -> Doc {
-    if blank { Doc::blank_line() } else { Doc::HardLine }
+    if blank {
+        return Doc::blank_line()
+    }
+    Doc::HardLine
 }
 
 fn push_comments(parts: &mut Vec<Doc>, comments: &[Comment], sep_first: bool) {
@@ -150,7 +166,10 @@ fn inner_item_kind(node: &SyntaxNode) -> (SyntaxKind, bool) {
     } else {
         node.clone()
     };
-    (target.kind(), target.kind() == FN_DEF && target.children().any(|c| c.kind() == BLOCK))
+    (
+        target.kind(),
+        target.kind() == FN_DEF && target.children().any(|c| c.kind() == BLOCK),
+    )
 }
 
 fn needs_blank_between_items(prev: &SyntaxNode, next: &SyntaxNode, had_blank: bool) -> bool {
@@ -174,8 +193,15 @@ fn format_vertical_seq(
                 parts.push(Doc::HardLine);
             }
         } else {
-            let had = item.leading.first().map_or(item.blank_before, |c| c.blank_before);
-            parts.push(line_break(blank_between(&seq.items[i - 1].node, &item.node, had)));
+            let had = item
+                .leading
+                .first()
+                .map_or(item.blank_before, |c| c.blank_before);
+            parts.push(line_break(blank_between(
+                &seq.items[i - 1].node,
+                &item.node,
+                had,
+            )));
         }
         push_item_with_comments(&mut parts, item, Doc::text(suffix(i, count, item)));
     }
@@ -202,7 +228,12 @@ fn format_braced(
     }
     header.push(Doc::text(format!("{sp}{{")));
     push_trailing(&mut header, &seq.open_comment);
-    header.push(Doc::indent(Doc::concat(format_vertical_seq(&seq, true, blank_between, suffix))));
+    header.push(Doc::indent(Doc::concat(format_vertical_seq(
+        &seq,
+        true,
+        blank_between,
+        suffix,
+    ))));
     header.push(Doc::HardLine);
     header.push(Doc::text("}"));
     Doc::concat(header)
@@ -243,8 +274,15 @@ fn format_delimited(
 
     for (i, item) in seq.items.iter().enumerate() {
         if i > 0 {
-            let blank = item.leading.first().map_or(item.blank_before, |c| c.blank_before);
-            body.push(if has_comments { line_break(blank) } else { Doc::Line });
+            let blank = item
+                .leading
+                .first()
+                .map_or(item.blank_before, |c| c.blank_before);
+            body.push(if has_comments {
+                line_break(blank)
+            } else {
+                Doc::Line
+            });
         }
         let comma = if i + 1 < count || (matches!(trailing, Trailing::Tuple) && count == 1) {
             Doc::text(",")
@@ -267,7 +305,11 @@ fn format_delimited(
     if !seq.dangling.is_empty() {
         push_comments(&mut body, &seq.dangling, !seq.items.is_empty());
     }
-    parts.extend([Doc::indent(Doc::concat(body)), outer(), Doc::text(close_str)]);
+    parts.extend([
+        Doc::indent(Doc::concat(body)),
+        outer(),
+        Doc::text(close_str),
+    ]);
     Doc::group(Doc::concat(parts))
 }
 
@@ -336,7 +378,9 @@ pub(crate) fn format_node(node: &SyntaxNode) -> Doc {
         TRAIT => format_method_item(node, "trait "),
         FN_DEF => format_fn_def(node),
         GENERICS => format_delimited(node, LT, GT, "<", ">", false, Trailing::Standard),
-        PARAMS if !has_token(node, L_PAREN) => node.first_child().map_or_else(Doc::empty, |c| format_node(&c)),
+        PARAMS if !has_token(node, L_PAREN) => node
+            .first_child()
+            .map_or_else(Doc::empty, |c| format_node(&c)),
         PARAMS => format_delimited(node, L_PAREN, R_PAREN, "(", ")", false, Trailing::Standard),
         PARAM_GROUP => format_param_group(node),
         FROM => Doc::concat(vec![Doc::text("from "), join_nodes(node.children(), ", ")]),
@@ -348,17 +392,31 @@ pub(crate) fn format_node(node: &SyntaxNode) -> Doc {
         SLOT => {
             let mut ch = node.children();
             ch.next().map_or_else(Doc::empty, |name| {
-                Doc::concat(vec![format_node(&name), Doc::text(": "), join_nodes(ch, ", ")])
+                Doc::concat(vec![
+                    format_node(&name),
+                    Doc::text(": "),
+                    join_nodes(ch, ", "),
+                ])
             })
         }
         CONSTRAINT => children_doc(node, "", &[": "], ""),
-        BLOCK => format_braced(node, Vec::new(), "", |_, _, b| b, |i, n, item| {
-            let is_expr = !matches!(
-                item.node.kind(),
-                BIND | MUT_BIND | MUT_DECL | STORE | RETURN | BREAK | CONTINUE
-            );
-            if i + 1 == n && item.has_semi && is_expr { ";" } else { "" }
-        }),
+        BLOCK => format_braced(
+            node,
+            Vec::new(),
+            "",
+            |_, _, b| b,
+            |i, n, item| {
+                let is_expr = !matches!(
+                    item.node.kind(),
+                    BIND | MUT_BIND | MUT_DECL | STORE | RETURN | BREAK | CONTINUE
+                );
+                if i + 1 == n && item.has_semi && is_expr {
+                    ";"
+                } else {
+                    ""
+                }
+            },
+        ),
         BIND => format_bind(node, false),
         MUT_BIND => format_bind(node, true),
         MUT_DECL => children_doc(node, "mut ", &[": "], ""),
@@ -399,16 +457,28 @@ pub(crate) fn format_node(node: &SyntaxNode) -> Doc {
         WHILE => children_doc(node, "while ", &[" "], ""),
         FOR => children_doc(node, "for ", &[" in ", " "], ""),
         MATCH => node.first_child().map_or_else(Doc::empty, |scrutinee| {
-            format_braced(node, vec![Doc::text("match "), format_node(&scrutinee)], " ", |_, _, b| b, |_, _, _| "")
+            format_braced(
+                node,
+                vec![Doc::text("match "), format_node(&scrutinee)],
+                " ",
+                |_, _, b| b,
+                |_, _, _| "",
+            )
         }),
         ARM => format_arm(node),
-        ATOM => Doc::text(non_trivia_tokens(node).map(|t| t.text().to_owned()).collect::<String>()),
+        ATOM => Doc::text(
+            non_trivia_tokens(node)
+                .map(|t| t.text().to_owned())
+                .collect::<String>(),
+        ),
         APPLY => format_apply(node),
         FN_TYPE => children_doc(node, "fn(", &[], ")"),
         DYN_TYPE => children_doc(node, "dyn(", &[], ")"),
         ARROW => children_doc(node, "", &[" -> "], ""),
         MODE => {
-            let mode = non_trivia_tokens(node).next().map_or_else(String::new, |t| t.text().to_owned());
+            let mode = non_trivia_tokens(node)
+                .next()
+                .map_or_else(String::new, |t| t.text().to_owned());
             prefix_child(&format!("{mode} "), node)
         }
         FORALL => children_doc(node, "for", &[" "], ""),
@@ -474,7 +544,11 @@ fn format_param_group(node: &SyntaxNode) -> Doc {
     if children.is_empty() {
         return format_node(&ty);
     }
-    Doc::concat(vec![join_nodes(children, ", "), Doc::text(": "), format_node(&ty)])
+    Doc::concat(vec![
+        join_nodes(children, ", "),
+        Doc::text(": "),
+        format_node(&ty),
+    ])
 }
 
 fn format_rhs_with_comments(op: &str, val: &SyntaxNode, comments: &[String]) -> Doc {
@@ -492,9 +566,16 @@ fn format_rhs_with_comments(op: &str, val: &SyntaxNode, comments: &[String]) -> 
 fn format_bind(node: &SyntaxNode, mutable: bool) -> Doc {
     let children: Vec<SyntaxNode> = node.children().collect();
     let comments = direct_comments(node);
-    let mut parts = if mutable { vec![Doc::text("mut ")] } else { Vec::new() };
+    let mut parts = if mutable {
+        vec![Doc::text("mut ")]
+    } else {
+        Vec::new()
+    };
     match children.as_slice() {
-        [pat, val] => parts.extend([format_node(pat), format_rhs_with_comments("=", val, &comments)]),
+        [pat, val] => parts.extend([
+            format_node(pat),
+            format_rhs_with_comments("=", val, &comments),
+        ]),
         [pat, ty, val] => parts.extend([
             format_node(pat),
             Doc::text(": "),
@@ -511,7 +592,9 @@ fn format_store(node: &SyntaxNode) -> Doc {
     let Some(place) = ch.next() else {
         return Doc::empty();
     };
-    let op = non_trivia_tokens(node).next().map_or_else(|| ":=".to_owned(), |t| t.text().to_owned());
+    let op = non_trivia_tokens(node)
+        .next()
+        .map_or_else(|| ":=".to_owned(), |t| t.text().to_owned());
     let mut parts = vec![format_node(&place)];
     if let Some(val) = ch.next() {
         parts.push(format_rhs_with_comments(&op, &val, &direct_comments(node)));
@@ -519,17 +602,27 @@ fn format_store(node: &SyntaxNode) -> Doc {
     Doc::concat(parts)
 }
 
-fn flatten_binary(node: &SyntaxNode, op_kind: SyntaxKind, out: &mut Vec<(SyntaxNode, String, Vec<String>)>) {
+fn flatten_binary(
+    node: &SyntaxNode,
+    op_kind: SyntaxKind,
+    out: &mut Vec<(SyntaxNode, String, Vec<String>)>,
+) {
     let mut ch = node.children();
     let (Some(lhs), Some(rhs)) = (ch.next(), ch.next()) else {
         return;
     };
-    if lhs.kind() == BINARY && non_trivia_tokens(&lhs).next().is_some_and(|t| t.kind() == op_kind) {
+    if lhs.kind() == BINARY
+        && non_trivia_tokens(&lhs)
+            .next()
+            .is_some_and(|t| t.kind() == op_kind)
+    {
         flatten_binary(&lhs, op_kind, out);
     } else {
         out.push((lhs, String::new(), Vec::new()));
     }
-    let op = non_trivia_tokens(node).next().map_or_else(String::new, |t| t.text().to_owned());
+    let op = non_trivia_tokens(node)
+        .next()
+        .map_or_else(String::new, |t| t.text().to_owned());
     out.push((rhs, op, direct_comments(node)));
 }
 
@@ -562,7 +655,10 @@ fn format_binary(node: &SyntaxNode) -> Doc {
         }
         tail.push(format_node(rhs));
     }
-    Doc::group(Doc::concat(vec![format_node(&chain[0].0), Doc::indent(Doc::concat(tail))]))
+    Doc::group(Doc::concat(vec![
+        format_node(&chain[0].0),
+        Doc::indent(Doc::concat(tail)),
+    ]))
 }
 
 fn format_prefix(node: &SyntaxNode) -> Doc {
@@ -595,7 +691,9 @@ fn arrow_body(mut head: Vec<Doc>, body: &SyntaxNode) -> Doc {
 fn format_lambda(node: &SyntaxNode) -> Doc {
     let mut ch = node.children();
     let (Some(params), Some(body)) = (ch.next(), ch.next()) else {
-        return node.first_child().map_or_else(Doc::empty, |c| format_node(&c));
+        return node
+            .first_child()
+            .map_or_else(Doc::empty, |c| format_node(&c));
     };
     arrow_body(vec![format_node(&params)], &body)
 }
